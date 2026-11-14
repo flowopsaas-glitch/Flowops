@@ -4,13 +4,24 @@ import { PrismaService } from '../prisma/prisma.service';
 import { WebhooksService } from './webhooks.service';
 
 function makePrisma() {
-  return {
+  const prisma: any = {
     outboxEvent: {
       create:   jest.fn().mockResolvedValue({ id: 'ob1' }),
       findMany: jest.fn().mockResolvedValue([]),
       update:   jest.fn().mockResolvedValue({ id: 'ob1' }),
+      // Claims succeed by default. A test that wants to prove the claim is
+      // load-bearing overrides this to { count: 0 } — "another worker got
+      // there first" — and asserts nothing was dispatched.
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
-  } as unknown as PrismaService;
+  };
+  // The claim runs inside withTenant so RLS sees the tenant. In the double,
+  // just hand the callback the same delegates — the important part is that the
+  // real code goes through withTenant at all, which tenant-context-coverage
+  // checks against the tree.
+  // tx is the client, not a delegate: the callback does tx.outboxEvent.updateMany.
+  prisma.withTenant = jest.fn((_companyId: string, fn: any) => fn(prisma));
+  return prisma as unknown as PrismaService;
 }
 
 function makeWebhooks() {
@@ -115,6 +126,21 @@ describe('OutboxService', () => {
         where: { id: 'ob3' },
         data: expect.objectContaining({ status: 'EXHAUSTED', attempts: 5 }),
       });
+    });
+
+    it('does not dispatch an event another worker has already claimed', async () => {
+      (prisma.outboxEvent.findMany as jest.Mock).mockResolvedValueOnce([
+        { id: 'ob9', companyId: 'c1', event: 'rail.slot.allocated', payload: '{"a":1}', attempts: 0 },
+      ]);
+      // The claim is compare-and-set on the attempts we read. Losing it means
+      // another instance owns this row and is already POSTing it — dispatching
+      // here would deliver the same webhook twice.
+      (prisma.outboxEvent.updateMany as jest.Mock).mockResolvedValueOnce({ count: 0 });
+
+      await svc.drain();
+
+      expect(webhooks.dispatch).not.toHaveBeenCalled();
+      expect(prisma.outboxEvent.update).not.toHaveBeenCalled();
     });
 
     it('does nothing when no events are due', async () => {
