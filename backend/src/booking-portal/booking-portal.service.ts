@@ -257,9 +257,40 @@ export class BookingPortalService {
         ? `${current.notes ? `${current.notes}\n` : ''}[${dto.status}] ${dto.note}`.slice(0, 1000)
         : undefined;
 
-      return tx.bookingRequest.update({
-        where: { id },
+      // Claim the row rather than writing it. Two operators deciding the same
+      // request at once - one accepting, one rejecting - both read `pending`,
+      // both pass the check above, and both wrote: the later one silently
+      // decided the booking while the first was told their decision stuck.
+      // The loser of the claim is now told instead.
+      //
+      // Unlike the other modules, `to` is deliberately NOT among the accepted
+      // predecessors: accepted and rejected are terminal, so re-deciding a
+      // decided request is a conflict here, not a no-op.
+      const predecessors = (
+        Object.keys(ALLOWED_TRANSITIONS) as BookingRequestStatus[]
+      ).filter((status) => (ALLOWED_TRANSITIONS[status] ?? []).includes(dto.status));
+
+      const claimed = await tx.bookingRequest.updateMany({
+        where: { id, companyId, status: { in: predecessors } },
         data: { status: dto.status, ...(notes !== undefined ? { notes } : {}) },
+      });
+
+      if (claimed.count === 0) {
+        // Nothing matched, so the request either vanished or moved between the
+        // read above and this write. Re-read to tell those apart instead of
+        // reporting a stale conflict as a missing row.
+        const live = await tx.bookingRequest.findFirst({
+          where: { id, companyId },
+          select: { status: true },
+        });
+        if (!live) throw new NotFoundException('Booking request not found');
+        throw new ConflictException(
+          `Booking request is '${this.normaliseStatus(live.status)}' and cannot move to '${dto.status}'`,
+        );
+      }
+
+      return tx.bookingRequest.findFirst({
+        where: { id, companyId },
         select: { id: true, status: true, notes: true, updatedAt: true },
       });
     });

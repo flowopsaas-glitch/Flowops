@@ -155,11 +155,15 @@ export class PaystackService {
         );
       }
 
-      // Compare-and-set at the application level: an already-SUCCESS payment
-      // keeps its ORIGINAL paidAt instead of having it pushed forward.
+      // Cheap early-out: an already-SUCCESS payment needs no write at all.
+      // The write itself is still a conditional one, not the plain update this
+      // used to be. The guard above only reads, so two callback deliveries
+      // arriving together both saw PENDING and both wrote - and the one that
+      // lost the race still moved paidAt. Now the loser matches nothing, and
+      // only the write that actually moves the row stamps the time.
       if (payment.status !== 'SUCCESS') {
-        await this.prisma.payment.update({
-          where: { id: payment.id },
+        await this.prisma.payment.updateMany({
+          where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
           data: {
             status: 'SUCCESS',
             paystackReference: tx.reference,

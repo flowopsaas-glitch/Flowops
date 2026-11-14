@@ -76,6 +76,17 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
       if (where.companyId && r.companyId !== where.companyId) return false;
       if (where.linkId && r.linkId !== where.linkId) return false;
       if (typeof where.status === 'string' && r.status !== where.status) return false;
+      // `status: { in: [...] }` is how a compare-and-set names the states it
+      // will accept. The double has to honour it, or a conditional write
+      // matches every row and the race tests pass against the bug.
+      if (
+        where.status &&
+        typeof where.status === 'object' &&
+        Array.isArray(where.status.in) &&
+        !where.status.in.includes(r.status)
+      ) {
+        return false;
+      }
       return true;
     });
 
@@ -97,7 +108,14 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
       }),
     },
     bookingRequest: {
-      findFirst: jest.fn(async ({ where }: any) => scopeRequests(where)[0] ?? null),
+      findFirst: jest.fn(async ({ where }: any) => {
+        // Yield once before reading. Without this the double runs each call to
+        // completion before the next starts, so two "concurrent" callers
+        // serialise and the race never happens - the tests below would pass
+        // against the read-then-write code they exist to catch.
+        await Promise.resolve();
+        return scopeRequests(where)[0] ?? null;
+      }),
       findMany: jest.fn(async ({ where, take, skip }: any) => {
         const rows = scopeRequests(where);
         return rows.slice(skip ?? 0, (skip ?? 0) + (take ?? rows.length));
@@ -109,9 +127,25 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
         return row;
       }),
       update: jest.fn(async ({ where, data }: any) => {
+        // Yield before applying, for the same reason findFirst does. The
+        // write path is the one that matters most: if it applies synchronously
+        // the first caller's write lands before the second caller's read, the
+        // two calls serialise, and no race is ever exercised.
+        await Promise.resolve();
         const row = scopeRequests(where)[0];
         Object.assign(row, data);
         return row;
+      }),
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        // Yield once, so both callers' reads complete before either write -
+        // which is what actually happens against a database.
+        await Promise.resolve();
+        // Honour the where clause and report a real count. A double that
+        // applied every write would let the race tests pass against the
+        // read-then-write code they exist to catch.
+        const rows = scopeRequests(where);
+        for (const row of rows) Object.assign(row, data);
+        return { count: rows.length };
       }),
     },
   };
@@ -233,6 +267,45 @@ describe('BookingPortalService — request lifecycle', () => {
     await expect(
       svc.transitionRequest(COMPANY, 'req-1', { status: 'rejected' }),
     ).rejects.toThrow(ConflictException);
+  });
+
+  it('refuses the loser when two operators decide the same request at once', async () => {
+    // One accepts, one rejects. Both read `pending`, both are legal from
+    // there, and only one can stand. Under read-then-write both returned
+    // success and the later write decided the booking, while the first
+    // operator was told their decision had been recorded.
+    const prisma = makePrisma();
+    seedRequest(prisma);
+    const svc = makeService(prisma);
+
+    const settled = await Promise.allSettled([
+      svc.transitionRequest(COMPANY, 'req-1', { status: 'accepted' }),
+      svc.transitionRequest(COMPANY, 'req-1', { status: 'rejected' }),
+    ]);
+
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const loser = settled.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+    expect(loser.reason).toBeInstanceOf(ConflictException);
+    // The winner's decision is the one that stands, and the loser said so.
+    const row = await prisma.bookingRequest.findFirst({ where: { id: 'req-1', companyId: COMPANY } });
+    expect(['accepted', 'rejected']).toContain(row.status);
+  });
+
+  it('appends only one decision note when two operators decide at once', async () => {
+    // The note is built from the customer's original text, so a second write
+    // would have appended a second copy of whichever operator lost.
+    const prisma = makePrisma();
+    seedRequest(prisma, { notes: 'Please deliver before 10:00.' });
+    const svc = makeService(prisma);
+
+    await Promise.allSettled([
+      svc.transitionRequest(COMPANY, 'req-1', { status: 'accepted', note: 'Slot available.' }),
+      svc.transitionRequest(COMPANY, 'req-1', { status: 'rejected', note: 'No capacity.' }),
+    ]);
+
+    const row = await prisma.bookingRequest.findFirst({ where: { id: 'req-1', companyId: COMPANY } });
+    expect(row.notes?.match(/\[(accepted|rejected)\]/g) ?? []).toHaveLength(1);
+    expect(row.notes).toContain('Please deliver before 10:00.');
   });
 
   it('refuses to decide another company’s request', async () => {
