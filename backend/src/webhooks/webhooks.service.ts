@@ -196,6 +196,21 @@ export class WebhooksService {
     }
 
     const newAttempts = delivery.attempts + 1;
+
+    // Claim the delivery before retrying it, for the same reason the outbox
+    // claims its events: the retry mutex is per-process, so a second instance
+    // would pick up the same due delivery and POST it a second time.
+    // Comparing on `attempts` means the loser's WHERE stops matching.
+    const claimed = await this.prisma.webhookDelivery.updateMany({
+      where: {
+        id: delivery.id,
+        status: { in: ['FAILED', 'RETRYING'] },
+        attempts: delivery.attempts,
+      },
+      data: { attempts: newAttempts },
+    });
+    if (claimed.count === 0) return; // another worker is already retrying this
+
     const signature = crypto.createHmac('sha256', endpoint.secret).update(delivery.payload).digest('hex');
     const body = JSON.parse(delivery.payload) as Record<string, unknown>;
     const event = String(body.event ?? 'unknown');

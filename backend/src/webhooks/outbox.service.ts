@@ -123,6 +123,28 @@ export class OutboxService {
     id: string; companyId: string; event: string; payload: string; attempts: number;
   }): Promise<void> {
     const attempts = event.attempts + 1;
+
+    // Claim the event before dispatching it.
+    //
+    // The in-process mutex stops two drains overlapping *here*, but it says
+    // nothing about a second instance. Two workers would both read the same
+    // PENDING event and both POST it, and the outbox exists to make delivery
+    // reliable rather than duplicated — a customer receiving each webhook
+    // twice is worse than a delay.
+    //
+    // Claiming compares on `attempts` rather than introducing a PROCESSING
+    // status: the winner increments it, so the loser's WHERE no longer
+    // matches and it drops out. No enum change, no migration.
+    const claimed = await (this.prisma as unknown as PrismaService).outboxEvent.updateMany({
+      where: {
+        id: event.id,
+        status: { in: ['PENDING', 'RETRYING'] },
+        attempts: event.attempts,
+      },
+      data: { attempts },
+    });
+    if (claimed.count === 0) return; // another worker owns this event
+
     try {
       const data = JSON.parse(event.payload) as Record<string, unknown>;
       await this.webhooks.dispatch(event.companyId, event.event, data);

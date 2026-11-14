@@ -9,6 +9,10 @@ function makePrisma() {
       create:   jest.fn().mockResolvedValue({ id: 'ob1' }),
       findMany: jest.fn().mockResolvedValue([]),
       update:   jest.fn().mockResolvedValue({ id: 'ob1' }),
+      // Claims succeed by default. A test that wants to prove the claim is
+      // load-bearing overrides this to { count: 0 } — "another worker got
+      // there first" — and asserts nothing was dispatched.
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
   } as unknown as PrismaService;
 }
@@ -115,6 +119,21 @@ describe('OutboxService', () => {
         where: { id: 'ob3' },
         data: expect.objectContaining({ status: 'EXHAUSTED', attempts: 5 }),
       });
+    });
+
+    it('does not dispatch an event another worker has already claimed', async () => {
+      (prisma.outboxEvent.findMany as jest.Mock).mockResolvedValueOnce([
+        { id: 'ob9', companyId: 'c1', event: 'rail.slot.allocated', payload: '{"a":1}', attempts: 0 },
+      ]);
+      // The claim is compare-and-set on the attempts we read. Losing it means
+      // another instance owns this row and is already POSTing it — dispatching
+      // here would deliver the same webhook twice.
+      (prisma.outboxEvent.updateMany as jest.Mock).mockResolvedValueOnce({ count: 0 });
+
+      await svc.drain();
+
+      expect(webhooks.dispatch).not.toHaveBeenCalled();
+      expect(prisma.outboxEvent.update).not.toHaveBeenCalled();
     });
 
     it('does nothing when no events are due', async () => {

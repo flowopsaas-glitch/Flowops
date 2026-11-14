@@ -17,6 +17,9 @@ function makePrisma() {
       create:  jest.fn().mockResolvedValue({ id: 'dlv1' }),
       update:  jest.fn().mockResolvedValue({ id: 'dlv1' }),
       findMany: jest.fn().mockResolvedValue([]),
+      // Claims succeed by default; override to { count: 0 } to simulate
+      // another worker having taken the delivery first.
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
   } as unknown as PrismaService;
 }
@@ -119,6 +122,19 @@ describe('WebhooksService', () => {
       payload: JSON.stringify({ event: 'waybill.status_changed', data: {} }),
       attempts: 1,
     };
+
+    it('does not POST a delivery another worker has already claimed', async () => {
+      (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue({
+        url: 'https://x.com/hook', secret: 'sec', active: true,
+      });
+      mockFetch(200); // install the fetch spy, so "not called" is meaningful
+      // Losing the claim means another instance is already retrying this row.
+      (prisma.webhookDelivery.updateMany as jest.Mock).mockResolvedValueOnce({ count: 0 });
+
+      await (svc as any).retryDelivery(delivery);
+
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
 
     it('marks DELIVERED on 2xx response', async () => {
       (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue(
