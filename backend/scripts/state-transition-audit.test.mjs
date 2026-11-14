@@ -36,6 +36,8 @@ const MUST_BE_CLEAN = [
   'maintenance',
   'product-master',
   'disbursements',
+  'paystack',
+  'booking-portal',
 ];
 
 const findings = audit();

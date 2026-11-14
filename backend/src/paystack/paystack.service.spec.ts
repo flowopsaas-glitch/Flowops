@@ -228,7 +228,21 @@ describe('PaystackService.verifyPayment (HTTP callback path)', () => {
           Object.assign(db.payment, data);
           return { ...db.payment };
         }),
-        updateMany: jest.fn(async () => ({ count: 0 })),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          // Honour the guard the way the database would. A double that applied
+          // every write would let the race tests pass against the code they
+          // exist to catch.
+          const idOk = where.id === db.payment.id;
+          const tenantOk = !where.companyId || where.companyId === db.payment.companyId;
+          let statusOk = true;
+          if (where.status && (where.status as any).not) {
+            statusOk = db.payment.status !== (where.status as any).not;
+          }
+          if (!idOk || !tenantOk || !statusOk) return { count: 0 };
+          db.paymentWrites.push(data);
+          Object.assign(db.payment, data);
+          return { count: 1 };
+        }),
       },
       invoice: {
         update: jest.fn(async ({ where, data }: any) => {
@@ -307,6 +321,32 @@ describe('PaystackService.verifyPayment (HTTP callback path)', () => {
     expect(db.paymentWrites).toHaveLength(0);
     expect(db.invoiceWrites).toHaveLength(0);
     expect(db.invoice.status).toBe('SENT');
+  });
+
+  it('does not let two callback deliveries in flight both stamp paidAt', async () => {
+    // The gap the sequential test above cannot see. Two deliveries arriving
+    // together both read PENDING and both pass the `status !== 'SUCCESS'`
+    // guard, so a plain update let the loser overwrite the winner's paidAt.
+    const { prisma, db } = makeHarness({ paymentCompanyId: CO });
+    const svc = await service(prisma);
+
+    await Promise.all([svc.verifyPayment(REF, CO), svc.verifyPayment(REF, CO)]);
+
+    expect(db.payment.status).toBe('SUCCESS');
+    // Exactly one write landed the payment, so paidAt is the moment the money
+    // actually cleared rather than whichever duplicate finished last.
+    expect(db.paymentWrites).toHaveLength(1);
+  });
+
+  it('never writes the payment through another tenant', async () => {
+    const { prisma, db } = makeHarness({ paymentCompanyId: OTHER_CO });
+    const svc = await service(prisma);
+
+    await expect(svc.verifyPayment(REF, CO)).rejects.toThrow(NotFoundException);
+
+    expect(db.payment.status).toBe('PENDING');
+    expect(db.payment.paidAt).toBeNull();
+    expect(db.paymentWrites).toHaveLength(0);
   });
 
   it('does not move paidAt when the callback is re-verified', async () => {
