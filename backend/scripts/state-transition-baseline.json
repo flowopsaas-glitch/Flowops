@@ -1,7 +1,7 @@
 {
   "_why": "Status writes that still read-then-write instead of compare-and-set. NO ROT holds the listed modules at zero; RATCHET holds the total to this number or lower. A hit is a place for a human to look, not a proven bug — some are guarded by an enclosing row lock. Re-record only after the count fell, and say how in the commit.",
   "recorded": "2026-11-14",
-  "total": 14,
+  "total": 13,
   "cleanModules": [
     "claims",
     "accounting",
@@ -10,11 +10,11 @@
     "disbursements",
     "paystack",
     "booking-portal",
-    "rail"
+    "rail",
+    "dock"
   ],
   "files": [
     "src/ai/claw-controller.ts:65",
-    "src/dock/dock.service.ts:323",
     "src/email-hub/email-hub.service.ts:186",
     "src/order-flow/order-flow.service.ts:80",
     "src/route-optimization/route-optimization.service.ts:162",

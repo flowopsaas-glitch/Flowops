@@ -42,6 +42,10 @@ const MUST_BE_CLEAN = [
   // a window says who owns a stretch of track and when. All three scheduled
   // sweeps now pin the status they read.
   'rail',
+  // Dock appointments: arrival and departure stamps drive dwell time, so a
+  // cancelled booking resurrected by a concurrent gate scan corrupts the
+  // number a warehouse is judged on.
+  'dock',
 ];
 
 const findings = audit();

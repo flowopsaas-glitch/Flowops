@@ -319,17 +319,44 @@ export class DockService {
       stamps.actualDepart = appt.actualDepart ?? now;
     }
 
-    return this.prisma.withTenant(companyId, (tx) =>
-      tx.dockAppointment.update({
-        where: { id, companyId },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      // Pin the status the transition was validated against.
+      //
+      // ALLOWED_TRANSITIONS above proved `from → next` is legal FROM THE STATUS
+      // WE READ; it says nothing about whether that is still the status. Two
+      // operators can act on one appointment at once — one cancelling a booking
+      // while another scans its arrival at the gate — and both pass the check,
+      // because both read the same `from`. Whichever wrote last simply won, so a
+      // CANCELLED appointment could come back as ARRIVED and a completed one
+      // could be re-opened.
+      const moved = await tx.dockAppointment.updateMany({
+        where: { id, companyId, status: from },
         data: {
           status: next,
           ...stamps,
           ...(notes !== undefined && notes !== null ? { notes } : {}),
         },
+      });
+
+      if (moved.count === 0) {
+        // Either it is gone, or someone moved it between the read and here.
+        // Re-read to tell those apart: 404 and 409 are different answers.
+        const current = await tx.dockAppointment.findFirst({
+          where: { id, companyId },
+          select: { status: true },
+        });
+        if (!current) throw new NotFoundException('Appointment not found');
+        throw new ConflictException(
+          `Appointment moved to ${current.status} while this change was in flight. ` +
+            `Reload it and try again.`,
+        );
+      }
+
+      return tx.dockAppointment.findFirstOrThrow({
+        where: { id, companyId },
         include: { dockSlot: { select: { id: true, name: true, type: true } } },
-      }),
-    );
+      });
+    });
   }
 
   /**
