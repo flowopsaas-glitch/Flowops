@@ -4,7 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { WebhooksService } from './webhooks.service';
 
 function makePrisma() {
-  return {
+  const prisma: any = {
     outboxEvent: {
       create:   jest.fn().mockResolvedValue({ id: 'ob1' }),
       findMany: jest.fn().mockResolvedValue([]),
@@ -14,7 +14,14 @@ function makePrisma() {
       // there first" — and asserts nothing was dispatched.
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
-  } as unknown as PrismaService;
+  };
+  // The claim runs inside withTenant so RLS sees the tenant. In the double,
+  // just hand the callback the same delegates — the important part is that the
+  // real code goes through withTenant at all, which tenant-context-coverage
+  // checks against the tree.
+  // tx is the client, not a delegate: the callback does tx.outboxEvent.updateMany.
+  prisma.withTenant = jest.fn((_companyId: string, fn: any) => fn(prisma));
+  return prisma as unknown as PrismaService;
 }
 
 function makeWebhooks() {

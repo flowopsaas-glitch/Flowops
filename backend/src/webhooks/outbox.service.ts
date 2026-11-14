@@ -135,14 +135,22 @@ export class OutboxService {
     // Claiming compares on `attempts` rather than introducing a PROCESSING
     // status: the winner increments it, so the loser's WHERE no longer
     // matches and it drops out. No enum change, no migration.
-    const claimed = await (this.prisma as unknown as PrismaService).outboxEvent.updateMany({
-      where: {
-        id: event.id,
-        status: { in: ['PENDING', 'RETRYING'] },
-        attempts: event.attempts,
-      },
-      data: { attempts },
-    });
+    // Inside withTenant, so the claim runs with `app.company_id` set and the
+    // RLS policy on outboxEvent sees its own tenant. Without it the write
+    // still succeeds under Phase 1 (the policy steps aside when the setting is
+    // NULL) and would start failing the moment strict RLS is switched on —
+    // the exact failure mode Phase 2 is meant to close.
+    const claimed = await this.prisma.withTenant(event.companyId, (tx) =>
+      tx.outboxEvent.updateMany({
+        where: {
+          id: event.id,
+          companyId: event.companyId,
+          status: { in: ['PENDING', 'RETRYING'] },
+          attempts: event.attempts,
+        },
+        data: { attempts },
+      }),
+    );
     if (claimed.count === 0) return; // another worker owns this event
 
     try {
