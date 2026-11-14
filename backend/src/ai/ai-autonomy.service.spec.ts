@@ -129,7 +129,14 @@ describe('AiAutonomyService — email to waybill promotion', () => {
 
   it('promotes an extracted email into a waybill using real column names', async () => {
     const { service, waybills, items } = makeHarness([
-      { id: 'hub-1', companyId: COMPANY, body: 'Please collect 4 pallets, ref MATCH-202.' },
+      {
+        id: 'hub-1',
+        companyId: COMPANY,
+        body: 'Please collect 4 pallets, ref MATCH-202.',
+        senderName: 'Acme Logistics',
+        senderEmail: 'ops@acme.example',
+        recipientEmail: 'depot@example.co.za',
+      },
     ]);
 
     await runSweep(service);
@@ -139,6 +146,11 @@ describe('AiAutonomyService — email to waybill promotion', () => {
     expect(waybills).toHaveLength(1);
     expect(waybills[0].trackingNumber).toBe('MATCH-202');
     expect(waybills[0].companyId).toBe(COMPANY);
+    // Whatever the source email actually knew is carried across rather than
+    // thrown away.
+    expect(waybills[0].senderName).toBe('Acme Logistics');
+    expect(waybills[0].senderEmail).toBe('ops@acme.example');
+    expect(waybills[0].recipientEmail).toBe('depot@example.co.za');
     expect(items[0].resolved).toBe(true);
   });
 

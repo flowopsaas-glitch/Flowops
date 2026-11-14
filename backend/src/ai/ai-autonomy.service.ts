@@ -198,15 +198,23 @@ export class AiAutonomyService {
         // the unchecked form (scalar `companyId`), and an `any`-typed field
         // makes TypeScript unable to pick a side - it then reports the whole
         // object as unassignable rather than naming the real problem.
+        // senderName, senderPhone, recipientName and recipientPhone are all
+        // required and NOT nullable on Waybill - only the email columns are.
+        // The extraction carries no name or phone for either side, so those
+        // arrive blank and whatever the source email does know (the sender's
+        // name and the addresses on both sides) is carried across. The blank
+        // fields are why the promoted waybill still needs an operator to
+        // complete it rather than going straight to a driver.
         const data: Prisma.WaybillUncheckedCreateInput = {
           companyId: String(item.companyId),
           trackingNumber,
-          // senderAddress and recipientAddress are required and NOT nullable on
-          // Waybill, so an absent extraction has to become an empty string
-          // rather than null. The caller's field guard already rejects missing
-          // or 'Unknown' values before we get here; this is the belt to that
-          // braces.
+          senderName: String(item.senderName ?? ''),
+          senderPhone: '',
+          senderEmail: item.senderEmail ? String(item.senderEmail) : null,
           senderAddress: String(result.pickupAddress ?? ''),
+          recipientName: '',
+          recipientPhone: '',
+          recipientEmail: item.recipientEmail ? String(item.recipientEmail) : null,
           recipientAddress: String(result.receiverCity ?? ''),
           description: extras.length ? extras.join(' | ') : null,
         };
