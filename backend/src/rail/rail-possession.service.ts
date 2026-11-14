@@ -203,7 +203,18 @@ export class RailPossessionService {
     for (const w of due) {
       const to: RailPossessionStatus = w.endsAt.getTime() < now.getTime() ? 'COMPLETED' : 'ACTIVE';
       if (to === w.status) continue;
-      await this.prisma.railPossessionWindow.update({ where: { id: w.id }, data: { status: to } });
+      // Pin the status this sweep read. `setStatus` already compares-and-sets,
+      // but this path did not, and the gap is a real one: the sweep reads every
+      // PLANNED/ACTIVE window and writes them one at a time, so an operator who
+      // cancels a window while the sweep is mid-run has that cancellation
+      // overwritten. A window cancelled and then swept back to ACTIVE is a
+      // safety signal reversing itself, which is worse than a missed sweep —
+      // the next hour tries again.
+      const moved = await this.prisma.railPossessionWindow.updateMany({
+        where: { id: w.id, status: w.status },
+        data: { status: to },
+      });
+      if (moved.count === 0) continue; // someone moved it first — theirs wins
       to === 'ACTIVE' ? (activated += 1) : (completed += 1);
       await recordRailAudit(this.audit, this.logger, railSystemAuditEntry(w.companyId, to === 'ACTIVE' ? RAIL_AUDIT_ACTION.POSSESSION_ACTIVATED : RAIL_AUDIT_ACTION.POSSESSION_COMPLETED,
         { type: RAIL_AUDIT_TARGET.POSSESSION, id: w.id, name: w.title }, { from: w.status, to }));

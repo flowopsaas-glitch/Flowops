@@ -455,6 +455,30 @@ describe('runStatusSweep (hourly, platform-wide)', () => {
     expect(h.audit.record).not.toHaveBeenCalled();
   });
 
+  it('does not resurrect a window an operator cancelled while the sweep was running', async () => {
+    const h = make();
+    const w = h.seedWindow({ status: 'PLANNED', startsAt: atH(-1), endsAt: atH(5) });
+
+    // The sweep reads the whole batch and then writes one window at a time.
+    // An operator cancelling inside that gap used to be overwritten: the sweep
+    // had read PLANNED, computed ACTIVE, and wrote it regardless of what the
+    // row said by then. A cancelled possession coming back to ACTIVE is a
+    // safety signal reversing itself, so the write pins the status it read.
+    const read = h.windows.findMany;
+    h.windows.findMany = jest.fn(async (args?: any) => {
+      const rows = await read(args);
+      h.windows.rows.find((r: any) => r.id === w.id)!.status = 'CANCELLED';
+      return rows;
+    }) as any;
+
+    const out = await h.svc.runStatusSweep(NOW);
+
+    expect(out).toEqual({ activated: 0, completed: 0 });
+    expect(h.windows.rows.find((r: any) => r.id === w.id)!.status).toBe('CANCELLED');
+    // No audit entry: the window did not change, so nothing happened.
+    expect(h.audit.record).not.toHaveBeenCalled();
+  });
+
   it('the scheduled job never throws — a failed sweep is logged and the next hour tries again', async () => {
     const h = make();
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);

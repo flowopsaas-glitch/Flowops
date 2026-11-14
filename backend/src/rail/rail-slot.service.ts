@@ -1008,7 +1008,14 @@ export class RailSlotService {
     const ended = await this.prisma.railSlotApplication.findMany({ where: { status: 'ALLOCATED', validUntil: { lt: now } } });
     for (const app of ended) {
       if (!isValidityEnded(app, now)) continue;
-      await this.prisma.railSlotApplication.update({ where: { id: app.id }, data: { status: 'EXPIRED', expiredAt: now } });
+      // Pin ALLOCATED: the row was read as ALLOCATED, and an operator may have
+      // marked it OPERATED since. Without the guard the sweep would expire a
+      // slot that was legitimately used.
+      const moved = await this.prisma.railSlotApplication.updateMany({
+        where: { id: app.id, status: 'ALLOCATED' },
+        data: { status: 'EXPIRED', expiredAt: now },
+      });
+      if (moved.count === 0) continue;
       expired += 1;
       await this.recordSystem(app.companyId, RAIL_AUDIT_ACTION.SLOT_EXPIRED, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id: app.id, name: app.applicationNumber },
         { reason: 'validity window ended', validUntil: app.validUntil?.toISOString() ?? null });
@@ -1021,7 +1028,13 @@ export class RailSlotService {
     const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const stale = await this.prisma.railOperatorComplianceDoc.findMany({ where: { status: { in: ['VALID', 'PENDING_REVIEW'] }, validUntil: { lt: today } } });
     for (const d of stale) {
-      await this.prisma.railOperatorComplianceDoc.update({ where: { id: d.id }, data: { status: 'EXPIRED' } });
+      // Pin the status read. An operator may have re-uploaded or withdrawn the
+      // document while the sweep was walking the batch.
+      const moved = await this.prisma.railOperatorComplianceDoc.updateMany({
+        where: { id: d.id, status: d.status },
+        data: { status: 'EXPIRED' },
+      });
+      if (moved.count === 0) continue;
       await this.recordSystem(d.companyId, RAIL_AUDIT_ACTION.COMPLIANCE_DOC_EXPIRED, { type: RAIL_AUDIT_TARGET.COMPLIANCE_DOC, id: d.id, name: d.docType }, { docType: d.docType, validUntil: d.validUntil.toISOString() });
     }
     return { expired: stale.length };

@@ -38,6 +38,10 @@ const MUST_BE_CLEAN = [
   'disbursements',
   'paystack',
   'booking-portal',
+  // Rail possession windows are the strictest state machine in the system —
+  // a window says who owns a stretch of track and when. All three scheduled
+  // sweeps now pin the status they read.
+  'rail',
 ];
 
 const findings = audit();
