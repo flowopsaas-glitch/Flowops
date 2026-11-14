@@ -202,21 +202,29 @@ export class AiDevOpsService {
       return { repaired: false, file: fileName, branch: null, pushedUpstream: false, processedAt: resolutionTimestamp };
     }
 
-    try {
-      if ((this.prisma as any).aiWatchdogLog) {
-        await (this.prisma as any).aiWatchdogLog.create({
-          data: {
-            incidentType: 'REMOTE_PUSH_VERIFIED_PATCH',
-            status: 'RESOLVED',
-            executionNotes: `Autonomous branch ${targetBranch} created, linted, verified, and successfully pushed upstream to remote origin server repository.`,
-            environment: process.env.NODE_ENV || 'development',
-            createdAt: new Date()
-          }
-        });
-      }
-    } catch (innerDbErr: any) {
-      this.logger.debug(`Could not write completion metrics log to database: ${innerDbErr.message}`);
-    }
+    // No durable audit record is written, and that is a decision rather than
+    // an oversight.
+    //
+    // There is no `aiWatchdogLog` model. The block that used to write one was
+    // guarded by `if ((this.prisma as any).aiWatchdogLog)`, which was
+    // permanently false — dead code, with an unreachable catch that made it
+    // look like a failed write was being swallowed. It never ran at all.
+    //
+    // Deleted rather than implemented. Two reasons:
+    //
+    //   1. Self-repair is gated off in production (see isAiSelfRepairAllowed),
+    //      so in the environment that matters there is nothing to audit.
+    //
+    //   2. The row it would have written carries no companyId. Adding that
+    //      table now would create a cross-tenant table immediately before
+    //      Phase 2 RLS, which is the wrong order to do those two things in.
+    //
+    // If self-repair is ever enabled for real, design the audit table properly
+    // and tenant-scoped, in the same change.
+    this.logger.log(
+      `[SELF_REPAIR_PUSHED] ${targetBranch} for ${fileName}. ` +
+        `Recorded in logs only — there is no database audit row for this.`,
+    );
 
     return { repaired: true, file: fileName, branch: targetBranch, pushedUpstream, processedAt: resolutionTimestamp };
   }

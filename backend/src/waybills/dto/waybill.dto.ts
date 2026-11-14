@@ -52,16 +52,40 @@ import {
  * OCR-scanned waybill that may already be DELIVERED, and that is a real flow.
  */
 
-/** Statuses a client may set when booking a waybill. */
+/**
+ * Statuses a client may set when booking a waybill.
+ *
+ * Every entry MUST exist in the `WaybillStatus` enum. The list is the only
+ * check standing between the caller and the database — `create()` spreads the
+ * DTO straight into the write — so a name here that is not in the enum is not
+ * a rejected request, it is a 500 at the database. `waybill.dto.spec.ts`
+ * asserts this list is a subset of the enum, so a typo fails CI rather than
+ * production.
+ *
+ * `EXCEPTION` used to be here and is not a WaybillStatus — it was accepted by
+ * validation and then rejected by Postgres, turning a bad request into a 500.
+ * Removed.
+ *
+ * `DELIVERED` and friends staying here is deliberate, not an oversight: see
+ * the header. WaybillCapture OCRs paper waybills that are already past the
+ * point of sale, so the backfilled status has to be able to reflect the
+ * document rather than the booking moment.
+ *
+ * `FAILED_DELIVERY` and `RETURNED` are included because the capture screen
+ * offers them and they are real states a scanned document can show. `CANCELLED`
+ * is deliberately absent: cancelling is something you do to a waybill that
+ * exists, not a state you book one into.
+ */
 export const WAYBILL_CREATE_STATUSES = [
   'PENDING',
   'COLLECTED',
-  'IN_TRANSIT',
   'AT_ORIGIN_HUB',
+  'IN_TRANSIT',
   'AT_DESTINATION_HUB',
   'OUT_FOR_DELIVERY',
   'DELIVERED',
-  'EXCEPTION',
+  'FAILED_DELIVERY',
+  'RETURNED',
 ] as const;
 
 export class CreateWaybillDto {

@@ -51,29 +51,20 @@ function services() {
  *
  * Contrast with KNOWN_FALSE_POSITIVES below, which is noise.
  */
-const ACCEPTED_DEFECTS = {
-  'src/ai/ai-devops.service.ts': {
-    count: 1,
-    finding: "delegate 'aiWatchdogLog' is not a model in schema.prisma",
-    why: [
-      'The AI self-healing watchdog runs hourly (@Cron EVERY_HOUR) and can commit',
-      'and push a repair branch to GitHub. Its only durable record of having done',
-      'so is written to `aiWatchdogLog`, which does not exist — so the write is',
-      'silently skipped by the `if ((this.prisma as any).aiWatchdogLog)` guard.',
-      'Nothing crashes, and the repair itself is unaffected.',
-      '',
-      'Left unfixed deliberately: the fix is a new table, and a new table has to',
-      'be considered in the Phase 2 RLS work, which is deferred to its own change',
-      'window. Creating it here would silently add to that surface.',
-      '',
-      'Decision needed: (a) create AiWatchdogLog (fields implied by the call site:',
-      'incidentType, status, executionNotes, environment, createdAt) — note it is a',
-      'system-level operation with no companyId, which is an RLS exception; or',
-      '(b) delete the dead block and accept that autonomous repairs leave no',
-      'durable trace.',
-    ].join(' '),
-  },
-};
+// Empty as of the ai-devops cleanup.
+//
+// This list held one entry: `src/ai/ai-devops.service.ts` writing to
+// `aiWatchdogLog`, a delegate that was never a model, so the guard skipped it
+// and the write never happened. The entry recorded that as an accepted defect
+// pending a decision — create the table (an RLS exception, and a cross-tenant
+// one, since the row has no companyId) or delete the dead block.
+//
+// Deleted the block. Self-repair is gated off in production, so there is
+// nothing durable to audit there, and adding a companyId-less table
+// immediately before Phase 2 RLS was the wrong order to do those two things in.
+// The reasoning is recorded at the call site so it survives the deletion.
+const ACCEPTED_DEFECTS = {};
+
 
 const KNOWN_FALSE_POSITIVES = {
   'src/copilot/copilot.service.ts': {

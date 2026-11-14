@@ -3,23 +3,31 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
+import { WaybillStatus } from '@prisma/client';
 import {
   CommitInboxDto,
   CreateWaybillDto,
   RecordDeliveryDto,
   UpdateWaybillDto,
+  WAYBILL_CREATE_STATUSES,
   WAYBILL_PATCHABLE,
 } from './waybill.dto';
 
 /**
  * The edge of the waybill module.
  *
- * `WaybillsService.create()` spreads the body straight into a Prisma write and
- * only overwrites `trackingNumber` and `companyId` afterwards, so with
- * `@Body() body: any` every other column was caller-controlled at creation
- * time — including `ratingToken`, which is the bearer token behind the
- * customer's public rating link, and the POD columns, which are the proof that
- * a parcel was delivered.
+ * `WaybillsService.create()` spreads the validated body straight into a Prisma
+ * write and only overwrites `trackingNumber` and `companyId` afterwards. That
+ * spread is only as safe as what reaches it, and what reaches it is safe
+ * because both callers type `@Body()` as `CreateWaybillDto`, so the global
+ * pipe's `whitelist: true` strips everything the DTO does not declare —
+ * `ratingToken`, the bearer token behind the customer's public rating link,
+ * and the POD columns that are the proof a parcel was delivered.
+ *
+ * (This file used to warn that the spread was wide open. That was true when the
+ * parameters were typed `any`; it stopped being true when they were typed with
+ * this DTO, but the warning was left behind. Corrected, because a stale warning
+ * is worse than none: it points the next reader at the wrong hazard.)
  *
  * The point of these tests is what does NOT survive validation.
  */
@@ -53,6 +61,24 @@ describe('CreateWaybillDto', () => {
     const dto = await through(CreateWaybillDto, { ...BOOKING, status: 'DELIVERED' });
     expect(await errorsFor(dto)).toEqual([]);
     expect((dto as { status?: string }).status).toEqual('DELIVERED');
+  });
+
+  it('only offers statuses the database can actually store', async () => {
+    // The allowlist is the last check before the write, so a name here that is
+    // not in the enum is not a rejected request — it is a 500 at the database.
+    // EXCEPTION was exactly that: accepted by validation, rejected by Postgres.
+    const real = new Set<string>(Object.values(WaybillStatus));
+    const phantom = [...WAYBILL_CREATE_STATUSES].filter((s) => !real.has(s));
+    expect(phantom).toEqual([]);
+  });
+
+  it('accepts every status the capture screen offers', async () => {
+    // WaybillCapture.tsx offers these. FAILED_DELIVERY and RETURNED were
+    // offered but rejected, so scanning a returned paper waybill 400'd.
+    for (const status of ['PENDING', 'COLLECTED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED', 'FAILED_DELIVERY', 'RETURNED']) {
+      const dto = await through(CreateWaybillDto, { ...BOOKING, status });
+      expect(await errorsFor(dto)).toEqual([]);
+    }
   });
 
   it('rejects a status outside the lifecycle', async () => {
