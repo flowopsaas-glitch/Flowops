@@ -258,6 +258,19 @@ function makePrisma(seed: {
         state.jobs[index] = { ...state.jobs[index], ...data, updatedAt: NOW };
         return { ...state.jobs[index] };
       },
+      // Honours the conditional write the service now uses to claim a status.
+      // `where.status.in` is evaluated against the CURRENT row, so a caller
+      // racing the same transition matches nothing and gets count 0 — which is
+      // the whole point. A mock that applied every write would let these tests
+      // pass against the read-then-write version they exist to catch.
+      updateMany: async ({ where, data }: any) => {
+        const rows = state.jobs.filter((j) => match(j, where));
+        for (const row of rows) {
+          const index = state.jobs.findIndex((j) => j.id === row.id);
+          state.jobs[index] = { ...state.jobs[index], ...data, updatedAt: NOW };
+        }
+        return { count: rows.length };
+      },
       count: async ({ where }: any = {}) => state.jobs.filter((j) => match(j, where)).length,
     },
 
@@ -1215,5 +1228,117 @@ describe('the commercial chain', () => {
     expect(card.commercial).toBeDefined();
     expect(card.commercial.uninvoiced).toBe(true);
     expect(card.commercial.nextStep).toBe('INVOICED');
+  });
+});
+
+/**
+ * CONCURRENT TRANSITIONS.
+ *
+ * Every status change used to be read-then-write: take the row, ask
+ * `assertTransition` whether the move is legal, then write. Two requests in
+ * flight read the SAME status, are both told the move is legal, and both
+ * perform it — so the second overwrites the first and appends a second
+ * status-change event. The audit trail then shows a job that started twice, or
+ * was signed off twice, when it happened once.
+ *
+ * The maintenance ledger is what a warranty claim and a cost dispute are
+ * settled against, so a duplicated entry is not cosmetic.
+ */
+describe('concurrent status transitions', () => {
+  const startedEvents = (state: any) =>
+    state.events.filter((e: any) => e.type === 'STATUS_CHANGED' && e.toStatus === 'IN_PROGRESS');
+  const completedEvents = (state: any) =>
+    state.events.filter((e: any) => e.type === 'STATUS_CHANGED' && e.toStatus === 'COMPLETED');
+
+  it('records ONE start when two calls race to start the same job', async () => {
+    const { prisma, state } = makePrisma({
+      assets: [asset()],
+      jobs: [job({ status: 'REPORTED' })],
+    });
+    const service = new MaintenanceService(prisma);
+
+    const settled = await Promise.allSettled([
+      service.startJob(COMPANY, ACTOR, 'job-1', {}),
+      service.startJob(COMPANY, ACTOR, 'job-1', {}),
+    ]);
+
+    expect(startedEvents(state)).toHaveLength(1);
+    const ok = settled.filter((r) => r.status === 'fulfilled');
+    expect(ok.length + settled.filter((r) => r.status === 'rejected').length).toBe(2);
+    expect(state.jobs[0].status).toBe('IN_PROGRESS');
+  });
+
+  it('records ONE completion when two calls race to complete the same job', async () => {
+    const { prisma, state } = makePrisma({
+      assets: [asset()],
+      jobs: [
+        job({
+          status: 'IN_PROGRESS',
+          startedAt: new Date('2026-11-01T07:00:00.000Z'),
+          reportedAt: new Date('2026-11-01T06:00:00.000Z'),
+        }),
+      ],
+    });
+    const service = new MaintenanceService(prisma);
+
+    await Promise.allSettled([
+      service.completeJob(COMPANY, ACTOR, 'job-1', {
+        workPerformed: 'Replaced seal kit',
+        completedAt: new Date('2026-11-01T09:30:00.000Z').toISOString(),
+        warrantyTermDays: 30,
+      }),
+      service.completeJob(COMPANY, ACTOR, 'job-1', {
+        workPerformed: 'Replaced seal kit',
+        completedAt: new Date('2026-11-01T09:30:00.000Z').toISOString(),
+        warrantyTermDays: 30,
+      }),
+    ]);
+
+    expect(completedEvents(state)).toHaveLength(1);
+    expect(state.jobs[0].status).toBe('COMPLETED');
+    // The warranty clock is set from the completion, so it must not be written twice.
+    expect(state.events.filter((e: any) => e.type === 'WARRANTY_SET')).toHaveLength(1);
+  });
+
+  it('lets only one sign-off win, and refuses the other rather than re-signing', async () => {
+    const { prisma, state } = makePrisma({
+      assets: [asset()],
+      jobs: [job({ status: 'COMPLETED', completedAt: new Date('2026-11-01T09:30:00.000Z') })],
+    });
+    const service = new MaintenanceService(prisma);
+
+    const settled = await Promise.allSettled([
+      service.signOffJob(COMPANY, ACTOR, 'job-1', {
+        signedOffBy: 'Sipho Dlamini',
+      }),
+      service.signOffJob(COMPANY, ACTOR, 'job-1', {
+        signedOffBy: 'Someone Else',
+      }),
+    ]);
+
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(settled.filter((r) => r.status === 'rejected')).toHaveLength(1);
+    // The FIRST signature is the one that survives — that is the whole point
+    // of sign-off being terminal.
+    expect(state.jobs[0].signedOffBy).toBe('Sipho Dlamini');
+  });
+
+  it('cancels once when two calls race to cancel the same job', async () => {
+    const { prisma, state } = makePrisma({
+      assets: [asset()],
+      jobs: [job({ status: 'REPORTED' })],
+    });
+    const service = new MaintenanceService(prisma);
+
+    await Promise.allSettled([
+      service.cancelJob(COMPANY, ACTOR, 'job-1', { reason: 'Duplicate card raised' }),
+      service.cancelJob(COMPANY, ACTOR, 'job-1', { reason: 'Duplicate card raised' }),
+    ]);
+
+    const cancelled = state.events.filter(
+      (e: any) => e.type === 'STATUS_CHANGED' && e.toStatus === 'CANCELLED',
+    );
+    expect(cancelled).toHaveLength(1);
+    expect(state.jobs[0].status).toBe('CANCELLED');
   });
 });

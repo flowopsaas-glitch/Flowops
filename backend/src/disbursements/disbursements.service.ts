@@ -1,5 +1,49 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { DISBURSEMENT_STATUSES } from './dto/disbursement.dto';
+
+/**
+ * Disbursement status graph.
+ *
+ * Deliberately permissive: every move the ledger allowed before is still
+ * allowed, including re-opening a recovered or written-off row (a recovery can
+ * bounce, and a bad debt can be collected later). What this table buys is a
+ * single place where the legal predecessors of a status are DEFINED rather
+ * than assumed - the write below derives its guard from it, so tightening
+ * terminality later is a one-line change here, not a hunt through the service.
+ */
+const DISBURSEMENT_TRANSITIONS: Record<string, readonly string[]> = {
+  OUTSTANDING: ['INVOICED', 'RECOVERED', 'WRITTEN_OFF'],
+  INVOICED: ['OUTSTANDING', 'RECOVERED', 'WRITTEN_OFF'],
+  RECOVERED: ['OUTSTANDING'],
+  WRITTEN_OFF: ['OUTSTANDING'],
+};
+
+/**
+ * Every status a row may be in and still move to `to` - derived from the graph
+ * above, never hand-listed at the call site, so the guard cannot drift from the
+ * rule. Re-asserting the status a row already holds is included: that is a
+ * no-op, not a conflict.
+ */
+function legalPredecessors(to: string): string[] {
+  const from = new Set<string>([to]);
+  for (const [candidate, targets] of Object.entries(DISBURSEMENT_TRANSITIONS)) {
+    if (targets.includes(to)) from.add(candidate);
+  }
+  return [...from];
+}
+
+/**
+ * `recoveredAt` must agree with the status: set when a disbursement becomes
+ * RECOVERED, cleared when it stops being RECOVERED, left alone otherwise. A
+ * recovery date surviving on a row that has been moved back to OUTSTANDING
+ * makes the ledger claim the money came back when the row itself says it did
+ * not.
+ */
+function recoveryStamp(to: string, from: string): Date | null | undefined {
+  if (to === 'RECOVERED') return from === 'RECOVERED' ? undefined : new Date();
+  return from === 'RECOVERED' ? null : undefined;
+}
 
 /**
  * Disbursements ledger — money a forwarder pays to an authority (SARS, ports,
@@ -64,49 +108,127 @@ export class DisbursementsService {
     });
   }
 
+  /**
+   * Conditional write.
+   *
+   * Scoped by id AND companyId AND - when `to` names a status - the set of
+   * statuses the row may legally be in, so a change landing between this
+   * call's read and its write matches nothing and is reported rather than
+   * silently overwritten.
+   *
+   * That is the whole point for money. Two operators marking the SAME
+   * disbursement RECOVERED and WRITTEN_OFF at once used to both get a success
+   * response, and whichever wrote last decided the ledger. Now the second call
+   * is told it lost, and the invoice link `markRecovered` attached can no
+   * longer survive on a row a concurrent write-off turned into a written-off
+   * row.
+   *
+   * Returns the re-read row, or null when the claim matched nothing.
+   */
+  private async claimStatus(
+    companyId: string,
+    id: string,
+    to: string | null,
+    data: Record<string, unknown>,
+  ) {
+    // `companyId` is spelled out at the call site rather than buried in a
+    // shared `where` variable, so the tenant-scope scanner - and anyone
+    // reviewing a money write - can see the scoping without chasing a variable.
+    const statusGuard = to === null ? {} : { status: { in: legalPredecessors(to) } };
+    const claimed = await this.prisma.disbursement.updateMany({
+      where: { id, companyId, ...statusGuard },
+      data,
+    });
+    if (claimed.count === 0) return null;
+    return this.prisma.disbursement.findFirst({ where: { id, companyId } });
+  }
+
+  /**
+   * Explain a lost claim. The row is re-read rather than guessed at, so a
+   * disbursement that has vanished gets a 404 while one that merely moved gets
+   * a 409 naming the status it actually holds.
+   */
+  private async refuseStaleTransition(
+    companyId: string,
+    id: string,
+    to: string,
+  ): Promise<never> {
+    const current = await this.prisma.disbursement.findFirst({
+      where: { id, companyId },
+      select: { id: true, status: true },
+    });
+    if (!current) throw new NotFoundException('Disbursement not found');
+    const predecessors = legalPredecessors(to).filter((s) => s !== to);
+    throw new ConflictException(
+      `This disbursement is ${current.status}, which cannot move to ${to}` +
+        (predecessors.length ? ` - only from ${predecessors.join(', ')}.` : '.'),
+    );
+  }
+
   async update(companyId: string, id: string, dto: any) {
-    await this.get(companyId, id);
+    const current = await this.get(companyId, id);
     const { id: _i, companyId: _c, ...data } = dto ?? {};
     if (data.amount !== undefined) data.amount = Number(data.amount);
     if (data.paidAt) data.paidAt = new Date(data.paidAt);
     if (data.invoiceId !== undefined) {
       data.invoiceId = await this.validateInvoice(companyId, data.invoiceId);
     }
-    return this.prisma.disbursement.update({ where: { id }, data });
+
+    // A status arriving on an ordinary PATCH used to be written raw: outside
+    // the transition check, and with `recoveredAt` left behind when the row
+    // moved back out of RECOVERED. Status moves now take the guarded path
+    // whatever route they arrive by.
+    const next = data.status === undefined ? null : String(data.status);
+    if (next !== null) {
+      if (!(DISBURSEMENT_STATUSES as readonly string[]).includes(next)) {
+        throw new BadRequestException(
+          `Invalid status. Use: ${DISBURSEMENT_STATUSES.join(', ')}`,
+        );
+      }
+      const stamp = recoveryStamp(next, current.status);
+      if (stamp !== undefined) data.recoveredAt = stamp;
+    }
+
+    const claimed = await this.claimStatus(companyId, id, next, data);
+    if (claimed) return claimed;
+    if (next === null) throw new NotFoundException('Disbursement not found');
+    return this.refuseStaleTransition(companyId, id, next);
   }
 
   /** Mark a disbursement recovered (client reimbursed us). */
   async markRecovered(companyId: string, id: string, invoiceId?: string) {
-    await this.get(companyId, id);
+    const current = await this.get(companyId, id);
     const validatedInvoiceId = invoiceId === undefined
       ? undefined
       : await this.validateInvoice(companyId, invoiceId);
-    return this.prisma.disbursement.update({
-      where: { id },
-      data: {
+    return (
+      (await this.claimStatus(companyId, id, 'RECOVERED', {
         status: 'RECOVERED',
-        recoveredAt: new Date(),
+        recoveredAt: recoveryStamp('RECOVERED', current.status) ?? new Date(),
         invoiceId: validatedInvoiceId,
-      },
-    });
+      })) ?? (await this.refuseStaleTransition(companyId, id, 'RECOVERED'))
+    );
   }
 
   async setStatus(companyId: string, id: string, status: string) {
-    await this.get(companyId, id);
-    const allowed = ['OUTSTANDING', 'INVOICED', 'RECOVERED', 'WRITTEN_OFF'];
-    if (!allowed.includes(status)) throw new NotFoundException(`Invalid status. Use: ${allowed.join(', ')}`);
-    return this.prisma.disbursement.update({
-      where: { id },
-      data: {
+    const current = await this.get(companyId, id);
+    if (!(DISBURSEMENT_STATUSES as readonly string[]).includes(status)) {
+      throw new BadRequestException(`Invalid status. Use: ${DISBURSEMENT_STATUSES.join(', ')}`);
+    }
+    return (
+      (await this.claimStatus(companyId, id, status, {
         status: status as any,
-        recoveredAt: status === 'RECOVERED' ? new Date() : null,
-      },
-    });
+        recoveredAt: recoveryStamp(status, current.status) ?? null,
+      })) ?? (await this.refuseStaleTransition(companyId, id, status))
+    );
   }
 
   async remove(companyId: string, id: string) {
     await this.get(companyId, id);
-    await this.prisma.disbursement.delete({ where: { id } });
+    // Scoped by companyId too: the tenancy check above is a separate read, and
+    // a delete that trusts only `id` is one race away from the wrong row.
+    const { count } = await this.prisma.disbursement.deleteMany({ where: { id, companyId } });
+    if (count === 0) throw new NotFoundException('Disbursement not found');
     return { deleted: true };
   }
 

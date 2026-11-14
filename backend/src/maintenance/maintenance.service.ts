@@ -23,6 +23,7 @@ import {
   findComeback,
   humanStatus,
   isPlannedWork,
+  JOB_TRANSITIONS,
   isWarrantyComeback,
   maintenanceVerdict,
   nextJobNumber,
@@ -515,10 +516,9 @@ export class MaintenanceService {
     const startedAt = dto.startedAt ? new Date(dto.startedAt) : new Date();
     this.assertNotFuture(startedAt, 'Started at');
 
-    const updated = await this.prisma.maintenanceJob.update({
-      where: { id },
-      data: { status: 'IN_PROGRESS', startedAt },
-    });
+    const updated =
+      (await this.claimStatus(companyId, id, 'IN_PROGRESS', { startedAt })) ??
+      (await this.refuseStaleTransition(companyId, id, 'IN_PROGRESS'));
     await this.appendEvent(companyId, id, {
       type: 'STATUS_CHANGED',
       fromStatus: job.status as MaintenanceJobStatus,
@@ -559,10 +559,8 @@ export class MaintenanceService {
       new Date(),
     );
 
-    const updated = await this.prisma.maintenanceJob.update({
-      where: { id },
-      data: {
-        status: 'COMPLETED',
+    const updated =
+      (await this.claimStatus(companyId, id, 'COMPLETED', {
         completedAt,
         workPerformed,
         labourHours: typeof dto.labourHours === 'number' ? dto.labourHours : null,
@@ -572,8 +570,8 @@ export class MaintenanceService {
         warrantyTermDays: term.days,
         warrantyExpiresAt: warrantyExpiry(completedAt, term.days),
         downtimeMinutes: downtime,
-      },
-    });
+      })) ?? (await this.refuseStaleTransition(companyId, id, 'COMPLETED'));
+
 
     await this.appendEvent(companyId, id, {
       type: 'STATUS_CHANGED',
@@ -607,10 +605,12 @@ export class MaintenanceService {
     const signedOffAt = dto.signedOffAt ? new Date(dto.signedOffAt) : new Date();
     this.assertNotFuture(signedOffAt, 'Signed off at');
 
-    const updated = await this.prisma.maintenanceJob.update({
-      where: { id },
-      data: { status: 'SIGNED_OFF', signedOffBy: dto.signedOffBy.trim(), signedOffAt },
-    });
+    const updated =
+      (await this.claimStatus(companyId, id, 'SIGNED_OFF', {
+        signedOffBy: dto.signedOffBy.trim(),
+        signedOffAt,
+      })) ?? (await this.refuseStaleTransition(companyId, id, 'SIGNED_OFF'));
+
 
     await this.appendEvent(companyId, id, {
       type: 'STATUS_CHANGED',
@@ -638,15 +638,13 @@ export class MaintenanceService {
       throw new BadRequestException('Say why this card is being cancelled — the next person to open it needs to know.');
     }
 
-    const updated = await this.prisma.maintenanceJob.update({
-      where: { id },
-      data: {
-        status: 'CANCELLED',
+    const updated =
+      (await this.claimStatus(companyId, id, 'CANCELLED', {
         cancelledReason: reason,
         // The unit is not down because of a job that did not happen.
         downtimeMinutes: null,
-      },
-    });
+      })) ?? (await this.refuseStaleTransition(companyId, id, 'CANCELLED'));
+
 
     await this.appendEvent(companyId, id, {
       type: 'STATUS_CHANGED',
@@ -1116,6 +1114,60 @@ export class MaintenanceService {
     if (at.getTime() > Date.now() + FUTURE_TOLERANCE_MS) {
       throw new BadRequestException(`${label} cannot be in the future.`);
     }
+  }
+
+  /**
+   * Move a job to `to` with a CONDITIONAL WRITE, and return the new row only if
+   * this caller actually made the move.
+   *
+   * WHY THE CONDITIONAL WRITE IS THE POINT
+   *
+   * `assertTransition` validates a status that was READ earlier. Two requests in
+   * flight read the same status, both are told the move is legal, and both
+   * perform it — so the second one overwrites the first and appends a SECOND
+   * status-change event. The audit trail then records two starts of a job that
+   * started once, and `startedAt` / `completedAt` belong to whichever call
+   * landed last.
+   *
+   * The set of legal predecessors is DERIVED from JOB_TRANSITIONS rather than
+   * hand-listed per call site, so the guard cannot drift from the rule it is
+   * enforcing.
+   *
+   * Returns null when the job is no longer in a state that may move to `to` —
+   * which means someone else got there first, or the state changed underneath.
+   */
+  private async claimStatus(
+    companyId: string,
+    id: string,
+    to: MaintenanceJobStatus,
+    data: Record<string, unknown>,
+  ) {
+    const from = (Object.keys(JOB_TRANSITIONS) as MaintenanceJobStatus[]).filter((s) =>
+      JOB_TRANSITIONS[s].includes(to),
+    );
+    const claimed = await this.prisma.maintenanceJob.updateMany({
+      where: { id, companyId, status: { in: from } },
+      data: { ...data, status: to } as any,
+    });
+    if (claimed.count === 0) return null;
+    return this.prisma.maintenanceJob.findFirst({ where: { id, companyId } });
+  }
+
+  /** Refuse a move whose conditional write matched nothing, in the same words
+   *  assertTransition would have used if it had seen the newer status. */
+  private async refuseStaleTransition(
+    companyId: string,
+    id: string,
+    to: MaintenanceJobStatus,
+  ): Promise<never> {
+    const current = await this.prisma.maintenanceJob.findFirst({
+      where: { id, companyId },
+      select: { status: true },
+    });
+    if (!current) throw new NotFoundException('Job not found.');
+    throw new ConflictException(
+      transitionRefusal(current.status as MaintenanceJobStatus, to),
+    );
   }
 
   private assertTransition(from: MaintenanceJobStatus, to: MaintenanceJobStatus) {

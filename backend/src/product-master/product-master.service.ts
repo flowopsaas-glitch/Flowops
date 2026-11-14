@@ -206,16 +206,64 @@ export class ProductMasterService {
     return updated;
   }
 
+  /**
+   * Write a product status change with a CONDITIONAL WRITE.
+   *
+   * `where` supplies the set of states the product is allowed to be in, and the
+   * database decides whether this caller got there first. The alternative —
+   * read the status, ask `canApproveProduct`, then write — lets two requests in
+   * flight read the same status, both be told the move is legal, and both
+   * perform it, appending two audit events for one decision.
+   *
+   * Returns null when nothing matched, meaning the state moved underneath us.
+   */
+  private async claimProductStatus(
+    companyId: string,
+    productId: string,
+    where: Record<string, unknown>,
+    data: Record<string, unknown>,
+  ) {
+    const claimed = await this.prisma.product.updateMany({
+      where: { id: productId, companyId, ...where },
+      data: data as any,
+    });
+    if (claimed.count === 0) return null;
+    return this.prisma.product.findFirst({ where: { id: productId, companyId } });
+  }
+
+  /** Refuse a move whose conditional write matched nothing, naming the status
+   *  the product actually has now — the same shape of message the read-time
+   *  guard gave, so callers see no difference. */
+  private async staleProductRefusal(
+    companyId: string,
+    productId: string,
+    action: string,
+  ): Promise<never> {
+    const current = await this.prisma.product.findFirst({
+      where: { id: productId, companyId },
+      select: { status: true },
+    });
+    throw new ConflictException(
+      `Product is ${current?.status ?? 'unavailable'} and cannot be ${action}`,
+    );
+  }
+
   async submitProduct(companyId: string, actor: ActorContext, productId: string) {
     this.assertEnabled();
     const product = await this.requireProduct(companyId, productId);
     if (product.status !== 'DRAFT' && product.status !== 'REJECTED') {
       throw new ConflictException(`Product is ${product.status} and cannot be submitted`);
     }
-    const updated = await this.prisma.product.update({
-      where: { id: productId },
-      data: { status: 'PENDING_APPROVAL' },
-    });
+    // Mirrors the read guard above, but enforced at the write: DRAFT or REJECTED
+    // may be submitted, anything else may not, and the database decides which
+    // of two racing callers arrived first.
+    const updated =
+      (await this.claimProductStatus(
+        companyId,
+        productId,
+        { status: { in: ['DRAFT', 'REJECTED'] } },
+        { status: 'PENDING_APPROVAL' },
+      )) ?? (await this.staleProductRefusal(companyId, productId, 'submitted'));
     await this.audit(companyId, actor, {
       productId,
       eventType: 'PRODUCT_SUBMITTED',
@@ -248,15 +296,24 @@ export class ProductMasterService {
       throw new ForbiddenException('Approving master data requires a manager or admin role');
     }
 
-    const updated = await this.prisma.product.update({
-      where: { id: productId },
-      data: {
-        status: approve ? 'APPROVED' : 'REJECTED',
-        approvedById: approve ? (actor.userId ?? 'SYSTEM') : null,
-        approvedByName: approve ? (actor.name ?? null) : null,
-        approvedAt: approve ? new Date() : null,
-      },
-    });
+    // The approval predicate mirrors canApproveProduct exactly. Rejection has no
+    // read-time guard today; the one state it must not re-enter is REJECTED
+    // itself, so a second rejection is refused rather than audited twice.
+    const updated =
+      (await this.claimProductStatus(
+        companyId,
+        productId,
+        approve
+          ? { status: { in: ['DRAFT', 'PENDING_APPROVAL'] } }
+          : { status: { not: 'REJECTED' } },
+        {
+          status: approve ? 'APPROVED' : 'REJECTED',
+          approvedById: approve ? (actor.userId ?? 'SYSTEM') : null,
+          approvedByName: approve ? (actor.name ?? null) : null,
+          approvedAt: approve ? new Date() : null,
+        },
+      )) ??
+      (await this.staleProductRefusal(companyId, productId, approve ? 'approved' : 'rejected'));
 
     await this.audit(companyId, actor, {
       productId,
@@ -438,21 +495,39 @@ export class ProductMasterService {
       if (!canApproveMasterData(actor)) {
         throw new ForbiddenException('Approving master data requires a manager or admin role');
       }
-      // The SKU is allocated at approval time, not at creation: an unapproved
-      // variant must not consume a number that can never be released.
-      if (!variant.sku) {
-        await this.allocateSku(companyId, actor, variantId);
-      }
     }
 
-    const updated = await this.prisma.productVariant.update({
-      where: { id: variantId },
+    // CLAIM FIRST. `if (variant.status === 'APPROVED') return variant;` above is
+    // a read, so two approvals in flight both clear it and both proceed —
+    // writing the status twice and appending two VARIANT_APPROVED audit events.
+    // The conditional write makes the ordering the database's problem.
+    const claimed = await this.prisma.productVariant.updateMany({
+      where: { id: variantId, companyId, status: { not: 'APPROVED' } },
       data: {
         status: approve ? 'APPROVED' : 'REJECTED',
         approvedById: approve ? (actor.userId ?? 'SYSTEM') : null,
         approvedByName: approve ? (actor.name ?? null) : null,
         approvedAt: approve ? new Date() : null,
       },
+    });
+
+    if (claimed.count === 0) {
+      // Already decided — by this caller's own read, or by a concurrent one.
+      // Hand back what is stored rather than writing a second time.
+      return this.prisma.productVariant.findFirst({ where: { id: variantId, companyId } });
+    }
+
+    // Only the caller that WON the claim allocates. The SKU is allocated at
+    // approval time, not at creation: an unapproved variant must not consume a
+    // number that can never be released. allocateSku is itself protected by a
+    // row lock, so a bystander cannot burn a second number — but the allocation
+    // belongs to the winner's decision, not to a caller that lost the race.
+    if (approve && !variant.sku) {
+      await this.allocateSku(companyId, actor, variantId);
+    }
+
+    const updated = await this.prisma.productVariant.findFirst({
+      where: { id: variantId, companyId },
     });
 
     await this.audit(companyId, actor, {
