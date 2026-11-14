@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { DisbursementStatus, Prisma } from '@prisma/client';
 import { DISBURSEMENT_STATUSES } from './dto/disbursement.dto';
 
 /**
@@ -12,7 +13,7 @@ import { DISBURSEMENT_STATUSES } from './dto/disbursement.dto';
  * than assumed - the write below derives its guard from it, so tightening
  * terminality later is a one-line change here, not a hunt through the service.
  */
-const DISBURSEMENT_TRANSITIONS: Record<string, readonly string[]> = {
+const DISBURSEMENT_TRANSITIONS: Record<DisbursementStatus, readonly DisbursementStatus[]> = {
   OUTSTANDING: ['INVOICED', 'RECOVERED', 'WRITTEN_OFF'],
   INVOICED: ['OUTSTANDING', 'RECOVERED', 'WRITTEN_OFF'],
   RECOVERED: ['OUTSTANDING'],
@@ -25,9 +26,15 @@ const DISBURSEMENT_TRANSITIONS: Record<string, readonly string[]> = {
  * rule. Re-asserting the status a row already holds is included: that is a
  * no-op, not a conflict.
  */
-function legalPredecessors(to: string): string[] {
-  const from = new Set<string>([to]);
-  for (const [candidate, targets] of Object.entries(DISBURSEMENT_TRANSITIONS)) {
+function legalPredecessors(to: DisbursementStatus): DisbursementStatus[] {
+  const from = new Set<DisbursementStatus>([to]);
+  // Object.entries widens the key to string; the cast keeps the union intact so
+  // the returned array is the same type Prisma's `in` filter expects.
+  const graph = Object.entries(DISBURSEMENT_TRANSITIONS) as [
+    DisbursementStatus,
+    readonly DisbursementStatus[],
+  ][];
+  for (const [candidate, targets] of graph) {
     if (targets.includes(to)) from.add(candidate);
   }
   return [...from];
@@ -40,7 +47,7 @@ function legalPredecessors(to: string): string[] {
  * makes the ledger claim the money came back when the row itself says it did
  * not.
  */
-function recoveryStamp(to: string, from: string): Date | null | undefined {
+function recoveryStamp(to: DisbursementStatus, from: DisbursementStatus): Date | null | undefined {
   if (to === 'RECOVERED') return from === 'RECOVERED' ? undefined : new Date();
   return from === 'RECOVERED' ? null : undefined;
 }
@@ -128,13 +135,17 @@ export class DisbursementsService {
   private async claimStatus(
     companyId: string,
     id: string,
-    to: string | null,
-    data: Record<string, unknown>,
+    to: DisbursementStatus | null,
+    data: Prisma.DisbursementUpdateManyMutationInput,
   ) {
     // `companyId` is spelled out at the call site rather than buried in a
     // shared `where` variable, so the tenant-scope scanner - and anyone
     // reviewing a money write - can see the scoping without chasing a variable.
-    const statusGuard = to === null ? {} : { status: { in: legalPredecessors(to) } };
+    // Typed as the Prisma inputs rather than plain objects: `legalPredecessors`
+    // returns the generated status union, and widening it to string[] here
+    // turns this into a write Prisma refuses to compile.
+    const statusGuard: Prisma.DisbursementWhereInput =
+      to === null ? {} : { status: { in: legalPredecessors(to) } };
     const claimed = await this.prisma.disbursement.updateMany({
       where: { id, companyId, ...statusGuard },
       data,
@@ -151,7 +162,7 @@ export class DisbursementsService {
   private async refuseStaleTransition(
     companyId: string,
     id: string,
-    to: string,
+    to: DisbursementStatus,
   ): Promise<never> {
     const current = await this.prisma.disbursement.findFirst({
       where: { id, companyId },
@@ -178,7 +189,9 @@ export class DisbursementsService {
     // the transition check, and with `recoveredAt` left behind when the row
     // moved back out of RECOVERED. Status moves now take the guarded path
     // whatever route they arrive by.
-    const next = data.status === undefined ? null : String(data.status);
+    const next = data.status === undefined
+      ? null
+      : (String(data.status) as DisbursementStatus);
     if (next !== null) {
       if (!(DISBURSEMENT_STATUSES as readonly string[]).includes(next)) {
         throw new BadRequestException(
@@ -215,11 +228,12 @@ export class DisbursementsService {
     if (!(DISBURSEMENT_STATUSES as readonly string[]).includes(status)) {
       throw new BadRequestException(`Invalid status. Use: ${DISBURSEMENT_STATUSES.join(', ')}`);
     }
+    const target = status as DisbursementStatus;
     return (
-      (await this.claimStatus(companyId, id, status, {
-        status: status as any,
-        recoveredAt: recoveryStamp(status, current.status) ?? null,
-      })) ?? (await this.refuseStaleTransition(companyId, id, status))
+      (await this.claimStatus(companyId, id, target, {
+        status: target,
+        recoveredAt: recoveryStamp(target, current.status) ?? null,
+      })) ?? (await this.refuseStaleTransition(companyId, id, target))
     );
   }
 
