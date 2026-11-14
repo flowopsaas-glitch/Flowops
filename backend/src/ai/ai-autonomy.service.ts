@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { spawn } from 'child_process';
@@ -138,39 +139,111 @@ export class AiAutonomyService {
           continue;
         }
 
-        if (result) {
-          // Automatically promote unstructured email payloads directly into verified system Waybills
-          await this.prisma.waybill.create({ 
-            data: { 
-              ...result, 
-              companyId: item.companyId 
-            } 
-          });
-
-          // Mark the hub item handled in a single atomic write. `resolved` is
-          // the canonical handled flag and `status` aligns the Email Hub UI to
-          // the documented 'RESOLVED' value (see schema.prisma EmailHubItem).
-          // If a deployment ever drifts to a Prisma client that predates the
-          // `status` column, we fall back to writing the canonical `resolved`
-          // flag alone — so promotion is never left half-done and the sweep
-          // never spews the noisy `Unknown argument 'status'` error each run.
-          try {
-            await (this.prisma as any).emailHubItem.update({
-              where: { id: item.id },
-              data: { resolved: true, status: 'RESOLVED', needsOpsAction: false },
-            });
-          } catch {
-            await (this.prisma as any).emailHubItem.update({
-              where: { id: item.id },
-              data: { resolved: true },
-            });
-          }
-
-          this.logger.log(`Successfully promoted EmailHubItem entry ID ${item.id} to enterprise Waybill.`);
-        }
+        await this.promoteToWaybill(item, result);
       }
     } catch (error: any) {
       this.logger.error(`Logistics extraction bridge flagged an operation fault: ${error.message}`);
+    }
+  }
+
+  /**
+   * Promote one extracted email into a Waybill and mark the hub item handled.
+   *
+   * Three things were wrong here, and together they meant this promotion had
+   * never once succeeded:
+   *
+   * 1. THE FIELDS DID NOT EXIST. The extractor returns
+   *    `{ pickupAddress, closingTime, pallets, referenceNumber, receiverCity }`.
+   *    Waybill has none of those columns — it has `trackingNumber`,
+   *    `senderAddress`, `recipientAddress` and `description`. The old code
+   *    spread `...result` straight into `create`, so Prisma rejected it with
+   *    `Unknown argument 'referenceNumber'` on every single run. `trackingNumber`
+   *    is also required with no default and was never supplied.
+   *
+   * 2. ONE BAD ITEM ABORTED THE BATCH. The try/catch wrapped the whole loop, so
+   *    the first failure skipped every remaining item.
+   *
+   * 3. NOTHING WAS ATOMIC. Creating the waybill and marking the item handled
+   *    were separate writes, so a crash between them left a waybill whose
+   *    source email still looked unresolved — and the next sweep promoted it
+   *    again.
+   *
+   * The pair now runs in one transaction, and a duplicate tracking number is
+   * treated as "already promoted" rather than an error to retry forever.
+   */
+  private async promoteToWaybill(item: any, result: any): Promise<void> {
+    const trackingNumber = String(result.referenceNumber ?? '').trim();
+    if (!trackingNumber) {
+      this.logger.warn(`EmailHubItem ${item.id}: no reference number — not promoting.`);
+      return;
+    }
+
+    // Everything the extraction carries that has nowhere to go on a Waybill.
+    // Dropping it silently would lose the operator's detail, so it rides along
+    // in `description`.
+    const extras = [
+      result.pallets ? `Pallets: ${result.pallets}` : null,
+      result.closingTime ? `Closing time: ${result.closingTime}` : null,
+      result.receiverCity ? `Receiver city: ${result.receiverCity}` : null,
+    ].filter(Boolean);
+
+    // `resolved` is the canonical handled flag; `status` keeps the Email Hub UI
+    // in step with it.
+    const handled = { resolved: true, needsOpsAction: false, status: 'RESOLVED' };
+
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        // Every field is coerced to a concrete type on purpose. Prisma's
+        // create input is a union of the checked form (relation `company`) and
+        // the unchecked form (scalar `companyId`), and an `any`-typed field
+        // makes TypeScript unable to pick a side - it then reports the whole
+        // object as unassignable rather than naming the real problem.
+        // senderName, senderPhone, recipientName and recipientPhone are all
+        // required and NOT nullable on Waybill - only the email columns are.
+        // The extraction carries no name or phone for either side, so those
+        // arrive blank and whatever the source email does know (the sender's
+        // name and the addresses on both sides) is carried across. The blank
+        // fields are why the promoted waybill still needs an operator to
+        // complete it rather than going straight to a driver.
+        const data: Prisma.WaybillUncheckedCreateInput = {
+          companyId: String(item.companyId),
+          trackingNumber,
+          senderName: String(item.senderName ?? ''),
+          senderPhone: '',
+          senderEmail: item.senderEmail ? String(item.senderEmail) : null,
+          senderAddress: String(result.pickupAddress ?? ''),
+          recipientName: '',
+          recipientPhone: '',
+          recipientEmail: item.recipientEmail ? String(item.recipientEmail) : null,
+          recipientAddress: String(result.receiverCity ?? ''),
+          description: extras.length ? extras.join(' | ') : null,
+        };
+        await tx.waybill.create({ data });
+        // Scoped by companyId as well as id, so the write cannot reach past
+        // the tenant that owns the item.
+        await tx.emailHubItem.updateMany({
+          where: { id: item.id, companyId: item.companyId },
+          data: handled,
+        });
+      });
+      this.logger.log(`Successfully promoted EmailHubItem entry ID ${item.id} to enterprise Waybill ${trackingNumber}.`);
+    } catch (error: any) {
+      // A waybill with this tracking number already exists for the company
+      // (@@unique([trackingNumber, companyId])). The email was therefore
+      // already promoted on an earlier sweep, so mark it handled instead of
+      // leaving it to be re-promoted — and re-LLM'd — every four hours.
+      if (error?.code === 'P2002') {
+        await (this.prisma as any).emailHubItem.updateMany({
+          where: { id: item.id, companyId: item.companyId },
+          data: handled,
+        });
+        this.logger.warn(
+          `EmailHubItem ${item.id}: waybill ${trackingNumber} already exists — marked handled without promoting again.`,
+        );
+        return;
+      }
+      // One item's failure must not stop the rest of the batch.
+      this.logger.error(`EmailHubItem ${item.id}: promotion failed — ${error?.message ?? error}`);
     }
   }
 

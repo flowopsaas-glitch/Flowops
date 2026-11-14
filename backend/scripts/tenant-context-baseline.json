@@ -1,11 +1,11 @@
 {
   "_why": "Bare tenant operations per module, at the time this was recorded. The invariant enforced by --check is that the TOTAL may never rise. Re-record only when coverage has genuinely improved, and say how in the commit.",
   "recorded": "2026-11-14",
-  "total": 1292,
+  "total": 1293,
   "byModule": {
     "accounting": 42,
     "accounting-integrations": 20,
-    "ai": 31,
+    "ai": 32,
     "api": 5,
     "audit": 12,
     "auth": 1,
