@@ -85,6 +85,26 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
         Object.assign(row, data);
         return row;
       }),
+      // Honours `status` in the WHERE. A double that matched on id alone would
+      // silently accept an unpinned write, so it could not tell a
+      // compare-and-set from a plain one — which is the whole thing under test.
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        const hit = state.appointments.filter((a) => {
+          if (where.id && a.id !== where.id) return false;
+          if (where.companyId !== undefined && a.companyId !== where.companyId) return false;
+          if (typeof where.status === 'string' && a.status !== where.status) return false;
+          return true;
+        });
+        hit.forEach((r) => Object.assign(r, data));
+        return { count: hit.length };
+      }),
+      findFirstOrThrow: jest.fn(async ({ where }: any) => {
+        const hit = state.appointments.find(
+          (a) => a.id === where.id && (where.companyId === undefined || a.companyId === where.companyId),
+        );
+        if (!hit) throw new Error(`no appointment ${where.id}`);
+        return hit;
+      }),
     },
     withTenant: jest.fn(async (companyId: string, fn: any) => {
       if (typeof companyId !== 'string' || companyId.trim() === '') throw new Error('withTenant requires a non-empty companyId');
@@ -249,15 +269,42 @@ describe('DockService', () => {
       await expect(docks.transition(COMPANY, a.id, 'ARRIVED')).rejects.toBeInstanceOf(ConflictException);
     });
 
+    it('refuses the move when another operator cancels while it is in flight', async () => {
+      const { prisma, docks } = svc();
+      const a = await docks.createAppointment(COMPANY, {
+        dockSlotId: 'slot-1', type: 'INBOUND', scheduledStart: ISO(8), scheduledEnd: ISO(9),
+      });
+
+      // The case ALLOWED_TRANSITIONS cannot catch: both operators read the same
+      // `from`, so both pass the legality check. One cancels; the other, having
+      // already read SCHEDULED, scans an arrival. Only the first may land —
+      // otherwise a cancelled booking comes back to ARRIVED with an arrival
+      // stamp, and dwell time is measured for a truck that never came.
+      const read = prisma.dockAppointment.findFirst;
+      let firstRead = true;
+      prisma.dockAppointment.findFirst = jest.fn(async (args: any) => {
+        const row = await read(args);
+        if (firstRead && row) {
+          firstRead = false;
+          row.status = 'CANCELLED';                    // the other operator's write commits
+          return { ...row, status: 'SCHEDULED' } as any; // but the caller already holds SCHEDULED
+        }
+        return row;
+      });
+
+      await expect(docks.transition(COMPANY, a.id, 'ARRIVED')).rejects.toBeInstanceOf(ConflictException);
+      expect((prisma.dockAppointment.findFirst as jest.Mock).mock.calls.length).toBeGreaterThan(0);
+    });
+
     it('is idempotent when a scanner double-reads the same status', async () => {
       const { prisma, docks } = svc();
       const a = await docks.createAppointment(COMPANY, {
         dockSlotId: 'slot-1', type: 'INBOUND', scheduledStart: ISO(8), scheduledEnd: ISO(9),
       });
       await docks.transition(COMPANY, a.id, 'ARRIVED');
-      const before = prisma.dockAppointment.update.mock.calls.length;
+      const before = prisma.dockAppointment.updateMany.mock.calls.length;
       await docks.transition(COMPANY, a.id, 'ARRIVED');
-      expect(prisma.dockAppointment.update.mock.calls.length).toBe(before);
+      expect(prisma.dockAppointment.updateMany.mock.calls.length).toBe(before);
     });
 
     it('names the legal moves in the error, so the client can recover', async () => {
