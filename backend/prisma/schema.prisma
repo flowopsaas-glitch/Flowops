@@ -1284,6 +1284,10 @@ model Waybill {
   // Customer delivery rating (requested via /waybills/:id/rate-request after delivery)
   customerRating      Int?
   customerRatingNote  String?
+  /// Token behind a customer's public live-tracking link
+  /// (GET /dispatch/live/:token). Unique so a token resolves to exactly one
+  /// parcel — a duplicate would show one customer another customer's delivery.
+  liveTrackingToken   String?   @unique
   ratingToken         String?   @unique
   ratingRequestedAt   DateTime?
 

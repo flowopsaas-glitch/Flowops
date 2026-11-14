@@ -13,20 +13,58 @@
  *
  * How: `where` objects are usually assembled in local variables and passed by
  * shorthand, so argument-literal parsing misses them. Instead this resolves
- * `where.<field> = ...` assignments and object-literal keys within each
- * function, and maps the function to the model its `this.prisma.<model>` calls
- * target. Nested objects belong to the parent model's relation/operator space,
- * which is not modelled — their keys are only checked against the union of
- * scalar fields and known Prisma operators, which still catches typos.
+ * `where.<field> = ...` / `orderBy.<field> = ...` assignments and object-literal
+ * keys within each function, and maps the function to the model its
+ * `this.prisma.<model>` calls target. Nested objects belong to the parent
+ * model's relation/operator space, which is not modelled — their keys are only
+ * checked against the union of scalar fields and known Prisma operators, which
+ * still catches typos.
+ *
+ * `data.<field> = ...` assignments are deliberately NOT checked: in this
+ * codebase `data` is usually the inbound DTO parameter (`data.pickupLat ==
+ * null`), not a Prisma argument, and checking it produced 17 false positives in
+ * a single file. Object literals written to `data:` ARE checked, which is
+ * where the defect that motivated this tool lived.
+ *
+ * Model attribution, in order of preference: (1) the declared type annotation
+ * (`const where: Prisma.InventoryItemWhereInput`); failing that (2) the first
+ * `this.prisma.<model>` call at or after the variable's declaration line;
+ * failing that (3) the enclosing method's first call. Rule (2) matters: a
+ * method that reads `cycleCount` and then queries `inventoryItem` used to have
+ * its inventory filters checked against CycleCount.
  *
  * This is a guard-rail, not a type system. When real per-model types are
  * available, they supersede it.
  *
  * Usage: node scripts/check-prisma-query-keys.mjs [file ...]
+ *
+ * Importable: `checkKeys(targets, root)` returns
+ * `{ problems, checked, findings }` where each finding is
+ * `{ file, line, text }`. The CLI wrapper stays at the bottom so importing
+ * this module does not exit the process.
  */
 import { readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { realpathSync } from 'node:fs';
+
+/**
+ * Compound unique input names, e.g. `where: { companyId_period: { ... } }` for
+ * `@@unique([companyId, period])`. Prisma generates these names from the
+ * column list, so they are valid keys that appear nowhere as a field.
+ */
+function compoundKeys(schema) {
+  const names = new Set();
+  for (const m of schema.matchAll(/@@unique\(\[([^\]]+)\]/g)) {
+    const parts = m[1].split(',').map((p) => p.trim().replace(/["']/g, ''));
+    names.add(parts.join('_'));
+  }
+  for (const m of schema.matchAll(/@@id\(\[([^\]]+)\]/g)) {
+    const parts = m[1].split(',').map((x) => x.trim().replace(/["']/g, ''));
+    names.add(parts.join('_'));
+  }
+  return names;
+}
 
 const here = dirname(fileURLToPath(import.meta.url));
 const backend = join(here, '..');
@@ -45,6 +83,8 @@ const OPERATORS = new Set([
   'mode', 'has', 'hasEvery', 'hasSome', 'isEmpty', 'isSet', 'every', 'some',
   'none', 'by', 'having', '_count', '_avg', '_sum', '_min', '_max', '_all',
   'insensitive', 'default', 'asc', 'desc', 'nulls', 'first', 'last',
+  // Relation filters: `invoiceItem: { is: null }` is an operator, not a column.
+  'is', 'isNot',
 ]);
 
 /** Parse `model Name { ... }` blocks into field-name sets (scalars + relations). */
@@ -82,6 +122,7 @@ function parseJsonFields(schema) {
 
 const schema = readFileSync(join(backend, 'prisma', 'schema.prisma'), 'utf8');
 const models = parseModels(schema);
+const COMPOUND = compoundKeys(schema);
 const jsonFields = parseJsonFields(schema);
 const lowerModel = (name) => name.charAt(0).toLowerCase() + name.slice(1);
 const modelByKey = new Map([...models.keys()].map((n) => [lowerModel(n), n]));
@@ -89,51 +130,61 @@ const modelByKey = new Map([...models.keys()].map((n) => [lowerModel(n), n]));
 const allFields = new Set();
 for (const fields of models.values()) for (const f of fields) allFields.add(f);
 
-let problems = 0;
-let checked = 0;
-
 /**
- * Line numbers that fall inside a `this.prisma.<model>.<op>(...)` argument.
- *
- * Without this the checker inspected every object literal in a method that
- * happened to contain a query, so response builders (`{ id, km, readings }`)
- * were reported as mistyped columns. Only the query's own argument is a query.
- * A small scanner skips string and template literals so a `)` inside a message
- * cannot close the call early.
+ * @param {string[]} targets paths relative to `root`
+ * @param {string} root defaults to the backend directory
  */
-function prismaArgumentLines(source) {
-  const inside = new Set();
-  const lineOf = (index) => source.slice(0, index).split('\n').length;
+export function checkKeys(targets, root = backend) {
+  let problems = 0;
+  let checked = 0;
+  const findings = [];
 
-  for (const match of source.matchAll(/this\.prisma\.\w+\.\w+\(/g)) {
-    let index = match.index + match[0].length;
-    let depth = 1;
-    let quote = null;
-    let escaped = false;
-    while (index < source.length && depth > 0) {
-      const char = source[index];
-      if (quote) {
-        if (escaped) escaped = false;
-        else if (char === '\\') escaped = true;
-        else if (char === quote) quote = null;
-      } else if (char === '"' || char === "'" || char === '`') {
-        quote = char;
-      } else if (char === '(') {
-        depth += 1;
-      } else if (char === ')') {
-        depth -= 1;
+  /**
+   * Line numbers that fall inside a `this.prisma.<model>.<op>(...)` argument.
+   *
+   * Without this the checker inspected every object literal in a method that
+   * happened to contain a query, so response builders (`{ id, km, readings }`)
+   * were reported as mistyped columns. Only the query's own argument is a query.
+   * A small scanner skips string and template literals so a `)` inside a message
+   * cannot close the call early.
+   */
+  function prismaArgumentLines(source) {
+    const inside = new Set();
+    const lineOf = (index) => source.slice(0, index).split('\n').length;
+
+    for (const match of source.matchAll(/this\.prisma\.\w+\.\w+\(/g)) {
+      let index = match.index + match[0].length;
+      let depth = 1;
+      let quote = null;
+      let escaped = false;
+      while (index < source.length && depth > 0) {
+        const char = source[index];
+        if (quote) {
+          if (escaped) escaped = false;
+          else if (char === '\\') escaped = true;
+          else if (char === quote) quote = null;
+        } else if (char === '"' || char === "'" || char === '`') {
+          quote = char;
+        } else if (char === '(') {
+          depth += 1;
+        } else if (char === ')') {
+          depth -= 1;
+        }
+        index += 1;
       }
-      index += 1;
+      const from = lineOf(match.index);
+      const to = lineOf(index);
+      for (let line = from; line <= to; line += 1) inside.add(line);
     }
-    const from = lineOf(match.index);
-    const to = lineOf(index);
-    for (let line = from; line <= to; line += 1) inside.add(line);
-  }
-  return inside;
+    return inside;
+  return { problems, checked, findings };
 }
 
+
 for (const relPath of targets) {
-  const source = readFileSync(join(backend, relPath), 'utf8');
+  // An absolute target (a test fixture outside the tree) is opened as given;
+  // anything else is relative to `root`.
+  const source = readFileSync(relPath.startsWith('/') ? relPath : join(root, relPath), 'utf8');
   const lines = source.split('\n');
   const queryLines = prismaArgumentLines(source);
 
@@ -147,6 +198,41 @@ for (const relPath of targets) {
   const methodFor = (lineNo) => {
     let current = null;
     for (const start of methodStarts) if (start.line <= lineNo) current = start;
+    return current;
+  };
+
+  /**
+   * `const where: Prisma.RailScheduleRowWhereInput` names the model outright,
+   * so it beats any guess. Without this the checker tied a `where` to the
+   * FIRST `this.prisma.<model>` call in the enclosing method, which is wrong
+   * for every method that touches two models - a method that reads
+   * `cycleCount` and then queries `inventoryItem` had its inventory filters
+   * checked against CycleCount, and reported as mistyped columns.
+   */
+  /**
+   * name -> { model, line }. `model` is present only when the annotation names
+   * a model; `line` is where the variable was declared, used to search forward
+   * for the query it feeds.
+   */
+  const localDecls = new Map(); // name -> [{ model, line }], ascending by line
+  for (const m of source.matchAll(
+    /(?:const|let|var)\s+([A-Za-z_]\w*)\s*(?::\s*([^=;]+?))?\s*=/g,
+  )) {
+    const [, variable, annotation = ''] = m;
+    const line = source.slice(0, m.index).split('\n').length - 1;
+    const named = /(?:Prisma\.)?(\w+?)(?:Where|Create|Update|OrderBy|Select|Include|Unchecked)?(?:Many)?(?:Input|Relation)?\s*$/.exec(annotation.trim());
+    const raw = named ? named[1] : '';
+    const list = localDecls.get(variable) ?? [];
+    list.push({ model: models.has(raw) ? raw : null, line });
+    localDecls.set(variable, list);
+  }
+
+  /** The declaration in scope for `useLine`: the last one at or before it. */
+  const declFor = (variable, useLine) => {
+    const list = localDecls.get(variable);
+    if (!list) return null;
+    let current = null;
+    for (const d of list) if (d.line <= useLine) current = d;
     return current;
   };
 
@@ -167,11 +253,36 @@ for (const relPath of targets) {
     const fields = model ? models.get(model) : null;
 
     // `where.someField = ...` and `orderBy.someField`
-    for (const assign of line.matchAll(/\bwhere\.([A-Za-z_]\w*)\s*=/g)) {
+    for (const assign of line.matchAll(/\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*=/g)) {
+      const [, variable, field] = assign;
+      // Only `where.` and `orderBy.`. `data.` is deliberately excluded: in
+      // this codebase `data` is usually the inbound DTO parameter
+      // (`data.pickupLat == null`), not a Prisma argument, and including it
+      // produced 17 false positives in one file alone. Object literals written
+      // to `data:` are still checked below, which is where the real defect
+      // lived (`data: { liveTrackingToken: token } as any`).
+      if (variable !== 'where' && variable !== 'orderBy') continue;
+      // The declared type wins when there is one. Otherwise the variable is
+      // `any` (or untyped), and the model it belongs to is whichever query it
+      // feeds - so search forward from the declaration for the first
+      // `this.prisma.<model>` call at or after it, rather than assuming the
+      // method's first call, which is wrong whenever a method touches two
+      // models.
+      const decl = declFor(variable, i);
+      let localModel = decl?.model ?? null;
+      if (!localModel && decl) {
+        for (let j = decl.line; j < Math.min(lines.length, decl.line + 60); j += 1) {
+          const call = /this\.prisma\.(\w+)\.\w+\(/.exec(lines[j]);
+          if (call && modelByKey.get(call[1])) { localModel = modelByKey.get(call[1]); break; }
+        }
+      }
+      const effective = localModel && models.get(localModel);
+      const effectiveFields = effective ?? fields;
+      const effectiveName = effective ? localModel : model;
       checked += 1;
-      if (!fields || fields.has(assign[1]) || OPERATORS.has(assign[1])) continue;
+      if (!effectiveFields || effectiveFields.has(field) || OPERATORS.has(field) || COMPOUND.has(field)) continue;
       problems += 1;
-      console.log(`${relPath}:${i + 1}: where.${assign[1]} is not a field of ${model}`);
+      findings.push({ file: relPath, line: i + 1, text: `${variable}.${field} is not a field of ${effectiveName}` });
     }
 
     // Where a Json column is given an object literal, everything nested inside
@@ -197,7 +308,7 @@ for (const relPath of targets) {
       // A defaulted parameter (`query: ListClaimsQuery = {}`) is a declaration;
       // drop the default before deciding whether this is a type.
       const value = key[3].split(/[,;)]/)[0].split('=')[0].trim();
-      if (OPERATORS.has(name) || allFields.has(name)) continue;
+      if (OPERATORS.has(name) || allFields.has(name) || COMPOUND.has(name)) continue;
       if (/^[A-Z]/.test(name)) continue;
       // `{ query: TrailQuery }` and `(a: RawEvent, b: RawEvent)` are type
       // annotations, not object-literal keys. A type is a bare keyword or a
@@ -206,14 +317,27 @@ for (const relPath of targets) {
       if (/^(?:string|number|boolean|any|unknown|Date|[A-Z]\w*(?:<[^>]*>)?)(?:\[\])?\s*$/.test(value)) continue;
       checked += 1;
       problems += 1;
-      console.log(`${relPath}:${i + 1}: '${name}' is not a field of any model (or a Prisma operator)`);
+      findings.push({ file: relPath, line: i + 1, text: `'${name}' is not a field of any model (or a Prisma operator)` });
     }
   });
+  }
+
+  return { problems, checked, findings };
 }
 
-console.log(
-  problems === 0
-    ? `prisma query keys: ${checked} checked, no unknown keys`
-    : `prisma query keys: ${problems} problem(s) in ${checked} checked`,
-);
-process.exit(problems === 0 ? 0 : 1);
+const isCli = process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1]);
+if (isCli) {
+  const targets = process.argv.slice(2).length
+    ? process.argv.slice(2)
+    : ['src/audit/audit-trail.service.ts'];
+  for (const f of checkKeys(targets).findings) {
+    console.log(`${f.file}:${f.line}: ${f.text}`);
+  }
+  const { problems, checked } = checkKeys(targets);
+  console.log(
+    problems === 0
+      ? `prisma query keys: ${checked} checked, no unknown keys`
+      : `prisma query keys: ${problems} problem(s) in ${checked} checked`,
+  );
+  process.exit(problems === 0 ? 0 : 1);
+}

@@ -84,10 +84,15 @@ export class LiveTrackingLinkService {
     // Generate unique tracking token
     const token = `flw_${uuid().replace(/-/g, '').slice(0, 16)}`;
 
-    // Store token on the waybill (reuse ratingToken field pattern)
+    // Persist the token. This used to be `data: { liveTrackingToken: token } as
+    // any` — the cast silenced the fact that the column did not exist, so the
+    // write threw at runtime and the link below was handed out unresolvable.
+    // The column is real now (migration
+    // 20261117090000_waybill_live_tracking_token), so the cast is gone: if the
+    // field name ever drifts again, TypeScript says so instead of production.
     await this.prisma.waybill.update({
       where: { id: waybillId },
-      data: { liveTrackingToken: token } as any,
+      data: { liveTrackingToken: token },
     });
 
     const appUrl = this.config.get('APP_URL', 'https://app.flowop.work');
@@ -104,7 +109,7 @@ export class LiveTrackingLinkService {
    */
   async getTrackingData(token: string): Promise<LiveTrackingData | null> {
     const waybill = await this.prisma.waybill.findFirst({
-      where: { liveTrackingToken: token } as any,
+      where: { liveTrackingToken: token },
       select: {
         id: true, trackingNumber: true, status: true,
         recipientName: true, recipientAddress: true,
