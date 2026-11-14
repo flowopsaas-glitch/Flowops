@@ -26,7 +26,17 @@ const BASELINE = join(process.cwd(), 'scripts', 'state-transition-baseline.json'
  * to this list is a claim that the module is finished, so it should only ever
  * grow after the work is actually done — never to make a failure go away.
  */
-const MUST_BE_CLEAN = ['claims', 'accounting'];
+// NO ROT. Every module here is proven clean: its status writes all
+// compare-and-set. `maintenance`, `product-master` and `disbursements` were
+// added after the read-then-write sites in each were converted - a hit in any
+// of them now fails this test rather than waiting for someone to notice.
+const MUST_BE_CLEAN = [
+  'claims',
+  'accounting',
+  'maintenance',
+  'product-master',
+  'disbursements',
+];
 
 const findings = audit();
 const countFor = (module) => findings.filter((f) => f.module === module).length;

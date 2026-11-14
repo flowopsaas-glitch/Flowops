@@ -402,4 +402,116 @@ describe('ProductMasterService', () => {
       ]),
     );
   });
+
+
+/**
+ * CONCURRENT APPROVALS.
+ *
+ * Every decision path here was read-then-write: read the status, ask a policy
+ * function whether the move is legal, then write, then append an audit event.
+ * Two requests in flight read the SAME status, are both told the move is legal,
+ * and both perform it — so the audit trail records two submissions, two
+ * approvals or two rejections for one decision.
+ *
+ * The audit trail is what a master-data change is justified against later, so a
+ * duplicated entry is not cosmetic: it makes one decision look like two.
+ */
+describe('ProductMasterService — concurrent approvals', () => {
+  const events = (prisma: FakePrisma, type: string) =>
+    prisma.all('masterDataAuditEvent').filter((e: any) => e.eventType === type);
+
+  it('records ONE submission when two calls race to submit', async () => {
+    const product = await service.createProduct(COMPANY_A, clerk, {
+      code: 'PROD-RACE',
+      name: 'Race pack',
+    });
+
+    const settled = await Promise.allSettled([
+      service.submitProduct(COMPANY_A, clerk, product.id),
+      service.submitProduct(COMPANY_A, clerk, product.id),
+    ]);
+
+    expect(events(prisma, 'PRODUCT_SUBMITTED')).toHaveLength(1);
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(prisma.all('product')[0].status).toBe('PENDING_APPROVAL');
+  });
+
+  it('records ONE approval when two managers race to approve', async () => {
+    const product = await service.createProduct(COMPANY_A, clerk, {
+      code: 'PROD-APR',
+      name: 'Approve race',
+    });
+    await service.submitProduct(COMPANY_A, clerk, product.id);
+
+    const settled = await Promise.allSettled([
+      service.approveProduct(COMPANY_A, admin, product.id, true),
+      service.approveProduct(COMPANY_A, admin, product.id, true),
+    ]);
+
+    expect(events(prisma, 'PRODUCT_APPROVED')).toHaveLength(1);
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(prisma.all('product')[0].status).toBe('APPROVED');
+  });
+
+  it('allocates exactly ONE SKU when two approvals race on a variant', async () => {
+    const product = await service.createProduct(COMPANY_A, clerk, {
+      code: 'PROD-VAR',
+      name: 'Variant race',
+    });
+    await service.submitProduct(COMPANY_A, clerk, product.id);
+    await service.approveProduct(COMPANY_A, admin, product.id, true);
+
+    const variant = await service.createVariant(COMPANY_A, clerk, product.id, {
+      code: 'VAR-RACE',
+      name: 'Small',
+      attributes: { size: 'S' },
+    });
+
+    await Promise.allSettled([
+      service.approveVariant(COMPANY_A, admin, variant.id, true),
+      service.approveVariant(COMPANY_A, admin, variant.id, true),
+    ]);
+
+    // One audit entry for one decision.
+    expect(events(prisma, 'VARIANT_APPROVED')).toHaveLength(1);
+    // And one SKU: the number comes from a monotonic sequence that can never
+    // be returned, so a second allocation would burn one permanently.
+    const stored = prisma.all('productVariant').find((v: any) => v.id === variant.id);
+    expect(stored.status).toBe('APPROVED');
+    expect(stored.sku).toBeTruthy();
+    const allocated = prisma.all('productVariant').filter((v: any) => v.sku).length;
+    expect(allocated).toBe(1);
+  });
+
+  it('refuses a second submission of a product already pending approval', async () => {
+    const product = await service.createProduct(COMPANY_A, clerk, {
+      code: 'PROD-TWICE',
+      name: 'Submit twice',
+    });
+    await service.submitProduct(COMPANY_A, clerk, product.id);
+
+    await expect(service.submitProduct(COMPANY_A, clerk, product.id)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(events(prisma, 'PRODUCT_SUBMITTED')).toHaveLength(1);
+  });
+
+  it('will not approve through another tenant', async () => {
+    const productA = await service.createProduct(COMPANY_A, clerk, {
+      code: 'PROD-ISO',
+      name: 'Isolated',
+    });
+    await service.submitProduct(COMPANY_A, clerk, productA.id);
+
+    // COMPANY_B cannot see the product at all, so requireProduct refuses before
+    // any write is attempted. The conditional write is a defence in depth
+    // behind this, not a replacement for it: it is scoped by companyId so that
+    // even a caller who reached the write could not move another tenant's row.
+    await expect(
+      service.approveProduct(COMPANY_B, admin, productA.id, true),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(events(prisma, 'PRODUCT_APPROVED')).toHaveLength(0);
+    expect(prisma.all('product')[0].status).toBe('PENDING_APPROVAL');
+  });
+});
 });
