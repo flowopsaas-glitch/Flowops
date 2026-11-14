@@ -43,6 +43,38 @@ function services() {
  * confirmed are NOT defects. Each entry carries the reason, and the count is a
  * ratchet: it may go down, never up. Anything not listed here must be clean.
  */
+/**
+ * Real defects that have been found, understood, and deliberately left alone
+ * pending a decision — NOT blessed. Each is reported by the checker every run
+ * so it cannot be forgotten; this list exists so CI stays green while the
+ * decision is outstanding, and so the reason is on the record.
+ *
+ * Contrast with KNOWN_FALSE_POSITIVES below, which is noise.
+ */
+const ACCEPTED_DEFECTS = {
+  'src/ai/ai-devops.service.ts': {
+    count: 1,
+    finding: "delegate 'aiWatchdogLog' is not a model in schema.prisma",
+    why: [
+      'The AI self-healing watchdog runs hourly (@Cron EVERY_HOUR) and can commit',
+      'and push a repair branch to GitHub. Its only durable record of having done',
+      'so is written to `aiWatchdogLog`, which does not exist — so the write is',
+      'silently skipped by the `if ((this.prisma as any).aiWatchdogLog)` guard.',
+      'Nothing crashes, and the repair itself is unaffected.',
+      '',
+      'Left unfixed deliberately: the fix is a new table, and a new table has to',
+      'be considered in the Phase 2 RLS work, which is deferred to its own change',
+      'window. Creating it here would silently add to that surface.',
+      '',
+      'Decision needed: (a) create AiWatchdogLog (fields implied by the call site:',
+      'incidentType, status, executionNotes, environment, createdAt) — note it is a',
+      'system-level operation with no companyId, which is an RLS exception; or',
+      '(b) delete the dead block and accept that autonomous repairs leave no',
+      'durable trace.',
+    ].join(' '),
+  },
+};
+
 const KNOWN_FALSE_POSITIVES = {
   'src/copilot/copilot.service.ts': {
     count: 1,
@@ -63,10 +95,6 @@ const KNOWN_FALSE_POSITIVES = {
   'src/rail/rail-truck-appointments.service.ts': {
     count: 4,
     why: '`waitMinutes`, `revoked`, `start` are response-object keys built next to a query, not query arguments.',
-  },
-  'src/support/support.service.ts': {
-    count: 1,
-    why: '`where.status` is a SupportTicket filter built for `(this.prisma as any).supportTicket`.',
   },
 };
 
@@ -90,6 +118,22 @@ export class FixtureService {
     });
   }
 
+  // The same defect through a cast delegate — the shape the checker used to
+  // skip entirely, and the shape the real bug used.
+  async brokenViaCast(id: string, token: string) {
+    await (this.prisma as any).waybill.update({
+      where: { id },
+      data: { liveTrackingTokn: token },
+    });
+  }
+
+  // Free-form JSON payload is not a field name.
+  async jsonPayload(id: string) {
+    return this.prisma.aiEvent.create({
+      data: { type: 'X', metadata: JSON.stringify({ anythingAtAll: 1 }) },
+    });
+  }
+
   // Honest code must stay quiet.
   async honest(companyId: string) {
     const where: any = { companyId };
@@ -107,7 +151,7 @@ test('prisma query key checker: every service is clean', () => {
   const dirty = [];
   for (const file of files) {
     const { problems, findings } = checkKeys([file]);
-    const allowed = KNOWN_FALSE_POSITIVES[file];
+    const allowed = KNOWN_FALSE_POSITIVES[file] ?? ACCEPTED_DEFECTS[file];
     if (allowed) {
       if (problems > allowed.count) {
         dirty.push(`${file}: ${problems} problem(s), ratchet allows ${allowed.count} — new finding:\n    ${
@@ -125,10 +169,20 @@ test('prisma query key checker: every service is clean', () => {
 
 test('prisma query key checker: the ratchet only tightens', () => {
   // A false positive that gets fixed must not be re-listed at the old count.
-  for (const [file, { count }] of Object.entries(KNOWN_FALSE_POSITIVES)) {
+  for (const [file, { count }] of Object.entries({ ...KNOWN_FALSE_POSITIVES, ...ACCEPTED_DEFECTS })) {
     const { problems } = checkKeys([file]);
     assert.ok(problems <= count,
       `${file} reports ${problems}, ratchet is ${count}. Lower the number in KNOWN_FALSE_POSITIVES.`);
+  }
+});
+
+test('accepted defects are still being reported', () => {
+  // An ACCEPTED_DEFECTS entry that stops matching is stale: either the defect
+  // was fixed (delete the entry) or the finder regressed (fix the finder).
+  for (const [file, { finding }] of Object.entries(ACCEPTED_DEFECTS)) {
+    const { findings } = checkKeys([file]);
+    assert.ok(findings.some((f) => f.text === finding),
+      `${file}: expected the still-open defect ${JSON.stringify(finding)} to be reported, got ${JSON.stringify(findings)}`);
   }
 });
 
@@ -136,11 +190,13 @@ test('prisma query key checker: detects a planted unknown field', () => {
   const dir = plantedFixture();
   try {
     const { findings } = checkKeys([join(dir, 'fixture.ts')]);
-    assert.equal(findings.length, 2, `expected both planted defects, got ${JSON.stringify(findings)}`);
+    // Three defects: two on the plain delegate, one behind `as any`.
+    assert.equal(findings.length, 3, `expected all planted defects, got ${JSON.stringify(findings)}`);
     assert.ok(findings.every((f) => f.text.includes('liveTrackingTokn')),
       `unexpected findings: ${JSON.stringify(findings)}`);
-    // And only the broken method, not the honest one.
-    assert.ok(findings.every((f) => f.line < 20), 'the honest method must not be reported');
+    // The JSON payload and the honest query must stay quiet.
+    assert.ok(!findings.some((f) => f.text.includes('anythingAtAll')),
+      'JSON.stringify payload keys are payload, not field names');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -36,6 +36,13 @@
  * This is a guard-rail, not a type system. When real per-model types are
  * available, they supersede it.
  *
+ * Known false NEGATIVE: the object-literal matcher reads one line at a time
+ * and takes the first `key:` after a `{` or `,`, so a query written densely on
+ * a single line (`update({ where: { id }, data: { bogus: 1 } })`) has only its
+ * first key examined. The Prisma calls in this codebase are written across
+ * lines, so coverage of real code is good — but this is why the tool errs
+ * toward under-reporting rather than noise.
+ *
  * Usage: node scripts/check-prisma-query-keys.mjs [file ...]
  *
  * Importable: `checkKeys(targets, root)` returns
@@ -120,6 +127,33 @@ function parseJsonFields(schema) {
   return json;
 }
 
+/**
+ * A Prisma delegate call, in every shape this codebase writes it:
+ *
+ *   this.prisma.waybill.findMany(                 - the normal form
+ *   (this.prisma as any).emailHubItem.findMany(   - cast to reach a model the
+ *                                                   generated stub is missing
+ *   (this.prisma.aiEvent as any).create(          - cast on the delegate
+ *   (this.prisma as any)[model].count(           - dynamic model name
+ *
+ * The cast forms matter more than the plain one: the cast is what silences the
+ * type error that would otherwise flag an unknown column, so those are where a
+ * nonexistent field survives to production. Matching only the plain form left
+ * 66 cast call sites entirely unchecked.
+ */
+const DELEGATE_CALL = /this\.prisma\s+as\s+any\)\.\[?\w+\]?[.?]\w+\(|prisma\.\w+\s+as\s+any\)\.\w+\(|this\.prisma\.\w+\.\w+\(/g;
+
+/**
+ * The model a delegate call targets. Returns null for a dynamic model name
+ * (`[model]`), where no model-specific check is possible.
+ */
+function callModel(text) {
+  const cast = /as\s+any\)\.\[?(\w+)\]?[.?]\w+\(/.exec(text);
+  if (cast) return cast[1];
+  const plain = /this\.prisma\.(\w+)\.\w+\(/.exec(text);
+  return plain ? plain[1] : null;
+}
+
 const schema = readFileSync(join(backend, 'prisma', 'schema.prisma'), 'utf8');
 const models = parseModels(schema);
 const COMPOUND = compoundKeys(schema);
@@ -152,7 +186,7 @@ export function checkKeys(targets, root = backend) {
     const inside = new Set();
     const lineOf = (index) => source.slice(0, index).split('\n').length;
 
-    for (const match of source.matchAll(/this\.prisma\.\w+\.\w+\(/g)) {
+    for (const match of source.matchAll(DELEGATE_CALL)) {
       let index = match.index + match[0].length;
       let depth = 1;
       let quote = null;
@@ -186,6 +220,31 @@ for (const relPath of targets) {
   // anything else is relative to `root`.
   const source = readFileSync(relPath.startsWith('/') ? relPath : join(root, relPath), 'utf8');
   const lines = source.split('\n');
+  /**
+   * Line numbers inside a `JSON.stringify(...)` call. Those arguments are an
+   * arbitrary object serialised into a Json column, so their keys are payload,
+   * never field names. The span crosses lines, so this mirrors
+   * prismaArgumentLines rather than testing one line at a time.
+   */
+  function stringifyLines(source) {
+    const inside = new Set();
+    const lineOf = (index) => source.slice(0, index).split('\n').length;
+    for (const match of source.matchAll(/JSON\.stringify\s*\(/g)) {
+      let index = match.index + match[0].length;
+      let depth = 1;
+      while (index < source.length && depth > 0) {
+        const ch = source[index];
+        if (ch === '(') depth += 1;
+        else if (ch === ')') depth -= 1;
+        index += 1;
+      }
+      for (let i = lineOf(match.index); i <= lineOf(index); i += 1) inside.add(i);
+    }
+    return inside;
+  }
+
+  const stringifyLines_ = stringifyLines(source);
+
   const queryLines = prismaArgumentLines(source);
 
   // Split into methods so `where` assignments can be tied to a model.
@@ -241,8 +300,10 @@ for (const relPath of targets) {
     // First `this.prisma.<model>` call at or after the method's opening line.
     for (let i = method.line; i < Math.min(lines.length, method.line + 400); i += 1) {
       if (/^\s{2}(?:private\s+)?(?:async\s+)?\w+\s*[<(]/.test(lines[i]) && i !== method.line) break;
-      const call = /this\.prisma\.(\w+)\.\w+\(/.exec(lines[i]);
-      if (call) return modelByKey.get(call[1]) ?? null;
+      for (const match of lines[i].matchAll(DELEGATE_CALL)) {
+        const called = callModel(match[0]);
+        if (called && modelByKey.get(called)) return modelByKey.get(called);
+      }
     }
     return null;
   };
@@ -272,8 +333,11 @@ for (const relPath of targets) {
       let localModel = decl?.model ?? null;
       if (!localModel && decl) {
         for (let j = decl.line; j < Math.min(lines.length, decl.line + 60); j += 1) {
-          const call = /this\.prisma\.(\w+)\.\w+\(/.exec(lines[j]);
-          if (call && modelByKey.get(call[1])) { localModel = modelByKey.get(call[1]); break; }
+          for (const match of lines[j].matchAll(DELEGATE_CALL)) {
+            const called = callModel(match[0]);
+            if (called && modelByKey.get(called)) { localModel = modelByKey.get(called); break; }
+          }
+          if (localModel) break;
         }
       }
       const effective = localModel && models.get(localModel);
@@ -286,18 +350,46 @@ for (const relPath of targets) {
     }
 
     // Where a Json column is given an object literal, everything nested inside
-    // it is opaque payload.
+    // it is opaque payload — as is anything inside a JSON.stringify(...) call,
+    // which serialises an arbitrary shape into that same column.
     const jsonValueAt = (() => {
       for (const m of line.matchAll(/([A-Za-z_]\w*)\s*:\s*\{/g)) {
         // Index of the opening brace itself, which is where a nested key match starts.
         if (jsonFields.has(m[1])) return m.index + m[0].length - 1;
       }
+      const stringify = /JSON\.stringify\s*\(\s*\{/.exec(line);
+      if (stringify) return stringify.index + stringify[0].length - 1;
       return Number.POSITIVE_INFINITY;
     })();
 
-    // Object-literal keys, but only inside a query argument. (`return` here is
+    /**
+   * A delegate that is not in the schema at all is unambiguously broken: there
+   * is no operator or Json payload that could excuse it. `as any` is what lets
+   * these compile, and the failure is either a runtime TypeError or — worse —
+   * a silently skipped write behind an `if (this.prisma.thing)` guard.
+   *
+   * A dynamic model name (`(this.prisma as any)[model]`) is skipped: it cannot
+   * be resolved statically.
+   */
+  for (const match of line.matchAll(DELEGATE_CALL)) {
+    if (match[0].includes('[')) continue; // dynamic — unresolvable here
+    const called = callModel(match[0]);
+    if (!called || modelByKey.has(called)) continue;
+    // Only the cast forms can hide this; the plain form would not type-check
+    // even against the stub, and is a genuine mistake either way.
+    problems += 1;
+    findings.push({
+      file: relPath,
+      line: i + 1,
+      text: `delegate '${called}' is not a model in schema.prisma`,
+    });
+  }
+
+  // Object-literal keys, but only inside a query argument. (`return` here is
     // `continue` for a forEach callback.)
     if (!queryLines.has(i + 1)) return;
+    // Inside JSON.stringify(...): free-form payload, not field names.
+    if (stringifyLines_.has(i + 1)) return;
     for (const key of line.matchAll(/(?:^|[{,]\s*)([A-Za-z_]\w*)\s*:(\s*)(.*)$/g)) {
       const name = key[1];
       // Inside a Json column's value: free-form, so nothing to check.
