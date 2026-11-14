@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { spawn } from 'child_process';
@@ -192,15 +193,24 @@ export class AiAutonomyService {
 
     try {
       await this.prisma.$transaction(async (tx) => {
-        await tx.waybill.create({
-          data: {
-            companyId: item.companyId,
-            trackingNumber,
-            senderAddress: result.pickupAddress ?? null,
-            recipientAddress: result.receiverCity ?? null,
-            description: extras.length ? extras.join(' | ') : null,
-          },
-        });
+        // Every field is coerced to a concrete type on purpose. Prisma's
+        // create input is a union of the checked form (relation `company`) and
+        // the unchecked form (scalar `companyId`), and an `any`-typed field
+        // makes TypeScript unable to pick a side - it then reports the whole
+        // object as unassignable rather than naming the real problem.
+        const data: Prisma.WaybillUncheckedCreateInput = {
+          companyId: String(item.companyId),
+          trackingNumber,
+          // senderAddress and recipientAddress are required and NOT nullable on
+          // Waybill, so an absent extraction has to become an empty string
+          // rather than null. The caller's field guard already rejects missing
+          // or 'Unknown' values before we get here; this is the belt to that
+          // braces.
+          senderAddress: String(result.pickupAddress ?? ''),
+          recipientAddress: String(result.receiverCity ?? ''),
+          description: extras.length ? extras.join(' | ') : null,
+        };
+        await tx.waybill.create({ data });
         // Scoped by companyId as well as id, so the write cannot reach past
         // the tenant that owns the item.
         await tx.emailHubItem.updateMany({

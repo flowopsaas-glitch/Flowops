@@ -27,7 +27,7 @@ const WAYBILL_COLUMNS = columnsOf('Waybill');
 describe('AiAutonomyService — email to waybill promotion', () => {
   const COMPANY = 'cmp-a';
 
-  function makeHarness(items: any[], opts: { existing?: string[] } = {}) {
+  function makeHarness(items: any[]) {
     for (const item of items) if (item.resolved === undefined) item.resolved = false;
     const waybills: any[] = [];
     const hubWrites: any[] = [];
@@ -38,9 +38,9 @@ describe('AiAutonomyService — email to waybill promotion', () => {
         updateMany: jest.fn(async ({ where, data }: any) => {
           const row = items.find((i) => i.id === where.id);
           if (!row) return { count: 0 };
-          for (const [k, v] of Object.entries(data)) {
-            if (!['resolved', 'needsOpsAction', 'status'].includes(k)) {
-              throw new Error(`Unknown argument '${k}'`);
+          for (const key of Object.keys(data)) {
+            if (!['resolved', 'needsOpsAction', 'status'].includes(key)) {
+              throw new Error(`Unknown argument '${key}'`);
             }
           }
           Object.assign(row, data);
@@ -50,9 +50,9 @@ describe('AiAutonomyService — email to waybill promotion', () => {
         update: jest.fn(async ({ where, data }: any) => {
           const row = items.find((i) => i.id === where.id);
           if (!row) throw new Error('no such emailHubItem');
-          for (const [k, v] of Object.entries(data)) {
-            if (!['resolved', 'needsOpsAction', 'status'].includes(k)) {
-              throw new Error(`Unknown argument '${k}'`);
+          for (const key of Object.keys(data)) {
+            if (!['resolved', 'needsOpsAction', 'status'].includes(key)) {
+              throw new Error(`Unknown argument '${key}'`);
             }
           }
           Object.assign(row, data);
