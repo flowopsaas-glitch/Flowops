@@ -1,7 +1,7 @@
 {
   "_why": "Status writes that still read-then-write instead of compare-and-set. NO ROT holds the listed modules at zero; RATCHET holds the total to this number or lower. A hit is a place for a human to look, not a proven bug — some are guarded by an enclosing row lock. Re-record only after the count fell, and say how in the commit.",
   "recorded": "2026-11-14",
-  "total": 13,
+  "total": 11,
   "cleanModules": [
     "claims",
     "accounting",
@@ -23,9 +23,7 @@
     "src/waybills/waybills.service.ts:925",
     "src/waybills/waybills.service.ts:934",
     "src/waybills/waybills.service.ts:946",
-    "src/webhooks/outbox.service.ts:137",
     "src/webhooks/webhooks.service.ts:99",
-    "src/webhooks/webhooks.service.ts:113",
-    "src/webhooks/webhooks.service.ts:220"
+    "src/webhooks/webhooks.service.ts:113"
   ]
 }
