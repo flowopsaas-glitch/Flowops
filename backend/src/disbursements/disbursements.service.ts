@@ -163,8 +163,12 @@ export class DisbursementsService {
     companyId: string,
     id: string,
     to: DisbursementStatus,
+    client: Prisma.TransactionClient | PrismaService = this.prisma,
   ): Promise<never> {
-    const current = await this.prisma.disbursement.findFirst({
+    // Reads through the same client the caller wrote with, so a refusal raised
+    // inside a transaction sees that transaction's view rather than a
+    // different connection's.
+    const current = await client.disbursement.findFirst({
       where: { id, companyId },
       select: { id: true, status: true },
     });
@@ -214,13 +218,34 @@ export class DisbursementsService {
     const validatedInvoiceId = invoiceId === undefined
       ? undefined
       : await this.validateInvoice(companyId, invoiceId);
-    return (
-      (await this.claimStatus(companyId, id, 'RECOVERED', {
-        status: 'RECOVERED',
-        recoveredAt: recoveryStamp('RECOVERED', current.status) ?? new Date(),
-        invoiceId: validatedInvoiceId,
-      })) ?? (await this.refuseStaleTransition(companyId, id, 'RECOVERED'))
-    );
+
+    // The status claim and the invoice link cannot be one Prisma call.
+    // `invoiceId` is a relation scalar (the Invoice relation is keyed on
+    // [invoiceId, companyId]), and Prisma leaves relation scalars out of
+    // UpdateManyMutationInput - so it is unreachable from a compare-and-set.
+    //
+    // Claim first, then link, inside one transaction: a caller that loses the
+    // race never attaches an invoice to a row it did not move, and a crash
+    // between the two statements cannot leave a half-applied recovery.
+    return this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.disbursement.updateMany({
+        where: { id, companyId, status: { in: legalPredecessors('RECOVERED') } },
+        data: {
+          status: 'RECOVERED',
+          recoveredAt: recoveryStamp('RECOVERED', current.status) ?? new Date(),
+        },
+      });
+      if (claimed.count === 0) {
+        await this.refuseStaleTransition(companyId, id, 'RECOVERED', tx);
+      }
+      if (validatedInvoiceId !== undefined) {
+        await tx.disbursement.update({
+          where: { id },
+          data: { invoiceId: validatedInvoiceId },
+        });
+      }
+      return tx.disbursement.findFirst({ where: { id, companyId } });
+    });
   }
 
   async setStatus(companyId: string, id: string, status: string) {

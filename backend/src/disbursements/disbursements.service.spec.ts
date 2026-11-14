@@ -38,9 +38,19 @@ function makeHarness(seed: any = { id: 'disb-1', companyId: COMPANY_A, status: '
         rows.push(...keep);
         return { count };
       }),
+      update: jest.fn(async ({ where, data }: any) => {
+        const row = rows.find((r) => matches(r, where));
+        if (!row) throw new Error('record not found');
+        Object.assign(row, data);
+        return row;
+      }),
     },
     invoice: { findFirst: jest.fn() },
   };
+
+  // markRecovered claims and links inside one transaction. The double hands the
+  // same client back, so the transaction is transparent to the rows it writes.
+  prisma.$transaction = jest.fn(async (fn: any) => fn(prisma));
 
   return { service: new DisbursementsService(prisma), prisma, rows };
 }
@@ -64,10 +74,16 @@ describe('DisbursementsService invoice integrity', () => {
 
     await service.markRecovered(COMPANY_A, 'disb-1', 'invoice-1');
 
+    // The claim carries the status; the invoice link follows on `update`,
+    // because Prisma omits relation scalars from UpdateManyMutationInput.
     expect(prisma.disbursement.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: 'disb-1', companyId: COMPANY_A, status: { in: expect.arrayContaining(['OUTSTANDING']) } },
-      data: expect.objectContaining({ status: 'RECOVERED', invoiceId: 'invoice-1' }),
+      data: expect.objectContaining({ status: 'RECOVERED' }),
     }));
+    expect(prisma.disbursement.update).toHaveBeenCalledWith({
+      where: { id: 'disb-1' },
+      data: { invoiceId: 'invoice-1' },
+    });
     expect(rows[0].status).toBe('RECOVERED');
     expect(rows[0].invoiceId).toBe('invoice-1');
   });
@@ -186,6 +202,24 @@ describe('DisbursementsService — concurrent status changes', () => {
 
     expect(rows[0].status).toBe('RECOVERED');
     expect(rows[0].recoveredAt).toBeInstanceOf(Date);
+  });
+
+  it('attaches no invoice when the recovery itself loses the race', async () => {
+    const { service, prisma, rows } = makeHarness({
+      id: 'disb-1',
+      companyId: COMPANY_A,
+      status: 'WRITTEN_OFF',
+    });
+    prisma.invoice.findFirst.mockResolvedValue({ id: 'invoice-1' });
+
+    // The invoice link is the side effect, so it must not outlive a claim that
+    // failed. If it did, a disbursement written off as unrecoverable would
+    // still be pointing at a recovery invoice that was raised for it.
+    await expect(service.markRecovered(COMPANY_A, 'disb-1', 'invoice-1'))
+      .rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.disbursement.update).not.toHaveBeenCalled();
+    expect(rows[0].status).toBe('WRITTEN_OFF');
+    expect(rows[0].invoiceId).toBeNull();
   });
 
   it('refuses an illegal status arriving on an ordinary PATCH', async () => {

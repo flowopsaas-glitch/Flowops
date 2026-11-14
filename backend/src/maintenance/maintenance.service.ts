@@ -21,7 +21,6 @@ import {
   downtimeMinutes,
   faultPattern,
   findComeback,
-  humanStatus,
   isPlannedWork,
   JOB_TRANSITIONS,
   isWarrantyComeback,
