@@ -85,9 +85,26 @@ describe("DriverPortalService", () => {
             p.waybill.updateManyCalls = [...(p.waybill.updateManyCalls ?? []), args];
             return p.waybill.updateManyResult ?? { count: 1 };
           }),
-          findFirst: jest.fn(async () =>
-            p.waybill.currentResult ?? { status: "CANCELLED", trackingNumber: "WB-CANCELLED" },
-          ),
+          /**
+           * Delegates to the base double when a test has given that one an
+           * implementation, and only then.
+           *
+           * recordPod's read-back moved into withTenant(), so it now reaches
+           * this client. The merge below lets `over` win, which meant the
+           * tx default (`CANCELLED`) silently shadowed a `prisma.waybill
+           * .findFirst` the test had explicitly set — the read returned a
+           * canned row and the assertion compared against a waybill that
+           * never existed. Checking for an implementation keeps the default
+           * behaviour for every test that does not set one, and avoids
+           * calling the base mock twice where one would double its count.
+           */
+          findFirst: jest.fn(async (args: any) => {
+            const base = p.waybill?.findFirst;
+            if (base?.getMockImplementation?.()) return base(args);
+            return (
+              p.waybill?.currentResult ?? { status: "CANCELLED", trackingNumber: "WB-CANCELLED" }
+            );
+          }),
         },
         trackingEvent: { create: jest.fn() },
         shipment: {
@@ -360,7 +377,15 @@ describe("DriverPortalService", () => {
 
       const result = await service.confirmLinehaulDelivery("man-1", "driver-1", "company-1");
 
-      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      // withTenant IS the transaction now, so this counts contexts rather
+      // than $transaction calls. Three, and only the third one mutates: the
+      // manifest read and the candidate lookup open their own short-lived
+      // contexts so a slow compliance check never holds row locks, and the
+      // claim + both waybill moves + the handover are the single block after
+      // them. The assertion that matters is the companyId: every context is
+      // scoped to the caller's tenant.
+      expect(prisma.withTenant).toHaveBeenCalledTimes(3);
+      expect(prisma.withTenant).toHaveBeenCalledWith("company-1", expect.any(Function));
       expect(result).toMatchObject({
         success: true,
         manifestCode: "MF-001",

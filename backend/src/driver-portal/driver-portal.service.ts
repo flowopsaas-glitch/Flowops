@@ -224,10 +224,12 @@ export class DriverPortalService {
    *    reported to the driver and audited — never silently skipped.
    */
   async confirmLinehaulDelivery(manifestId: string, driverId: string, companyId: string) {
-    const manifest = await this.prisma.manifest.findFirst({
-      where: { id: manifestId, driverId, companyId, dispatched: false },
-      include: { waybills: true, branch: { select: { name: true } } },
-    });
+    const manifest = await this.prisma.withTenant(companyId, (tx) =>
+      tx.manifest.findFirst({
+        where: { id: manifestId, driverId, companyId, dispatched: false },
+        include: { waybills: true, branch: { select: { name: true } } },
+      }),
+    );
 
     if (!manifest) {
       throw new NotFoundException(
@@ -240,17 +242,19 @@ export class DriverPortalService {
     // Candidates for the last-mile leg are resolved BEFORE the transaction so a
     // slow compliance check does not hold row locks; the same list is applied
     // inside. Only driver ids are carried in.
-    const candidates = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true, status: 'AVAILABLE', id: { not: driverId } },
-      orderBy: { lastSeen: 'desc' },
-      take: 10,
-      select: {
-        id: true, companyId: true, isActive: true, status: true,
-        licenseExpiry: true, insuranceExpiry: true, backgroundCheckExpiry: true,
-        nextServiceDate: true, currentKm: true, nextServiceKm: true,
-        complianceHold: true, complianceHoldReason: true,
-      },
-    });
+    const candidates = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { companyId, isActive: true, status: 'AVAILABLE', id: { not: driverId } },
+        orderBy: { lastSeen: 'desc' },
+        take: 10,
+        select: {
+          id: true, companyId: true, isActive: true, status: true,
+          licenseExpiry: true, insuranceExpiry: true, backgroundCheckExpiry: true,
+          nextServiceDate: true, currentKm: true, nextServiceKm: true,
+          complianceHold: true, complianceHoldReason: true,
+        },
+      }),
+    );
     const eligibleDriverId =
       this.compliance
         .filterDispatchable(candidates.map((d) => ({ ...d, driverId: d.id })))
@@ -261,7 +265,11 @@ export class DriverPortalService {
     // custody gap; asserting the jump away would hide it.
     const arrivalsFrom = legalPredecessorStatuses('AT_DESTINATION_HUB');
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    // withTenant IS an interactive transaction that also sets app.company_id,
+    // so the block keeps exactly the atomicity it had and every query in it
+    // becomes tenant-scoped. Wrapping the body instead would nest a second
+    // transaction inside this one and hold two pooled connections per call.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
       // Compare-and-set: exactly one caller can flip `dispatched`.
       const claim = await tx.manifest.updateMany({
         where: { id: manifestId, driverId, dispatched: false },
@@ -419,9 +427,11 @@ export class DriverPortalService {
 
     // 1. Find and validate the collection — tenant + assigned-driver scoped, so
     //    a driver can never confirm someone else's (or another tenant's) pickup.
-    const collection = await this.prisma.collection.findFirst({
-      where: { id: collectionId, driverId, companyId },
-    });
+    const collection = await this.prisma.withTenant(companyId, (tx) =>
+      tx.collection.findFirst({
+        where: { id: collectionId, driverId, companyId },
+      }),
+    );
     if (!collection) {
       throw new NotFoundException('Collection not found or not assigned to this driver');
     }
@@ -430,10 +440,12 @@ export class DriverPortalService {
     //    waybill. The provenance link (sourceCollectionId) makes the answer
     //    exact — no guessing a waybill by client name.
     if (collection.status === CollectionStatus.COLLECTED) {
-      const existing = await this.prisma.waybill.findFirst({
-        where: { companyId, sourceCollectionId: collectionId },
-        select: { id: true, trackingNumber: true, status: true },
-      });
+      const existing = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findFirst({
+          where: { companyId, sourceCollectionId: collectionId },
+          select: { id: true, trackingNumber: true, status: true },
+        }),
+      );
       if (!existing) {
         throw new ConflictException('Collection is marked collected but has no linked waybill; contact support');
       }
@@ -456,7 +468,7 @@ export class DriverPortalService {
     //    create the waybill + its custody shipment. A failure anywhere rolls the
     //    whole thing back — a COLLECTED collection without a waybill (or a
     //    waybill with no custody record) can no longer exist.
-    const created = await this.prisma.$transaction(async (tx) => {
+    const created = await this.prisma.withTenant(companyId, async (tx) => {
       const claim = await tx.collection.updateMany({
         where: { id: collectionId, driverId, companyId, status: { in: CONFIRMABLE_COLLECTION_STATUSES } },
         data: {
@@ -601,9 +613,11 @@ export class DriverPortalService {
       { driverId: body.driverId, role: 'DRIVER' },
     );
 
-    const updated = await this.prisma.waybill.findFirst({
-      where: { id: body.waybillId, companyId: body.companyId },
-    });
+    const updated = await this.prisma.withTenant(body.companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { id: body.waybillId, companyId: body.companyId },
+      }),
+    );
 
     // ── Close the loop (after the commit; failures here cannot un-deliver) ──
     if (updated) {
@@ -655,41 +669,51 @@ export class DriverPortalService {
     if (body?.waybillId) {
       // Tenant-checked only: the office reconciles which trip a cost belongs
       // to. The driver's identity and company always come from the token.
-      const waybill = await this.prisma.waybill.findFirst({
-        where: { id: String(body.waybillId), companyId },
-        select: { id: true },
-      });
+      const waybill = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findFirst({
+          where: { id: String(body.waybillId), companyId },
+          select: { id: true },
+        }),
+      );
       if (!waybill) throw new NotFoundException('Waybill not found');
       waybillId = waybill.id;
     }
 
-    const entry = await this.prisma.tripCostEntry.create({
-      data: {
-        companyId,
-        driverId,
-        waybillId,
-        type: type as TripCostType,
-        amount,
-        litres: type === TripCostType.FUEL ? litres : null,
-        odometerKm,
-        note: typeof body?.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 500) : null,
-        occurredAt: new Date(),
-        source: 'DRIVER_APP',
-        createdBy: driverId,
-      },
-    });
+    const entry = await this.prisma.withTenant(companyId, (tx) =>
+      tx.tripCostEntry.create({
+        data: {
+          companyId,
+          driverId,
+          waybillId,
+          type: type as TripCostType,
+          amount,
+          litres: type === TripCostType.FUEL ? litres : null,
+          odometerKm,
+          note: typeof body?.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 500) : null,
+          occurredAt: new Date(),
+          source: 'DRIVER_APP',
+          createdBy: driverId,
+        },
+      }),
+    );
 
     if (odometerKm != null) {
-      const driver = await this.prisma.driver.findFirst({
-        where: { id: driverId, companyId },
-        select: { currentKm: true },
-      });
-      if (driver && odometerKm > (driver.currentKm ?? 0)) {
-        await this.prisma.driver.update({
-          where: { id: driverId },
-          data: { currentKm: odometerKm },
+      // One tenant context: the odometer is only advanced if it is ahead of
+      // the value read here, so the read and the write must see the same row.
+      // On two connections a concurrent trip could advance currentKm in
+      // between, and the older reading would silently roll it backwards.
+      await this.prisma.withTenant(companyId, async (tx) => {
+        const driver = await tx.driver.findFirst({
+          where: { id: driverId, companyId },
+          select: { currentKm: true },
         });
-      }
+        if (driver && odometerKm > (driver.currentKm ?? 0)) {
+          await tx.driver.update({
+            where: { id: driverId },
+            data: { currentKm: odometerKm },
+          });
+        }
+      });
     }
 
     return entry;
@@ -940,18 +964,22 @@ export class DriverPortalService {
    * without this scope a tenant could read another tenant's driver chat).
    */
   async getMessagesForCompany(driverId: string, companyId: string, limit = 50, skip = 0) {
-    return this.prisma.driverChatMessage.findMany({
-      where: { driverId, companyId },
-      orderBy: { createdAt: 'asc' },
-      take: limit,
-      skip,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.driverChatMessage.findMany({
+        where: { driverId, companyId },
+        orderBy: { createdAt: 'asc' },
+        take: limit,
+        skip,
+      }),
+    );
   }
 
   async sendMessage(driverId: string, companyId: string, message: string, senderType = 'driver', attachmentUrl?: string, attachmentType?: string) {
-    return this.prisma.driverChatMessage.create({
-      data: { driverId, companyId, message, senderType, attachmentUrl, attachmentType },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.driverChatMessage.create({
+        data: { driverId, companyId, message, senderType, attachmentUrl, attachmentType },
+      }),
+    );
   }
 
   async markRead(id: string) {
@@ -991,39 +1019,50 @@ export class DriverPortalService {
 
   /** Dispatch-side: list drivers with their most recent message + unread count */
   async getDriverConversations(companyId: string) {
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true },
-      select: { id: true, name: true, vehicleReg: true, status: true, lastSeen: true },
-    });
-
-    const convos = await Promise.all(drivers.map(async d => {
-      const unread = await this.prisma.driverChatMessage.count({
-        where: { driverId: d.id, senderType: 'driver', readAt: null },
+    // ONE transaction for the whole listing, not one per driver: the per-
+    // driver counts below would otherwise open a separate transaction each,
+    // holding a pooled connection apiece for the duration of the loop.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const drivers = await tx.driver.findMany({
+        where: { companyId, isActive: true },
+        select: { id: true, name: true, vehicleReg: true, status: true, lastSeen: true },
       });
-      const last = await this.prisma.driverChatMessage.findFirst({
-        where: { driverId: d.id },
-        orderBy: { createdAt: 'desc' },
-      });
-      return { ...d, unreadCount: unread, lastMessage: last?.message, lastMessageAt: last?.createdAt };
-    }));
 
-    return convos.sort((a, b) => {
-      if (a.unreadCount !== b.unreadCount) return b.unreadCount - a.unreadCount;
-      if (a.lastMessageAt && b.lastMessageAt) return b.lastMessageAt.getTime() - a.lastMessageAt.getTime();
-      return 0;
+      // Both per-driver queries now carry companyId. The driver list is
+      // already tenant-scoped so the ids could not be another tenant's, but
+      // the filter is what makes the intent checkable without reading back
+      // to the query above — and what keeps them correct if RLS is off.
+      const convos = await Promise.all(drivers.map(async d => {
+        const unread = await tx.driverChatMessage.count({
+          where: { driverId: d.id, companyId, senderType: 'driver', readAt: null },
+        });
+        const last = await tx.driverChatMessage.findFirst({
+          where: { driverId: d.id, companyId },
+          orderBy: { createdAt: 'desc' },
+        });
+        return { ...d, unreadCount: unread, lastMessage: last?.message, lastMessageAt: last?.createdAt };
+      }));
+
+      return convos.sort((a, b) => {
+        if (a.unreadCount !== b.unreadCount) return b.unreadCount - a.unreadCount;
+        if (a.lastMessageAt && b.lastMessageAt) return b.lastMessageAt.getTime() - a.lastMessageAt.getTime();
+        return 0;
+      });
     });
   }
 
   /** Dispatch sends a message to a specific driver, scoped to the tenant. */
   async dispatchSend(driverId: string, companyId: string, message: string) {
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: driverId, companyId, isActive: true },
-      select: { id: true },
-    });
-    if (!driver) throw new NotFoundException('Driver not found');
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const driver = await tx.driver.findFirst({
+        where: { id: driverId, companyId, isActive: true },
+        select: { id: true },
+      });
+      if (!driver) throw new NotFoundException('Driver not found');
 
-    return this.prisma.driverChatMessage.create({
-      data: { driverId: driver.id, companyId, message, senderType: 'dispatch' },
+      return tx.driverChatMessage.create({
+        data: { driverId: driver.id, companyId, message, senderType: 'dispatch' },
+      });
     });
   }
 }
