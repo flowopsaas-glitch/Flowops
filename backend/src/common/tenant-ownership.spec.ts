@@ -67,6 +67,14 @@ const cases: Case[] = [
 function makePrisma(model: string) {
   const writes: any[] = [];
   const prisma: any = {
+    /**
+     * Services now open a tenant context around the write, so every case in
+     * this file needs one — `scoped` alongside it, per the double-parity
+     * guard. Both hand back the same client, so `writes` still records what
+     * the assertions inspect.
+     */
+    withTenant: jest.fn(async (_companyId: string, fn: any) => fn(prisma)),
+    scoped: jest.fn(async (_companyId: string, tx: any, fn: any) => fn(tx ?? prisma)),
     [model]: {
       updateMany: jest.fn(async ({ where, data }: any) => {
         writes.push({ where, data });

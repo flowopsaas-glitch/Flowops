@@ -516,12 +516,24 @@ describe('Generate Invoice Draft', () => {
       await h.svc.generateInvoiceDraft('A', calc.id, {}, MANAGER, NOW);
 
       const created: any[] = [];
+      // InvoicesService now opens a tenant context around every one of these,
+      // so the fake needs withTenant as well as $transaction. Both hand back
+      // the same doubles, so `created` is still what the assertions read.
+      const txFakes = () => ({
+        $queryRaw: jest.fn(async () => [{ lastNumber: 0 }]),
+        invoice: { count: jest.fn().mockResolvedValue(0), create: jest.fn(async ({ data }: any) => { created.push(data); return { id: 'inv-1', ...data }; }) },
+        waybill: { findMany: jest.fn().mockResolvedValue([]) },
+        invoiceDraft: h.drafts,
+      });
       const invoicesPrisma = {
-        $transaction: jest.fn(async (callback: (tx: any) => unknown) => callback({
-          $queryRaw: jest.fn(async () => [{ lastNumber: 0 }]),
-          invoice: { count: jest.fn().mockResolvedValue(0), create: jest.fn(async ({ data }: any) => { created.push(data); return { id: 'inv-1', ...data }; }) },
-          waybill: { findMany: jest.fn().mockResolvedValue([]) },
-        })),
+        withTenant: jest.fn(async (_companyId: string, callback: (tx: any) => unknown) => callback(txFakes())),
+        // Mirrors PrismaService.scoped: join a caller's transaction when one
+        // is handed in, otherwise open one. Without it a service that adopted
+        // `scoped` fails with "scoped is not a function".
+        scoped: jest.fn(async (_companyId: string, tx: any, callback: (db: any) => unknown) =>
+          callback(tx ?? txFakes()),
+        ),
+        $transaction: jest.fn(async (callback: (tx: any) => unknown) => callback(txFakes())),
         invoiceDraft: h.drafts,
         invoice: { count: jest.fn().mockResolvedValue(0), create: jest.fn(async ({ data }: any) => { created.push(data); return { id: 'inv-1', ...data }; }) },
       };

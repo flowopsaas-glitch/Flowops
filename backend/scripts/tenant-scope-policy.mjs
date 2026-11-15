@@ -430,4 +430,12 @@ export const METHOD_SCOPE = [
     reason:
       'Ownership is enforced in the controller: it rejects id !== user.companyId and passes user.companyId, never the URL id. Verified against companies.controller.ts.',
   },
+
+  // ── Token-gated public surfaces ─────────────────────────────────────────
+  {
+    file: 'src/invoices/public-invoice.controller.ts',
+    method: 'viewInvoice',
+    reason:
+      'Unauthenticated by design: this is the client-facing invoice page. The unguessable publicToken IS the authorisation — closing the earlier IDOR where any invoice was viewable by id alone — and no companyId exists until that row has been read, the same shape as a login looking a user up before a tenant is known. The company branding read immediately after it is scoped to withTenant(inv.companyId), so only this one lookup is bare.',
+  },
 ];

@@ -50,26 +50,31 @@ export class TripLegService {
       throw new BadRequestException('Trip reference is required');
     }
 
-    if (data.driverId) {
-      const driver = await this.prisma.driver.findFirst({
-        where: { id: data.driverId, companyId },
-        select: { id: true },
-      });
-      if (!driver) throw new NotFoundException('Driver not found in this tenant');
-    }
+    // The driver check authorises the trip that is created, so they share one
+    // tenant context: on two connections a driver that passed the check is not
+    // necessarily still in this company when the trip is written.
+    const trip = await this.prisma.withTenant(companyId, async (tx) => {
+      if (data.driverId) {
+        const driver = await tx.driver.findFirst({
+          where: { id: data.driverId, companyId },
+          select: { id: true },
+        });
+        if (!driver) throw new NotFoundException('Driver not found in this tenant');
+      }
 
-    const trip = await this.prisma.trip.create({
-      data: {
-        companyId,
-        reference: data.reference.trim(),
-        driverId: data.driverId ?? null,
-        origin: data.origin ?? null,
-        destination: data.destination ?? null,
-        plannedStart: data.plannedStart ?? null,
-        plannedEnd: data.plannedEnd ?? null,
-        status: 'PLANNED',
-      },
-      include: { legs: true },
+      return tx.trip.create({
+        data: {
+          companyId,
+          reference: data.reference.trim(),
+          driverId: data.driverId ?? null,
+          origin: data.origin ?? null,
+          destination: data.destination ?? null,
+          plannedStart: data.plannedStart ?? null,
+          plannedEnd: data.plannedEnd ?? null,
+          status: 'PLANNED',
+        },
+        include: { legs: true },
+      });
     });
 
     await this.audit.record({
@@ -85,27 +90,29 @@ export class TripLegService {
   }
 
   async getTrip(companyId: string, tripId: string) {
-    const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, companyId },
-      include: {
-        legs: {
-          orderBy: { createdAt: 'asc' },
-          include: {
-            post: { select: { id: true, code: true, name: true } },
-            dwellSession: {
-              select: {
-                id: true,
-                state: true,
-                enteredAt: true,
-                exitedAt: true,
-                precisionSeconds: true,
-                gapLargestSeconds: true,
+    const trip = await this.prisma.withTenant(companyId, (tx) =>
+      tx.trip.findFirst({
+        where: { id: tripId, companyId },
+        include: {
+          legs: {
+            orderBy: { createdAt: 'asc' },
+            include: {
+              post: { select: { id: true, code: true, name: true } },
+              dwellSession: {
+                select: {
+                  id: true,
+                  state: true,
+                  enteredAt: true,
+                  exitedAt: true,
+                  precisionSeconds: true,
+                  gapLargestSeconds: true,
+                },
               },
             },
           },
         },
-      },
-    });
+      }),
+    );
     if (!trip) throw new NotFoundException('Trip not found');
     return this.annotateTrip(trip);
   }
@@ -114,14 +121,16 @@ export class TripLegService {
     const where: any = { companyId };
     if (status) where.status = status;
 
-    const trips = await this.prisma.trip.findMany({
-      where,
-      include: {
-        legs: { orderBy: { createdAt: 'asc' } },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: Math.min(Math.max(limit, 1), 200),
-    });
+    const trips = await this.prisma.withTenant(companyId, (tx) =>
+      tx.trip.findMany({
+        where,
+        include: {
+          legs: { orderBy: { createdAt: 'asc' } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: Math.min(Math.max(limit, 1), 200),
+      }),
+    );
 
     return trips.map((t) => this.annotateTrip(t));
   }
@@ -134,30 +143,43 @@ export class TripLegService {
     companyId: string,
     tripId: string,
   ) {
-    const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, companyId },
-      include: {
-        legs: {
-          where: { kind: 'BORDER' },
-          select: { id: true, dwellSessionId: true, postId: true },
+    // The trip check and the session scan share one tenant context, so the
+    // sessions come from the same snapshot as the trip that authorises them.
+    //
+    // The leg writes below deliberately do NOT join it: one transaction held
+    // open across every insert would lock the trip for the length of the loop.
+    // The cost is that `tripLegs: { none: {} }` is evaluated in this snapshot
+    // while the creates land in later ones, so two concurrent derivations can
+    // still both claim a session. That window is pre-existing — it was wider
+    // when every statement ran on its own connection — and is noted here
+    // rather than closed.
+    const { trip, sessions } = await this.prisma.withTenant(companyId, async (tx) => {
+      const trip = await tx.trip.findFirst({
+        where: { id: tripId, companyId },
+        include: {
+          legs: {
+            where: { kind: 'BORDER' },
+            select: { id: true, dwellSessionId: true, postId: true },
+          },
         },
-      },
+      });
+      if (!trip) throw new NotFoundException('Trip not found');
+
+      const sessions = await tx.borderDwellSession.findMany({
+        where: {
+          companyId,
+          state: { in: ['CLOSED', 'GAPPED', 'OPEN'] },
+          tripLegs: { none: {} },
+        },
+        orderBy: { enteredAt: 'asc' },
+        include: { post: true },
+      });
+      return { trip, sessions };
     });
-    if (!trip) throw new NotFoundException('Trip not found');
 
     const existingSessionIds = new Set(
       trip.legs.map((l) => l.dwellSessionId).filter(Boolean),
     );
-
-    const sessions = await this.prisma.borderDwellSession.findMany({
-      where: {
-        companyId,
-        state: { in: ['CLOSED', 'GAPPED', 'OPEN'] },
-        tripLegs: { none: {} },
-      },
-      orderBy: { enteredAt: 'asc' },
-      include: { post: true },
-    });
 
     const createdLegs: any[] = [];
 
@@ -183,22 +205,24 @@ export class TripLegService {
             ? `OPEN dwell session at ${session.post.code} — exit not observed, duration unknown`
             : null;
 
-      const leg = await this.prisma.tripLeg.create({
-        data: {
-          companyId,
-          tripId,
-          kind: 'BORDER',
-          postId: session.postId,
-          dwellSessionId: session.id,
-          startedAt: session.enteredAt ?? null,
-          endedAt: session.exitedAt ?? null,
-          durationMinutes,
-          provenance: 'MEASURED',
-          source: `border_dwell_session:${session.id}`,
-          confidenceNote,
-          notes: `Derived from ${session.state} dwell session at ${session.post.code} (${session.post.name})`,
-        },
-      });
+      const leg = await this.prisma.withTenant(companyId, (tx) =>
+        tx.tripLeg.create({
+          data: {
+            companyId,
+            tripId,
+            kind: 'BORDER',
+            postId: session.postId,
+            dwellSessionId: session.id,
+            startedAt: session.enteredAt ?? null,
+            endedAt: session.exitedAt ?? null,
+            durationMinutes,
+            provenance: 'MEASURED',
+            source: `border_dwell_session:${session.id}`,
+            confidenceNote,
+            notes: `Derived from ${session.state} dwell session at ${session.post.code} (${session.post.name})`,
+          },
+        }),
+      );
 
       createdLegs.push(leg);
 
@@ -235,25 +259,30 @@ export class TripLegService {
       capturedBy: string;
     },
   ) {
-    const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, companyId },
-    });
-    if (!trip) throw new NotFoundException('Trip not found');
+    // The trip check authorises the leg, so the two share one tenant context:
+    // on separate connections the trip is not guaranteed to still be in this
+    // company by the time the leg is written.
+    const leg = await this.prisma.withTenant(companyId, async (tx) => {
+      const trip = await tx.trip.findFirst({
+        where: { id: tripId, companyId },
+      });
+      if (!trip) throw new NotFoundException('Trip not found');
 
-    const leg = await this.prisma.tripLeg.create({
-      data: {
-        companyId,
-        tripId,
-        kind: 'BORDER',
-        postId: data.postId ?? null,
-        startedAt: data.startedAt ?? null,
-        endedAt: data.endedAt ?? null,
-        durationMinutes: data.durationMinutes ?? null,
-        provenance: 'DECLARED',
-        source: `declared:${data.capturedBy}`,
-        confidenceNote: data.confidenceNote ?? null,
-        notes: data.notes ?? null,
-      },
+      return tx.tripLeg.create({
+        data: {
+          companyId,
+          tripId,
+          kind: 'BORDER',
+          postId: data.postId ?? null,
+          startedAt: data.startedAt ?? null,
+          endedAt: data.endedAt ?? null,
+          durationMinutes: data.durationMinutes ?? null,
+          provenance: 'DECLARED',
+          source: `declared:${data.capturedBy}`,
+          confidenceNote: data.confidenceNote ?? null,
+          notes: data.notes ?? null,
+        },
+      });
     });
 
     await this.audit.record({
@@ -279,22 +308,24 @@ export class TripLegService {
       notes?: string;
     },
   ) {
-    const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, companyId },
-    });
-    if (!trip) throw new NotFoundException('Trip not found');
+    const leg = await this.prisma.withTenant(companyId, async (tx) => {
+      const trip = await tx.trip.findFirst({
+        where: { id: tripId, companyId },
+      });
+      if (!trip) throw new NotFoundException('Trip not found');
 
-    const leg = await this.prisma.tripLeg.create({
-      data: {
-        companyId,
-        tripId,
-        kind: data.kind,
-        postId: data.postId ?? null,
-        durationMinutes: data.durationMinutes ?? null,
-        provenance: 'REFERENCE',
-        source: data.source ?? 'static-corridor-table',
-        notes: data.notes ?? null,
-      },
+      return tx.tripLeg.create({
+        data: {
+          companyId,
+          tripId,
+          kind: data.kind,
+          postId: data.postId ?? null,
+          durationMinutes: data.durationMinutes ?? null,
+          provenance: 'REFERENCE',
+          source: data.source ?? 'static-corridor-table',
+          notes: data.notes ?? null,
+        },
+      });
     });
 
     await this.audit.record({
@@ -331,11 +362,6 @@ export class TripLegService {
       capturedBy: string;
     },
   ) {
-    const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, companyId },
-    });
-    if (!trip) throw new NotFoundException('Trip not found');
-
     const updateData: any = {};
     if (data.hsCode !== undefined) {
       if (data.hsCode && !this.validateHsCode(data.hsCode)) {
@@ -352,9 +378,15 @@ export class TripLegService {
       updateData.certificateOfOriginRef = data.certificateOfOriginRef ?? null;
     }
 
-    const tripUpdated = await this.prisma.trip.update({
-      where: { id: tripId, companyId },
-      data: updateData,
+    // The existence check and the write share one tenant context, so the row
+    // the guard approved is the row that gets written. The predicate keeps its
+    // explicit companyId alongside the context: extendedWhereUnique (GA since
+    // Prisma 5) makes the extra field an AND filter, so it holds even if the
+    // context is ever lost.
+    const tripUpdated = await this.prisma.withTenant(companyId, async (tx) => {
+      const trip = await tx.trip.findFirst({ where: { id: tripId, companyId } });
+      if (!trip) throw new NotFoundException('Trip not found');
+      return tx.trip.update({ where: { id: tripId, companyId }, data: updateData });
     });
 
     await this.audit.record({
@@ -383,19 +415,18 @@ export class TripLegService {
       capturedBy: string;
     },
   ) {
-    const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, companyId },
-    });
-    if (!trip) throw new NotFoundException('Trip not found');
-
-    const tripUpdated = await this.prisma.trip.update({
-      where: { id: tripId, companyId },
-      data: {
-        dutyEstimated: data.duty,
-        estimateSource: data.estimateSource,
-        estimateVersion: data.estimateVersion,
-        estimatedAt: new Date(),
-      },
+    const tripUpdated = await this.prisma.withTenant(companyId, async (tx) => {
+      const trip = await tx.trip.findFirst({ where: { id: tripId, companyId } });
+      if (!trip) throw new NotFoundException('Trip not found');
+      return tx.trip.update({
+        where: { id: tripId, companyId },
+        data: {
+          dutyEstimated: data.duty,
+          estimateSource: data.estimateSource,
+          estimateVersion: data.estimateVersion,
+          estimatedAt: new Date(),
+        },
+      });
     });
 
     await this.audit.record({
@@ -428,19 +459,18 @@ export class TripLegService {
       throw new BadRequestException('declarationRef is required for ACTUAL duty');
     }
 
-    const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, companyId },
-    });
-    if (!trip) throw new NotFoundException('Trip not found');
-
-    const tripUpdated = await this.prisma.trip.update({
-      where: { id: tripId, companyId },
-      data: {
-        dutyActual: data.duty,
-        declarationRef: data.declarationRef,
-        capturedBy: data.capturedBy,
-        capturedAt: new Date(),
-      },
+    const tripUpdated = await this.prisma.withTenant(companyId, async (tx) => {
+      const trip = await tx.trip.findFirst({ where: { id: tripId, companyId } });
+      if (!trip) throw new NotFoundException('Trip not found');
+      return tx.trip.update({
+        where: { id: tripId, companyId },
+        data: {
+          dutyActual: data.duty,
+          declarationRef: data.declarationRef,
+          capturedBy: data.capturedBy,
+          capturedAt: new Date(),
+        },
+      });
     });
 
     await this.audit.record({
@@ -546,15 +576,14 @@ export class TripLegService {
     tripId: string,
     status: string,
   ) {
-    const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, companyId },
-    });
-    if (!trip) throw new NotFoundException('Trip not found');
-
-    return this.prisma.trip.update({
-      where: { id: tripId, companyId },
-      data: { status },
-      include: { legs: true },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const trip = await tx.trip.findFirst({ where: { id: tripId, companyId } });
+      if (!trip) throw new NotFoundException('Trip not found');
+      return tx.trip.update({
+        where: { id: tripId, companyId },
+        data: { status },
+        include: { legs: true },
+      });
     });
   }
 }

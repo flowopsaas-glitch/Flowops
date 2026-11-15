@@ -28,10 +28,15 @@ export class PublicInvoiceController {
     });
     if (!inv) throw new NotFoundException('Invoice not found');
 
-    const company = await this.prisma.company.findUnique({
-      where: { id: inv.companyId },
-      select: { name: true, tradingName: true, email: true, phone: true, address: true, city: true, vatNumber: true, logoUrl: true, primaryColor: true },
-    });
+    // The token lookup above is what establishes the tenant, so only now is
+    // there a companyId to scope with. This read renders the branding block
+    // at the top of the page, so it is tenant data and gets the context.
+    const company = await this.prisma.withTenant(inv.companyId, (tx) =>
+      tx.company.findUnique({
+        where: { id: inv.companyId },
+        select: { name: true, tradingName: true, email: true, phone: true, address: true, city: true, vatNumber: true, logoUrl: true, primaryColor: true },
+      }),
+    );
 
     // Coerce to Number first: toLocaleString on a string returns that string
     // unchanged, so a non-numeric value would be interpolated verbatim.
