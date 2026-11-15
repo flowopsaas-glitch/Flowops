@@ -22,6 +22,7 @@
  * row. Saying which of the two was measured is the point.
  */
 
+import { cronLockStub } from '../../src/testing/cron-lock-double';
 import { TruckWindowAckSource, TruckWindowChangeKind, UserRole } from '@prisma/client';
 import { AuditService } from '../../src/audit/audit.service';
 import type { EventsGateway } from '../../src/gateway/events.gateway';
@@ -107,7 +108,7 @@ describe('Truck window changes — closed loop (PostgreSQL)', () => {
       gateway as unknown as EventsGateway,
       push as unknown as PushService,
       notifications as unknown as NotificationsService,
-      new OutboxService(prisma, new WebhooksService(prisma)),
+      new OutboxService(prisma, new WebhooksService(prisma, cronLockStub()), cronLockStub()),
     );
   });
 

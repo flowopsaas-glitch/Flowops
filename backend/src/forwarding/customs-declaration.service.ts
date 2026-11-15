@@ -257,18 +257,20 @@ export class CustomsDeclarationService {
     });
 
     try {
-      await (this.prisma as any).aiEvent.create({
-        data: {
-          companyId,
-          type: 'CUSTOMS_DECLARATION',
-          title: `Declaration submit: ${d.lrn}`,
-          body: result.note,
-          severity: 'info',
-          sourceType: 'FORWARDING',
-          sourceId: d.fileId,
-          resolved: true,
-        },
-      });
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.aiEvent.create({
+          data: {
+            companyId,
+            type: 'CUSTOMS_DECLARATION',
+            title: `Declaration submit: ${d.lrn}`,
+            body: result.note,
+            severity: 'info',
+            sourceType: 'FORWARDING',
+            sourceId: d.fileId,
+            resolved: true,
+          },
+        }),
+      );
     } catch {
       /* best-effort */
     }
@@ -308,17 +310,19 @@ export class CustomsDeclarationService {
     // an INBOUND message and raise a staff notification so the response is
     // visible end-to-end. Best-effort — never blocks the status write.
     try {
-      await (this.prisma as any).customsEdiMessage.create({
-        data: {
-          declarationId: id,
-          companyId,
-          direction: 'INBOUND',
-          messageType: 'CUSRES',
-          status: 'RECEIVED',
-          reference: mrn ?? null,
-          payload: { status, mrn: mrn ?? null, note: note ?? null } as any,
-        },
-      });
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.customsEdiMessage.create({
+          data: {
+            declarationId: id,
+            companyId,
+            direction: 'INBOUND',
+            messageType: 'CUSRES',
+            status: 'RECEIVED',
+            reference: mrn ?? null,
+            payload: { status, mrn: mrn ?? null, note: note ?? null } as any,
+          },
+        }),
+      );
     } catch {
       /* best-effort */
     }
@@ -342,9 +346,11 @@ export class CustomsDeclarationService {
   /** Full CUSDEC/CUSRES message log for a declaration (audit + UI timeline). */
   async getMessages(companyId: string, id: string) {
     await this.getDeclaration(companyId, id);
-    return (this.prisma as any).customsEdiMessage.findMany({
-      where: { declarationId: id, companyId },
-      orderBy: { createdAt: 'asc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.customsEdiMessage.findMany({
+        where: { declarationId: id, companyId },
+        orderBy: { createdAt: 'asc' },
+      }),
+    );
   }
 }

@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, NotFoundException, BadRequestException, InternalServerErrorException, Logger, Inject, forwardRef } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { Cron } from '@nestjs/schedule';
@@ -18,6 +19,7 @@ export class InvoicesService {
     private gateway: EventsGateway,
     private email: EmailService,
     @Inject(forwardRef(() => PaystackService)) private paystack: PaystackService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   /** Realtime emits are best-effort — they must never break invoicing. */
@@ -858,25 +860,28 @@ export class InvoicesService {
    */
   @Cron('0 2 1 * *', { name: 'auto-monthly-invoicing' })
   async autoGenerateMonthlyInvoices(): Promise<{ generated: number; skipped: number }> {
-    const companies = await this.prisma.company.findMany({
-      where: { isActive: true },
-      select: { id: true, name: true, tradingName: true },
-    });
+    const __cronResult = await this.cronLock.run('invoices:auto-monthly', 3600 * 1000, async () => {
+      const companies = await this.prisma.company.findMany({
+        where: { isActive: true },
+        select: { id: true, name: true, tradingName: true },
+      });
 
-    let generated = 0;
-    let skipped   = 0;
+      let generated = 0;
+      let skipped   = 0;
 
-    for (const company of companies) {
-      try {
-        const invoice = await this.generateMonthlyInvoiceForCompany(company);
-        if (invoice) generated++; else skipped++;
-      } catch (err: any) {
-        this.logger.error(`Auto-invoice failed for company ${company.id}: ${err?.message ?? err}`);
-        skipped++;
+      for (const company of companies) {
+        try {
+          const invoice = await this.generateMonthlyInvoiceForCompany(company);
+          if (invoice) generated++; else skipped++;
+        } catch (err: any) {
+          this.logger.error(`Auto-invoice failed for company ${company.id}: ${err?.message ?? err}`);
+          skipped++;
+        }
       }
-    }
 
-    return { generated, skipped };
+      return { generated, skipped };
+    });
+    return __cronResult ?? { generated: 0, skipped: 0 };
   }
 
   /**

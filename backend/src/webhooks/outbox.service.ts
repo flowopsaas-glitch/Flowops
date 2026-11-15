@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { OutboxStatus } from '@prisma/client';
@@ -47,6 +48,7 @@ export class OutboxService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly webhooks: WebhooksService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   /**
@@ -91,32 +93,35 @@ export class OutboxService {
    */
   @Cron(CronExpression.EVERY_MINUTE)
   async drain(): Promise<void> {
-    if (!this.drainMutex.acquire()) return;
-    try {
-      let due: Array<{ id: string; companyId: string; event: string; payload: string; attempts: number }> = [];
+    const __cronResult = await this.cronLock.run('webhooks:outbox-drain', 300 * 1000, async () => {
+      if (!this.drainMutex.acquire()) return;
       try {
-        due = await (this.prisma as unknown as PrismaService).outboxEvent.findMany({
-          where: {
-            status: { in: ['PENDING', 'RETRYING'] },
-            attempts: { lt: 5 },
-            nextAttemptAt: { lte: new Date() },
-          },
-          select: { id: true, companyId: true, event: true, payload: true, attempts: true },
-          take: 50,
-          orderBy: { nextAttemptAt: 'asc' },
-        });
-      } catch (err) {
-        this.logger.warn(`Outbox lookup failed: ${(err as Error)?.message ?? err}`);
-        return;
-      }
+        let due: Array<{ id: string; companyId: string; event: string; payload: string; attempts: number }> = [];
+        try {
+          due = await (this.prisma as unknown as PrismaService).outboxEvent.findMany({
+            where: {
+              status: { in: ['PENDING', 'RETRYING'] },
+              attempts: { lt: 5 },
+              nextAttemptAt: { lte: new Date() },
+            },
+            select: { id: true, companyId: true, event: true, payload: true, attempts: true },
+            take: 50,
+            orderBy: { nextAttemptAt: 'asc' },
+          });
+        } catch (err) {
+          this.logger.warn(`Outbox lookup failed: ${(err as Error)?.message ?? err}`);
+          return;
+        }
 
-      for (let i = 0; i < due.length; i += 5) {
-        const batch = due.slice(i, i + 5);
-        await Promise.allSettled(batch.map((e) => this.process(e)));
+        for (let i = 0; i < due.length; i += 5) {
+          const batch = due.slice(i, i + 5);
+          await Promise.allSettled(batch.map((e) => this.process(e)));
+        }
+      } finally {
+        this.drainMutex.release();
       }
-    } finally {
-      this.drainMutex.release();
-    }
+    });
+    return __cronResult ?? undefined;
   }
 
   private async process(event: {

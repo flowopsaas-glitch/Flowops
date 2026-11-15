@@ -61,6 +61,11 @@ export const PLATFORM_SCOPE = [
     reason: 'Platform-wide credential sweeps (expired refresh-token cleanup).',
   },
   {
+    file: 'src/observability/observability.service.ts',
+    reason:
+      'Platform-wide error tracking, not tenant data. ErrorEvent.companyId is nullable and documented in the schema as an "optional tenant/user association" — a captured error may carry one, but the table is read and triaged as one platform-wide feed. Its two HTTP entry points (client-error ingest and the clone-tripwire beacon) are @Public() by design and carry no tenant; list/get/setResolved back the owner console. Scoping this to a company would make the ingest unable to record anything that happens before a tenant is known.',
+  },
+  {
     file: 'src/ai/integration-sentinel.service.ts',
     reason: 'Monitors integration health across every tenant by design.',
   },
@@ -136,6 +141,66 @@ export const METHOD_SCOPE = [
     method: 'runSweepForPlatform',
     reason:
       'Platform-wide intelligence sweep behind the owner surface. Enumerates active companies, then works per tenant.',
+  },
+  {
+    file: 'src/ai/competitive-intelligence.service.ts',
+    method: 'getActionItemsAny',
+    reason:
+      'Owner console. Aggregates action items across every company by design — intel is persisted per company, so the owner view has to read across them. Reached only through the owner surface; a tenant JWT cannot call it.',
+  },
+  {
+    file: 'src/ai/competitive-intelligence.service.ts',
+    method: 'setActionStatusAny',
+    reason:
+      'Owner console. Applies one decision to the sibling copies of an item across every company, so the aggregated owner view stays consistent. Reached only through the owner surface.',
+  },
+  {
+    file: 'src/ai/competitive-intelligence.service.ts',
+    method: 'getLatestReportAny',
+    reason:
+      'Owner console. Reads the newest intelligence report across companies rather than for one tenant.',
+  },
+  {
+    file: 'src/ai/competitive-intelligence.service.ts',
+    method: 'getInsightsAny',
+    reason:
+      'Owner console. Aggregates intelligence insights across companies for the platform view.',
+  },
+  {
+    file: 'src/ai/ai-autonomy.service.ts',
+    method: 'auditEmailLogistics',
+    reason:
+      'Scheduled sweep (@Cron 0 */4 * * *). It enumerates unresolved EmailHubItems across companies because a cron has no tenant; every write it performs then re-enters the owning tenant — promoteToWaybill opens withTenant(item.companyId) for the waybill create and the hub update. The exemption covers only the enumeration read.',
+  },
+  {
+    file: 'src/integrations/integration-credential.service.ts',
+    method: 'resolveCompanyByRef',
+    reason:
+      'Resolves the owning company FROM an inbound webhook routing key — the tenant is the answer, not an input, so there is nothing to filter on. Same shape as a Paystack callback arriving with a reference: the method returns companyId and every later query in the caller runs scoped to it. It selects companyId and nothing else.',
+  },
+  {
+    file: 'src/sso/sso.service.ts',
+    method: 'lookupByEmail',
+    reason:
+      'Public SSO login discovery. The tenant is derived from the email domain because the user has not authenticated yet — there is no session and no company to scope by. It selects companyId alone and returns only a start URL; no tenant row is disclosed.',
+  },
+  {
+    file: 'src/ai/ai.watchdog.ts',
+    method: 'handleAutomaticHealing',
+    reason:
+      'Platform health probe (@Cron EVERY_HOUR). It counts active companies and probes database connectivity across the platform, which is the whole point — there is no single tenant to scope by. It writes nothing tenant-owned. NOTE: this file is not a *.service.ts, so tenant-scope-audit does not scan it; tenant-context-coverage does, and this entry is live there. Do not delete it as "dead".',
+  },
+  {
+    file: 'src/ai/competitive-intelligence.service.ts',
+    method: 'generateBuildPlan',
+    reason:
+      'Owner console. Looks the item up by id alone because intel is stored per company and the owner view is cross-tenant. Reachable only from owner.controller.ts, which is @UseGuards(OwnerAuthGuard) + @OwnerOnly() — a tenant JWT cannot reach it, so the missing companyId is not an IDOR.',
+  },
+  {
+    file: 'src/ai/competitive-intelligence.service.ts',
+    method: 'createGithubIssue',
+    reason:
+      'Owner console, same shape and same guard as generateBuildPlan: reachable only from owner.controller.ts behind OwnerAuthGuard + @OwnerOnly().',
   },
   {
     file: 'src/autopilot/autopilot.service.ts',

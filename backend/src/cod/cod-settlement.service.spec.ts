@@ -100,15 +100,22 @@ function makeHarness() {
     findMany: jest.fn(async (...args: any[]) => (prisma as any).driver.findMany?.(...args)),
   });
   // settleDriver now reads the wallet and the company inside the tenant tx too.
+  // The catch path resolves the wallet through the driver relation with
+  // findFirst (a bare findUnique by driverId would resolve another tenant's
+  // wallet), so the double has to answer that op as well.
   (tx as any).driverWallet = Object.assign({}, (tx as any).driverWallet, {
     findUnique: jest.fn(async (...args: any[]) => (prisma as any).driverWallet.findUnique(...args)),
+    findFirst: jest.fn(async (...args: any[]) => (prisma as any).driverWallet.findFirst(...args)),
   });
 
   const prisma = {
     waybill: { findFirst: jest.fn(async () => waybill) },
     invoiceItem: { findFirst: jest.fn(async () => ({ id: 'ii-1', invoice: { id: 'inv-1', status: 'SENT' } })) },
     driver: { findFirst: jest.fn(async () => ({ id: 'drv-1' })) },
-    driverWallet: { findUnique: jest.fn(async () => db.wallet) },
+    driverWallet: {
+      findUnique: jest.fn(async () => db.wallet),
+      findFirst: jest.fn(async () => db.wallet),
+    },
     codTransaction: {
       findFirst: jest.fn(async ({ where }: any) => db.ledger.find((row) =>
         row.walletId === where.walletId && row.type === where.type && row.idempotencyKey === where.idempotencyKey,

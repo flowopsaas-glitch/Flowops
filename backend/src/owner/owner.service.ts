@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { JwtService } from '@nestjs/jwt';
@@ -54,6 +55,7 @@ export class OwnerService {
     // Gives an approved tenant its working defaults (costing config, SKU
     // numbering) so it is usable immediately rather than after a settings hunt.
     private onboarding: OnboardingService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ── Tenants ───────────────────────────────────────────────────────────
@@ -761,11 +763,14 @@ export class OwnerService {
   /** Daily at 00:05 — build the MRR history series. */
   @Cron(CronExpression.EVERY_DAY_AT_1AM)
   async dailyMrrSnapshot() {
-    try {
-      await this.captureMrrSnapshot();
-    } catch {
-      /* best-effort; never crash the scheduler */
-    }
+    const __cronResult = await this.cronLock.run('owner:mrr-snapshot', 3600 * 1000, async () => {
+      try {
+        await this.captureMrrSnapshot();
+      } catch {
+        /* best-effort; never crash the scheduler */
+      }
+    });
+    return __cronResult ?? undefined;
   }
 
   /** Real MRR movement between the two most recent snapshots + a trend series. */

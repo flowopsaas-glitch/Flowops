@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { Cron } from '@nestjs/schedule';
@@ -16,6 +17,7 @@ export class AiAutonomyService {
     private readonly discovery: AiDiscoveryService,
     private readonly devops: AiDevOpsService,
     private readonly config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   /**
@@ -25,21 +27,24 @@ export class AiAutonomyService {
    */
   @Cron('0 */4 * * *')
   async performIntelligenceSweep(): Promise<void> {
-    this.logger.log('🚀 CLAW: Initiating multi-tool intelligence sweep...');
+    const __cronResult = await this.cronLock.run('ai:intelligence-sweep', 3600 * 1000, async () => {
+      this.logger.log('🚀 CLAW: Initiating multi-tool intelligence sweep...');
 
-    try {
-      // Run security and observability audits concurrently without unhandled exclusions
-      await Promise.allSettled([
-        this.runSemgrepAudit(),    // Pattern-based security analysis
-        this.runTrivyAudit(),      // Native dependency supply chain security
-        this.syncSigNozMetrics(),  // Performance infrastructure analysis
-        this.auditEmailLogistics() // Logistics extraction pipeline execution
-      ]);
+      try {
+        // Run security and observability audits concurrently without unhandled exclusions
+        await Promise.allSettled([
+          this.runSemgrepAudit(),    // Pattern-based security analysis
+          this.runTrivyAudit(),      // Native dependency supply chain security
+          this.syncSigNozMetrics(),  // Performance infrastructure analysis
+          this.auditEmailLogistics() // Logistics extraction pipeline execution
+        ]);
       
-      this.logger.log('✅ CLAW: Intelligence sweep completed successfully.');
-    } catch (err: any) {
-      this.logger.error(`Critical systemic structural failure in CLAW Intelligence Sweep: ${err.message}`);
-    }
+        this.logger.log('✅ CLAW: Intelligence sweep completed successfully.');
+      } catch (err: any) {
+        this.logger.error(`Critical systemic structural failure in CLAW Intelligence Sweep: ${err.message}`);
+      }
+    });
+    return __cronResult ?? undefined;
   }
 
   /** 
@@ -192,7 +197,10 @@ export class AiAutonomyService {
     const handled = { resolved: true, needsOpsAction: false, status: 'RESOLVED' };
 
     try {
-      await this.prisma.$transaction(async (tx) => {
+      // withTenant, not $transaction: the sweep has no tenant of its own, but
+      // every row this writes belongs to one. Naming it here is what makes the
+      // waybill create and the hub update run under RLS for that company.
+      await this.prisma.withTenant(String(item.companyId), async (tx) => {
         // Every field is coerced to a concrete type on purpose. Prisma's
         // create input is a union of the checked form (relation `company`) and
         // the unchecked form (scalar `companyId`), and an `any`-typed field
@@ -233,10 +241,12 @@ export class AiAutonomyService {
       // already promoted on an earlier sweep, so mark it handled instead of
       // leaving it to be re-promoted — and re-LLM'd — every four hours.
       if (error?.code === 'P2002') {
-        await (this.prisma as any).emailHubItem.updateMany({
-          where: { id: item.id, companyId: item.companyId },
-          data: handled,
-        });
+        await this.prisma.withTenant(String(item.companyId), (tx) =>
+          tx.emailHubItem.updateMany({
+            where: { id: item.id, companyId: item.companyId },
+            data: handled,
+          }),
+        );
         this.logger.warn(
           `EmailHubItem ${item.id}: waybill ${trackingNumber} already exists — marked handled without promoting again.`,
         );

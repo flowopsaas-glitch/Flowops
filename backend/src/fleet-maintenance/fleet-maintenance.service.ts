@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { createHash } from 'crypto';
 import { LogServiceDto } from './dto/log-service.dto';
@@ -29,6 +30,7 @@ export class FleetMaintenanceService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -37,19 +39,22 @@ export class FleetMaintenanceService {
 
   @Cron('30 6 * * *')
   async dailyMaintenanceSweep() {
-    this.logger.log('🔧 Fleet Maintenance AI: Starting daily predictive sweep...');
-    const companies = await this.prisma.company.findMany({
-      where: { isActive: true },
-      select: { id: true },
-    });
-    for (const co of companies) {
-      try {
-        await this.runPredictiveAnalysis(co.id);
-      } catch (e: any) {
-        this.logger.warn(`Maintenance sweep failed for ${co.id}: ${e?.message}`);
+    const __cronResult = await this.cronLock.run('fleet-maint:sweep', 3600 * 1000, async () => {
+      this.logger.log('🔧 Fleet Maintenance AI: Starting daily predictive sweep...');
+      const companies = await this.prisma.company.findMany({
+        where: { isActive: true },
+        select: { id: true },
+      });
+      for (const co of companies) {
+        try {
+          await this.runPredictiveAnalysis(co.id);
+        } catch (e: any) {
+          this.logger.warn(`Maintenance sweep failed for ${co.id}: ${e?.message}`);
+        }
       }
-    }
-    this.logger.log('✅ Fleet Maintenance AI: Daily sweep complete.');
+      this.logger.log('✅ Fleet Maintenance AI: Daily sweep complete.');
+    });
+    return __cronResult ?? undefined;
   }
 
   // ══════════════════════════════════════════════════════════════════════════

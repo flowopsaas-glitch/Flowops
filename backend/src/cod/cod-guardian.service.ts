@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
@@ -80,6 +81,7 @@ export class CodGuardianService {
   constructor(
     private prisma: PrismaService,
     private config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {
     this.LOCK_BALANCE_THRESHOLD = parseFloat(config.get('COD_LOCK_BALANCE', '5000'));
     this.LOCK_HOURS_THRESHOLD = parseFloat(config.get('COD_LOCK_HOURS', '48'));
@@ -92,23 +94,26 @@ export class CodGuardianService {
 
   @Cron('0 18 * * *')
   async dailyCashPositionAlert() {
-    this.logger.log('💰 CASH FLOW GUARDIAN: Running daily cash position report...');
+    const __cronResult = await this.cronLock.run('cod:cash-position', 1800 * 1000, async () => {
+      this.logger.log('💰 CASH FLOW GUARDIAN: Running daily cash position report...');
 
-    const companies = await this.prisma.company.findMany({
-      where: { isActive: true },
-      select: { id: true, name: true, brandName: true },
-    });
+      const companies = await this.prisma.company.findMany({
+        where: { isActive: true },
+        select: { id: true, name: true, brandName: true },
+      });
 
-    for (const company of companies) {
-      try {
-        const report = await this.generateCashPosition(company.id);
-        if (report.cashOnRoad > 0 || report.highRiskDrivers.length > 0) {
-          await this.sendOwnerWhatsApp(company.id, report.whatsappMessage);
+      for (const company of companies) {
+        try {
+          const report = await this.generateCashPosition(company.id);
+          if (report.cashOnRoad > 0 || report.highRiskDrivers.length > 0) {
+            await this.sendOwnerWhatsApp(company.id, report.whatsappMessage);
+          }
+        } catch (err: any) {
+          this.logger.error(`Cash position failed for ${company.name}: ${err.message}`);
         }
-      } catch (err: any) {
-        this.logger.error(`Cash position failed for ${company.name}: ${err.message}`);
       }
-    }
+    });
+    return __cronResult ?? undefined;
   }
 
   // ══════════════════════════════════════════════════════════════════════════

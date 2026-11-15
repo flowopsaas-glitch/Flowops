@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
@@ -427,6 +428,7 @@ export class AirCargoIntelligenceService {
   constructor(
     private prisma: PrismaService,
     private config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -931,61 +933,64 @@ export class AirCargoIntelligenceService {
 
   @Cron('0 */2 * * *')
   async monitorInTransitFlights() {
-    this.logger.log('✈️ AIR CARGO INTELLIGENCE: Monitoring in-transit air shipments...');
+    const __cronResult = await this.cronLock.run('fwd:air-monitor', 7200 * 1000, async () => {
+      this.logger.log('✈️ AIR CARGO INTELLIGENCE: Monitoring in-transit air shipments...');
 
-    // Like the vessel sweep, this reads across tenants by design — one airport
-    // congestion feed serves everyone and a cron has no tenant to scope by.
-    // Each write below re-enters the tenant of the file it is updating.
-    const airFiles = await this.prisma.shipmentFile.findMany({
-      where: { mode: 'AIR', status: { in: ['DEPARTED', 'LOADED', 'CARGO_RECEIVED'] } },
-      select: { id: true, companyId: true, fileNumber: true, vesselVoyage: true, pod: true, eta: true, etd: true },
-    });
+      // Like the vessel sweep, this reads across tenants by design — one airport
+      // congestion feed serves everyone and a cron has no tenant to scope by.
+      // Each write below re-enters the tenant of the file it is updating.
+      const airFiles = await this.prisma.shipmentFile.findMany({
+        where: { mode: 'AIR', status: { in: ['DEPARTED', 'LOADED', 'CARGO_RECEIVED'] } },
+        select: { id: true, companyId: true, fileNumber: true, vesselVoyage: true, pod: true, eta: true, etd: true },
+      });
 
-    let alertCount = 0;
+      let alertCount = 0;
 
-    for (const file of airFiles) {
-      try {
-        const congestion = this.getAirportCongestion(file.pod || '');
-        const etd = file.etd ? new Date(file.etd) : null;
-        const hoursInTransit = etd ? Math.max(0, (Date.now() - etd.getTime()) / 3_600_000) : 0;
+      for (const file of airFiles) {
+        try {
+          const congestion = this.getAirportCongestion(file.pod || '');
+          const etd = file.etd ? new Date(file.etd) : null;
+          const hoursInTransit = etd ? Math.max(0, (Date.now() - etd.getTime()) / 3_600_000) : 0;
 
-        // Flag files at critically congested airports
-        if (congestion && congestion.congestionLevel === 'CRITICAL') {
-          await this.prisma.withTenant(file.companyId, (tx) =>
-            tx.shipmentFile.update({
-            where: { id: file.id },
-            data: {
-              aiRiskScore: Math.min(100, Math.round(congestion.totalAvgDelayHours * 1.2)),
-              aiRiskNote: `Destination ${congestion.airportName} experiencing critical cargo delays. ` +
-                `Cargo handling: ${congestion.avgCargoHandlingHours}h, Customs: ${congestion.avgCustomsClearanceHours}h. ` +
-                `Plan for ${congestion.totalAvgDelayHours}h total ground time.`,
-            },
-            }));
-          alertCount++;
-        }
-
-        // Flag flights that seem stuck (in transit > expected time)
-        if (file.eta && hoursInTransit > 0) {
-          const expectedHours = (new Date(file.eta).getTime() - (etd?.getTime() || Date.now())) / 3_600_000;
-          if (hoursInTransit > expectedHours * 1.5 && hoursInTransit > 12) {
+          // Flag files at critically congested airports
+          if (congestion && congestion.congestionLevel === 'CRITICAL') {
             await this.prisma.withTenant(file.companyId, (tx) =>
               tx.shipmentFile.update({
               where: { id: file.id },
               data: {
-                aiRiskScore: Math.min(100, Math.round(70 + (hoursInTransit - expectedHours) / 2)),
-                aiRiskNote: `Air cargo has been in transit ${Math.round(hoursInTransit)}h (expected ~${Math.round(expectedHours)}h). ` +
-                  `Possible transit delay, missed connection, or off-load. Contact airline.`,
+                aiRiskScore: Math.min(100, Math.round(congestion.totalAvgDelayHours * 1.2)),
+                aiRiskNote: `Destination ${congestion.airportName} experiencing critical cargo delays. ` +
+                  `Cargo handling: ${congestion.avgCargoHandlingHours}h, Customs: ${congestion.avgCustomsClearanceHours}h. ` +
+                  `Plan for ${congestion.totalAvgDelayHours}h total ground time.`,
               },
               }));
             alertCount++;
           }
-        }
-      } catch (err: any) {
-        this.logger.warn(`Air cargo monitor error for ${file.fileNumber}: ${err.message}`);
-      }
-    }
 
-    this.logger.log(`✈️ AIR CARGO INTELLIGENCE: Monitored ${airFiles.length} shipments, ${alertCount} alerts raised`);
+          // Flag flights that seem stuck (in transit > expected time)
+          if (file.eta && hoursInTransit > 0) {
+            const expectedHours = (new Date(file.eta).getTime() - (etd?.getTime() || Date.now())) / 3_600_000;
+            if (hoursInTransit > expectedHours * 1.5 && hoursInTransit > 12) {
+              await this.prisma.withTenant(file.companyId, (tx) =>
+                tx.shipmentFile.update({
+                where: { id: file.id },
+                data: {
+                  aiRiskScore: Math.min(100, Math.round(70 + (hoursInTransit - expectedHours) / 2)),
+                  aiRiskNote: `Air cargo has been in transit ${Math.round(hoursInTransit)}h (expected ~${Math.round(expectedHours)}h). ` +
+                    `Possible transit delay, missed connection, or off-load. Contact airline.`,
+                },
+                }));
+              alertCount++;
+            }
+          }
+        } catch (err: any) {
+          this.logger.warn(`Air cargo monitor error for ${file.fileNumber}: ${err.message}`);
+        }
+      }
+
+      this.logger.log(`✈️ AIR CARGO INTELLIGENCE: Monitored ${airFiles.length} shipments, ${alertCount} alerts raised`);
+    });
+    return __cronResult ?? undefined;
   }
 
 

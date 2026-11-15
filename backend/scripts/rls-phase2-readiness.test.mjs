@@ -79,9 +79,43 @@ test('every bare operation is classified exactly once', () => {
 test('the classifier recognises cron sweeps rather than losing them', () => {
   // If @Cron detection rotted, sweeps would fall into UNCLASSIFIED and the
   // "needs reading" bucket would swell while looking like progress.
-  assert.ok(data.tally.GLOBAL > 0,
-    'GLOBAL dropped to zero — the @Cron decorator detection has probably broken, ' +
-    'and those sweeps have been silently reclassified as something easier.');
+  //
+  // This used to assert `data.tally.GLOBAL > 0` against the real tree. That
+  // only ever held while the tree still contained a BARE cron sweep — in other
+  // words the canary was measuring our own unfinished work, and it went red the
+  // moment the last cross-tenant sweep was exempted with a reason. A canary
+  // that depends on a bug is worse than no canary: it punishes finishing.
+  //
+  // So the guard is now planted rather than scavenged. It asks the only
+  // question it actually cares about — does a @Cron method still classify as
+  // GLOBAL? — and stays green however far the conversion gets.
+  const dir = join(HERE, '__rls_phase2_cron_fixture__');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(join(dir, 'src', 'probe'), { recursive: true });
+  try {
+    writeFileSync(
+      join(dir, 'src', 'probe', 'probe.service.ts'),
+      [
+        '@Injectable()',
+        'export class ProbeService {',
+        '  @Cron(CronExpression.EVERY_HOUR)',
+        '  async sweepAllCompanies() {',
+        // A model with a companyId column: coverage only counts delegates for
+        // tenant-owning models, so `company.findMany` would be invisible here.
+        '    return this.prisma.waybill.findMany({ where: { isActive: true } });',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    const report = readiness(join(dir, 'src'));
+    const cron = report.rows.find((r) => r.method.includes('sweepAllCompanies'));
+    assert.ok(cron, `expected a sweepAllCompanies finding, got ${JSON.stringify(report.rows)}`);
+    assert.equal(cron.kind, 'GLOBAL', 'a @Cron sweep must not be classified as easier work');
+    assert.ok(report.tally.GLOBAL > 0, 'the planted cron sweep should count as GLOBAL');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('MECHANICAL really does have a tenant in scope', () => {

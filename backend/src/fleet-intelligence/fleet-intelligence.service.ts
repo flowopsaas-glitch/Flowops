@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
@@ -25,21 +26,26 @@ import { PrismaService } from '../prisma/prisma.service';
 export class FleetIntelligenceService {
   private readonly logger = new Logger('FLEET_INTELLIGENCE');
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService,
+    private readonly cronLock: CronLockService,
+  ) {}
 
   // ── Scheduled daily analysis ────────────────────────────────────────────────
   @Cron('0 5 * * *') // Every day at 05:00
   async dailySweep() {
-    this.logger.log('🧠 Fleet Intelligence: Starting daily network analysis...');
-    const companies = await this.prisma.company.findMany({ select: { id: true } });
-    for (const co of companies) {
-      try {
-        await this.generateReport(co.id);
-      } catch (e: any) {
-        this.logger.warn(`Fleet Intel failed for ${co.id}: ${e?.message}`);
+    const __cronResult = await this.cronLock.run('fleet-intel:sweep', 3600 * 1000, async () => {
+      this.logger.log('🧠 Fleet Intelligence: Starting daily network analysis...');
+      const companies = await this.prisma.company.findMany({ select: { id: true } });
+      for (const co of companies) {
+        try {
+          await this.generateReport(co.id);
+        } catch (e: any) {
+          this.logger.warn(`Fleet Intel failed for ${co.id}: ${e?.message}`);
+        }
       }
-    }
-    this.logger.log('✅ Fleet Intelligence: Daily sweep complete.');
+      this.logger.log('✅ Fleet Intelligence: Daily sweep complete.');
+    });
+    return __cronResult ?? undefined;
   }
 
   // ── Full Report ─────────────────────────────────────────────────────────────

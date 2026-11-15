@@ -58,8 +58,13 @@ const ROOT = process.argv.includes('--root')
   : 'src';
 
 const OPS = ['update', 'updateMany', 'delete', 'deleteMany', 'findUnique', 'findFirst', 'findMany'];
+// The `(?:\s+as\s+any\s*\))?` alternatives match the cast form
+// `(this.prisma.aiEvent as any).create(...)`, used wherever the generated
+// client lacks a model or field. Without them those calls are invisible here:
+// an id-only write on a tenant table went unreported because of how it was
+// spelled, not because it was safe.
 const CALL = new RegExp(
-  `(?:this\\.)?(?:prisma|tx|db|trx)\\.(\\w+)\\.(${OPS.join('|')})\\s*\\(`,
+  `(?:this\\.)?(?:prisma|tx|db|trx)(?:\\s+as\\s+any\\s*\\))?\\.(\\w+)(?:\\s+as\\s+any\\s*\\))?\\.(${OPS.join('|')})\\s*\\(`,
   'g',
 );
 
@@ -424,7 +429,18 @@ function tenantBoundMethods(source, ranges) {
   return names;
 }
 
-const files = walk(ROOT).filter((f) => /\.service\.ts$/.test(f));
+const allTsFiles = walk(ROOT);
+const files = allTsFiles.filter((f) => /\.service\.ts$/.test(f));
+// Files that exist but sit outside this script's scan set. A policy entry
+// naming one of them is NOT dead: tenant-context-coverage.mjs walks every
+// .ts file and may well be using it. Flagging it dead here invites deleting
+// an exemption that is still doing work — which turns a legitimate
+// cross-tenant sweep back into a bare operation in the other script.
+const filesOutsideScan = new Set(
+  allTsFiles
+    .filter((f) => !files.includes(f))
+    .map((f) => relative(process.cwd(), f).replace(/\\/g, '/')),
+);
 const findings = [];
 
 for (const file of files) {
@@ -546,8 +562,19 @@ const usedMethods = new Set(
   findings.filter((f) => f.class === 'reviewed').map((f) => `${f.file}#${f.method}`),
 );
 const deadEntries = [
-  ...PLATFORM_SCOPE.filter((p) => !usedPlatform.has(p.file)).map((p) => `file ${p.file}`),
-  ...METHOD_SCOPE.filter((p) => !usedMethods.has(`${p.file}#${p.method}`)).map(
+  ...PLATFORM_SCOPE.filter((p) => !usedPlatform.has(p.file) && !filesOutsideScan.has(p.file)).map(
+    (p) => `file ${p.file}`,
+  ),
+  ...METHOD_SCOPE.filter(
+    (p) => !usedMethods.has(`${p.file}#${p.method}`) && !filesOutsideScan.has(p.file),
+  ).map((p) => `method ${p.file}#${p.method}`),
+];
+
+// Entries this script cannot see but that may still be live elsewhere. Shown
+// so the two scripts stay in agreement, but never reported as removable.
+const outOfScopeEntries = [
+  ...PLATFORM_SCOPE.filter((p) => filesOutsideScan.has(p.file)).map((p) => `file ${p.file}`),
+  ...METHOD_SCOPE.filter((p) => filesOutsideScan.has(p.file)).map(
     (p) => `method ${p.file}#${p.method}`,
   ),
 ];
@@ -574,6 +601,9 @@ if (format === 'json') {
   console.log('─'.repeat(104));
   console.log(summary);
   if (deadEntries.length) console.log('DEAD POLICY ENTRIES:', deadEntries);
+  if (outOfScopeEntries.length) {
+    console.log('OUTSIDE THIS SCAN (not dead — coverage walks every .ts file):', outOfScopeEntries);
+  }
 }
 
 if (process.argv.includes('--check')) {

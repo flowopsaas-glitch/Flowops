@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
@@ -31,15 +32,19 @@ export class AlertingService {
     private email: EmailService,
     private config: ConfigService,
     private audit: AuditService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   @Cron(CronExpression.EVERY_6_HOURS)
   async scheduledEvaluate() {
-    try {
-      await this.evaluate();
-    } catch (err) {
-      this.logger.warn(`Alert evaluation failed: ${err}`);
-    }
+    const __cronResult = await this.cronLock.run('alerting:evaluate', 1800 * 1000, async () => {
+      try {
+        await this.evaluate();
+      } catch (err) {
+        this.logger.warn(`Alert evaluation failed: ${err}`);
+      }
+    });
+    return __cronResult ?? undefined;
   }
 
   /** Run every rule, persist new alerts (deduped), email the owner. */
@@ -177,8 +182,11 @@ export class AlertingService {
 
   @Cron('0 8 * * *')
   async scheduledTrialCheck() {
-    try { await this.processTrials(); }
-    catch (err) { this.logger.warn(`Trial/subscription check failed: ${err}`); }
+    const __cronResult = await this.cronLock.run('alerting:trial-check', 1800 * 1000, async () => {
+      try { await this.processTrials(); }
+      catch (err) { this.logger.warn(`Trial/subscription check failed: ${err}`); }
+    });
+    return __cronResult ?? undefined;
   }
 
   /**
@@ -623,8 +631,11 @@ export class AlertingService {
 
   @Cron('0 6,10,14,18 * * *') // 06:00, 10:00, 14:00, 18:00 daily
   async scheduledCollectionReminders() {
-    try { await this.processStaleCollections(); }
-    catch (err) { this.logger.warn(`Collection reminders failed: ${err}`); }
+    const __cronResult = await this.cronLock.run('alerting:collection-reminders', 1800 * 1000, async () => {
+      try { await this.processStaleCollections(); }
+      catch (err) { this.logger.warn(`Collection reminders failed: ${err}`); }
+    });
+    return __cronResult ?? undefined;
   }
 
   /**

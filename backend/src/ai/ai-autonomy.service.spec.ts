@@ -1,6 +1,8 @@
+import { cronLockStub } from '../testing/cron-lock-double';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { AiAutonomyService } from './ai-autonomy.service';
+import { tenantAware } from '../testing/tenant-double';
 
 /**
  * Column names read out of the real schema, so this list cannot drift from the
@@ -86,8 +88,11 @@ describe('AiAutonomyService — email to waybill promotion', () => {
           return row;
         }),
       },
-      $transaction: jest.fn(async (fn: any) => fn(prisma)),
     };
+    // withTenant replaces $transaction: the sweep now names the owning tenant
+    // for the waybill create and the hub update. The double is its own
+    // transaction client, so the mocks asserted below are the ones called.
+    tenantAware(prisma, prisma);
 
     const discovery: any = {
       // Pull the reference out of the body so each seeded item promotes to its
@@ -109,6 +114,7 @@ describe('AiAutonomyService — email to waybill promotion', () => {
       discovery,
       { capture: jest.fn() } as any,
       { get: () => '' } as any,
+      cronLockStub(),
     );
 
     return { service, prisma, discovery, waybills, hubWrites, items };

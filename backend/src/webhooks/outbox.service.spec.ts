@@ -1,3 +1,5 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
+import { cronLockStub } from '../testing/cron-lock-double';
 import { Test } from '@nestjs/testing';
 import { OutboxService, EVENT_CATALOG, isKnownEvent, OutboxWriter } from './outbox.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -41,6 +43,7 @@ describe('OutboxService', () => {
         OutboxService,
         { provide: PrismaService, useValue: prisma },
         { provide: WebhooksService, useValue: webhooks },
+        { provide: CronLockService, useValue: cronLockStub() },
       ],
     }).compile();
     svc = module.get(OutboxService);

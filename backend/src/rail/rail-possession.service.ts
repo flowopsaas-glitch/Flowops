@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Prisma, RailPossessionStatus } from '@prisma/client';
@@ -27,6 +28,7 @@ export class RailPossessionService {
     private readonly billing: BillingService,
     private readonly audit: AuditService,
     private readonly outbox: OutboxService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   private async assertEntitled(companyId: string): Promise<void> {
@@ -224,6 +226,9 @@ export class RailPossessionService {
 
   @Cron(CronExpression.EVERY_HOUR)
   async scheduledSweep() {
-    try { await this.runStatusSweep(); } catch (err) { this.logger.warn(`Possession status sweep failed: ${err}`); }
+    const __cronResult = await this.cronLock.run('rail:possession-sweep', 3600 * 1000, async () => {
+      try { await this.runStatusSweep(); } catch (err) { this.logger.warn(`Possession status sweep failed: ${err}`); }
+    });
+    return __cronResult ?? undefined;
   }
 }

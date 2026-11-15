@@ -85,17 +85,19 @@ export class AiService implements OnModuleInit {
     metadata: Record<string, unknown>;
   }): Promise<void> {
     try {
-      await this.prisma.aiEvent.create({
-        data: {
-          companyId: params.companyId,
-          type: params.type,
-          title: params.title,
-          body: params.body,
-          severity: params.severity,
-          sourceType: 'AI_SECURITY',
-          metadata: params.metadata as Prisma.InputJsonValue,
-        },
-      });
+      await this.prisma.withTenant(params.companyId, (tx) =>
+        tx.aiEvent.create({
+          data: {
+            companyId: params.companyId,
+            type: params.type,
+            title: params.title,
+            body: params.body,
+            severity: params.severity,
+            sourceType: 'AI_SECURITY',
+            metadata: params.metadata as Prisma.InputJsonValue,
+          },
+        }),
+      );
     } catch (err: any) {
       this.logger.warn(`Could not record ${params.type} AiEvent: ${err?.message ?? err}`);
     }
@@ -469,12 +471,18 @@ Execution Directives:
   }
 
   async getDashboardStats(companyId: string) {
-    const [pending, inTransit, drivers, exceptions] = await Promise.all([
-      this.prisma.waybill.count({ where: { companyId, status: WaybillStatus.PENDING } }),
-      this.prisma.waybill.count({ where: { companyId, status: WaybillStatus.IN_TRANSIT } }),
-      this.prisma.driver.count({ where: { companyId, status: 'AVAILABLE' } }),
-      this.prisma.waybill.count({ where: { companyId, status: WaybillStatus.FAILED_DELIVERY } }), 
-    ]);
+    // One tenant context for all four counters: they are one page of numbers
+    // and must be counted against the same company and the same snapshot.
+    const [pending, inTransit, drivers, exceptions] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.waybill.count({ where: { companyId, status: WaybillStatus.PENDING } }),
+          tx.waybill.count({ where: { companyId, status: WaybillStatus.IN_TRANSIT } }),
+          tx.driver.count({ where: { companyId, status: 'AVAILABLE' } }),
+          tx.waybill.count({ where: { companyId, status: WaybillStatus.FAILED_DELIVERY } }),
+        ]),
+    );
 
     return { 
       pendingCollections: pending, 
@@ -513,7 +521,9 @@ Execution Directives:
 
   private async getCurrentContext(companyId: string): Promise<string> {
     try {
-      const drivers = await this.prisma.driver.findMany({ where: { companyId }, take: 3 });
+      const drivers = await this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.findMany({ where: { companyId }, take: 3 }),
+      );
       if (!drivers || drivers.length === 0) return "No active operational delivery assets currently registered in the grid.";
       return `Drivers: ${drivers.map(d => d.name).join(', ')}`;
     } catch (dbErr) {

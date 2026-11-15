@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PLATFORM_SCOPE, METHOD_SCOPE } from './tenant-scope-policy.mjs';
@@ -277,4 +277,41 @@ export class SampleService {
     assert.ok(finding, `expected the ${op} to be reported`);
     assert.equal(finding.class, 'rls-protected', `${op} should inherit the tenant context`);
   }
+});
+
+test('no policy entry is called dead while the file it names still exists', () => {
+  // This script scans *.service.ts only; tenant-context-coverage.mjs walks every
+  // .ts file. An exemption can therefore be live in one and invisible to the
+  // other, and reporting it as "dead" invites deleting an entry that is still
+  // doing work — which silently turns a legitimate cross-tenant sweep back into
+  // a bare operation in the other script.
+  //
+  // Real case: src/ai/ai.watchdog.ts is not a *.service.ts, so this scanner
+  // never reads it. Its exemption was reported dead; deleting it put the
+  // @Cron health probe back into coverage's bare count.
+  //
+  // The invariant: "dead" may only ever mean the FILE IS GONE. Anything else is
+  // a claim this scanner cannot make from a narrower scan set.
+  // --format json without --check: --check appends a human summary line after
+  // the JSON, which breaks JSON.parse.
+  const out = execFileSync('node', [SCRIPT, '--format', 'json'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const result = JSON.parse(out);
+
+  // Entries are reported as `file <path>` or `method <path>#<method>`; only the
+  // path part names something that can exist on disk.
+  const pathOf = (entry) => entry.replace(/^(?:file|method) /, '').split('#')[0];
+  const stillPresent = result.deadEntries.filter((entry) =>
+    existsSync(join(REPO_ROOT, pathOf(entry))),
+  );
+
+  assert.deepEqual(
+    stillPresent,
+    [],
+    'a live file must never be reported as removable — the entry may still be ' +
+      'used by tenant-context-coverage.mjs, which scans a wider set of files',
+  );
 });

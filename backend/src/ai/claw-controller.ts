@@ -17,13 +17,19 @@ export class AIClawController {
    * Prevents "Record not found" errors by verifying data exists 
    * before any execution plan is created.
    */
-  async architectPlan(communicationId: number, companyId: number) {
+  async architectPlan(communicationId: string, companyId: string) {
     this.logger.log(`[Claw 1] Architecting plan for Comm ID: ${communicationId}`);
-    
-    // Architect check: Validates tenant isolation and existence
-    const record = await this.prisma.emailHubItem.findUnique({
-      where: { id: String(communicationId), companyId: String(companyId) },
-    });
+
+    // Architect check: Validates tenant isolation and existence.
+    //
+    // findFirst, not findUnique: `id` is unique on its own, so a compound
+    // `where: { id, companyId }` is not a valid findUnique input and Prisma
+    // rejects it at runtime — the check would throw instead of tripping.
+    const record = await this.prisma.withTenant(companyId, (tx) =>
+      tx.emailHubItem.findFirst({
+        where: { id: communicationId, companyId },
+      }),
+    );
 
     if (!record) {
       throw new Error(`[Claw 1] Safety Trip: Communication ${communicationId} not found for company ${companyId}.`);
@@ -92,7 +98,7 @@ export class AIClawController {
    * PHASE 3: The Debugger (Claw 3)
    * Automatically triggers the "Learn" module to correct logic patterns.
    */
-  async resolve(errorContext: string, companyId: number) {
+  async resolve(errorContext: string, companyId: string) {
     this.logger.error(`[Claw 3] Logic Failure Detected: ${errorContext}`);
 
     // Standardized 'Flat' DTO structure to satisfy backend validation

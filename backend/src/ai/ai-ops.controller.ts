@@ -33,19 +33,21 @@ export class AiOpsController {
       'INTEGRATION_HEALTH', 'PLATFORM_HEALTH', 'SYSTEM_ERROR', 
       'CONFIG_WARNING', 'HEALTH_CHECK', 'INTEGRATION_FAILING',
     ];
-    const aiEvents = await this.prisma.aiEvent.findMany({
-      where: { 
-        companyId: u.companyId, 
-        resolved: false,
-        type: { notIn: OWNER_EVENT_TYPES },
-        // Only show events with logistics-relevant titles (not integration failures)
-        NOT: {
-          title: { startsWith: 'Integration' },
+    const aiEvents = await this.prisma.withTenant(u.companyId, (tx) =>
+      tx.aiEvent.findMany({
+        where: {
+          companyId: u.companyId,
+          resolved: false,
+          type: { notIn: OWNER_EVENT_TYPES },
+          // Only show events with logistics-relevant titles (not integration failures)
+          NOT: {
+            title: { startsWith: 'Integration' },
+          },
         },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 10,
-    });
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+      }),
+    );
 
     // Map aiEvent records to the SupervisorAlert format the frontend expects
     const alerts = aiEvents.map((e: any, i: number) => ({
