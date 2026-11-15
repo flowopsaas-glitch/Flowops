@@ -72,8 +72,11 @@ function makePrisma(over: { revenueSum?: number; codSum?: number; driverCount?: 
   // catches that. `unscoped` catches the plainer mistake — no context at all.
   // Counting withTenant calls catches neither.
   //
-  // `current` is saved and restored rather than raised and lowered: a flag
-  // that is never lowered reports every later statement as scoped.
+  // Four cases, and the fourth is the one an earlier draft of this missed: a
+  // call on the client with no context open is simply unscoped, and a
+  // recorder that only watched the transaction view recorded nothing at all.
+  // `current` is saved and restored rather than raised and lowered, because a
+  // flag that is never lowered reports every later statement as scoped.
   const finished: string[][] = [];
   const unscoped: string[] = [];
   const leaked: string[] = [];
@@ -88,6 +91,7 @@ function makePrisma(over: { revenueSum?: number; codSum?: number; driverCount?: 
         out[model][op] = jest.fn(async (...args: any[]) => {
           if (kind === 'tx') (current ?? unscoped).push(`${model}.${op}`);
           else if (current !== null) leaked.push(`${model}.${op}`);
+          else unscoped.push(`${model}.${op}`);
           return impl(...args);
         });
       }
@@ -111,6 +115,13 @@ function makePrisma(over: { revenueSum?: number; codSum?: number; driverCount?: 
         finished.push(opened);
       }
     }),
+    // Present because the service could reach for it: a double that stubs
+    // withTenant but not scoped fails with "scoped is not a function", and
+    // where the call sits in a try/catch that failure is invisible — the test
+    // just observes the effect never happening.
+    scoped: jest.fn(async (companyId: string, db: any, fn: any) =>
+      db ? fn(db) : prisma.withTenant(companyId, fn),
+    ),
     __stored: stored,
     __tenants: tenants,
     __finished: finished,

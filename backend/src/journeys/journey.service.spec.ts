@@ -43,8 +43,21 @@ function makeService(journeyOverrides: Record<string, unknown> = {}) {
   const impl = {
     journey: {
       findFirst: async () => state.journey,
+      findMany: async () => [journey],
+      create: async ({ data }: any) => ({ id: 'journey-1', ...data }),
       update: async ({ data }: any) => ({ ...journey, ...data }),
     },
+    journeyStage: {
+      // Two callers, two predicates: addStage asks whether a stage number is
+      // already taken (answer: no), sendUpdate asks whether a stage id belongs
+      // to the journey (answer: yes). A single canned null would let the
+      // second one throw and the test would stop before reaching the read it
+      // is there to cover.
+      findFirst: async ({ where }: any) =>
+        where?.stageNumber !== undefined ? null : { id: 'stage-1' },
+      create: async ({ data }: any) => ({ id: 'stage-1', ...data }),
+    },
+    driver: { findFirst: async () => ({ id: 'driver-1' }) },
     journeyUpdate: {
       findMany: async () => [{ id: 'update-1', journeyId: journey.id, stage: null }],
       findFirst: async () => state.journeyUpdate,
@@ -62,7 +75,16 @@ function makeService(journeyOverrides: Record<string, unknown> = {}) {
     return {
       journey: {
         findFirst: wrap('journey.findFirst', impl.journey.findFirst),
+        findMany: wrap('journey.findMany', impl.journey.findMany),
+        create: wrap('journey.create', impl.journey.create),
         update: wrap('journey.update', impl.journey.update),
+      },
+      journeyStage: {
+        findFirst: wrap('journeyStage.findFirst', impl.journeyStage.findFirst),
+        create: wrap('journeyStage.create', impl.journeyStage.create),
+      },
+      driver: {
+        findFirst: wrap('driver.findFirst', impl.driver.findFirst),
       },
       journeyUpdate: {
         findMany: wrap('journeyUpdate.findMany', impl.journeyUpdate.findMany),
@@ -102,6 +124,39 @@ function makeService(journeyOverrides: Record<string, unknown> = {}) {
 }
 
 describe('JourneyService', () => {
+  it('leaves no statement outside a tenant context across every entry point', async () => {
+    const { service, log } = makeService();
+
+    await service.createJourney('company-1', { reference: 'J-1', driverId: 'driver-1' });
+    await service.addStage('company-1', 'journey-1', { stageNumber: 1, type: 'PICKUP' as any });
+    await service.assignDriver('company-1', 'journey-1', 'driver-1');
+    await service.getJourney('company-1', 'journey-1');
+    await service.listJourneys('company-1');
+    await service.updateJourneyStatus('company-1', 'journey-1', JourneyStatus.COMPLETED);
+    await service.sendUpdate('driver-1', 'company-1', 'journey-1', {
+      type: 'STATUS' as any,
+      message: 'At the depot',
+      // Carries a stageId so the optional stage-ownership check runs too;
+      // without it that read is never reached and a mutation in it passes.
+      stageId: 'stage-1',
+    } as any);
+
+    // The ordering tests below cover three methods statement by statement.
+    // This one covers the rest, so a site reverted to a bare
+    // `this.prisma.<model>` is named here rather than left for a reader to
+    // notice. Worth having: listJourneys was unscoped and the three ordering
+    // tests did not notice, because none of them call it.
+    expect(log.filter((entry) => entry.startsWith('!'))).toEqual([]);
+  });
+
+  it('reads and writes a journey list inside one tenant context', async () => {
+    const { service, log } = makeService();
+
+    await service.listJourneys('company-1');
+
+    expect(log).toEqual(['begin', 'journey.findMany', 'end']);
+  });
+
   describe('getJourneyUpdates', () => {
     it('returns the journey driver from the valid Journey relation', async () => {
       const { service, db } = makeService();
