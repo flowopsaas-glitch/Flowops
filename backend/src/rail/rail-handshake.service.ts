@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import {
   BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException,
 } from '@nestjs/common';
@@ -42,6 +43,7 @@ export class RailHandshakeService {
     private readonly audit: AuditService,
     private readonly outbox: OutboxService,
     private readonly networks: RailNetworkService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   /** Best-effort audit write attributed to an authenticated user. */
@@ -691,19 +693,22 @@ export class RailHandshakeService {
    */
   @Cron(CronExpression.EVERY_HOUR)
   async scheduledEscalationSweep() {
-    try {
-      const reports = await this.prisma.railHandshakeReport.findMany({
-        where: { status: { in: RailHandshakeService.ACTIVE_REPORT_STATUSES } },
-        include: { deviations: true },
-      });
-      if (reports.length === 0) return;
-      const moved = await this.escalateReports(reports);
-      if (moved > 0) {
-        this.logger.log(`Handshake escalation sweep: ${moved}/${reports.length} report(s) advanced on the ladder.`);
+    const __cronResult = await this.cronLock.run('rail:handshake-escalation', 3600 * 1000, async () => {
+      try {
+        const reports = await this.prisma.railHandshakeReport.findMany({
+          where: { status: { in: RailHandshakeService.ACTIVE_REPORT_STATUSES } },
+          include: { deviations: true },
+        });
+        if (reports.length === 0) return;
+        const moved = await this.escalateReports(reports);
+        if (moved > 0) {
+          this.logger.log(`Handshake escalation sweep: ${moved}/${reports.length} report(s) advanced on the ladder.`);
+        }
+      } catch (err) {
+        this.logger.warn(`Handshake escalation sweep failed: ${err}`);
       }
-    } catch (err) {
-      this.logger.warn(`Handshake escalation sweep failed: ${err}`);
-    }
+    });
+    return __cronResult ?? undefined;
   }
 
   /** Resolve an OPEN item after escalation (agreement reached). */

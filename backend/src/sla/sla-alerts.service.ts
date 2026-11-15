@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
@@ -21,15 +22,19 @@ export class SlaAlertsService {
     private whatsapp: WhatsAppService,
     private email: EmailService,
     private config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   @Cron('*/10 * * * *') // Every 10 minutes
   async checkSlaBreaches() {
-    try {
-      await this.evaluate();
-    } catch (err) {
-      this.logger.warn(`SLA breach check failed: ${err}`);
-    }
+    const __cronResult = await this.cronLock.run('sla:breaches', 600 * 1000, async () => {
+      try {
+        await this.evaluate();
+      } catch (err) {
+        this.logger.warn(`SLA breach check failed: ${err}`);
+      }
+    });
+    return __cronResult ?? undefined;
   }
 
   async evaluate() {

@@ -1,3 +1,4 @@
+import { CronLockService } from '../../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -51,72 +52,76 @@ export class ApiHealthMonitorService {
   constructor(
     private prisma: PrismaService,
     private config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   /** Every 10 minutes: test all critical cycles. */
   @Cron('*/10 * * * *')
   async runHealthCycles() {
-    const results: CycleResult[] = [];
+    const __cronResult = await this.cronLock.run('health:api-monitor', 600 * 1000, async () => {
+      const results: CycleResult[] = [];
 
-    // 1. Database read/write
-    results.push(await this.testDatabaseCycle());
+      // 1. Database read/write
+      results.push(await this.testDatabaseCycle());
 
-    // 2. Company query (multi-tenant isolation)
-    results.push(await this.testCompanyQuery());
+      // 2. Company query (multi-tenant isolation)
+      results.push(await this.testCompanyQuery());
 
-    // 3. Waybill query cycle
-    results.push(await this.testWaybillCycle());
+      // 3. Waybill query cycle
+      results.push(await this.testWaybillCycle());
 
-    // 4. Driver query cycle
-    results.push(await this.testDriverCycle());
+      // 4. Driver query cycle
+      results.push(await this.testDriverCycle());
 
-    // 5. Billing/plan check
-    results.push(await this.testBillingCycle());
+      // 5. Billing/plan check
+      results.push(await this.testBillingCycle());
 
-    // 6. Notification system
-    results.push(await this.testNotificationCycle());
+      // 6. Notification system
+      results.push(await this.testNotificationCycle());
 
-    // 7. Shipment file (forwarding)
-    results.push(await this.testForwardingCycle());
+      // 7. Shipment file (forwarding)
+      results.push(await this.testForwardingCycle());
 
-    // 8. Cron system alive check
-    results.push(await this.testCronAlive());
+      // 8. Cron system alive check
+      results.push(await this.testCronAlive());
 
-    // Build report
-    const passed = results.filter(r => r.status === 'PASS').length;
-    const failed = results.filter(r => r.status === 'FAIL').length;
-    const degraded = results.filter(r => r.status === 'DEGRADED').length;
+      // Build report
+      const passed = results.filter(r => r.status === 'PASS').length;
+      const failed = results.filter(r => r.status === 'FAIL').length;
+      const degraded = results.filter(r => r.status === 'DEGRADED').length;
 
-    this.lastReport = {
-      timestamp: new Date().toISOString(),
-      allHealthy: failed === 0,
-      totalCycles: results.length,
-      passed,
-      failed,
-      degraded,
-      results,
-      uptimeHours: Math.round(process.uptime() / 3600 * 10) / 10,
-    };
+      this.lastReport = {
+        timestamp: new Date().toISOString(),
+        allHealthy: failed === 0,
+        totalCycles: results.length,
+        passed,
+        failed,
+        degraded,
+        results,
+        uptimeHours: Math.round(process.uptime() / 3600 * 10) / 10,
+      };
 
-    if (failed > 0) {
-      this.consecutiveFailures++;
-      const failedNames = results.filter(r => r.status === 'FAIL').map(r => r.cycle).join(', ');
-      this.logger.error(`API MONITOR: ${failed} cycle(s) FAILED — ${failedNames}`);
+      if (failed > 0) {
+        this.consecutiveFailures++;
+        const failedNames = results.filter(r => r.status === 'FAIL').map(r => r.cycle).join(', ');
+        this.logger.error(`API MONITOR: ${failed} cycle(s) FAILED — ${failedNames}`);
 
-      if (this.consecutiveFailures >= ApiHealthMonitorService.ALERT_THRESHOLD) {
-        this.logger.error(`CRITICAL: ${this.consecutiveFailures} consecutive health check failures. Platform may be degraded.`);
+        if (this.consecutiveFailures >= ApiHealthMonitorService.ALERT_THRESHOLD) {
+          this.logger.error(`CRITICAL: ${this.consecutiveFailures} consecutive health check failures. Platform may be degraded.`);
+        }
+      } else {
+        if (this.consecutiveFailures > 0) {
+          this.logger.log('API MONITOR: All cycles recovered. Platform healthy.');
+        }
+        this.consecutiveFailures = 0;
       }
-    } else {
-      if (this.consecutiveFailures > 0) {
-        this.logger.log('API MONITOR: All cycles recovered. Platform healthy.');
-      }
-      this.consecutiveFailures = 0;
-    }
 
-    // Log periodic status (every 30 min = every 3rd check)
-    if (this.consecutiveFailures === 0 && Math.floor(process.uptime() / 600) % 3 === 0) {
-      this.logger.log(`API MONITOR: All ${results.length} cycles PASS (uptime: ${this.lastReport.uptimeHours}h)`);
-    }
+      // Log periodic status (every 30 min = every 3rd check)
+      if (this.consecutiveFailures === 0 && Math.floor(process.uptime() / 600) % 3 === 0) {
+        this.logger.log(`API MONITOR: All ${results.length} cycles PASS (uptime: ${this.lastReport.uptimeHours}h)`);
+      }
+    });
+    return __cronResult ?? undefined;
   }
 
   /** Get the latest health report (used by /health endpoint). */

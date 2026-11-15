@@ -137,6 +137,15 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
 
+      # Distributed cron lock. Every @Cron job takes a Redis lock so a second
+      # replica cannot double-fire it (duplicate invoices, duplicate emails,
+      # double LLM spend). Default 0 = fail OPEN: if Redis is unreachable the
+      # job still runs, which is the behaviour a single-replica deployment has
+      # always had. Set to 1 to skip jobs instead — safe against duplicate
+      # side effects, but a Redis blip then silences all 26 cron jobs, so only
+      # turn it on once you have scaled out AND have Redis monitored.
+      CRON_LOCK_STRICT: ${CRON_LOCK_STRICT:-0}
+
       # ── Auth ──────────────────────────────────────────────────────────
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
       # JWT_REFRESH_SECRET MUST be different from JWT_SECRET.

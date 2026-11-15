@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { AiDevOpsService } from './ai-devops.service';
@@ -10,6 +11,7 @@ export class AiWatchdog {
   constructor(
     private readonly aiDevOps: AiDevOpsService,
     private readonly prisma: PrismaService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   /**
@@ -18,49 +20,52 @@ export class AiWatchdog {
    */
   @Cron(CronExpression.EVERY_HOUR)
   async handleAutomaticHealing(): Promise<void> {
-    this.logger.log('Guardian: system integrity check starting...');
+    const __cronResult = await this.cronLock.run('ai:watchdog-heal', 3600 * 1000, async () => {
+      this.logger.log('Guardian: system integrity check starting...');
 
-    try {
-      // 1. Audit environmental credentials (non-blocking warnings)
-      await this.auditCredentials();
+      try {
+        // 1. Audit environmental credentials (non-blocking warnings)
+        await this.auditCredentials();
 
-      // 2. Single aggregate health probe — count active companies with recent waybills.
-      //    This replaces the N+1 pattern (one query per company) with ONE query total.
-      const healthCheck = await this.prisma.company.findMany({
-        where: { isActive: true },
-        select: {
-          id: true,
-          name: true,
-          _count: { select: { waybills: true } },
-        },
-        take: 100, // Cap to prevent unbounded memory on very large platforms
-      });
+        // 2. Single aggregate health probe — count active companies with recent waybills.
+        //    This replaces the N+1 pattern (one query per company) with ONE query total.
+        const healthCheck = await this.prisma.company.findMany({
+          where: { isActive: true },
+          select: {
+            id: true,
+            name: true,
+            _count: { select: { waybills: true } },
+          },
+          take: 100, // Cap to prevent unbounded memory on very large platforms
+        });
 
-      // 3. Only probe companies that have waybills (skip empty/inactive tenants)
-      const activeWithData = healthCheck.filter((c) => c._count.waybills > 0);
+        // 3. Only probe companies that have waybills (skip empty/inactive tenants)
+        const activeWithData = healthCheck.filter((c) => c._count.waybills > 0);
 
-      // 4. Run a single aggregate query to verify database connectivity
-      //    instead of one findFirst per company.
-      const dbProbe = await this.prisma.waybill.count({
-        where: {
-          companyId: { in: activeWithData.slice(0, 10).map((c) => c.id) },
-        },
-      });
+        // 4. Run a single aggregate query to verify database connectivity
+        //    instead of one findFirst per company.
+        const dbProbe = await this.prisma.waybill.count({
+          where: {
+            companyId: { in: activeWithData.slice(0, 10).map((c) => c.id) },
+          },
+        });
 
-      if (dbProbe === 0 && activeWithData.length > 0) {
-        this.logger.warn('Guardian: database probe returned 0 waybills for active companies — possible data issue');
+        if (dbProbe === 0 && activeWithData.length > 0) {
+          this.logger.warn('Guardian: database probe returned 0 waybills for active companies — possible data issue');
+        }
+
+        this.logger.log(`Guardian: health check complete (${activeWithData.length} active tenants, db probe: ${dbProbe} records).`);
+      } catch (err: any) {
+        this.logger.error(`Guardian: system check failed: ${err?.message}`);
+
+        if (this.isCodeInfection(err)) {
+          this.logger.warn('Guardian: script-level anomaly detected, initiating repair...');
+          await this.aiDevOps.repairScript('ClawService.ts', err.stack || 'NO_STACK_TRACE');
+          await this.aiDevOps.repairScript('AiClawChat.tsx', 'UI_BLANK_PAGE_DETECTED');
+        }
       }
-
-      this.logger.log(`Guardian: health check complete (${activeWithData.length} active tenants, db probe: ${dbProbe} records).`);
-    } catch (err: any) {
-      this.logger.error(`Guardian: system check failed: ${err?.message}`);
-
-      if (this.isCodeInfection(err)) {
-        this.logger.warn('Guardian: script-level anomaly detected, initiating repair...');
-        await this.aiDevOps.repairScript('ClawService.ts', err.stack || 'NO_STACK_TRACE');
-        await this.aiDevOps.repairScript('AiClawChat.tsx', 'UI_BLANK_PAGE_DETECTED');
-      }
-    }
+    });
+    return __cronResult ?? undefined;
   }
 
   /**

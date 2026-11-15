@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { RedisModule } from './redis/redis.module';
+import { CronLockModule } from './common/cron-lock/cron-lock.module';
 import { ScheduleModule } from '@nestjs/schedule';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { ThrottlerModule } from '@nestjs/throttler';
@@ -116,6 +117,10 @@ import { GeneralAverageModule } from './general-average/general-average.module';
 
     // Cron scheduling
     ScheduleModule.forRoot(),
+
+    // Distributed cron lock. Global so every @Cron service can inject
+    // CronLockService without 20 feature modules importing it individually.
+    CronLockModule,
 
     // In-process event bus (enables @OnEvent decorators across modules)
     EventEmitterModule.forRoot(),

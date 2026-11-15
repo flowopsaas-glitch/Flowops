@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
@@ -24,6 +25,7 @@ export class PlatformProtectionService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -32,23 +34,26 @@ export class PlatformProtectionService {
 
   @Cron('*/30 * * * *')
   async runProtectionSweep(): Promise<void> {
-    this.logger.log('🛡️ PLATFORM PROTECTION ENGINE: Starting sweep...');
+    const __cronResult = await this.cronLock.run('ai:platform-protection', 1800 * 1000, async () => {
+      this.logger.log('🛡️ PLATFORM PROTECTION ENGINE: Starting sweep...');
 
-    const results = await Promise.allSettled([
-      this.checkInventoryIntegrity(),
-      this.checkTenantIsolation(),
-      this.checkFinancialAnomalies(),
-      this.checkSystemHealth(),
-      this.checkSessionIntegrity(),
-      this.checkWmsIntegrity(),
-    ]);
+      const results = await Promise.allSettled([
+        this.checkInventoryIntegrity(),
+        this.checkTenantIsolation(),
+        this.checkFinancialAnomalies(),
+        this.checkSystemHealth(),
+        this.checkSessionIntegrity(),
+        this.checkWmsIntegrity(),
+      ]);
 
-    const failures = results.filter(r => r.status === 'rejected');
-    if (failures.length > 0) {
-      this.logger.error(`Protection sweep: ${failures.length} check(s) failed internally`);
-    }
+      const failures = results.filter(r => r.status === 'rejected');
+      if (failures.length > 0) {
+        this.logger.error(`Protection sweep: ${failures.length} check(s) failed internally`);
+      }
 
-    this.logger.log('🛡️ PLATFORM PROTECTION ENGINE: Sweep complete.');
+      this.logger.log('🛡️ PLATFORM PROTECTION ENGINE: Sweep complete.');
+    });
+    return __cronResult ?? undefined;
   }
 
 

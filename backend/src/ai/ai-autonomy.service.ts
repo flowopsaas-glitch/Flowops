@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { Cron } from '@nestjs/schedule';
@@ -16,6 +17,7 @@ export class AiAutonomyService {
     private readonly discovery: AiDiscoveryService,
     private readonly devops: AiDevOpsService,
     private readonly config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   /**
@@ -25,21 +27,24 @@ export class AiAutonomyService {
    */
   @Cron('0 */4 * * *')
   async performIntelligenceSweep(): Promise<void> {
-    this.logger.log('🚀 CLAW: Initiating multi-tool intelligence sweep...');
+    const __cronResult = await this.cronLock.run('ai:intelligence-sweep', 3600 * 1000, async () => {
+      this.logger.log('🚀 CLAW: Initiating multi-tool intelligence sweep...');
 
-    try {
-      // Run security and observability audits concurrently without unhandled exclusions
-      await Promise.allSettled([
-        this.runSemgrepAudit(),    // Pattern-based security analysis
-        this.runTrivyAudit(),      // Native dependency supply chain security
-        this.syncSigNozMetrics(),  // Performance infrastructure analysis
-        this.auditEmailLogistics() // Logistics extraction pipeline execution
-      ]);
+      try {
+        // Run security and observability audits concurrently without unhandled exclusions
+        await Promise.allSettled([
+          this.runSemgrepAudit(),    // Pattern-based security analysis
+          this.runTrivyAudit(),      // Native dependency supply chain security
+          this.syncSigNozMetrics(),  // Performance infrastructure analysis
+          this.auditEmailLogistics() // Logistics extraction pipeline execution
+        ]);
       
-      this.logger.log('✅ CLAW: Intelligence sweep completed successfully.');
-    } catch (err: any) {
-      this.logger.error(`Critical systemic structural failure in CLAW Intelligence Sweep: ${err.message}`);
-    }
+        this.logger.log('✅ CLAW: Intelligence sweep completed successfully.');
+      } catch (err: any) {
+        this.logger.error(`Critical systemic structural failure in CLAW Intelligence Sweep: ${err.message}`);
+      }
+    });
+    return __cronResult ?? undefined;
   }
 
   /** 

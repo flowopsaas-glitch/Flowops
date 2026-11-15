@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
@@ -105,6 +106,7 @@ export class PredictiveDeliveryService {
   constructor(
     private prisma: PrismaService,
     private config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -573,49 +575,52 @@ export class PredictiveDeliveryService {
 
   @Cron('0 3 * * *')
   async rebuildIntelligence() {
-    this.logger.log('DELIVERY INTELLIGENCE: Rebuilding zone statistics...');
+    const __cronResult = await this.cronLock.run('intel:rebuild', 3600 * 1000, async () => {
+      this.logger.log('DELIVERY INTELLIGENCE: Rebuilding zone statistics...');
 
-    const companies = await this.prisma.company.findMany({
-      where: { isActive: true },
-      select: { id: true },
-    });
+      const companies = await this.prisma.company.findMany({
+        where: { isActive: true },
+        select: { id: true },
+      });
 
-    for (const company of companies) {
-      try {
-        // Count deliveries per zone for this company (last 90 days)
-        const since = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
-        const stats = await this.prisma.waybill.groupBy({
-          by: ['status'],
-          where: { companyId: company.id, createdAt: { gte: since }, status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] } },
-          _count: { _all: true },
-        });
-
-        const total = stats.reduce((s, x) => s + x._count._all, 0);
-        const delivered = stats.find(s => s.status === 'DELIVERED')?._count._all || 0;
-        const failed = stats.find(s => s.status === 'FAILED_DELIVERY')?._count._all || 0;
-        const returned = stats.find(s => s.status === 'RETURNED')?._count._all || 0;
-        const successRate = total > 0 ? Math.round((delivered / total) * 100) : 0;
-
-        if (total > 0) {
-          // PERSIST the snapshot so the "learning" is durable and queryable
-          // over time (was previously only logged — a no-op learning engine).
-          await this.prisma.deliveryIntelligenceStat.create({
-            data: {
-              companyId: company.id,
-              windowDays: 90,
-              totalDeliveries: total,
-              delivered, failed, returned,
-              successRate,
-            },
+      for (const company of companies) {
+        try {
+          // Count deliveries per zone for this company (last 90 days)
+          const since = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+          const stats = await this.prisma.waybill.groupBy({
+            by: ['status'],
+            where: { companyId: company.id, createdAt: { gte: since }, status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] } },
+            _count: { _all: true },
           });
-          this.logger.log(`Intelligence[${company.id.slice(-8)}]: ${total} deliveries (${successRate}% success, 90d window) — persisted`);
-        }
-      } catch (err: any) {
-        this.logger.warn(`Intelligence rebuild failed for ${company.id}: ${err.message}`);
-      }
-    }
 
-    this.logger.log('DELIVERY INTELLIGENCE: Rebuild complete.');
+          const total = stats.reduce((s, x) => s + x._count._all, 0);
+          const delivered = stats.find(s => s.status === 'DELIVERED')?._count._all || 0;
+          const failed = stats.find(s => s.status === 'FAILED_DELIVERY')?._count._all || 0;
+          const returned = stats.find(s => s.status === 'RETURNED')?._count._all || 0;
+          const successRate = total > 0 ? Math.round((delivered / total) * 100) : 0;
+
+          if (total > 0) {
+            // PERSIST the snapshot so the "learning" is durable and queryable
+            // over time (was previously only logged — a no-op learning engine).
+            await this.prisma.deliveryIntelligenceStat.create({
+              data: {
+                companyId: company.id,
+                windowDays: 90,
+                totalDeliveries: total,
+                delivered, failed, returned,
+                successRate,
+              },
+            });
+            this.logger.log(`Intelligence[${company.id.slice(-8)}]: ${total} deliveries (${successRate}% success, 90d window) — persisted`);
+          }
+        } catch (err: any) {
+          this.logger.warn(`Intelligence rebuild failed for ${company.id}: ${err.message}`);
+        }
+      }
+
+      this.logger.log('DELIVERY INTELLIGENCE: Rebuild complete.');
+    });
+    return __cronResult ?? undefined;
   }
 
   // ══════════════════════════════════════════════════════════════════════════

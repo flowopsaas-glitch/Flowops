@@ -318,11 +318,25 @@ export class CodSettlementService {
       // A competing request with the same key may have committed while this
       // transaction was waiting on the wallet row or unique index. Return that
       // original result after the failed transaction has rolled back.
-      const wallet = await this.prisma.driverWallet.findUnique({ where: { driverId } });
-      if (wallet) {
-        const replay = await this.settlementReplay(this.prisma, wallet.id, idempotencyKey, fingerprint);
-        if (replay) return replay;
-      }
+      // DriverWallet has no companyId column — the tenant is only reachable
+      // through driverId -> Driver. A bare findUnique here therefore resolves
+      // ANOTHER tenant's wallet, and this catch also runs when the driver
+      // lookup above failed precisely because the driver belongs to another
+      // company. That path answered with a foreign tenant's settlement figures
+      // (and a ConflictException otherwise, which is a cross-tenant oracle for
+      // whether a given idempotency key exists).
+      //
+      // Resolve the wallet through the driver relation, inside the tenant
+      // context, so a driver from another company simply resolves to nothing.
+      const replay = await this.prisma.withTenant(companyId, async (tx) => {
+        const wallet = await tx.driverWallet.findFirst({
+          where: { driverId, driver: { companyId } },
+          select: { id: true },
+        });
+        if (!wallet) return null;
+        return this.settlementReplay(tx, wallet.id, idempotencyKey, fingerprint);
+      });
+      if (replay) return replay;
       throw error;
     }
   }

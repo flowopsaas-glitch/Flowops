@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
@@ -47,6 +48,7 @@ export class AutopilotService {
     private readonly config: ConfigService,
     private readonly gateway: EventsGateway,
     private readonly notifications: NotificationsService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ── Feature gating ─────────────────────────────────────────────────────────
@@ -448,34 +450,37 @@ export class AutopilotService {
   /** Hourly: run autopilot for every Enterprise tenant that has it switched on. */
   @Cron('0 * * * *')
   async scheduledSweep(): Promise<void> {
-    let companies: { id: string }[] = [];
-    try {
-      companies = (await this.prisma.company.findMany({
-        where: { isActive: true, autopilotEnabled: true } as any,
-        select: { id: true },
-      })) as any;
-    } catch (e: any) {
-      this.logger.error(`Autopilot sweep could not list tenants: ${e.message}`);
-      return;
-    }
-    if (companies.length === 0) return;
+    const __cronResult = await this.cronLock.run('autopilot:sweep', 3600 * 1000, async () => {
+      let companies: { id: string }[] = [];
+      try {
+        companies = (await this.prisma.company.findMany({
+          where: { isActive: true, autopilotEnabled: true } as any,
+          select: { id: true },
+        })) as any;
+      } catch (e: any) {
+        this.logger.error(`Autopilot sweep could not list tenants: ${e.message}`);
+        return;
+      }
+      if (companies.length === 0) return;
 
-    this.logger.log(`Autopilot sweep across ${companies.length} tenant(s)...`);
+      this.logger.log(`Autopilot sweep across ${companies.length} tenant(s)...`);
 
-    // Batch process (3 at a time) instead of sequential with per-company feature check
-    for (let i = 0; i < companies.length; i += 3) {
-      const batch = companies.slice(i, i + 3);
-      await Promise.allSettled(batch.map(async (c) => {
-        try {
-          if (!(await this.billing.hasFeature(c.id, 'clawAutopilot'))) return;
-          const res = await this.run(c.id, true);
-          if (res.executed > 0) {
-            this.logger.log(`Autopilot[${c.id.slice(-8)}]: executed ${res.executed}/${res.totalSignals} signals.`);
+      // Batch process (3 at a time) instead of sequential with per-company feature check
+      for (let i = 0; i < companies.length; i += 3) {
+        const batch = companies.slice(i, i + 3);
+        await Promise.allSettled(batch.map(async (c) => {
+          try {
+            if (!(await this.billing.hasFeature(c.id, 'clawAutopilot'))) return;
+            const res = await this.run(c.id, true);
+            if (res.executed > 0) {
+              this.logger.log(`Autopilot[${c.id.slice(-8)}]: executed ${res.executed}/${res.totalSignals} signals.`);
+            }
+          } catch (e: any) {
+            this.logger.error(`Autopilot run failed for ${c.id}: ${e.message}`);
           }
-        } catch (e: any) {
-          this.logger.error(`Autopilot run failed for ${c.id}: ${e.message}`);
-        }
-      }));
-    }
+        }));
+      }
+    });
+    return __cronResult ?? undefined;
   }
 }

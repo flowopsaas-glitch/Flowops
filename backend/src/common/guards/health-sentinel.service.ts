@@ -1,3 +1,4 @@
+import { CronLockService } from '../../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -62,72 +63,76 @@ export class HealthSentinelService {
   constructor(
     private prisma: PrismaService,
     private config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   /** Every 2 minutes: comprehensive health check. */
   @Cron('*/2 * * * *')
   async performHealthCheck() {
-    const issues: string[] = [];
-    const startTime = Date.now();
+    const __cronResult = await this.cronLock.run('health:sentinel', 120 * 1000, async () => {
+      const issues: string[] = [];
+      const startTime = Date.now();
 
-    // 1. Database connectivity
-    const dbStatus = await this.checkDatabase();
-    if (dbStatus !== 'healthy') {
-      issues.push(`Database: ${dbStatus}`);
-      this.consecutiveDbFailures++;
-      if (this.consecutiveDbFailures >= HealthSentinelService.DB_FAILURE_THRESHOLD) {
-        this.logger.error(`CRITICAL: Database unreachable for ${this.consecutiveDbFailures} consecutive checks`);
+      // 1. Database connectivity
+      const dbStatus = await this.checkDatabase();
+      if (dbStatus !== 'healthy') {
+        issues.push(`Database: ${dbStatus}`);
+        this.consecutiveDbFailures++;
+        if (this.consecutiveDbFailures >= HealthSentinelService.DB_FAILURE_THRESHOLD) {
+          this.logger.error(`CRITICAL: Database unreachable for ${this.consecutiveDbFailures} consecutive checks`);
+        }
+      } else {
+        if (this.consecutiveDbFailures > 0) {
+          this.logger.log('Database connectivity restored.');
+        }
+        this.consecutiveDbFailures = 0;
       }
-    } else {
-      if (this.consecutiveDbFailures > 0) {
-        this.logger.log('Database connectivity restored.');
+
+      // 2. Memory check
+      const memStatus = this.checkMemory();
+      if (memStatus !== 'healthy') {
+        issues.push(`Memory: ${memStatus} (${this.getMemoryUsageMb()}MB heap used)`);
       }
-      this.consecutiveDbFailures = 0;
-    }
 
-    // 2. Memory check
-    const memStatus = this.checkMemory();
-    if (memStatus !== 'healthy') {
-      issues.push(`Memory: ${memStatus} (${this.getMemoryUsageMb()}MB heap used)`);
-    }
+      // 3. Event loop lag
+      const eventLoopStatus = await this.checkEventLoop();
+      if (eventLoopStatus !== 'healthy') {
+        issues.push(`Event loop: ${eventLoopStatus}`);
+      }
 
-    // 3. Event loop lag
-    const eventLoopStatus = await this.checkEventLoop();
-    if (eventLoopStatus !== 'healthy') {
-      issues.push(`Event loop: ${eventLoopStatus}`);
-    }
+      // 4. Disk space — a full disk on a small VPS = Postgres write failure = outage.
+      const { status: diskStatus, usedPct: diskUsedPct } = await this.checkDisk();
+      if (diskStatus === 'critical') {
+        issues.push(`Disk: CRITICAL (${diskUsedPct}% used — free space NOW: docker image prune -f)`);
+        this.logger.error(`CRITICAL: disk ${diskUsedPct}% full. Postgres writes will fail when full. Run: docker image prune -f`);
+      } else if (diskStatus === 'warning') {
+        issues.push(`Disk: warning (${diskUsedPct}% used)`);
+      }
 
-    // 4. Disk space — a full disk on a small VPS = Postgres write failure = outage.
-    const { status: diskStatus, usedPct: diskUsedPct } = await this.checkDisk();
-    if (diskStatus === 'critical') {
-      issues.push(`Disk: CRITICAL (${diskUsedPct}% used — free space NOW: docker image prune -f)`);
-      this.logger.error(`CRITICAL: disk ${diskUsedPct}% full. Postgres writes will fail when full. Run: docker image prune -f`);
-    } else if (diskStatus === 'warning') {
-      issues.push(`Disk: warning (${diskUsedPct}% used)`);
-    }
+      // Update status
+      this.lastStatus = {
+        database: dbStatus,
+        memory: memStatus,
+        eventLoop: eventLoopStatus,
+        disk: diskStatus,
+        diskUsedPct,
+        uptime: process.uptime(),
+        lastCheck: new Date().toISOString(),
+        issues,
+      };
 
-    // Update status
-    this.lastStatus = {
-      database: dbStatus,
-      memory: memStatus,
-      eventLoop: eventLoopStatus,
-      disk: diskStatus,
-      diskUsedPct,
-      uptime: process.uptime(),
-      lastCheck: new Date().toISOString(),
-      issues,
-    };
+      // Log if there are issues
+      if (issues.length > 0) {
+        this.logger.warn(`Health check found ${issues.length} issue(s): ${issues.join('; ')}`);
+      }
 
-    // Log if there are issues
-    if (issues.length > 0) {
-      this.logger.warn(`Health check found ${issues.length} issue(s): ${issues.join('; ')}`);
-    }
-
-    // Log periodic healthy status (every 30 min = every 15th check)
-    const checkDurationMs = Date.now() - startTime;
-    if (issues.length === 0 && Math.floor(process.uptime() / 120) % 15 === 0) {
-      this.logger.log(`System healthy (uptime: ${Math.round(process.uptime() / 3600)}h, check: ${checkDurationMs}ms)`);
-    }
+      // Log periodic healthy status (every 30 min = every 15th check)
+      const checkDurationMs = Date.now() - startTime;
+      if (issues.length === 0 && Math.floor(process.uptime() / 120) % 15 === 0) {
+        this.logger.log(`System healthy (uptime: ${Math.round(process.uptime() / 3600)}h, check: ${checkDurationMs}ms)`);
+      }
+    });
+    return __cronResult ?? undefined;
   }
 
   /** Get current health status (used by /health endpoint). */

@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
@@ -15,13 +16,18 @@ const EMISSION_FACTORS: Record<string, number> = {
 export class EsgService {
   private readonly logger = new Logger(EsgService.name);
 
-  constructor(private prisma: PrismaService) {}
+  constructor(private prisma: PrismaService
+    private readonly cronLock: CronLockService,
+  ) {}
 
   /** Daily cron: recompute current month's carbon report for all active companies. */
   @Cron('0 6 * * *') // 06:00 daily
   async scheduledCompute() {
-    try { await this.computeAll(); }
-    catch (err) { this.logger.warn(`ESG compute failed: ${err}`); }
+    const __cronResult = await this.cronLock.run('esg:compute', 3600 * 1000, async () => {
+      try { await this.computeAll(); }
+      catch (err) { this.logger.warn(`ESG compute failed: ${err}`); }
+    });
+    return __cronResult ?? undefined;
   }
 
   async computeAll() {

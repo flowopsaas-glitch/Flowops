@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import {
   BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException,
 } from '@nestjs/common';
@@ -61,6 +62,7 @@ export class RailSlotService {
     private readonly billing: BillingService,
     private readonly audit: AuditService,
     private readonly outbox: OutboxService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ── plumbing ───────────────────────────────────────────────────────────────
@@ -1042,14 +1044,17 @@ export class RailSlotService {
 
   @Cron(CronExpression.EVERY_HOUR)
   async scheduledSweeps() {
-    try {
-      const m = await this.runMobilisationSweep();
-      const c = await this.runComplianceExpirySweep();
-      if (m.forfeitureFlagged || m.expired || c.expired) {
-        this.logger.log(`Rail sweeps: ${m.forfeitureFlagged} slot(s) flagged for forfeiture, ${m.expired} slot(s) expired, ${c.expired} document(s) expired.`);
+    const __cronResult = await this.cronLock.run('rail:slot-sweeps', 3600 * 1000, async () => {
+      try {
+        const m = await this.runMobilisationSweep();
+        const c = await this.runComplianceExpirySweep();
+        if (m.forfeitureFlagged || m.expired || c.expired) {
+          this.logger.log(`Rail sweeps: ${m.forfeitureFlagged} slot(s) flagged for forfeiture, ${m.expired} slot(s) expired, ${c.expired} document(s) expired.`);
+        }
+      } catch (err) {
+        this.logger.warn(`Rail sweeps failed: ${err}`);
       }
-    } catch (err) {
-      this.logger.warn(`Rail sweeps failed: ${err}`);
-    }
+    });
+    return __cronResult ?? undefined;
   }
 }

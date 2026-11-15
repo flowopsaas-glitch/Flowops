@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
@@ -118,6 +119,7 @@ export class VesselTrackingService {
     private prisma: PrismaService,
     private config: ConfigService,
     private ais: AisStreamService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -378,53 +380,56 @@ export class VesselTrackingService {
 
   @Cron('0 */6 * * *')
   async monitorInTransitVessels() {
-    this.logger.log('VESSEL INTELLIGENCE: Checking in-transit ocean shipments...');
+    const __cronResult = await this.cronLock.run('fwd:vessel-monitor', 21600 * 1000, async () => {
+      this.logger.log('VESSEL INTELLIGENCE: Checking in-transit ocean shipments...');
 
-    const departedFiles = await this.prisma.shipmentFile.findMany({
-      where: { mode: 'OCEAN', status: { in: ['DEPARTED', 'LOADED'] } },
-      select: { id: true, companyId: true, fileNumber: true, vesselVoyage: true, pod: true, eta: true },
-      take: 1000, // Cap to prevent unbounded loops
+      const departedFiles = await this.prisma.shipmentFile.findMany({
+        where: { mode: 'OCEAN', status: { in: ['DEPARTED', 'LOADED'] } },
+        select: { id: true, companyId: true, fileNumber: true, vesselVoyage: true, pod: true, eta: true },
+        take: 1000, // Cap to prevent unbounded loops
+      });
+
+      if (departedFiles.length === 0) return;
+
+      // Filter to only those with CRITICAL congestion (in-memory, no extra queries)
+      // The sweep itself is platform-wide on purpose: one vessel congestion feed
+      // serves every tenant, and this cron has no tenant to scope by. The
+      // companyId is therefore carried on every row so the writes that follow
+      // can still be tenant-scoped — reading across tenants is the job, writing
+      // across them is not.
+      const criticalUpdates: Array<{ id: string; companyId: string; aiRiskScore: number; aiRiskNote: string }> = [];
+      for (const file of departedFiles) {
+        const congestion = this.getPortCongestion(file.pod || '');
+        if (congestion && congestion.congestionLevel === 'CRITICAL' && file.eta) {
+          criticalUpdates.push({
+            id: file.id,
+            companyId: file.companyId,
+            aiRiskScore: Math.min(100, (congestion.avgWaitDays * 8)),
+            aiRiskNote: `Port ${congestion.portName} critically congested (${congestion.avgWaitDays}d avg wait). Expect ${congestion.avgWaitDays} additional days beyond carrier ETA. Demurrage risk HIGH.`,
+          });
+        }
+      }
+
+      // Batch update only critical shipments (parallel, 10 at a time).
+      // Each update enters the tenant of its own file, so a row cannot be
+      // written by a connection that never named the tenant that owns it.
+      if (criticalUpdates.length > 0) {
+        for (let i = 0; i < criticalUpdates.length; i += 10) {
+          const batch = criticalUpdates.slice(i, i + 10);
+          await Promise.allSettled(batch.map(u =>
+            this.prisma.withTenant(u.companyId, (tx) =>
+              tx.shipmentFile.update({
+                where: { id: u.id },
+                data: { aiRiskScore: u.aiRiskScore, aiRiskNote: u.aiRiskNote },
+              }),
+            ),
+          ));
+        }
+      }
+
+      this.logger.log(`VESSEL INTELLIGENCE: Checked ${departedFiles.length} shipments, updated ${criticalUpdates.length} critical`);
     });
-
-    if (departedFiles.length === 0) return;
-
-    // Filter to only those with CRITICAL congestion (in-memory, no extra queries)
-    // The sweep itself is platform-wide on purpose: one vessel congestion feed
-    // serves every tenant, and this cron has no tenant to scope by. The
-    // companyId is therefore carried on every row so the writes that follow
-    // can still be tenant-scoped — reading across tenants is the job, writing
-    // across them is not.
-    const criticalUpdates: Array<{ id: string; companyId: string; aiRiskScore: number; aiRiskNote: string }> = [];
-    for (const file of departedFiles) {
-      const congestion = this.getPortCongestion(file.pod || '');
-      if (congestion && congestion.congestionLevel === 'CRITICAL' && file.eta) {
-        criticalUpdates.push({
-          id: file.id,
-          companyId: file.companyId,
-          aiRiskScore: Math.min(100, (congestion.avgWaitDays * 8)),
-          aiRiskNote: `Port ${congestion.portName} critically congested (${congestion.avgWaitDays}d avg wait). Expect ${congestion.avgWaitDays} additional days beyond carrier ETA. Demurrage risk HIGH.`,
-        });
-      }
-    }
-
-    // Batch update only critical shipments (parallel, 10 at a time).
-    // Each update enters the tenant of its own file, so a row cannot be
-    // written by a connection that never named the tenant that owns it.
-    if (criticalUpdates.length > 0) {
-      for (let i = 0; i < criticalUpdates.length; i += 10) {
-        const batch = criticalUpdates.slice(i, i + 10);
-        await Promise.allSettled(batch.map(u =>
-          this.prisma.withTenant(u.companyId, (tx) =>
-            tx.shipmentFile.update({
-              where: { id: u.id },
-              data: { aiRiskScore: u.aiRiskScore, aiRiskNote: u.aiRiskNote },
-            }),
-          ),
-        ));
-      }
-    }
-
-    this.logger.log(`VESSEL INTELLIGENCE: Checked ${departedFiles.length} shipments, updated ${criticalUpdates.length} critical`);
+    return __cronResult ?? undefined;
   }
 
   // ══════════════════════════════════════════════════════════════════════════

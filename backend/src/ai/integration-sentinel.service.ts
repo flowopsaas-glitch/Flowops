@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
@@ -29,6 +30,7 @@ export class IntegrationSentinelService {
   constructor(
     private readonly config: ConfigService,
     private readonly prisma: PrismaService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ── HTTP helper with timeout ─────────────────────────────────────────────
@@ -266,10 +268,13 @@ export class IntegrationSentinelService {
   /** Daily sweep at 07:00 — proactively flags broken integrations. */
   @Cron('0 7 * * *')
   async scheduledSweep(): Promise<void> {
-    try {
-      await this.runAndPersist();
-    } catch (e: any) {
-      this.logger.error(`Scheduled integration sweep failed: ${e.message}`);
-    }
+    const __cronResult = await this.cronLock.run('ai:integration-sentinel', 3600 * 1000, async () => {
+      try {
+        await this.runAndPersist();
+      } catch (e: any) {
+        this.logger.error(`Scheduled integration sweep failed: ${e.message}`);
+      }
+    });
+    return __cronResult ?? undefined;
   }
 }

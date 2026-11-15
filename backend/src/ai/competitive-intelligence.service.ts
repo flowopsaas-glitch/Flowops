@@ -1,3 +1,4 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
@@ -155,45 +156,49 @@ export class CompetitiveIntelligenceService {
     private readonly prisma: PrismaService,
     private readonly gateway: EventsGateway,
     private readonly config: ConfigService,
+    private readonly cronLock: CronLockService,
   ) {}
 
   // ── Weekly cron: every Monday at 08:00 ────────────────────────────────────
 
   @Cron('0 8 * * 1')
   async weeklyIntelligenceSweep() {
-    const startedAt = Date.now();
-    this.logger.log('🌐 CLAW INTEL: Starting weekly competitive sweep...');
+    const __cronResult = await this.cronLock.run('ai:weekly-intel', 3600 * 1000, async () => {
+      const startedAt = Date.now();
+      this.logger.log('🌐 CLAW INTEL: Starting weekly competitive sweep...');
 
-    const companies = await this.prisma.company.findMany({
-      where: { isActive: true },
-      select: { id: true },
-    });
+      const companies = await this.prisma.company.findMany({
+        where: { isActive: true },
+        select: { id: true },
+      });
 
-    let ok = 0;
-    let failed = 0;
-    let totalInsights = 0;
-    for (const company of companies) {
-      try {
-        const report = await this.runSweep(company.id);
-        await this.persistAndBroadcast(company.id, report);
-        ok += 1;
-        totalInsights += report.insights.length;
-      } catch (err: any) {
-        failed += 1;
-        this.logger.error(`Intel sweep failed for company ${company.id}: ${err.message}`);
+      let ok = 0;
+      let failed = 0;
+      let totalInsights = 0;
+      for (const company of companies) {
+        try {
+          const report = await this.runSweep(company.id);
+          await this.persistAndBroadcast(company.id, report);
+          ok += 1;
+          totalInsights += report.insights.length;
+        } catch (err: any) {
+          failed += 1;
+          this.logger.error(`Intel sweep failed for company ${company.id}: ${err.message}`);
+        }
       }
-    }
 
-    const durationMs = Date.now() - startedAt;
-    // Structured summary so a fully-failing sweep is distinguishable from a
-    // quiet week in the logs/metrics (previously both looked like "complete").
-    this.logger.log(
-      `✅ CLAW INTEL: Weekly sweep complete — companies=${companies.length} ok=${ok} failed=${failed} ` +
-      `insights=${totalInsights} durationMs=${durationMs}`,
-    );
-    if (companies.length > 0 && ok === 0) {
-      this.logger.error('🚨 CLAW INTEL: sweep produced ZERO successful company runs — check AI/search provider keys and connectivity.');
-    }
+      const durationMs = Date.now() - startedAt;
+      // Structured summary so a fully-failing sweep is distinguishable from a
+      // quiet week in the logs/metrics (previously both looked like "complete").
+      this.logger.log(
+        `✅ CLAW INTEL: Weekly sweep complete — companies=${companies.length} ok=${ok} failed=${failed} ` +
+        `insights=${totalInsights} durationMs=${durationMs}`,
+      );
+      if (companies.length > 0 && ok === 0) {
+        this.logger.error('🚨 CLAW INTEL: sweep produced ZERO successful company runs — check AI/search provider keys and connectivity.');
+      }
+    });
+    return __cronResult ?? undefined;
   }
 
   // ── Manual trigger (called from controller) ───────────────────────────────
