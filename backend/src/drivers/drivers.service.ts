@@ -75,12 +75,16 @@ export class DriversService {
     const where: any = { companyId };
     if (query?.status) where.status = query.status;
     if (query?.branchId) where.branchId = query.branchId;
-    const rows = await this.prisma.driver.findMany({ where, include: { branch: true }, orderBy: { name: 'asc' } });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({ where, include: { branch: true }, orderBy: { name: 'asc' } }),
+    );
     return rows.map(withoutDriverSecrets);
   }
 
   async findOne(id: string, companyId: string) {
-    const driver = await this.prisma.driver.findFirst({ where: { id, companyId } });
+    const driver = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findFirst({ where: { id, companyId } }),
+    );
     if (!driver) throw new NotFoundException('Driver not found');
     return withoutDriverSecrets(driver);
   }
@@ -91,16 +95,19 @@ export class DriversService {
    * using the app in a DRIVER role for testing, not a real field driver).
    */
   async findMine(userId: string, companyId: string) {
-    const driver = await this.prisma.driver.findFirst({
-      where: { userId, companyId, isActive: true },
-    });
+    const driver = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findFirst({ where: { userId, companyId, isActive: true } }),
+    );
     return driver ? withoutDriverSecrets(driver) : driver;
   }
 
   async create(companyId: string, dto: any) {
     await this.billing.assertCanCreate(companyId, 'driver');
     const data = await this.normaliseDriverData(dto);
-    return withoutDriverSecrets(await this.prisma.driver.create({ data: { ...data, companyId } as any }));
+    const created = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.create({ data: { ...data, companyId } as any }),
+    );
+    return withoutDriverSecrets(created);
   }
 
   async update(id: string, companyId: string, dto: any) {
@@ -111,10 +118,12 @@ export class DriversService {
 
   async updateLocation(id: string, companyId: string, lat: number, lng: number) {
     // Tenant-scoped: never let one company move another company's driver.
-    const res = await this.prisma.driver.updateMany({
-      where: { id, companyId },
-      data: { lastLat: lat, lastLng: lng, lastSeen: new Date() },
-    });
+    const res = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.updateMany({
+        where: { id, companyId },
+        data: { lastLat: lat, lastLng: lng, lastSeen: new Date() },
+      }),
+    );
     if (res.count === 0) throw new NotFoundException('Driver not found');
     return { updated: true };
   }
@@ -159,6 +168,17 @@ export class DriversService {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
+    // NOT wrapped in withTenant, deliberately.
+    //
+    // Every other read in this service runs inside withTenant so RLS sees the
+    // tenant. This one does not, because a $transaction binds a single
+    // connection: these five aggregates currently run in parallel across the
+    // pool, and wrapping them would serialise them onto one connection — the
+    // field-ops board is a dashboard, and that is the wrong place to trade
+    // latency. Each query already filters on companyId.
+    //
+    // Revisit when the pool is sized for it, or if these aggregates are ever
+    // moved behind a cache. Tracked as remaining work by the Phase 2 readout.
     const [drivers, activeCollections, activeShipments] = await Promise.all([
       this.prisma.driver.findMany({
         where: { companyId, isActive: true },
@@ -217,7 +237,8 @@ export class DriversService {
 
   /** Returns all drivers with their fleet status for the maintenance dashboard. */
   async fleetDashboard(companyId: string) {
-    const drivers = await this.prisma.driver.findMany({
+    const drivers = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
       where: { companyId, isActive: true },
       select: {
         id: true, name: true, vehicleType: true, vehicleReg: true, status: true,
@@ -229,7 +250,8 @@ export class DriversService {
         },
       },
       orderBy: { name: 'asc' },
-    });
+      }),
+    );
 
     const now = new Date();
     return drivers.map((d) => {

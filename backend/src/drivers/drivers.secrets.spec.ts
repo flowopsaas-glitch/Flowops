@@ -40,16 +40,25 @@ const storedDriver = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-type MockPrisma = { driver: Record<string, jest.Mock> };
+type MockPrisma = {
+  driver: Record<string, jest.Mock>;
+  withTenant: jest.Mock;
+};
 
-const makePrisma = (): MockPrisma => ({
-  driver: {
-    findMany: jest.fn(),
-    findFirst: jest.fn(),
-    create: jest.fn(),
-    update: jest.fn(),
-  },
-});
+const makePrisma = (): MockPrisma => {
+  const prisma = {
+    driver: {
+      findMany: jest.fn(),
+      findFirst: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn(),
+    },
+  } as unknown as MockPrisma;
+  // Reads now run inside withTenant so RLS sees the tenant. `tx` is the
+  // client, so hand the callback the double itself.
+  prisma.withTenant = jest.fn((_companyId: string, fn: (tx: MockPrisma) => unknown) => fn(prisma));
+  return prisma;
+};
 
 const makeService = (prisma: MockPrisma) =>
   new DriversService(

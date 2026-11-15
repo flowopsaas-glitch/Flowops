@@ -26,11 +26,14 @@ describe('legacy driver service-log route', () => {
 
   it('forwards the route driver and stable idempotency key to the shared atomic service', async () => {
     const persisted = { id: 'service-1', driverId: routeDriverId, idempotencyKey };
-    const prisma = {
+    const prisma: any = {
       driver: {
         findFirst: jest.fn().mockResolvedValue({ id: routeDriverId, companyId: tenantId }),
       },
-    } as unknown as PrismaService;
+    };
+    // Reads run inside withTenant so RLS sees the tenant; tx is the client, so
+    // the callback gets the whole double back.
+    prisma.withTenant = jest.fn((_c: string, fn: any) => fn(prisma));
     const logService = jest.fn().mockResolvedValue(persisted);
     const fleet = { logService } as unknown as FleetMaintenanceService;
     const service = new DriversService(prisma, {} as BillingService, fleet);
@@ -60,7 +63,8 @@ describe('legacy driver service-log route', () => {
   it('does not delegate a route for another tenant or nonexistent driver', async () => {
     const prisma = {
       driver: { findFirst: jest.fn().mockResolvedValue(null) },
-    } as unknown as PrismaService;
+    } as any;
+    (prisma as any).withTenant = jest.fn((_c: string, fn: any) => fn(prisma));
     const fleet = { logService: jest.fn() } as unknown as FleetMaintenanceService;
     const service = new DriversService(prisma, {} as BillingService, fleet);
 
