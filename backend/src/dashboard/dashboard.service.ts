@@ -381,30 +381,57 @@ export class DashboardService {
       arriving7, arriving14, etaExceptions,
       customsByStatus, charges, openContainers, recentFiles,
     ] = await Promise.all([
-      this.prisma.shipmentFile.count({ where: { companyId } }),
-      this.prisma.shipmentFile.count({ where: { companyId, status: OPEN } }),
-      this.prisma.shipmentFile.groupBy({ by: ['mode'], where: { companyId }, _count: { _all: true } }),
-      this.prisma.shipmentFile.groupBy({ by: ['direction'], where: { companyId }, _count: { _all: true } }),
-      this.prisma.shipmentFile.count({ where: { companyId, status: OPEN, eta: { gte: now, lte: in7 } } }),
-      this.prisma.shipmentFile.count({ where: { companyId, status: OPEN, eta: { gte: now, lte: in14 } } }),
-      this.prisma.shipmentFile.count({
-        where: { companyId, eta: { lt: now }, status: { notIn: ['CUSTOMS_CLEARED', 'DELIVERED', 'CANCELLED'] } as any },
-      }),
-      this.prisma.customsDeclaration.groupBy({ by: ['status'], where: { companyId }, _count: { _all: true } }),
-      this.prisma.shipmentCharge.findMany({ where: { file: { companyId } }, select: { cost: true, sell: true } }),
-      this.prisma.shipmentContainer.findMany({
-        where: { file: { companyId }, availableFrom: { not: null }, returnedAt: null },
-        select: { freeDays: true, availableFrom: true },
-      }),
-      this.prisma.shipmentFile.findMany({
-        where: { companyId },
-        orderBy: { updatedAt: 'desc' },
-        take: 8,
-        select: {
-          id: true, fileNumber: true, mode: true, direction: true, status: true,
-          pol: true, pod: true, eta: true, aiRiskScore: true, consigneeName: true,
-        },
-      }),
+      // One withTenant per read: eleven queries sharing a single transaction
+      // would queue on one connection, and this is the forwarding overview.
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentFile.count({ where: { companyId } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentFile.count({ where: { companyId, status: OPEN } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentFile.groupBy({ by: ['mode'], where: { companyId }, _count: { _all: true } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentFile.groupBy({ by: ['direction'], where: { companyId }, _count: { _all: true } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentFile.count({ where: { companyId, status: OPEN, eta: { gte: now, lte: in7 } } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentFile.count({ where: { companyId, status: OPEN, eta: { gte: now, lte: in14 } } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentFile.count({
+          where: { companyId, eta: { lt: now }, status: { notIn: ['CUSTOMS_CLEARED', 'DELIVERED', 'CANCELLED'] } as any },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.customsDeclaration.groupBy({ by: ['status'], where: { companyId }, _count: { _all: true } }),
+      ),
+      // These two filter through `file: { companyId }` rather than on their own
+      // companyId column, so they are only transitively tenant-safe. Under RLS
+      // the join is enforced by the database as well.
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentCharge.findMany({ where: { file: { companyId } }, select: { cost: true, sell: true } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentContainer.findMany({
+          where: { file: { companyId }, availableFrom: { not: null }, returnedAt: null },
+          select: { freeDays: true, availableFrom: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipmentFile.findMany({
+          where: { companyId },
+          orderBy: { updatedAt: 'desc' },
+          take: 8,
+          select: {
+            id: true, fileNumber: true, mode: true, direction: true, status: true,
+            pol: true, pod: true, eta: true, aiRiskScore: true, consigneeName: true,
+          },
+        }),
+      ),
     ]);
 
     let revenue = 0, cost = 0;
@@ -455,78 +482,104 @@ export class DashboardService {
       todayCollections, unassignedCols, driverCounts, recentDeliveries,
       recentFailed, exceptionWaybills, driverLeaderboard, trend7, allShipments,
     ] = await Promise.all([
+      // One withTenant per read, so nine queries do not queue on the single
+      // connection one shared transaction would pin them to.
+      //
       // Today's collection counts grouped by status
-      this.prisma.collection.groupBy({
-        by: ['status'],
-        where: { companyId, createdAt: { gte: today } },
-        _count: { _all: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.collection.groupBy({
+          by: ['status'],
+          where: { companyId, createdAt: { gte: today } },
+          _count: { _all: true },
+        }),
+      ),
       // Unassigned pending collections (no driver, no shipment yet)
-      this.prisma.collection.findMany({
-        where: { companyId, status: 'PENDING', driverId: null },
-        select: { id: true, clientName: true, pickupAddress: true, createdAt: true },
-        orderBy: { createdAt: 'asc' },
-        take: 10,
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.collection.findMany({
+          where: { companyId, status: 'PENDING', driverId: null },
+          select: { id: true, clientName: true, pickupAddress: true, createdAt: true },
+          orderBy: { createdAt: 'asc' },
+          take: 10,
+        }),
+      ),
       // Driver availability counts
-      this.prisma.driver.groupBy({
-        by: ['status'],
-        where: { companyId, isActive: true },
-        _count: { _all: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.groupBy({
+          by: ['status'],
+          where: { companyId, isActive: true },
+          _count: { _all: true },
+        }),
+      ),
       // Deliveries completed today
-      this.prisma.waybill.count({
-        where: { companyId, status: 'DELIVERED', updatedAt: { gte: today } },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.count({
+          where: { companyId, status: 'DELIVERED', updatedAt: { gte: today } },
+        }),
+      ),
       // Failed/returned today
-      this.prisma.waybill.count({
-        where: { companyId, status: { in: ['FAILED_DELIVERY', 'RETURNED'] }, updatedAt: { gte: today } },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.count({
+          where: { companyId, status: { in: ['FAILED_DELIVERY', 'RETURNED'] }, updatedAt: { gte: today } },
+        }),
+      ),
       // Exception feed — failed/returned in last 24h with waybill info
-      this.prisma.waybill.findMany({
-        where: {
-          companyId,
-          status: { in: ['FAILED_DELIVERY', 'RETURNED'] },
-          updatedAt: { gte: d24 },
-        },
-        select: {
-          id: true, trackingNumber: true, status: true, updatedAt: true,
-          recipientName: true, recipientAddress: true,
-        },
-        orderBy: { updatedAt: 'desc' },
-        take: 10,
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where: {
+            companyId,
+            status: { in: ['FAILED_DELIVERY', 'RETURNED'] },
+            updatedAt: { gte: d24 },
+          },
+          select: {
+            id: true, trackingNumber: true, status: true, updatedAt: true,
+            recipientName: true, recipientAddress: true,
+          },
+          orderBy: { updatedAt: 'desc' },
+          take: 10,
+        }),
+      ),
       // Driver leaderboard — collections completed (IN_PROGRESS or COLLECTED) today per driver
-      this.prisma.collection.groupBy({
-        by: ['driverId'],
-        where: {
-          companyId,
-          driverId: { not: null },
-          status: { in: ['IN_PROGRESS', 'COLLECTED'] },
-          updatedAt: { gte: today },
-        },
-        _count: { _all: true },
-        orderBy: { _count: { driverId: 'desc' } },
-        take: 5,
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.collection.groupBy({
+          by: ['driverId'],
+          where: {
+            companyId,
+            driverId: { not: null },
+            status: { in: ['IN_PROGRESS', 'COLLECTED'] },
+            updatedAt: { gte: today },
+          },
+          _count: { _all: true },
+          orderBy: { _count: { driverId: 'desc' } },
+          take: 5,
+        }),
+      ),
       // 7-day delivery trend
-      this.prisma.waybill.findMany({
-        where: { companyId, status: 'DELIVERED', updatedAt: { gte: d7 } },
-        select: { updatedAt: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where: { companyId, status: 'DELIVERED', updatedAt: { gte: d7 } },
+          select: { updatedAt: true },
+        }),
+      ),
       // Active shipments count
-      this.prisma.shipment.count({
-        where: { companyId, status: { in: ['PENDING', 'IN_TRANSIT'] } },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipment.count({
+          where: { companyId, status: { in: ['PENDING', 'IN_TRANSIT'] } },
+        }),
+      ),
     ]);
 
     // Resolve driver names for leaderboard
     const driverIds = driverLeaderboard.map(d => d.driverId as string).filter(Boolean);
+    // Scoped: this filters on driverId alone with no companyId of its own. The
+    // ids come from a tenant-scoped groupBy so it is only transitively safe,
+    // and RLS is what makes that guarantee hold at the database.
     const driverNames = driverIds.length
-      ? await this.prisma.driver.findMany({
-          where: { id: { in: driverIds } },
-          select: { id: true, name: true, vehicleType: true, status: true },
-        })
+      ? await this.prisma.withTenant(companyId, (tx) =>
+          tx.driver.findMany({
+            where: { id: { in: driverIds } },
+            select: { id: true, name: true, vehicleType: true, status: true },
+          }),
+        )
       : [];
     const driverMap = new Map(driverNames.map(d => [d.id, d]));
 
@@ -586,23 +639,25 @@ export class DashboardService {
   async getExceptionSla(companyId: string) {
     const SLA_HOURS = 24;
     const now = Date.now();
-    const open = await this.prisma.waybill.findMany({
-      where: { companyId, status: { in: ['FAILED_DELIVERY', 'RETURNED'] } },
-      select: {
-        id: true, trackingNumber: true, status: true, updatedAt: true,
-        recipientName: true, recipientAddress: true, riskLevel: true,
-        attemptCount: true, maxAttempts: true, nextAttemptAt: true,
-        lastAttemptReasonCode: true, lastAttemptNote: true, returnToSender: true,
-        codAmount: true, codCollected: true, codDiscrepancy: true,
-        shipments: {
-          select: { driver: { select: { id: true, name: true } } },
-          orderBy: { createdAt: 'desc' },
-          take: 1,
+    const open = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findMany({
+        where: { companyId, status: { in: ['FAILED_DELIVERY', 'RETURNED'] } },
+        select: {
+          id: true, trackingNumber: true, status: true, updatedAt: true,
+          recipientName: true, recipientAddress: true, riskLevel: true,
+          attemptCount: true, maxAttempts: true, nextAttemptAt: true,
+          lastAttemptReasonCode: true, lastAttemptNote: true, returnToSender: true,
+          codAmount: true, codCollected: true, codDiscrepancy: true,
+          shipments: {
+            select: { driver: { select: { id: true, name: true } } },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
         },
-      },
-      orderBy: { updatedAt: 'asc' }, // oldest first
-      take: 500,
-    });
+        orderBy: { updatedAt: 'asc' }, // oldest first
+        take: 500,
+      }),
+    );
 
     const buckets = { lt4: 0, h4_12: 0, h12_24: 0, gt24: 0 };
     const byReason: Record<string, number> = {};
@@ -674,9 +729,10 @@ export class DashboardService {
    * always shows a fresh countdown without page reloads.
    */
   async getLiveEtas(companyId: string) {
-    const shipments = await this.prisma.shipment.findMany({
-      where: { companyId, status: 'IN_TRANSIT' },
-      include: {
+    const shipments = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipment.findMany({
+        where: { companyId, status: 'IN_TRANSIT' },
+        include: {
         driver: { select: { id: true, name: true, lastLat: true, lastLng: true } },
         waybill: {
           select: {
@@ -687,7 +743,8 @@ export class DashboardService {
           },
         },
       },
-    });
+      }),
+    );
 
     return shipments
       .filter(
@@ -723,24 +780,30 @@ export class DashboardService {
   async getActivities(companyId: string, limit = 20) {
     // Recent waybill events + collections as activity feed
     const [waybills, collections, notifications] = await Promise.all([
-      this.prisma.waybill.findMany({
-        where: { companyId },
-        orderBy: { updatedAt: 'desc' },
-        take: 10,
-        select: { id: true, trackingNumber: true, status: true, updatedAt: true, recipientName: true },
-      }),
-      this.prisma.collection.findMany({
-        where: { companyId },
-        orderBy: { updatedAt: 'desc' },
-        take: 10,
-        select: { id: true, clientName: true, status: true, updatedAt: true },
-      }),
-      this.prisma.notification.findMany({
-        where: { companyId },
-        orderBy: { createdAt: 'desc' },
-        take: 10,
-        select: { id: true, title: true, type: true, createdAt: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where: { companyId },
+          orderBy: { updatedAt: 'desc' },
+          take: 10,
+          select: { id: true, trackingNumber: true, status: true, updatedAt: true, recipientName: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.collection.findMany({
+          where: { companyId },
+          orderBy: { updatedAt: 'desc' },
+          take: 10,
+          select: { id: true, clientName: true, status: true, updatedAt: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.notification.findMany({
+          where: { companyId },
+          orderBy: { createdAt: 'desc' },
+          take: 10,
+          select: { id: true, title: true, type: true, createdAt: true },
+        }),
+      ),
     ]);
 
     // Merge and sort by timestamp
@@ -757,23 +820,27 @@ export class DashboardService {
 
   // GET /collections-state-sync/dashboard
   async getCollectionsSyncDashboard(companyId: string) {
-    const counts = await this.prisma.collection.groupBy({
-      by: ['status'],
-      where: { companyId },
-      _count: true,
-    });
+    const counts = await this.prisma.withTenant(companyId, (tx) =>
+      tx.collection.groupBy({
+        by: ['status'],
+        where: { companyId },
+        _count: true,
+      }),
+    );
     const byStatus = Object.fromEntries(counts.map(c => [c.status, c._count]));
     return { byStatus, syncedAt: new Date().toISOString() };
   }
 
   // GET /collections-state-sync/records
   async getCollectionsSyncRecords(companyId: string) {
-    return this.prisma.collection.findMany({
-      where: { companyId, status: { notIn: ['CANCELLED'] } },
-      include: { driver: true },
-      orderBy: { updatedAt: 'desc' },
-      take: 100,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.collection.findMany({
+        where: { companyId, status: { notIn: ['CANCELLED'] } },
+        include: { driver: true },
+        orderBy: { updatedAt: 'desc' },
+        take: 100,
+      }),
+    );
   }
 
   // POST /collections-state-sync/bulk-sync
@@ -787,28 +854,34 @@ export class DashboardService {
     // Confirm the collection belongs to this tenant. This also anchors future
     // geo-proximity scoring once pickup coordinates/geocoding are available
     // (Collection currently stores only a free-text pickupAddress).
-    const collection = await this.prisma.collection.findFirst({
-      where: { id: collectionId, companyId },
-      select: { id: true, pickupLat: true, pickupLng: true },
-    });
+    const collection = await this.prisma.withTenant(companyId, (tx) =>
+      tx.collection.findFirst({
+        where: { id: collectionId, companyId },
+        select: { id: true, pickupLat: true, pickupLng: true },
+      }),
+    );
     if (!collection) return { suggestion: null, candidates: [] };
 
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true, status: { in: ['AVAILABLE', 'ON_ROUTE'] } },
-      select: { id: true, name: true, vehicleType: true, status: true, lastSeen: true, lastLat: true, lastLng: true },
-    });
+    const drivers = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { companyId, isActive: true, status: { in: ['AVAILABLE', 'ON_ROUTE'] } },
+        select: { id: true, name: true, vehicleType: true, status: true, lastSeen: true, lastLat: true, lastLng: true },
+      }),
+    );
     if (!drivers.length) return { suggestion: null, candidates: [] };
 
     // Current open workload per driver — fewer open jobs ranks higher.
-    const loads = await this.prisma.collection.groupBy({
-      by: ['driverId'],
-      where: {
-        companyId,
-        driverId: { in: drivers.map((d) => d.id) },
-        status: { in: ['ASSIGNED', 'IN_PROGRESS'] },
-      },
-      _count: { _all: true },
-    });
+    const loads = await this.prisma.withTenant(companyId, (tx) =>
+      tx.collection.groupBy({
+        by: ['driverId'],
+        where: {
+          companyId,
+          driverId: { in: drivers.map((d) => d.id) },
+          status: { in: ['ASSIGNED', 'IN_PROGRESS'] },
+        },
+        _count: { _all: true },
+      }),
+    );
     const loadByDriver = new Map<string, number>(
       loads.map((l) => [l.driverId as string, l._count._all]),
     );
