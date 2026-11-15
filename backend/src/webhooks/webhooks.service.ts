@@ -11,7 +11,7 @@ export class WebhooksService {
   private readonly logger = new Logger(WebhooksService.name);
   private readonly retryMutex = new CronMutex('webhook-retries');
 
-  constructor(private prisma: PrismaService
+  constructor(private prisma: PrismaService,
     private readonly cronLock: CronLockService,
   ) {}
 

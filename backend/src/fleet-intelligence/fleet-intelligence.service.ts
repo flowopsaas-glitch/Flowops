@@ -26,7 +26,7 @@ import { PrismaService } from '../prisma/prisma.service';
 export class FleetIntelligenceService {
   private readonly logger = new Logger('FLEET_INTELLIGENCE');
 
-  constructor(private readonly prisma: PrismaService
+  constructor(private readonly prisma: PrismaService,
     private readonly cronLock: CronLockService,
   ) {}
 

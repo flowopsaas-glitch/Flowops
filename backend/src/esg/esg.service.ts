@@ -16,7 +16,7 @@ const EMISSION_FACTORS: Record<string, number> = {
 export class EsgService {
   private readonly logger = new Logger(EsgService.name);
 
-  constructor(private prisma: PrismaService
+  constructor(private prisma: PrismaService,
     private readonly cronLock: CronLockService,
   ) {}
 
