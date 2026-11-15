@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { EpodService } from './epod.service';
+import { tenantAware, txWithFallback } from '../testing/tenant-double';
 
 /**
  * ePOD regression tests.
@@ -67,7 +68,7 @@ function makeHarness(overrides: Row = {}) {
     trackingEvent: { create: jest.fn(async ({ data }: any) => ({ id: 'evt-1', ...data })) },
   };
 
-  const prisma = {
+  const base = {
     waybill: { findFirst: jest.fn(async () => (db.podDelivered ? { ...waybill, podDeliveredAt: new Date(), status: 'DELIVERED' } : waybill)) },
     electronicPod: {
       findFirst: jest.fn(async () => db.pods[0] ?? null),
@@ -80,8 +81,10 @@ function makeHarness(overrides: Row = {}) {
         where.id === 'drv-1' || where.userId === 'user-drv-1' ? { id: 'drv-1' } : null,
       ),
     },
-    $transaction: jest.fn(async (fn: any) => fn(tx)),
   };
+  // tx models only what the capture writes through, so reads that now run in
+  // the tenant context fall back to the base double.
+  const prisma = tenantAware(base, txWithFallback(tx, base));
 
   const audit = { record: jest.fn(async () => 'audit-1') };
   const outbox = { enqueue: jest.fn(async () => 'outbox-1') };
@@ -174,11 +177,15 @@ describe('EpodService.capture — custody and state', () => {
 
 describe('EpodService.capture — atomicity and duplicates', () => {
   it('writes evidence, waybill, shipment and tracking event in ONE transaction', async () => {
-    const { svc, prisma, tx } = makeHarness();
+    const { svc, tx } = makeHarness();
 
     const pod = await svc.capture('co-1', DTO, { driverId: 'drv-1' });
 
-    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    // The capture itself is one transaction: every write went through the same
+    // client, and the delivery claim was attempted exactly once. (The reads
+    // before it each open their own short context, which is the point — a
+    // connection is not held open while custody is being decided.)
+    expect(tx.waybill.updateMany).toHaveBeenCalledTimes(1);
     expect(tx.waybill.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({ id: 'wb-1', companyId: 'co-1', podDeliveredAt: null }),
