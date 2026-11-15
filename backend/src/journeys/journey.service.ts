@@ -59,27 +59,31 @@ export class JourneyService {
       throw new BadRequestException('Journey reference is required');
     }
 
-    // Tenant-scoped: driver must belong to the same company
-    if (data.driverId) {
-      const driver = await this.prisma.driver.findFirst({
-        where: { id: data.driverId, companyId },
-        select: { id: true },
-      });
-      if (!driver) throw new NotFoundException('Driver not found in this company');
-    }
+    // The driver check authorises the journey, so the two share one tenant
+    // context: on separate connections a driver that passed the check is not
+    // guaranteed to still be in this company when the journey is written.
+    const journey = await this.prisma.withTenant(companyId, async (tx) => {
+      if (data.driverId) {
+        const driver = await tx.driver.findFirst({
+          where: { id: data.driverId, companyId },
+          select: { id: true },
+        });
+        if (!driver) throw new NotFoundException('Driver not found in this company');
+      }
 
-    const journey = await this.prisma.journey.create({
-      data: {
-        company: { connect: { id: companyId } },
-        reference: data.reference.trim(),
-        ...(data.driverId ? { driver: { connect: { id: data.driverId } } } : {}),
-        origin: data.origin ?? null,
-        destination: data.destination ?? null,
-        plannedStart: data.plannedStart ?? null,
-        plannedEnd: data.plannedEnd ?? null,
-        status: JourneyStatus.PLANNED,
-      },
-      include: { driver: { select: { id: true, name: true, phone: true } } },
+      return tx.journey.create({
+        data: {
+          company: { connect: { id: companyId } },
+          reference: data.reference.trim(),
+          ...(data.driverId ? { driver: { connect: { id: data.driverId } } } : {}),
+          origin: data.origin ?? null,
+          destination: data.destination ?? null,
+          plannedStart: data.plannedStart ?? null,
+          plannedEnd: data.plannedEnd ?? null,
+          status: JourneyStatus.PLANNED,
+        },
+        include: { driver: { select: { id: true, name: true, phone: true } } },
+      });
     });
 
     await this.audit.record({
@@ -102,31 +106,38 @@ export class JourneyService {
     plannedAt?: Date | null;
     notes?: string | null;
   }) {
-    const journey = await this.prisma.journey.findFirst({
-      where: { id: journeyId, companyId },
-      select: { id: true },
-    });
-    if (!journey) throw new NotFoundException('Journey not found');
+    // The journey check, the uniqueness check and the insert share one
+    // transaction. The uniqueness check is a check-then-insert, so on separate
+    // connections two concurrent adds for the same stage number can both read
+    // "free" and both insert. One transaction narrows that window; closing it
+    // properly needs a unique index on (journeyId, stageNumber), which is a
+    // migration and out of scope here.
+    const stage = await this.prisma.withTenant(companyId, async (tx) => {
+      const journey = await tx.journey.findFirst({
+        where: { id: journeyId, companyId },
+        select: { id: true },
+      });
+      if (!journey) throw new NotFoundException('Journey not found');
 
-    // Ensure stageNumber is unique within this journey
-    const existing = await this.prisma.journeyStage.findFirst({
-      where: { journeyId, stageNumber: data.stageNumber },
-      select: { id: true },
-    });
-    if (existing) throw new ConflictException('Stage number already exists in this journey');
+      const existing = await tx.journeyStage.findFirst({
+        where: { journeyId, companyId, stageNumber: data.stageNumber },
+        select: { id: true },
+      });
+      if (existing) throw new ConflictException('Stage number already exists in this journey');
 
-    const stage = await this.prisma.journeyStage.create({
-      data: {
-        company: { connect: { id: companyId } },
-        journey: { connect: { id: journeyId } },
-        stageNumber: data.stageNumber,
-        type: data.type,
-        locationName: data.locationName ?? null,
-        locationRef: data.locationRef ?? null,
-        plannedAt: data.plannedAt ?? null,
-        status: JourneyStageStatus.PLANNED,
-        notes: data.notes ?? null,
-      },
+      return tx.journeyStage.create({
+        data: {
+          company: { connect: { id: companyId } },
+          journey: { connect: { id: journeyId } },
+          stageNumber: data.stageNumber,
+          type: data.type,
+          locationName: data.locationName ?? null,
+          locationRef: data.locationRef ?? null,
+          plannedAt: data.plannedAt ?? null,
+          status: JourneyStageStatus.PLANNED,
+          notes: data.notes ?? null,
+        },
+      });
     });
 
     await this.audit.record({
@@ -142,22 +153,26 @@ export class JourneyService {
   }
 
   async assignDriver(companyId: string, journeyId: string, driverId: string) {
-    const journey = await this.prisma.journey.findFirst({
-      where: { id: journeyId, companyId },
-      select: { id: true, driverId: true },
-    });
-    if (!journey) throw new NotFoundException('Journey not found');
+    // Both lookups authorise the assignment, so all three statements share one
+    // tenant context: the driver approved by the check is the driver written.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const journey = await tx.journey.findFirst({
+        where: { id: journeyId, companyId },
+        select: { id: true, driverId: true },
+      });
+      if (!journey) throw new NotFoundException('Journey not found');
 
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: driverId, companyId, isActive: true },
-      select: { id: true },
-    });
-    if (!driver) throw new NotFoundException('Driver not found in this company');
+      const driver = await tx.driver.findFirst({
+        where: { id: driverId, companyId, isActive: true },
+        select: { id: true },
+      });
+      if (!driver) throw new NotFoundException('Driver not found in this company');
 
-    const updated = await this.prisma.journey.update({
-      where: { id: journeyId },
-      data: { driverId },
-      include: { driver: { select: { id: true, name: true, phone: true } } },
+      return tx.journey.update({
+        where: { id: journeyId },
+        data: { driverId },
+        include: { driver: { select: { id: true, name: true, phone: true } } },
+      });
     });
 
     await this.audit.record({
@@ -173,38 +188,42 @@ export class JourneyService {
   }
 
   async getJourney(companyId: string, journeyId: string) {
-    const journey = await this.prisma.journey.findFirst({
-      where: { id: journeyId, companyId },
-      include: {
-        driver: { select: { id: true, name: true, phone: true, vehicleReg: true } },
-        stages: {
-          orderBy: { stageNumber: 'asc' },
-          include: {
-            updates: {
-              orderBy: { createdAt: 'desc' },
-              take: 5,
+    const journey = await this.prisma.withTenant(companyId, (tx) =>
+      tx.journey.findFirst({
+        where: { id: journeyId, companyId },
+        include: {
+          driver: { select: { id: true, name: true, phone: true, vehicleReg: true } },
+          stages: {
+            orderBy: { stageNumber: 'asc' },
+            include: {
+              updates: {
+                orderBy: { createdAt: 'desc' },
+                take: 5,
+              },
             },
           },
+          updates: {
+            orderBy: { createdAt: 'desc' },
+            take: 10,
+          },
         },
-        updates: {
-          orderBy: { createdAt: 'desc' },
-          take: 10,
-        },
-      },
-    });
+      }),
+    );
     if (!journey) throw new NotFoundException('Journey not found');
     return journey;
   }
 
   async listJourneys(companyId: string, status?: JourneyStatus) {
-    return this.prisma.journey.findMany({
-      where: { companyId, ...(status ? { status } : {}) },
-      include: {
-        driver: { select: { id: true, name: true, vehicleReg: true, status: true } },
-        _count: { select: { stages: true, updates: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.journey.findMany({
+        where: { companyId, ...(status ? { status } : {}) },
+        include: {
+          driver: { select: { id: true, name: true, vehicleReg: true, status: true } },
+          _count: { select: { stages: true, updates: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
   }
 
   /**
@@ -276,30 +295,34 @@ export class JourneyService {
       throw new BadRequestException('Update message is too long');
     }
 
-    // Tenant-scoped: driver must belong to the company and be assigned to the journey
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: driverId, companyId, isActive: true },
-      select: { id: true },
-    });
-    if (!driver) throw new NotFoundException('Driver not found');
-
-    const journey = await this.prisma.journey.findFirst({
-      where: { id: journeyId, companyId },
-      select: { id: true, driverId: true },
-    });
-    if (!journey) throw new NotFoundException('Journey not found');
-    if (journey.driverId && journey.driverId !== driverId) {
-      throw new BadRequestException('Driver is not assigned to this journey');
-    }
-
-    // Validate stage belongs to this journey if provided
-    if (data.stageId) {
-      const stage = await this.prisma.journeyStage.findFirst({
-        where: { id: data.stageId, journeyId, companyId },
+    // The three authorisation reads share one tenant context, so the
+    // assignment, the journey and the stage are all judged against one
+    // snapshot rather than three.
+    await this.prisma.withTenant(companyId, async (tx) => {
+      const driver = await tx.driver.findFirst({
+        where: { id: driverId, companyId, isActive: true },
         select: { id: true },
       });
-      if (!stage) throw new NotFoundException('Stage not found in this journey');
-    }
+      if (!driver) throw new NotFoundException('Driver not found');
+
+      const journey = await tx.journey.findFirst({
+        where: { id: journeyId, companyId },
+        select: { id: true, driverId: true },
+      });
+      if (!journey) throw new NotFoundException('Journey not found');
+      if (journey.driverId && journey.driverId !== driverId) {
+        throw new BadRequestException('Driver is not assigned to this journey');
+      }
+
+      // Validate stage belongs to this journey if provided
+      if (data.stageId) {
+        const stage = await tx.journeyStage.findFirst({
+          where: { id: data.stageId, journeyId, companyId },
+          select: { id: true },
+        });
+        if (!stage) throw new NotFoundException('Stage not found in this journey');
+      }
+    });
 
     const key = data.clientMessageId ? chatMessageKey(data.clientMessageId) : undefined;
     const payload: UpdatePayload & { serverReceivedAt: Date } = {
@@ -312,21 +335,26 @@ export class JourneyService {
     };
 
     try {
-      const update = await this.prisma.journeyUpdate.create({
-        data: {
-          journeyId,
-          companyId,
-          type: payload.type,
-          message: payload.message,
-          ...(key ? { clientMessageId: key } : {}),
-          deviceOccurredAt: payload.deviceOccurredAt,
-          stageId: payload.stageId,
-          status: JourneyUpdateStatus.PENDING,
-        },
-        include: {
-          stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
-        },
-      });
+      // Its own short context rather than the one above: a P2002 aborts the
+      // transaction it happens in, and the catch below then has to read the
+      // conflicting row on a fresh connection.
+      const update = await this.prisma.withTenant(companyId, (tx) =>
+        tx.journeyUpdate.create({
+          data: {
+            journeyId,
+            companyId,
+            type: payload.type,
+            message: payload.message,
+            ...(key ? { clientMessageId: key } : {}),
+            deviceOccurredAt: payload.deviceOccurredAt,
+            stageId: payload.stageId,
+            status: JourneyUpdateStatus.PENDING,
+          },
+          include: {
+            stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
+          },
+        }),
+      );
 
       await this.audit.record({
         actorId: driverId,
@@ -345,12 +373,14 @@ export class JourneyService {
     } catch (error) {
       // Database unique index is the concurrency barrier for idempotent retries.
       if (!key || (error as { code?: string })?.code !== 'P2002') throw error;
-      const existing = await this.prisma.journeyUpdate.findFirst({
-        where: { journeyId, companyId, clientMessageId: key },
-        include: {
-          stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
-        },
-      });
+      const existing = await this.prisma.withTenant(companyId, (tx) =>
+        tx.journeyUpdate.findFirst({
+          where: { journeyId, companyId, clientMessageId: key },
+          include: {
+            stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
+          },
+        }),
+      );
       if (!existing) throw error;
       if (existing.message !== payload.message) {
         throw new ConflictException('clientMessageId was already used for a different message');
@@ -366,20 +396,29 @@ export class JourneyService {
     updateId: string,
     acknowledgedBy: string,
   ) {
-    const update = await this.prisma.journeyUpdate.findFirst({
-      where: { id: updateId, companyId },
-      include: { journey: { select: { id: true, driverId: true } } },
-    });
-    if (!update) throw new NotFoundException('Journey update not found');
+    // The lookup authorises the write, so the two share one tenant context.
+    // The row that was read is handed back out because the audit trail below
+    // records its journeyId — kept inside the closure it would be out of scope
+    // there, and the audit would have nothing to name.
+    const { existing: update, acknowledged } = await this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.journeyUpdate.findFirst({
+        where: { id: updateId, companyId },
+        include: { journey: { select: { id: true, driverId: true } } },
+      });
+      if (!existing) throw new NotFoundException('Journey update not found');
 
-    const acknowledged = await this.prisma.journeyUpdate.update({
-      where: { id: updateId },
-      data: {
-        status: JourneyUpdateStatus.ACKNOWLEDGED,
-      },
-      include: {
-        stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
-      },
+      return {
+        existing,
+        acknowledged: await tx.journeyUpdate.update({
+          where: { id: updateId },
+          data: {
+            status: JourneyUpdateStatus.ACKNOWLEDGED,
+          },
+          include: {
+            stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
+          },
+        }),
+      };
     });
 
     await this.audit.record({
@@ -400,20 +439,29 @@ export class JourneyService {
     resolvedBy: string,
     resolutionNote?: string | null,
   ) {
-    const update = await this.prisma.journeyUpdate.findFirst({
-      where: { id: updateId, companyId },
-      include: { journey: { select: { id: true, driverId: true } } },
-    });
-    if (!update) throw new NotFoundException('Journey update not found');
+    // The lookup authorises the write, so the two share one tenant context.
+    // The row that was read is handed back out because the audit trail below
+    // records its journeyId — kept inside the closure it would be out of scope
+    // there, and the audit would have nothing to name.
+    const { existing: update, resolved } = await this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.journeyUpdate.findFirst({
+        where: { id: updateId, companyId },
+        include: { journey: { select: { id: true, driverId: true } } },
+      });
+      if (!existing) throw new NotFoundException('Journey update not found');
 
-    const resolved = await this.prisma.journeyUpdate.update({
-      where: { id: updateId },
-      data: {
-        status: JourneyUpdateStatus.RESOLVED,
-      },
-      include: {
-        stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
-      },
+      return {
+        existing,
+        resolved: await tx.journeyUpdate.update({
+          where: { id: updateId },
+          data: {
+            status: JourneyUpdateStatus.RESOLVED,
+          },
+          include: {
+            stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
+          },
+        }),
+      };
     });
 
     await this.audit.record({
@@ -434,23 +482,27 @@ export class JourneyService {
     limit = 50,
     skip = 0,
   ) {
-    const journey = await this.prisma.journey.findFirst({
-      where: { id: journeyId, companyId },
-      select: {
-        id: true,
-        driver: { select: { id: true, name: true } },
-      },
-    });
-    if (!journey) throw new NotFoundException('Journey not found');
+    // The journey check authorises the listing, so both share one context.
+    const { journey, updates } = await this.prisma.withTenant(companyId, async (tx) => {
+      const journey = await tx.journey.findFirst({
+        where: { id: journeyId, companyId },
+        select: {
+          id: true,
+          driver: { select: { id: true, name: true } },
+        },
+      });
+      if (!journey) throw new NotFoundException('Journey not found');
 
-    const updates = await this.prisma.journeyUpdate.findMany({
-      where: { journeyId, companyId },
-      include: {
-        stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: Math.min(Math.max(limit, 1), 100),
-      skip: Math.max(skip, 0),
+      const updates = await tx.journeyUpdate.findMany({
+        where: { journeyId, companyId },
+        include: {
+          stage: { select: { id: true, stageNumber: true, type: true, locationName: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: Math.min(Math.max(limit, 1), 100),
+        skip: Math.max(skip, 0),
+      });
+      return { journey, updates };
     });
     return updates.map((update) => ({ ...update, driver: journey.driver }));
   }
@@ -462,24 +514,30 @@ export class JourneyService {
     journeyId: string,
     status: JourneyStatus,
   ) {
-    const journey = await this.prisma.journey.findFirst({
-      where: { id: journeyId, companyId },
-      select: { id: true, status: true, actualStart: true, actualEnd: true },
-    });
-    if (!journey) throw new NotFoundException('Journey not found');
+    // One tenant context for the read and the write: the timestamps are only
+    // stamped if the row read here does not already have them, so the read and
+    // the write must see the same row. On two connections a concurrent
+    // transition could set actualStart in between and this would re-stamp it.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const journey = await tx.journey.findFirst({
+        where: { id: journeyId, companyId },
+        select: { id: true, status: true, actualStart: true, actualEnd: true },
+      });
+      if (!journey) throw new NotFoundException('Journey not found');
 
-    const data: { status: JourneyStatus; actualStart?: Date; actualEnd?: Date } = { status };
-    if (status === JourneyStatus.IN_TRANSIT && !journey.actualStart) {
-      data.actualStart = new Date();
-    }
-    if (status === JourneyStatus.COMPLETED && !journey.actualEnd) {
-      data.actualEnd = new Date();
-    }
+      const data: { status: JourneyStatus; actualStart?: Date; actualEnd?: Date } = { status };
+      if (status === JourneyStatus.IN_TRANSIT && !journey.actualStart) {
+        data.actualStart = new Date();
+      }
+      if (status === JourneyStatus.COMPLETED && !journey.actualEnd) {
+        data.actualEnd = new Date();
+      }
 
-    return this.prisma.journey.update({
-      where: { id: journeyId },
-      data,
-      include: { driver: { select: { id: true, name: true, vehicleReg: true } } },
+      return tx.journey.update({
+        where: { id: journeyId },
+        data,
+        include: { driver: { select: { id: true, name: true, vehicleReg: true } } },
+      });
     });
   }
 }

@@ -74,33 +74,38 @@ export class LiveTrackingLinkService {
     waybillId: string,
     _opts?: { sendSms?: boolean; sendWhatsApp?: boolean },
   ): Promise<{ url: string; token: string; sent: boolean }> {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: waybillId, companyId },
-      select: { id: true, trackingNumber: true, recipientPhone: true, recipientName: true },
-    });
+    // The lookup authorises the write, so the two share one tenant context.
+    const waybill = await this.prisma.withTenant(companyId, async (tx) => {
+      const waybill = await tx.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: { id: true, trackingNumber: true, recipientPhone: true, recipientName: true },
+      });
 
-    if (!waybill) throw new Error('Waybill not found');
+      if (!waybill) throw new Error('Waybill not found');
 
-    // Generate unique tracking token
-    const token = `flw_${uuid().replace(/-/g, '').slice(0, 16)}`;
+      // Generate unique tracking token
+      const token = `flw_${uuid().replace(/-/g, '').slice(0, 16)}`;
 
-    // Persist the token. This used to be `data: { liveTrackingToken: token } as
-    // any` — the cast silenced the fact that the column did not exist, so the
-    // write threw at runtime and the link below was handed out unresolvable.
-    // The column is real now (migration
-    // 20261117090000_waybill_live_tracking_token), so the cast is gone: if the
-    // field name ever drifts again, TypeScript says so instead of production.
-    await this.prisma.waybill.update({
-      where: { id: waybillId },
-      data: { liveTrackingToken: token },
+      // Persist the token. This used to be `data: { liveTrackingToken: token } as
+      // any` — the cast silenced the fact that the column did not exist, so the
+      // write threw at runtime and the link below was handed out unresolvable.
+      // The column is real now (migration
+      // 20261117090000_waybill_live_tracking_token), so the cast is gone: if the
+      // field name ever drifts again, TypeScript says so instead of production.
+      await tx.waybill.update({
+        where: { id: waybillId },
+        data: { liveTrackingToken: token },
+      });
+
+      return { ...waybill, token };
     });
 
     const appUrl = this.config.get('APP_URL', 'https://app.flowop.work');
-    const url = `${appUrl}/track/live/${token}`;
+    const url = `${appUrl}/track/live/${waybill.token}`;
 
     this.logger.log(`Live tracking link generated: ${waybill.trackingNumber} → ${url}`);
 
-    return { url, token, sent: false };
+    return { url, token: waybill.token, sent: false };
   }
 
   /**
@@ -154,10 +159,19 @@ export class LiveTrackingLinkService {
       const minutesRemaining = Math.round((distanceKm / avgSpeedKmh) * 60);
       const estimatedArrival = new Date(Date.now() + minutesRemaining * 60 * 1000);
 
-      // Count stops ahead (other active shipments for this driver)
-      const stopsAhead = await this.prisma.shipment.count({
-        where: { driverId: driver?.name ? shipment.driverId : undefined, status: { in: ['PENDING', 'IN_TRANSIT'] } },
-      });
+      // Count stops ahead (other active shipments for this driver). Scoped to
+      // the waybill's own company: the page is unauthenticated, so the only
+      // tenant available is the one the token resolved to, and without it this
+      // count ranged over every company's shipments for that driver id.
+      const stopsAhead = await this.prisma.withTenant(waybill.companyId, (tx) =>
+        tx.shipment.count({
+          where: {
+            companyId: waybill.companyId,
+            driverId: driver?.name ? shipment.driverId : undefined,
+            status: { in: ['PENDING', 'IN_TRANSIT'] },
+          },
+        }),
+      );
 
       eta = {
         estimated: estimatedArrival.toISOString(),

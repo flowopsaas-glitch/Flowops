@@ -97,20 +97,22 @@ export class AutoDispatchService {
     waybillId: string,
     opts?: { maxCandidates?: number },
   ): Promise<{ candidates: DispatchCandidate[]; reason?: string; trackingNumber: string }> {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: waybillId, companyId },
-      select: {
-        id: true,
-        trackingNumber: true,
-        recipientAddress: true,
-        recipientLat: true,
-        recipientLng: true,
-        senderAddress: true,
-        senderLat: true,
-        senderLng: true,
-        status: true,
-      },
-    });
+    const waybill = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: {
+          id: true,
+          trackingNumber: true,
+          recipientAddress: true,
+          recipientLat: true,
+          recipientLng: true,
+          senderAddress: true,
+          senderLat: true,
+          senderLng: true,
+          status: true,
+        },
+      }),
+    );
 
     if (!waybill) {
       return { candidates: [], reason: 'Waybill not found', trackingNumber: '' };
@@ -127,18 +129,20 @@ export class AutoDispatchService {
       };
     }
 
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true, status: 'AVAILABLE' as any },
-      select: {
-        id: true,
-        name: true,
-        phone: true,
-        status: true,
-        lastLat: true,
-        lastLng: true,
-        vehicleType: true,
-      },
-    });
+    const drivers = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { companyId, isActive: true, status: 'AVAILABLE' as any },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          status: true,
+          lastLat: true,
+          lastLng: true,
+          vehicleType: true,
+        },
+      }),
+    );
 
     if (drivers.length === 0) {
       return {
@@ -165,15 +169,17 @@ export class AutoDispatchService {
     }
 
     // ── Current load (active shipments per driver) ─────────────────────────
-    const activeShipments = await this.prisma.shipment.groupBy({
-      by: ['driverId'],
-      where: {
-        companyId,
-        driverId: { in: eligible.map((d) => d.id) },
-        status: { in: ACTIVE_SHIPMENT_STATUSES as any },
-      },
-      _count: { _all: true },
-    });
+    const activeShipments = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipment.groupBy({
+        by: ['driverId'],
+        where: {
+          companyId,
+          driverId: { in: eligible.map((d) => d.id) },
+          status: { in: ACTIVE_SHIPMENT_STATUSES as any },
+        },
+        _count: { _all: true },
+      }),
+    );
     const loadMap = new Map(activeShipments.map((s) => [s.driverId, s._count._all]));
 
     // ── Real success rate over a bounded window ────────────────────────────
@@ -285,7 +291,10 @@ export class AutoDispatchService {
 
     try {
       // ── ONE transaction: claim the waybill, then write the shipment ───────
-      await this.prisma.$transaction(async (tx) => {
+      // withTenant is that transaction with the tenant set on it, not a
+      // replacement for it: same connection, same atomic commit, and the
+      // statements inside stop relying on their own companyId filters alone.
+      await this.prisma.withTenant(companyId, async (tx) => {
         // Compare-and-set on the waybill status. The UPDATE takes a row lock,
         // so a concurrent dispatcher re-evaluates this WHERE after we commit
         // and gets 0 rows — the race is closed by the database, not by luck.
@@ -438,37 +447,41 @@ export class AutoDispatchService {
   ): Promise<Array<DriverComplianceSnapshot | null>> {
     if (driverIds.length === 0) return [];
 
-    const rows = await this.prisma.driver.findMany({
-      where: { id: { in: driverIds }, companyId },
-      select: {
-        id: true,
-        companyId: true,
-        isActive: true,
-        status: true,
-        licenseExpiry: true,
-        insuranceExpiry: true,
-        backgroundCheckExpiry: true,
-        nextServiceDate: true,
-        currentKm: true,
-        nextServiceKm: true,
-        complianceHold: true,
-        complianceHoldReason: true,
-      },
-    });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { id: { in: driverIds }, companyId },
+        select: {
+          id: true,
+          companyId: true,
+          isActive: true,
+          status: true,
+          licenseExpiry: true,
+          insuranceExpiry: true,
+          backgroundCheckExpiry: true,
+          nextServiceDate: true,
+          currentKm: true,
+          nextServiceKm: true,
+          complianceHold: true,
+          complianceHoldReason: true,
+        },
+      }),
+    );
 
     // Critical safety alerts, grouped in one query.
     let alertsByDriver = new Map<string, number>();
     try {
-      const grouped = await (this.prisma as any).safetyAlert.groupBy({
-        by: ['driverId'],
-        where: {
-          companyId,
-          driverId: { in: driverIds },
-          riskLevel: 'CRITICAL',
-          acknowledged: false,
-        },
-        _count: { _all: true },
-      });
+      const grouped = await this.prisma.withTenant(companyId, (tx) =>
+        (tx as any).safetyAlert.groupBy({
+          by: ['driverId'],
+          where: {
+            companyId,
+            driverId: { in: driverIds },
+            riskLevel: 'CRITICAL',
+            acknowledged: false,
+          },
+          _count: { _all: true },
+        }),
+      );
       alertsByDriver = new Map(
         (grouped as Array<{ driverId: string; _count: { _all: number } }>).map((g) => [
           g.driverId,
@@ -508,16 +521,18 @@ export class AutoDispatchService {
     if (driverIds.length === 0) return new Map();
 
     const since = new Date(Date.now() - SUCCESS_RATE_WINDOW_DAYS * 86_400_000);
-    const groups = await this.prisma.shipment.groupBy({
-      by: ['driverId', 'status'],
-      where: {
-        companyId,
-        driverId: { in: driverIds },
-        status: { in: ['DELIVERED', 'FAILED'] as any },
-        updatedAt: { gte: since },
-      },
-      _count: { _all: true },
-    });
+    const groups = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipment.groupBy({
+        by: ['driverId', 'status'],
+        where: {
+          companyId,
+          driverId: { in: driverIds },
+          status: { in: ['DELIVERED', 'FAILED'] as any },
+          updatedAt: { gte: since },
+        },
+        _count: { _all: true },
+      }),
+    );
 
     const delivered = new Map<string, number>();
     const failed = new Map<string, number>();

@@ -17,7 +17,6 @@
     "src/general-average/general-average.service.spec.ts",
     "src/invoices/invoices.service.spec.ts",
     "src/live-tracking/live-tracking.service.spec.ts",
-    "src/logistics-analytics/logistics-analytics.service.spec.ts",
     "src/manifests/manifests.service.spec.ts",
     "src/onboarding/onboarding.service.spec.ts",
     "src/order-flow/order-flow.service.spec.ts",

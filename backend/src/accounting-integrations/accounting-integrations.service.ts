@@ -136,7 +136,9 @@ export class AccountingIntegrationsService {
 
   async listConnections(companyId: string) {
     await this.assertBridge(companyId);
-    const rows = await this.prisma.accountingConnection.findMany({ where: { companyId } });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.accountingConnection.findMany({ where: { companyId } }),
+    );
     const providers = (['XERO', 'SAGE', 'PASTEL'] as ProviderKey[]).map((key) => {
       const a = this.adapter(key);
       const conn = rows.find((r) => r.provider === key);
@@ -171,11 +173,13 @@ export class AccountingIntegrationsService {
   /** Pastel has no OAuth — connecting just records intent so docs get batched. */
   async connectPastel(companyId: string) {
     await this.assertBridge(companyId);
-    return this.prisma.accountingConnection.upsert({
-      where: { companyId_provider: { companyId, provider: 'PASTEL' } },
-      create: { companyId, provider: 'PASTEL', status: 'CONNECTED', externalTenantName: 'Pastel import file' },
-      update: { status: 'CONNECTED' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.accountingConnection.upsert({
+        where: { companyId_provider: { companyId, provider: 'PASTEL' } },
+        create: { companyId, provider: 'PASTEL', status: 'CONNECTED', externalTenantName: 'Pastel import file' },
+        update: { status: 'CONNECTED' },
+      }),
+    );
   }
 
   /** OAuth redirect handler. Returns a URL to send the browser back to. */
@@ -186,22 +190,26 @@ export class AccountingIntegrationsService {
     try {
       const a = this.adapter(provider);
       const tokens = await a.exchangeCode!(code);
-      await this.prisma.accountingConnection.upsert({
-        where: { companyId_provider: { companyId, provider } },
-        create: {
-          companyId, provider, status: 'CONNECTED',
-          accessToken: this.seal(tokens.accessToken), refreshToken: this.seal(tokens.refreshToken),
-          tokenExpiresAt: tokens.expiresInSec ? new Date(Date.now() + tokens.expiresInSec * 1000) : null,
-          externalTenantId: tokens.tenantId ?? null, externalTenantName: tokens.tenantName ?? null,
-        },
-        update: {
-          status: 'CONNECTED', accessToken: this.seal(tokens.accessToken),
-          refreshToken: this.seal(tokens.refreshToken),
-          tokenExpiresAt: tokens.expiresInSec ? new Date(Date.now() + tokens.expiresInSec * 1000) : null,
-          externalTenantId: tokens.tenantId ?? null, externalTenantName: tokens.tenantName ?? null,
-          lastError: null,
-        },
-      });
+      // companyId comes from the signed state, not from a session, so this is
+      // the only place the tenant is named — the write is scoped to it.
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.accountingConnection.upsert({
+          where: { companyId_provider: { companyId, provider } },
+          create: {
+            companyId, provider, status: 'CONNECTED',
+            accessToken: this.seal(tokens.accessToken), refreshToken: this.seal(tokens.refreshToken),
+            tokenExpiresAt: tokens.expiresInSec ? new Date(Date.now() + tokens.expiresInSec * 1000) : null,
+            externalTenantId: tokens.tenantId ?? null, externalTenantName: tokens.tenantName ?? null,
+          },
+          update: {
+            status: 'CONNECTED', accessToken: this.seal(tokens.accessToken),
+            refreshToken: this.seal(tokens.refreshToken),
+            tokenExpiresAt: tokens.expiresInSec ? new Date(Date.now() + tokens.expiresInSec * 1000) : null,
+            externalTenantId: tokens.tenantId ?? null, externalTenantName: tokens.tenantName ?? null,
+            lastError: null,
+          },
+        }),
+      );
       return `${this.appUrl}/accounting?integration=connected&provider=${provider}`;
     } catch (e: any) {
       this.logger.error(`OAuth callback failed: ${e.message}`);
@@ -211,11 +219,14 @@ export class AccountingIntegrationsService {
 
   async disconnect(id: string, companyId: string) {
     await this.assertBridge(companyId);
-    const conn = await this.prisma.accountingConnection.findFirst({ where: { id, companyId } });
-    if (!conn) throw new NotFoundException('Connection not found');
-    await this.prisma.accountingConnection.update({
-      where: { id },
-      data: { status: 'DISCONNECTED', accessToken: null, refreshToken: null, tokenExpiresAt: null },
+    // The lookup authorises the write, so the two share one tenant context.
+    await this.prisma.withTenant(companyId, async (tx) => {
+      const conn = await tx.accountingConnection.findFirst({ where: { id, companyId } });
+      if (!conn) throw new NotFoundException('Connection not found');
+      await tx.accountingConnection.update({
+        where: { id },
+        data: { status: 'DISCONNECTED', accessToken: null, refreshToken: null, tokenExpiresAt: null },
+      });
     });
     return { disconnected: true };
   }
@@ -224,7 +235,9 @@ export class AccountingIntegrationsService {
 
   async syncInvoice(companyId: string, invoiceId: string) {
     await this.assertBridge(companyId);
-    const inv = await this.prisma.invoice.findFirst({ where: { id: invoiceId, companyId }, include: { items: true } });
+    const inv = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.findFirst({ where: { id: invoiceId, companyId }, include: { items: true } }),
+    );
     if (!inv) throw new NotFoundException('Invoice not found');
     const doc = this.invoiceToDoc(inv);
     return this.pushToConnected(companyId, 'INVOICE', doc);
@@ -232,14 +245,18 @@ export class AccountingIntegrationsService {
 
   async syncCreditNote(companyId: string, creditNoteId: string) {
     await this.assertBridge(companyId);
-    const cn = await this.prisma.creditNote.findFirst({ where: { id: creditNoteId, companyId }, include: { items: true } });
+    const cn = await this.prisma.withTenant(companyId, (tx) =>
+      tx.creditNote.findFirst({ where: { id: creditNoteId, companyId }, include: { items: true } }),
+    );
     if (!cn) throw new NotFoundException('Credit note not found');
     const doc = this.creditNoteToDoc(cn);
     return this.pushToConnected(companyId, 'CREDIT_NOTE', doc);
   }
 
   private async pushToConnected(companyId: string, docType: 'INVOICE' | 'CREDIT_NOTE', doc: AccountingDoc) {
-    const conns = await this.prisma.accountingConnection.findMany({ where: { companyId, status: 'CONNECTED' } });
+    const conns = await this.prisma.withTenant(companyId, (tx) =>
+      tx.accountingConnection.findMany({ where: { companyId, status: 'CONNECTED' } }),
+    );
     if (!conns.length) throw new BadRequestException('No accounting provider connected. Connect Xero, Sage or Pastel first.');
 
     const results: any[] = [];
@@ -253,11 +270,15 @@ export class AccountingIntegrationsService {
         };
         const res = docType === 'INVOICE' ? await a.pushInvoice(pc, doc) : await a.pushCreditNote(pc, doc);
         await this.log(companyId, conn.id, docType, doc, 'SYNCED', res.externalId, undefined);
-        await this.prisma.accountingConnection.update({ where: { id: conn.id }, data: { lastSyncAt: new Date(), lastError: null } });
+        await this.prisma.withTenant(companyId, (tx) =>
+          tx.accountingConnection.update({ where: { id: conn.id }, data: { lastSyncAt: new Date(), lastError: null } }),
+        );
         results.push({ provider: conn.provider, status: 'SYNCED', externalId: res.externalId });
       } catch (e: any) {
         await this.log(companyId, conn.id, docType, doc, 'FAILED', undefined, e.message);
-        await this.prisma.accountingConnection.update({ where: { id: conn.id }, data: { lastError: e.message } });
+        await this.prisma.withTenant(companyId, (tx) =>
+          tx.accountingConnection.update({ where: { id: conn.id }, data: { lastError: e.message } }),
+        );
         results.push({ provider: conn.provider, status: 'FAILED', error: e.message });
       }
     }
@@ -265,7 +286,13 @@ export class AccountingIntegrationsService {
   }
 
   private async ensureFreshToken(connId: string, companyId: string) {
-    const row = await this.prisma.accountingConnection.findFirst({ where: { id: connId, companyId } });
+    // Its own context: the refresh below is a network round trip to the
+    // provider, and a transaction must not be held open across it. The write
+    // that follows therefore gets a context of its own rather than sharing
+    // this one.
+    const row = await this.prisma.withTenant(companyId, (tx) =>
+      tx.accountingConnection.findFirst({ where: { id: connId, companyId } }),
+    );
     if (!row) throw new NotFoundException('Connection not found');
     const a = this.adapter(row.provider as ProviderKey);
     const { accessToken, refreshToken, legacy } = this.readTokens(row);
@@ -281,26 +308,32 @@ export class AccountingIntegrationsService {
     if (!stale) return conn;
     const t = await a.refresh(conn.refreshToken);
     const nextRefresh = t.refreshToken ?? refreshToken;
-    await this.prisma.accountingConnection.updateMany({
-      where: { id: connId, companyId },
-      data: {
-        accessToken: this.seal(t.accessToken), refreshToken: this.seal(nextRefresh),
-        tokenExpiresAt: t.expiresInSec ? new Date(Date.now() + t.expiresInSec * 1000) : conn.tokenExpiresAt,
-      },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.accountingConnection.updateMany({
+        where: { id: connId, companyId },
+        data: {
+          accessToken: this.seal(t.accessToken), refreshToken: this.seal(nextRefresh),
+          tokenExpiresAt: t.expiresInSec ? new Date(Date.now() + t.expiresInSec * 1000) : conn.tokenExpiresAt,
+        },
+      }),
+    );
     // The row now holds sealed tokens; hand back the clear ones the caller needs.
     return { ...conn, accessToken: t.accessToken, refreshToken: nextRefresh };
   }
 
   private log(companyId: string, connectionId: string, docType: 'INVOICE' | 'CREDIT_NOTE', doc: AccountingDoc, status: any, externalId?: string, error?: string) {
-    return this.prisma.accountingSyncLog.create({
-      data: { companyId, connectionId, docType, documentId: doc.id, documentNumber: doc.number, externalId, status, amount: doc.total, error },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.accountingSyncLog.create({
+        data: { companyId, connectionId, docType, documentId: doc.id, documentNumber: doc.number, externalId, status, amount: doc.total, error },
+      }),
+    );
   }
 
   async listLogs(companyId: string, limit = 100) {
     await this.assertBridge(companyId);
-    return this.prisma.accountingSyncLog.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' }, take: limit });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.accountingSyncLog.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' }, take: limit }),
+    );
   }
 
   // ── Pastel export (file-based) ────────────────────────────────────────────
@@ -310,9 +343,18 @@ export class AccountingIntegrationsService {
     const from = q.from ? new Date(q.from) : new Date(new Date().getFullYear(), 0, 1);
     const to = q.to ? new Date(q.to) : new Date();
     to.setHours(23, 59, 59, 999);
+    // A tenant context each rather than one shared: the two reads are
+    // independent and Promise.all exists to run them together, which a single
+    // context would undo by putting both on one connection. Nothing compares
+    // the two sets against each other — they are concatenated into one file —
+    // so the absent shared snapshot costs nothing here.
     const [invoices, creditNotes] = await Promise.all([
-      this.prisma.invoice.findMany({ where: { companyId, status: { not: 'DRAFT' }, createdAt: { gte: from, lte: to } }, include: { items: true } }),
-      this.prisma.creditNote.findMany({ where: { companyId, status: { in: ['ISSUED', 'APPLIED'] }, createdAt: { gte: from, lte: to } }, include: { items: true } }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.invoice.findMany({ where: { companyId, status: { not: 'DRAFT' }, createdAt: { gte: from, lte: to } }, include: { items: true } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.creditNote.findMany({ where: { companyId, status: { in: ['ISSUED', 'APPLIED'] }, createdAt: { gte: from, lte: to } }, include: { items: true } }),
+      ),
     ]);
     const docs = [
       ...invoices.map((i) => ({ doc: this.invoiceToDoc(i), isCredit: false })),
@@ -333,18 +375,27 @@ export class AccountingIntegrationsService {
    */
   async reconcile(companyId: string) {
     await this.assertBridge(companyId);
-    const [invoices, creditNotes, logs, conns] = await Promise.all([
-      this.prisma.invoice.findMany({
-        where: { companyId, status: { in: ['SENT', 'PAID', 'OVERDUE'] } },
-        select: { id: true, invoiceNumber: true, clientName: true, total: true, status: true, updatedAt: true },
-      }),
-      this.prisma.creditNote.findMany({
-        where: { companyId, status: { in: ['ISSUED', 'APPLIED'] } },
-        select: { id: true, number: true, clientName: true, total: true },
-      }),
-      this.prisma.accountingSyncLog.findMany({ where: { companyId } }),
-      this.prisma.accountingConnection.findMany({ where: { companyId, status: 'CONNECTED' } }),
-    ]);
+    // One tenant context for all four, unlike the export above: these sets are
+    // read to be compared against each other — sync logs matched to the
+    // documents they cover, documents matched to the connections that pushed
+    // them. Read on four connections the report could pair a document with a
+    // log written a moment after the document was read and call a live sync
+    // stale, or the reverse. The four queries queue on one connection, which is
+    // the price of the report meaning one moment in time.
+    const [invoices, creditNotes, logs, conns] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.invoice.findMany({
+          where: { companyId, status: { in: ['SENT', 'PAID', 'OVERDUE'] } },
+          select: { id: true, invoiceNumber: true, clientName: true, total: true, status: true, updatedAt: true },
+        }),
+        tx.creditNote.findMany({
+          where: { companyId, status: { in: ['ISSUED', 'APPLIED'] } },
+          select: { id: true, number: true, clientName: true, total: true },
+        }),
+        tx.accountingSyncLog.findMany({ where: { companyId } }),
+        tx.accountingConnection.findMany({ where: { companyId, status: 'CONNECTED' } }),
+      ]),
+    );
 
     const logsByDoc = new Map<string, typeof logs>();
     for (const l of logs) {

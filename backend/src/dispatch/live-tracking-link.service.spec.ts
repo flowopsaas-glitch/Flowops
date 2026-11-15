@@ -72,7 +72,19 @@ function makeHarness(waybill: any = {}) {
         return row;
       }),
     },
+      withTenant: jest.fn(async (companyId: string, fn: (db: unknown) => Promise<unknown>) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      return fn(prisma);
+    }),
+    scoped: jest.fn(async (companyId: string, db: unknown, fn: (d: unknown) => Promise<unknown>) =>
+      db ? fn(db) : prisma.withTenant(companyId, fn),
+    ),
   };
+
+  // Reached only on the EN_ROUTE path: the ETA's "stops ahead" count.
+  prisma.shipment = { count: jest.fn(async () => 2) };
 
   const service = new LiveTrackingLinkService(
     prisma as any,
@@ -122,5 +134,46 @@ describe('LiveTrackingLinkService', () => {
   it('refuses to mint a link for another tenant’s waybill', async () => {
     const { service } = makeHarness();
     await expect(service.generateLink('cmp-b', 'wb-1', {})).rejects.toThrow();
+  });
+
+  it('mints and writes the token in one tenant context', async () => {
+    const { service, prisma } = makeHarness();
+
+    await service.generateLink('cmp-a', 'wb-1', {});
+
+    // The waybill lookup authorises the write that stores the token, so the
+    // two are one unit rather than a read on one connection and a write on
+    // another.
+    expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+    expect(prisma.withTenant).toHaveBeenCalledWith('cmp-a', expect.any(Function));
+  });
+
+  it('counts stops ahead only inside the waybill’s own company', async () => {
+    const { service, prisma } = makeHarness({
+      status: 'OUT_FOR_DELIVERY',
+      recipientLat: -26.2049,
+      recipientLng: 28.0400,
+      shipments: [{
+        status: 'IN_TRANSIT',
+        driverId: 'drv-1',
+        driver: {
+          name: 'Sipho', phone: '082', vehicleType: 'VAN',
+          lastLat: -26.1900, lastLng: 28.0300, updatedAt: new Date('2026-11-01T10:00:00Z'),
+        },
+      }],
+    });
+
+    const { token } = await service.generateLink('cmp-a', 'wb-1', {});
+    const data = await service.getTrackingData(token);
+
+    // The public page has no session, so the only tenant there is is the one
+    // the token resolved to. Before this was scoped the count ranged over
+    // every company's shipments for that driver id.
+    expect(data?.status).toBe('EN_ROUTE');
+    expect(data?.eta).toBeDefined();
+    expect(prisma.shipment.count).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ companyId: 'cmp-a' }) }),
+    );
+    expect(prisma.withTenant).toHaveBeenCalledWith('cmp-a', expect.any(Function));
   });
 });

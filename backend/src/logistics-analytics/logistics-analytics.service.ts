@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { GROQ_MODEL } from '../ai/groq-model';
@@ -20,9 +21,11 @@ export class LogisticsAnalyticsService {
   async getAnalytics(companyId: string, period?: string) {
     const targetPeriod = period || this.currentPeriod();
 
-    let snapshot = await this.prisma.logisticsAnalytics.findUnique({
-      where: { companyId_period: { companyId, period: targetPeriod } },
-    });
+    let snapshot = await this.prisma.withTenant(companyId, (tx) =>
+      tx.logisticsAnalytics.findUnique({
+        where: { companyId_period: { companyId, period: targetPeriod } },
+      }),
+    );
 
     if (!snapshot) {
       snapshot = await this.computeAndStore(companyId, targetPeriod);
@@ -37,10 +40,12 @@ export class LogisticsAnalyticsService {
   async getTrends(companyId: string) {
     const periods = this.lastNPeriods(6);
 
-    const snapshots = await this.prisma.logisticsAnalytics.findMany({
-      where: { companyId, period: { in: periods } },
-      orderBy: { period: 'asc' },
-    });
+    const snapshots = await this.prisma.withTenant(companyId, (tx) =>
+      tx.logisticsAnalytics.findMany({
+        where: { companyId, period: { in: periods } },
+        orderBy: { period: 'asc' },
+      }),
+    );
 
     // Fill gaps with zero-value entries for consistent charting
     return periods.map((p) => {
@@ -64,77 +69,115 @@ export class LogisticsAnalyticsService {
   private async computeAndStore(companyId: string, period: string) {
     const { start, end } = this.periodRange(period);
 
-    // ── Volume KPIs ─────────────────────────────────────────────────────
-    const [totalDeliveries, deliveredOnTime, failedDeliveries, returnedParcels, totalCollections] =
-      await Promise.all([
-        this.prisma.waybill.count({
-          where: { companyId, createdAt: { gte: start, lt: end } },
-        }),
-        this.prisma.waybill.count({
-          where: { companyId, status: 'DELIVERED', createdAt: { gte: start, lt: end } },
-        }),
-        this.prisma.waybill.count({
-          where: { companyId, status: 'FAILED_DELIVERY', createdAt: { gte: start, lt: end } },
-        }),
-        this.prisma.waybill.count({
-          where: { companyId, status: 'RETURNED', createdAt: { gte: start, lt: end } },
-        }),
-        this.prisma.collection.count({
-          where: { companyId, createdAt: { gte: start, lt: end } },
-        }),
-      ]);
+    // One tenant context for every KPI read. They are not independent
+    // measurements: onTimePercentage is deliveredOnTime divided by
+    // totalDeliveries, and costPerDelivery divides revenue by
+    // totalDeliveries, so two counts taken a moment apart can put the ratio
+    // above 100% or the cost above the revenue it was derived from. The whole
+    // set is written to one snapshot row, and a row should describe one
+    // moment. The five counts that were in a Promise.all now queue on one
+    // connection, which is the price.
+    const {
+      totalDeliveries,
+      deliveredOnTime,
+      failedDeliveries,
+      returnedParcels,
+      totalCollections,
+      onTimePercentage,
+      slaBreaches,
+      customerRatingAvg,
+      revenue,
+      costPerDelivery,
+      codCollected,
+      activeDrivers,
+    } = await this.prisma.withTenant(companyId, async (tx) => {
+      // ── Volume KPIs ───────────────────────────────────────────────────
+      const [totalDeliveries, deliveredOnTime, failedDeliveries, returnedParcels, totalCollections] =
+        await Promise.all([
+          tx.waybill.count({
+            where: { companyId, createdAt: { gte: start, lt: end } },
+          }),
+          tx.waybill.count({
+            where: { companyId, status: 'DELIVERED', createdAt: { gte: start, lt: end } },
+          }),
+          tx.waybill.count({
+            where: { companyId, status: 'FAILED_DELIVERY', createdAt: { gte: start, lt: end } },
+          }),
+          tx.waybill.count({
+            where: { companyId, status: 'RETURNED', createdAt: { gte: start, lt: end } },
+          }),
+          tx.collection.count({
+            where: { companyId, createdAt: { gte: start, lt: end } },
+          }),
+        ]);
 
-    // ── Performance KPIs ────────────────────────────────────────────────
-    // Owner-approved semantics (2026-10-20): this is a Delivery Completion
-    // Rate — delivered waybills / waybills created in period — NOT an
-    // on-time-vs-promised-time measure. API field name kept for compatibility;
-    // do not relabel as on-time in any client.
-    const onTimePercentage = totalDeliveries > 0
-      ? Math.round((deliveredOnTime / totalDeliveries) * 10000) / 100
-      : 0;
+      // ── Performance KPIs ──────────────────────────────────────────────
+      // Owner-approved semantics (2026-10-20): this is a Delivery Completion
+      // Rate — delivered waybills / waybills created in period — NOT an
+      // on-time-vs-promised-time measure. API field name kept for
+      // compatibility; do not relabel as on-time in any client.
+      const onTimePercentage = totalDeliveries > 0
+        ? Math.round((deliveredOnTime / totalDeliveries) * 10000) / 100
+        : 0;
 
-    const slaBreaches = await this.prisma.waybill.count({
-      where: {
-        companyId,
-        riskLevel: { in: ['HIGH', 'CRITICAL'] },
-        createdAt: { gte: start, lt: end },
-      },
-    });
+      const slaBreaches = await tx.waybill.count({
+        where: {
+          companyId,
+          riskLevel: { in: ['HIGH', 'CRITICAL'] },
+          createdAt: { gte: start, lt: end },
+        },
+      });
 
-    // Average customer rating for deliveries this period
-    const ratingAgg = await this.prisma.waybill.aggregate({
-      where: { companyId, customerRating: { not: null }, createdAt: { gte: start, lt: end } },
-      _avg: { customerRating: true },
-    });
-    const customerRatingAvg = ratingAgg._avg.customerRating
-      ? Math.round(ratingAgg._avg.customerRating * 100) / 100
-      : null;
+      // Average customer rating for deliveries this period
+      const ratingAgg = await tx.waybill.aggregate({
+        where: { companyId, customerRating: { not: null }, createdAt: { gte: start, lt: end } },
+        _avg: { customerRating: true },
+      });
+      const customerRatingAvg = ratingAgg._avg.customerRating
+        ? Math.round(ratingAgg._avg.customerRating * 100) / 100
+        : null;
 
-    // ── Financial KPIs ──────────────────────────────────────────────────
-    const revenueAgg = await this.prisma.invoice.aggregate({
-      where: { companyId, status: 'PAID', paidAt: { gte: start, lt: end } },
-      _sum: { total: true },
-    });
-    // A SQL SUM over a Float column of rands comes back with binary-float
-    // noise (0.1 + 0.2 -> 0.30000000000000004). costPerDelivery was already
-    // rounded on the next line; revenue and codCollected were stored raw, so
-    // the same period could show R 3070.0000000000005 on one card and a clean
-    // R 3070 on the one beside it.
-    const revenue = Money.round(revenueAgg._sum.total || 0);
+      // ── Financial KPIs ────────────────────────────────────────────────
+      const revenueAgg = await tx.invoice.aggregate({
+        where: { companyId, status: 'PAID', paidAt: { gte: start, lt: end } },
+        _sum: { total: true },
+      });
+      // A SQL SUM over a Float column of rands comes back with binary-float
+      // noise (0.1 + 0.2 -> 0.30000000000000004). costPerDelivery was already
+      // rounded on the next line; revenue and codCollected were stored raw, so
+      // the same period could show R 3070.0000000000005 on one card and a clean
+      // R 3070 on the one beside it.
+      const revenue = Money.round(revenueAgg._sum.total || 0);
 
-    const costPerDelivery = totalDeliveries > 0
-      ? Money.round(revenue / totalDeliveries)
-      : null;
+      const costPerDelivery = totalDeliveries > 0
+        ? Money.round(revenue / totalDeliveries)
+        : null;
 
-    const codAgg = await this.prisma.waybill.aggregate({
-      where: { companyId, codCollected: true, codCollectedAt: { gte: start, lt: end } },
-      _sum: { codAmount: true },
-    });
-    const codCollected = Money.round(codAgg._sum.codAmount || 0);
+      const codAgg = await tx.waybill.aggregate({
+        where: { companyId, codCollected: true, codCollectedAt: { gte: start, lt: end } },
+        _sum: { codAmount: true },
+      });
+      const codCollected = Money.round(codAgg._sum.codAmount || 0);
 
-    // ── Fleet KPIs ──────────────────────────────────────────────────────
-    const activeDrivers = await this.prisma.driver.count({
-      where: { companyId, isActive: true },
+      // ── Fleet KPIs ────────────────────────────────────────────────────
+      const activeDrivers = await tx.driver.count({
+        where: { companyId, isActive: true },
+      });
+
+      return {
+        totalDeliveries,
+        deliveredOnTime,
+        failedDeliveries,
+        returnedParcels,
+        totalCollections,
+        onTimePercentage,
+        slaBreaches,
+        customerRatingAvg,
+        revenue,
+        costPerDelivery,
+        codCollected,
+        activeDrivers,
+      };
     });
 
     // ── AI Insights (Groq — best-effort) ────────────────────────────────
@@ -153,30 +196,37 @@ export class LogisticsAnalyticsService {
     });
 
     // ── Upsert snapshot ─────────────────────────────────────────────────
-    const data = {
-      totalDeliveries,
-      deliveredOnTime,
-      failedDeliveries,
-      returnedParcels,
-      totalCollections,
-      onTimePercentage,
-      avgDeliveryMinutes: await this.computeAvgDeliveryMinutes(companyId, start, end),
-      slaBreaches,
-      customerRatingAvg,
-      revenue,
-      costPerDelivery,
-      codCollected,
-      activeDrivers,
-      avgDriverUtilPct: await this.computeDriverUtilization(companyId, activeDrivers, start, end),
-      topDriverId: await this.computeTopDriver(companyId, start, end),
-      aiInsights,
-      aiGeneratedAt: aiInsights ? new Date() : null,
-    };
+    // The three derived figures and the write share one tenant context, so
+    // the row stored is the row those numbers came from. This is a second
+    // context rather than a continuation of the one above because the AI call
+    // sits between them and a transaction must not be held open across a
+    // network round trip.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const data = {
+        totalDeliveries,
+        deliveredOnTime,
+        failedDeliveries,
+        returnedParcels,
+        totalCollections,
+        onTimePercentage,
+        avgDeliveryMinutes: await this.computeAvgDeliveryMinutes(tx, companyId, start, end),
+        slaBreaches,
+        customerRatingAvg,
+        revenue,
+        costPerDelivery,
+        codCollected,
+        activeDrivers,
+        avgDriverUtilPct: await this.computeDriverUtilization(tx, companyId, activeDrivers, start, end),
+        topDriverId: await this.computeTopDriver(tx, companyId, start, end),
+        aiInsights,
+        aiGeneratedAt: aiInsights ? new Date() : null,
+      };
 
-    return this.prisma.logisticsAnalytics.upsert({
-      where: { companyId_period: { companyId, period } },
-      create: { companyId, period, ...data },
-      update: data,
+      return tx.logisticsAnalytics.upsert({
+        where: { companyId_period: { companyId, period } },
+        create: { companyId, period, ...data },
+        update: data,
+      });
     });
   }
 
@@ -280,8 +330,13 @@ Return ONLY valid JSON in this format:
 
   // ── Helpers ─────────────────────────────────────────────────────────────
 
-  private async computeAvgDeliveryMinutes(companyId: string, start: Date, end: Date): Promise<number | null> {
-    const delivered = await this.prisma.waybill.findMany({
+  private async computeAvgDeliveryMinutes(
+    db: Prisma.TransactionClient,
+    companyId: string,
+    start: Date,
+    end: Date,
+  ): Promise<number | null> {
+    const delivered = await db.waybill.findMany({
       where: { companyId, status: 'DELIVERED', podDeliveredAt: { not: null }, createdAt: { gte: start, lt: end } },
       select: { createdAt: true, podDeliveredAt: true },
     });
@@ -290,17 +345,28 @@ Return ONLY valid JSON in this format:
     return Math.round(totalMin / delivered.length);
   }
 
-  private async computeDriverUtilization(companyId: string, activeDrivers: number, start: Date, end: Date): Promise<number | null> {
+  private async computeDriverUtilization(
+    db: Prisma.TransactionClient,
+    companyId: string,
+    activeDrivers: number,
+    start: Date,
+    end: Date,
+  ): Promise<number | null> {
     if (activeDrivers === 0) return null;
-    const driversWithShipments = await this.prisma.shipment.groupBy({
+    const driversWithShipments = await db.shipment.groupBy({
       by: ['driverId'],
       where: { companyId, driverId: { not: null }, createdAt: { gte: start, lt: end } },
     });
     return Math.round((driversWithShipments.length / activeDrivers) * 10000) / 100;
   }
 
-  private async computeTopDriver(companyId: string, start: Date, end: Date): Promise<string | null> {
-    const top = await this.prisma.shipment.groupBy({
+  private async computeTopDriver(
+    db: Prisma.TransactionClient,
+    companyId: string,
+    start: Date,
+    end: Date,
+  ): Promise<string | null> {
+    const top = await db.shipment.groupBy({
       by: ['driverId'],
       where: { companyId, status: 'DELIVERED', driverId: { not: null }, createdAt: { gte: start, lt: end } },
       _count: { id: true },

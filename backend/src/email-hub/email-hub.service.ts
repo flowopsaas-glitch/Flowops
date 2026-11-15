@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { EmailService, EmailAttachmentInput } from '../email/email.service';
@@ -62,49 +63,60 @@ export class EmailHubService {
     } = {},
   ) {
     const { search, type, status, priority } = filters;
-    const rows = await this.prisma.emailHubItem.findMany({
-      where: {
-        companyId,
-        ...(type ? { type } : {}),
-        ...(status ? { status } : {}),
-        ...(priority ? { priority } : {}),
-        ...(search
-          ? {
-              OR: [
-                { subject: { contains: search, mode: 'insensitive' as const } },
-                { body: { contains: search, mode: 'insensitive' as const } },
-                { from: { contains: search, mode: 'insensitive' as const } },
-                { senderEmail: { contains: search, mode: 'insensitive' as const } },
-                { senderName: { contains: search, mode: 'insensitive' as const } },
-                { waybillNumber: { contains: search, mode: 'insensitive' as const } },
-                { podNumber: { contains: search, mode: 'insensitive' as const } },
-              ],
-            }
-          : {}),
-      },
-      orderBy: { receivedAt: 'desc' },
-      include: { attachments: true },
-      take: 200,
-    });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.emailHubItem.findMany({
+        where: {
+          companyId,
+          ...(type ? { type } : {}),
+          ...(status ? { status } : {}),
+          ...(priority ? { priority } : {}),
+          ...(search
+            ? {
+                OR: [
+                  { subject: { contains: search, mode: 'insensitive' as const } },
+                  { body: { contains: search, mode: 'insensitive' as const } },
+                  { from: { contains: search, mode: 'insensitive' as const } },
+                  { senderEmail: { contains: search, mode: 'insensitive' as const } },
+                  { senderName: { contains: search, mode: 'insensitive' as const } },
+                  { waybillNumber: { contains: search, mode: 'insensitive' as const } },
+                  { podNumber: { contains: search, mode: 'insensitive' as const } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { receivedAt: 'desc' },
+        include: { attachments: true },
+        take: 200,
+      }),
+    );
     return rows.map((r) => this.toApi(r));
   }
 
   async stats(companyId: string) {
-    const [total, unread, needsOpsAction, critical, byTypeRaw] = await Promise.all([
-      this.prisma.emailHubItem.count({ where: { companyId } }),
-      this.prisma.emailHubItem.count({ where: { companyId, isRead: false } }),
-      this.prisma.emailHubItem.count({
-        where: { companyId, needsOpsAction: true, resolved: false },
-      }),
-      this.prisma.emailHubItem.count({
-        where: { companyId, priority: 'CRITICAL', resolved: false },
-      }),
-      this.prisma.emailHubItem.groupBy({
-        by: ['type'],
-        where: { companyId },
-        _count: { _all: true },
-      }),
-    ]);
+    // One tenant context for all five, so the panel is one moment. The counts
+    // are read together because they are read against each other — unread and
+    // critical are subsets of total, and taken a moment apart the panel can
+    // show more unread mail than it has mail. The five queue on one
+    // connection, which is the price.
+    const [total, unread, needsOpsAction, critical, byTypeRaw] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.emailHubItem.count({ where: { companyId } }),
+          tx.emailHubItem.count({ where: { companyId, isRead: false } }),
+          tx.emailHubItem.count({
+            where: { companyId, needsOpsAction: true, resolved: false },
+          }),
+          tx.emailHubItem.count({
+            where: { companyId, priority: 'CRITICAL', resolved: false },
+          }),
+          tx.emailHubItem.groupBy({
+            by: ['type'],
+            where: { companyId },
+            _count: { _all: true },
+          }),
+        ]),
+    );
 
     return {
       total,
@@ -119,10 +131,12 @@ export class EmailHubService {
   }
 
   async getOne(companyId: string, id: string) {
-    const item = await this.prisma.emailHubItem.findFirst({
-      where: { id, companyId },
-      include: { attachments: true },
-    });
+    const item = await this.prisma.withTenant(companyId, (tx) =>
+      tx.emailHubItem.findFirst({
+        where: { id, companyId },
+        include: { attachments: true },
+      }),
+    );
     if (!item) throw new NotFoundException('Email item not found');
     return this.toApi(item);
   }
@@ -146,25 +160,27 @@ export class EmailHubService {
       podNumber?: string;
     },
   ) {
-    const created = await this.prisma.emailHubItem.create({
-      data: {
-        companyId,
-        subject: dto.subject,
-        from: dto.senderEmail ?? dto.from ?? 'unknown@unknown',
-        to: dto.to ?? '',
-        senderEmail: dto.senderEmail ?? dto.from,
-        senderName: dto.senderName,
-        body: dto.body,
-        type: dto.type ?? 'GENERAL',
-        status: dto.status ?? 'NEW',
-        priority: dto.priority ?? 'MEDIUM',
-        category: dto.category,
-        waybillNumber: dto.waybillNumber,
-        podNumber: dto.podNumber,
-        direction: 'INBOUND',
-      },
-      include: { attachments: true },
-    });
+    const created = await this.prisma.withTenant(companyId, (tx) =>
+      tx.emailHubItem.create({
+        data: {
+          companyId,
+          subject: dto.subject,
+          from: dto.senderEmail ?? dto.from ?? 'unknown@unknown',
+          to: dto.to ?? '',
+          senderEmail: dto.senderEmail ?? dto.from,
+          senderName: dto.senderName,
+          body: dto.body,
+          type: dto.type ?? 'GENERAL',
+          status: dto.status ?? 'NEW',
+          priority: dto.priority ?? 'MEDIUM',
+          category: dto.category,
+          waybillNumber: dto.waybillNumber,
+          podNumber: dto.podNumber,
+          direction: 'INBOUND',
+        },
+        include: { attachments: true },
+      }),
+    );
     return this.toApi(created);
   }
 
@@ -182,42 +198,55 @@ export class EmailHubService {
       aiSuggestedAction: string;
     }>,
   ) {
-    await this.ensureOwned(companyId, id);
-    const updated = await this.prisma.emailHubItem.update({
-      where: { id },
-      data: {
-        ...(dto.status !== undefined ? { status: dto.status } : {}),
-        ...(dto.priority !== undefined ? { priority: dto.priority } : {}),
-        ...(dto.type !== undefined ? { type: dto.type } : {}),
-        ...(dto.opsNote !== undefined ? { opsNote: dto.opsNote } : {}),
-        ...(dto.isRead !== undefined ? { isRead: dto.isRead, read: dto.isRead } : {}),
-        ...(dto.needsOpsAction !== undefined ? { needsOpsAction: dto.needsOpsAction } : {}),
-        ...(dto.aiCategory !== undefined ? { aiCategory: dto.aiCategory } : {}),
-        ...(dto.aiSuggestedAction !== undefined
-          ? { aiSuggestedAction: dto.aiSuggestedAction }
-          : {}),
-      },
-      include: { attachments: true },
+    // The ownership check authorises the write, so the two share one tenant
+    // context: on two connections the row that passed the check is not
+    // guaranteed to be the row that gets written.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      await this.ensureOwned(tx, companyId, id);
+      return tx.emailHubItem.update({
+        where: { id },
+        data: {
+          ...(dto.status !== undefined ? { status: dto.status } : {}),
+          ...(dto.priority !== undefined ? { priority: dto.priority } : {}),
+          ...(dto.type !== undefined ? { type: dto.type } : {}),
+          ...(dto.opsNote !== undefined ? { opsNote: dto.opsNote } : {}),
+          ...(dto.isRead !== undefined ? { isRead: dto.isRead, read: dto.isRead } : {}),
+          ...(dto.needsOpsAction !== undefined ? { needsOpsAction: dto.needsOpsAction } : {}),
+          ...(dto.aiCategory !== undefined ? { aiCategory: dto.aiCategory } : {}),
+          ...(dto.aiSuggestedAction !== undefined
+            ? { aiSuggestedAction: dto.aiSuggestedAction }
+            : {}),
+        },
+        include: { attachments: true },
+      });
     });
     return this.toApi(updated);
   }
 
   async markRead(id: string, companyId: string) {
-    await this.ensureOwned(companyId, id);
-    const updated = await this.prisma.emailHubItem.update({
-      where: { id },
-      data: { read: true, isRead: true },
-      include: { attachments: true },
+    // The ownership check authorises the write, so the two share one tenant
+    // context.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      await this.ensureOwned(tx, companyId, id);
+      return tx.emailHubItem.update({
+        where: { id },
+        data: { read: true, isRead: true },
+        include: { attachments: true },
+      });
     });
     return this.toApi(updated);
   }
 
   async resolve(id: string, companyId: string) {
-    await this.ensureOwned(companyId, id);
-    const updated = await this.prisma.emailHubItem.update({
-      where: { id },
-      data: { resolved: true, status: 'RESOLVED', needsOpsAction: false },
-      include: { attachments: true },
+    // The ownership check authorises the write, so the two share one tenant
+    // context.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      await this.ensureOwned(tx, companyId, id);
+      return tx.emailHubItem.update({
+        where: { id },
+        data: { resolved: true, status: 'RESOLVED', needsOpsAction: false },
+        include: { attachments: true },
+      });
     });
     return this.toApi(updated);
   }
@@ -246,23 +275,27 @@ export class EmailHubService {
     this.validateFileBounds(files, true);
     const fromEmail = this.config.get<string>('SENDGRID_FROM_EMAIL', 'noreply@flowops.local');
 
-    const item = await this.prisma.emailHubItem.create({
-      data: {
-        companyId,
-        subject: dto.subject,
-        from: fromEmail,
-        to: dto.to,
-        senderEmail: fromEmail,
-        recipientEmail: dto.to,
-        body: dto.body ?? '',
-        type: dto.type ?? 'GENERAL',
-        status: 'IN_PROGRESS',
-        priority: dto.priority ?? 'MEDIUM',
-        direction: 'OUTBOUND',
-        isRead: true,
-        read: true,
-      },
-    });
+    // Its own short context: the message is transmitted after this write, and
+    // a transaction must not be held open across that round trip.
+    const item = await this.prisma.withTenant(companyId, (tx) =>
+      tx.emailHubItem.create({
+        data: {
+          companyId,
+          subject: dto.subject,
+          from: fromEmail,
+          to: dto.to,
+          senderEmail: fromEmail,
+          recipientEmail: dto.to,
+          body: dto.body ?? '',
+          type: dto.type ?? 'GENERAL',
+          status: 'IN_PROGRESS',
+          priority: dto.priority ?? 'MEDIUM',
+          direction: 'OUTBOUND',
+          isRead: true,
+          read: true,
+        },
+      }),
+    );
 
     const { attachments, worst, sendable } = await this.processFiles(companyId, item.id, files);
 
@@ -316,23 +349,27 @@ export class EmailHubService {
     files: UploadedFile[] = [],
   ) {
     this.validateFileBounds(files, false);
-    const item = await this.prisma.emailHubItem.create({
-      data: {
-        companyId,
-        subject: dto.subject,
-        from: dto.senderEmail,
-        to: '',
-        senderEmail: dto.senderEmail,
-        senderName: dto.senderName,
-        body: dto.body ?? '',
-        type: dto.type ?? 'GENERAL',
-        status: 'NEW',
-        priority: 'MEDIUM',
-        direction: 'INBOUND',
-        waybillNumber: dto.waybillNumber,
-        podNumber: dto.podNumber,
-      },
-    });
+    // Its own short context: every attachment is threat-scanned after this
+    // write, and a transaction must not be held open across the scan.
+    const item = await this.prisma.withTenant(companyId, (tx) =>
+      tx.emailHubItem.create({
+        data: {
+          companyId,
+          subject: dto.subject,
+          from: dto.senderEmail,
+          to: '',
+          senderEmail: dto.senderEmail,
+          senderName: dto.senderName,
+          body: dto.body ?? '',
+          type: dto.type ?? 'GENERAL',
+          status: 'NEW',
+          priority: 'MEDIUM',
+          direction: 'INBOUND',
+          waybillNumber: dto.waybillNumber,
+          podNumber: dto.podNumber,
+        },
+      }),
+    );
 
     const { worst } = await this.processFiles(companyId, item.id, files);
     await this.applyThreatOutcome(companyId, item.id, worst, { direction: 'INBOUND' });
@@ -427,21 +464,25 @@ export class EmailHubService {
     let created = 0;
     for (const d of demos) {
       const { threatAttachment, ...fields } = d as any;
-      const item = await this.prisma.emailHubItem.create({
-        data: {
-          companyId,
-          from: fields.senderEmail,
-          to: '',
-          receivedAt: new Date(now - created * 3600_000),
-          ...fields,
-        },
-      });
+      const item = await this.prisma.withTenant(companyId, (tx) =>
+        tx.emailHubItem.create({
+          data: {
+            companyId,
+            from: fields.senderEmail,
+            to: '',
+            receivedAt: new Date(now - created * 3600_000),
+            ...fields,
+          },
+        }),
+      );
       created += 1;
 
       if (threatAttachment) {
-        await this.prisma.emailAttachment.create({
-          data: { emailHubItemId: item.id, scannedAt: new Date(), ...threatAttachment },
-        });
+        await this.prisma.withTenant(companyId, (tx) =>
+          tx.emailAttachment.create({
+            data: { emailHubItemId: item.id, scannedAt: new Date(), ...threatAttachment },
+          }),
+        );
         await this.raiseThreatEvent(companyId, item.id, threatAttachment.filename, {
           threatLevel: threatAttachment.threatLevel,
           threatReason: threatAttachment.threatReason,
@@ -481,21 +522,29 @@ export class EmailHubService {
         this.logger.warn(`Attachment upload failed (${file.originalname}): ${err?.message}`);
       }
 
-      await this.prisma.emailAttachment.create({
-        data: {
-          emailHubItemId: itemId,
-          filename: file.originalname,
-          mimeType: file.mimetype,
-          size: file.size,
-          fileKey,
-          fileUrl,
-          scanStatus: scan.scanStatus,
-          threatLevel: scan.threatLevel,
+      // EmailAttachment carries no companyId — it hangs off the hub item — so
+      // this write gains no row filter from the tenant context and is not one
+      // the detector counts. It is scoped anyway so the module has no
+      // statement running outside one, which is a rule a reader can apply
+      // without checking which tables have the column. The upload above stays
+      // outside: it is a network round trip to object storage.
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.emailAttachment.create({
+          data: {
+            emailHubItemId: itemId,
+            filename: file.originalname,
+            mimeType: file.mimetype,
+            size: file.size,
+            fileKey,
+            fileUrl,
+            scanStatus: scan.scanStatus,
+            threatLevel: scan.threatLevel,
           threatReason: scan.threatReason,
           scanEngine: scan.scanEngine,
-          scannedAt: new Date(),
-        },
-      });
+            scannedAt: new Date(),
+          },
+        }),
+      );
 
       attachments.push({ filename: file.originalname, scan });
       if (LEVEL_RANK[scan.threatLevel] > LEVEL_RANK[worst]) worst = scan.threatLevel;
@@ -571,29 +620,36 @@ export class EmailHubService {
           ? 'high'
           : 'warning';
     try {
-      await (this.prisma as any).aiEvent.create({
-        data: {
-          companyId,
-          type: 'ATTACHMENT_THREAT',
+      await this.prisma.withTenant(companyId, (tx) =>
+        (tx as any).aiEvent.create({
+          data: {
+            companyId,
+            type: 'ATTACHMENT_THREAT',
           title: `Threat detected in attachment: ${filename}`,
-          body: info.threatReason ?? 'A suspicious attachment was detected and quarantined.',
-          severity,
-          sourceType: 'EMAIL_HUB_ITEM',
-          sourceId: itemId,
-          metadata: {
-            filename,
-            threatLevel: info.threatLevel,
-            scanEngine: info.scanEngine,
+            body: info.threatReason ?? 'A suspicious attachment was detected and quarantined.',
+            severity,
+            sourceType: 'EMAIL_HUB_ITEM',
+            sourceId: itemId,
+            metadata: {
+              filename,
+              threatLevel: info.threatLevel,
+              scanEngine: info.scanEngine,
+            },
           },
-        },
-      });
+        }),
+      );
     } catch (err: any) {
       this.logger.warn(`Failed to raise AI threat event: ${err?.message}`);
     }
   }
 
-  private async ensureOwned(companyId: string, id: string) {
-    const exists = await this.prisma.emailHubItem.findFirst({
+  /**
+   * Runs on the caller's transaction rather than opening one of its own, so
+   * the check and the write it authorises are one unit. Every caller has a
+   * transaction to hand; passing one is what makes that true.
+   */
+  private async ensureOwned(db: Prisma.TransactionClient, companyId: string, id: string) {
+    const exists = await db.emailHubItem.findFirst({
       where: { id, companyId },
       select: { id: true },
     });
