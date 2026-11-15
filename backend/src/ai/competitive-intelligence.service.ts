@@ -1121,7 +1121,13 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
     if (!event?.metadata) return null;
 
     try {
-      return JSON.parse(event.metadata) as IntelligenceReport;
+      // `metadata` is a Json column, so Prisma types it as JsonValue, not
+      // string. Reports written by persistAndBroadcast are JSON.stringify'd,
+      // but the column also holds objects written directly by other callers —
+      // accept either rather than assuming.
+      return (
+        typeof event.metadata === 'string' ? JSON.parse(event.metadata) : event.metadata
+      ) as IntelligenceReport;
     } catch {
       return null;
     }
