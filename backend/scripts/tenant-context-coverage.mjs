@@ -56,7 +56,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLATFORM_SCOPE } from './tenant-scope-policy.mjs';
+import { PLATFORM_SCOPE, METHOD_SCOPE } from './tenant-scope-policy.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BACKEND = join(HERE, '..');
@@ -77,7 +77,15 @@ const OPS = [
   'count', 'aggregate', 'groupBy',
 ];
 // `tx`/`trx` are the transaction clients handed to a withTenant callback.
-const CLIENT = String.raw`(?:this\.)?(?:prisma|tx|trx|db)\.(\w+)\.(?:${OPS.join('|')})\s*\(`;
+//
+// The `(?:\s+as\s+any\s*\))?` alternatives match the cast form
+// `(this.prisma.aiEvent as any).create(...)`, which the client is written in
+// wherever a model or field is absent from the generated types. Before this
+// was matched, 88 delegate calls across 18 files were invisible to the audit
+// -- including every aiEvent write in competitive-intelligence, which is a
+// tenant table. A coverage figure that omits the calls it cannot see is worse
+// than no figure, because it reports a module as done when it is not.
+const CLIENT = String.raw`(?:this\.)?(?:prisma|tx|trx|db)(?:\s+as\s+any\s*\))?\.(\w+)(?:\s+as\s+any\s*\))?\.(?:${OPS.join('|')})\s*\(`;
 const CALL = new RegExp(CLIENT, 'g');
 
 // ── Tenant tables, derived from the schema ──────────────────────────────────
@@ -169,6 +177,56 @@ function tenantContextSpans(source) {
 const tenants = tenantDelegates();
 const platformByFile = new Map(PLATFORM_SCOPE.map((p) => [p.file, p.reason]));
 
+// Method-level exemptions, which the scope audit honours but this script did
+// not. Without them a scheduled sweep that deliberately reads across tenants
+// (`monitorInTransitVessels` and friends) is reported here as bare while the
+// audit reports it as reviewed — the same operation carries two verdicts
+// depending on which script you ask, and this one can never reach 100%.
+const platformByMethod = new Map(
+  METHOD_SCOPE.map((p) => [`${p.file}::${p.method}`, p.reason]),
+);
+
+/**
+ * Every member declaration in the file as [startChar, endChar, name].
+ *
+ * Used to resolve METHOD_SCOPE exemptions, which are per-method. Detection
+ * mirrors tenant-scope-audit's: NestJS services indent members by two spaces,
+ * which is enough to find them without parsing TypeScript. Both scripts must
+ * resolve a declaration the same way or they will disagree about which
+ * exemption covers which call.
+ */
+const CONTROL = '(?!if\\b|for\\b|while\\b|switch\\b|catch\\b|return\\b|else\\b|do\\b|function\\b)';
+const MEMBER_START = new RegExp(
+  `^(?!.*;\\s*$)(?: {2})(?!\\s)(?:private|public|protected|readonly|static|async|override|\\s)*${CONTROL}[\\w$]+\\s*(?:<[^>]*>)?\\s*\\(`,
+);
+const IS_DECLARATION = /(\{\s*$|\(\s*$)/;
+
+function methodRanges(source) {
+  const lines = source.split('\n');
+  const offsets = [];
+  let acc = 0;
+  for (const l of lines) {
+    offsets.push(acc);
+    acc += l.length + 1;
+  }
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!MEMBER_START.test(lines[i]) || !IS_DECLARATION.test(lines[i])) continue;
+    let end = lines.length;
+    for (let j = i + 1; j < lines.length; j++) {
+      if ((MEMBER_START.test(lines[j]) && IS_DECLARATION.test(lines[j])) || /^\}/.test(lines[j])) {
+        end = j;
+        break;
+      }
+    }
+    const name = lines[i].match(/([\w$]+)\s*(?:<[^>]*>)?\s*\(/)?.[1];
+    if (name) out.push([offsets[i], offsets[end] ?? source.length, name]);
+  }
+  return out;
+}
+
+
+
 /**
  * Blank out comment bodies, keeping every newline so that indices and line
  * numbers still line up with the original file.
@@ -198,6 +256,9 @@ for (const file of files) {
   const scan = blankComments(source);
   const spans = tenantContextSpans(scan);
   const exemptReason = platformByFile.get(rel);
+  // Method name for the declaration enclosing each match, so the two exemption
+  // lists resolve against the same operation.
+  const methodSpans = methodRanges(scan);
 
   // Identifiers declared as a transaction client in this file, e.g.
   //   `recordMovement(..., db: Prisma.TransactionClient)`.
@@ -223,6 +284,8 @@ for (const file of files) {
     const op = match[0].match(/\.(\w+)\s*\($/)?.[1] ?? '?';
     const line = source.slice(0, match.index).split('\n').length;
     const inSpan = spans.some(([a, b]) => match.index >= a && match.index <= b);
+    const owner = methodSpans.find(([a, b]) => match.index >= a && match.index <= b);
+    const methodExemptReason = owner ? platformByMethod.get(`${rel}::${owner[2]}`) : undefined;
     // `this.prisma.x.op(` -> 'this.prisma'; `db.x.op(` -> 'db'.
     const receiver = match[0].startsWith('this.')
       ? 'this.prisma'
@@ -244,6 +307,9 @@ for (const file of files) {
     } else if (exemptReason) {
       cls = 'exempt';
       detail = exemptReason;
+    } else if (methodExemptReason) {
+      cls = 'exempt';
+      detail = methodExemptReason;
     } else {
       cls = 'bare';
       detail = 'no tenant context: isolation depends on the application filter alone';

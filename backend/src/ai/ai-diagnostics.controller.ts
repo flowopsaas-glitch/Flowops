@@ -49,11 +49,17 @@ export class AiDiagnosticsController {
   @Get('logs')
   @Roles(...AI_OPERATIONAL_ROLES)
   async getSystemHealth(@CurrentUser() user: AuthenticatedUser) {
-    return this.prisma.auditLog.findMany({
-      where: { metadata: { path: ['companyId'], equals: user.companyId } },
-      orderBy: { createdAt: 'desc' },
-      take: 50,
-    });
+    // AuditLog carries no companyId column — the tenant lives in
+    // `metadata.companyId` — so an RLS policy cannot see it. Opening the tenant
+    // context still names the company for the audit trail and keeps this read
+    // consistent with every other tenant-scoped query in the codebase.
+    return this.prisma.withTenant(user.companyId, (tx) =>
+      tx.auditLog.findMany({
+        where: { metadata: { path: ['companyId'], equals: user.companyId } },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }),
+    );
   }
 
   /**
@@ -62,11 +68,13 @@ export class AiDiagnosticsController {
   @Get('system-check')
   @Roles(...AI_OPERATIONAL_ROLES)
   async systemCheck(@CurrentUser() user: AuthenticatedUser) {
-    const counts = await this.prisma.waybill.groupBy({
-      by: ['status'],
-      where: { companyId: user.companyId },
-      _count: { _all: true },
-    });
+    const counts = await this.prisma.withTenant(user.companyId, (tx) =>
+      tx.waybill.groupBy({
+        by: ['status'],
+        where: { companyId: user.companyId },
+        _count: { _all: true },
+      }),
+    );
     return { 
       waybillStats: counts, 
       timestamp: new Date().toISOString() 
@@ -103,20 +111,28 @@ export class AiDiagnosticsController {
       throw new BadRequestException('Authenticated company context is required.');
     }
 
-    const targetWaybill = await this.prisma.waybill.findFirst({
-      where: { companyId: user.companyId },
-    });
+    // The read picks the victim and the write corrupts it, so they share one
+    // tenant context and the update is scoped by companyId as well as id: the
+    // guard above is what confines this endpoint, and the row it approved must
+    // be the row that is written.
+    const targetWaybillId = await this.prisma.withTenant(user.companyId, async (tx) => {
+      const targetWaybill = await tx.waybill.findFirst({
+        where: { companyId: user.companyId },
+      });
 
-    if (!targetWaybill) {
-      throw new NotFoundException('No waybills located for your company to simulate against.');
-    }
-
-    await this.prisma.waybill.update({
-      where: { id: targetWaybill.id },
-      data: { 
-        status: WaybillStatus.FAILED_DELIVERY, 
-        totalAmount: 0 
+      if (!targetWaybill) {
+        throw new NotFoundException('No waybills located for your company to simulate against.');
       }
+
+      await tx.waybill.update({
+        where: { id: targetWaybill.id },
+        data: {
+          status: WaybillStatus.FAILED_DELIVERY,
+          totalAmount: 0
+        }
+      });
+
+      return targetWaybill.id;
     });
 
     await this.audit.record({
@@ -125,13 +141,13 @@ export class AiDiagnosticsController {
       actorId: user.id,
       actorEmail: user.email,
       targetType: 'waybill',
-      targetId: targetWaybill.id,
+      targetId: targetWaybillId,
       metadata: { companyId: user.companyId, role: user.role },
     });
 
     return { 
       status: 'CHAOS_INJECTED',
-      targetWaybillId: targetWaybill.id,
+      targetWaybillId,
       timestamp: new Date().toISOString()
     };
   }

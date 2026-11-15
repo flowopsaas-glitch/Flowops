@@ -40,7 +40,9 @@ export class ClawService {
 
     // 📍 SPATIAL NAVIGATION: Physical movement to the Collections view
     if (lowerCommand.match(/(collection|table|active collection|show me collections)/)) {
-      const pending = await this.prisma.collection.count({ where: { status: 'PENDING', companyId } });
+      const pending = await this.prisma.withTenant(companyId, (tx) =>
+        tx.collection.count({ where: { status: 'PENDING', companyId } }),
+      );
       return {
         reply: `I'm shifting your view to the Collections workspace. We have ${pending} active collections in flight. What specifically should I investigate in the table?`,
         redirect: '/dashboard/collections'
@@ -65,11 +67,17 @@ export class ClawService {
     // not fabricated numbers that happen to be wrong for every single tenant.
     let contextLine = 'Context: No live data available yet.';
     try {
-      const [driverCount, collectionCount, waybillCount] = await Promise.all([
-        this.prisma.driver.count({ where: { companyId, isActive: true, status: { in: ['AVAILABLE', 'ON_ROUTE'] } } }),
-        this.prisma.collection.count({ where: { companyId, status: { notIn: ['CANCELLED', 'COLLECTED'] } } }),
-        this.prisma.waybill.count({ where: { companyId, status: { in: ['PENDING', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'] } } }),
-      ]);
+      // One tenant context for the three counters that make up the single
+      // context line handed to the model.
+      const [driverCount, collectionCount, waybillCount] = await this.prisma.withTenant(
+        companyId,
+        (tx) =>
+          Promise.all([
+            tx.driver.count({ where: { companyId, isActive: true, status: { in: ['AVAILABLE', 'ON_ROUTE'] } } }),
+            tx.collection.count({ where: { companyId, status: { notIn: ['CANCELLED', 'COLLECTED'] } } }),
+            tx.waybill.count({ where: { companyId, status: { in: ['PENDING', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'] } } }),
+          ]),
+      );
       contextLine = `Context: ${driverCount} active driver(s), ${collectionCount} open collection(s), ${waybillCount} in-flight waybill(s).`;
     } catch (e: any) {
       this.logger.warn(`Could not load live context for CLAW chat: ${e.message}`);

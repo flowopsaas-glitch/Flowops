@@ -58,8 +58,13 @@ const ROOT = process.argv.includes('--root')
   : 'src';
 
 const OPS = ['update', 'updateMany', 'delete', 'deleteMany', 'findUnique', 'findFirst', 'findMany'];
+// The `(?:\s+as\s+any\s*\))?` alternatives match the cast form
+// `(this.prisma.aiEvent as any).create(...)`, used wherever the generated
+// client lacks a model or field. Without them those calls are invisible here:
+// an id-only write on a tenant table went unreported because of how it was
+// spelled, not because it was safe.
 const CALL = new RegExp(
-  `(?:this\\.)?(?:prisma|tx|db|trx)\\.(\\w+)\\.(${OPS.join('|')})\\s*\\(`,
+  `(?:this\\.)?(?:prisma|tx|db|trx)(?:\\s+as\\s+any\\s*\\))?\\.(\\w+)(?:\\s+as\\s+any\\s*\\))?\\.(${OPS.join('|')})\\s*\\(`,
   'g',
 );
 

@@ -18,6 +18,8 @@ import { Reflector } from '@nestjs/core';
 import { UserRole } from '@prisma/client';
 
 import { AiService } from './ai.service';
+import { AiEventsService } from './ai-events.service';
+import { tenantAware } from '../testing/tenant-double';
 import { AiController } from './ai.controller';
 import { AiChatController } from './ai-chat.controller';
 import { AiDiagnosticsController } from './ai-diagnostics.controller';
@@ -63,10 +65,14 @@ const CLEAN_PROMPT = 'Which driver is closest to the Isando depot?';
 const DISPATCH_JSON = '{"action":"dispatch","driverId":"drv-1","reason":"Nearest available driver"}';
 
 function makeHarness(opts: { shield?: string; model?: string } = {}) {
-  const prisma = {
+  // withTenant/scoped matter here: recordSecurityEvent swallows its own
+  // failures by design, so a double without them does not fail loudly — it
+  // simply records no event, and every "nothing was emitted" assertion passes
+  // for the wrong reason.
+  const prisma = tenantAware({
     aiEvent: { create: jest.fn().mockResolvedValue({ id: 'evt1' }) },
     driver: { findMany: jest.fn().mockResolvedValue([{ name: 'Sipho' }]) },
-  };
+  });
   const config = {
     get: jest.fn((key: string) =>
       ({ CLOUDFLARE_ACCOUNT_ID: 'acct', CLOUDFLARE_API_TOKEN: 'token' } as Record<string, string>)[key],
@@ -713,14 +719,14 @@ describe('AiDiagnosticsController tenant scoping', () => {
   const savedChaos = process.env.ALLOW_AI_CHAOS_SIMULATION;
 
   const make = () => {
-    const prisma = {
+    const prisma = tenantAware({
       auditLog: { findMany: jest.fn().mockResolvedValue([]) },
       waybill: {
         groupBy: jest.fn().mockResolvedValue([]),
         findFirst: jest.fn().mockResolvedValue({ id: 'wb1' }),
         update: jest.fn().mockResolvedValue({}),
       },
-    };
+    });
     const audit = { record: jest.fn().mockResolvedValue(undefined) };
     return { prisma, audit, ctrl: new AiDiagnosticsController(prisma as any, audit as any) };
   };
@@ -780,5 +786,94 @@ describe('AiDiagnosticsController tenant scoping', () => {
     const { prisma, ctrl } = make();
     await ctrl.simulateChaos(user, 'co1');
     expect(prisma.waybill.update).toHaveBeenCalled();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 7. Tenant scoping of AI event writes
+//
+// These pin the two ways the AI layer could write a row with the wrong tenant:
+//   - a numeric companyId reaching String() and becoming "undefined"
+//   - a best-effort logger whose failure hides a missing tenant context
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('AiEventsService tenant scoping', () => {
+  const build = () => {
+    const created: any[] = [];
+    const prisma = tenantAware({
+      aiEvent: {
+        create: jest.fn(async ({ data }: any) => {
+          created.push(data);
+          return { id: `evt-${created.length}`, ...data };
+        }),
+      },
+    });
+    // tenantAware installs a plain function (it lives in src/, where reaching
+    // for jest would be wrong); wrap it so the tests below can assert on the
+    // tenant the service named. Asserting on the row alone is not enough: a
+    // service that never opened a context still writes a companyId.
+    prisma.withTenant = jest.fn(prisma.withTenant);
+    return {
+      prisma,
+      created,
+      svc: new AiEventsService(prisma as any, { get: () => 'MEDIUM' } as any),
+    };
+  };
+
+  it('creates an event inside a tenant context for the stated company', async () => {
+    const { prisma, created, svc } = build();
+    await svc.create({ companyId: 'co1', title: 'Finding', body: 'Detail' });
+    expect(prisma.withTenant).toHaveBeenCalledWith('co1', expect.any(Function));
+    expect(created[0].companyId).toBe('co1');
+  });
+
+  it('rejects an event with no tenant instead of writing "undefined" as the company', async () => {
+    // The learn endpoint used to pass Number(companyId) here. String(undefined)
+    // is "undefined" — a non-empty string that satisfies the tenant guard and
+    // writes a row no tenant can ever read. It must be refused, not persisted.
+    const { prisma, created, svc } = build();
+    await expect(svc.create({ title: 'Homeless event' })).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(created).toHaveLength(0);
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+  });
+
+  it('creates inside a supplied transaction without opening a second context', async () => {
+    const { prisma, svc } = build();
+    const tx = { aiEvent: prisma.aiEvent };
+    await svc.create({ companyId: 'co1', title: 'In tx' }, 'CLAW_1', tx as any);
+    // A transaction client has no withTenant; opening one would nest a context
+    // inside a transaction and deadlock the request.
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+    expect(prisma.aiEvent.create).toHaveBeenCalled();
+  });
+});
+
+describe('AiService.recordSecurityEvent is tenant-aware', () => {
+  it('opens a context for the caller company even though the write is best-effort', async () => {
+    // This logger swallows its own failures by design, so a missing withTenant
+    // does not throw — it silently records nothing. Assert on the context, not
+    // on the absence of an error.
+    const prisma = tenantAware({
+      aiEvent: { create: jest.fn().mockResolvedValue({ id: 'evt1' }) },
+    });
+    prisma.withTenant = jest.fn(prisma.withTenant);
+    const svc = new AiService(prisma as any, {} as any, {} as any, {
+      broadcastToCompany: jest.fn(),
+    } as any);
+
+    await (svc as any).recordSecurityEvent({
+      companyId: 'co1',
+      type: 'PROMPT_INJECTION_BLOCKED',
+      severity: 'high',
+      title: 'Blocked',
+      body: 'Body',
+      metadata: {},
+    });
+
+    expect(prisma.withTenant).toHaveBeenCalledWith('co1', expect.any(Function));
+    expect(prisma.aiEvent.create).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ companyId: 'co1' }) }),
+    );
   });
 });

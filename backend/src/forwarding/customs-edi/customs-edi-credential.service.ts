@@ -33,7 +33,9 @@ export class CustomsEdiCredentialService {
 
   /** Client-safe view: never includes secret material. */
   async getMasked(companyId: string) {
-    const c = await (this.prisma as any).customsEdiCredential.findUnique({ where: { companyId } });
+    const c = await this.prisma.withTenant(companyId, (tx) =>
+      tx.customsEdiCredential.findUnique({ where: { companyId } }),
+    );
     if (!c) return null;
     return {
       path: c.path,
@@ -78,11 +80,13 @@ export class CustomsEdiCredentialService {
       data.secretAuthTag = enc.authTag;
     }
 
-    const saved = await (this.prisma as any).customsEdiCredential.upsert({
-      where: { companyId },
-      update: data,
-      create: { ...data, companyId, createdBy: actorId ?? undefined },
-    });
+    const saved = await this.prisma.withTenant(companyId, (tx) =>
+      tx.customsEdiCredential.upsert({
+        where: { companyId },
+        update: data,
+        create: { ...data, companyId, createdBy: actorId ?? undefined },
+      }),
+    );
 
     await this.audit.record({
       action: 'customs.edi.credential.upsert',
@@ -98,7 +102,9 @@ export class CustomsEdiCredentialService {
 
   /** Internal only — returns decrypted secret. Never expose via an API. */
   async decryptFor(companyId: string): Promise<DecryptedCredential | null> {
-    const c = await (this.prisma as any).customsEdiCredential.findUnique({ where: { companyId } });
+    const c = await this.prisma.withTenant(companyId, (tx) =>
+      tx.customsEdiCredential.findUnique({ where: { companyId } }),
+    );
     if (!c) return null;
 
     let secret: string | null = null;
@@ -126,10 +132,12 @@ export class CustomsEdiCredentialService {
     const transport = this.transports.forPath(cred.path);
     const res = await transport.verify(cred);
 
-    await (this.prisma as any).customsEdiCredential.update({
-      where: { companyId },
-      data: { status: res.ok ? 'VERIFIED' : 'UNVERIFIED', lastVerifiedAt: new Date() },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.customsEdiCredential.update({
+        where: { companyId },
+        data: { status: res.ok ? 'VERIFIED' : 'UNVERIFIED', lastVerifiedAt: new Date() },
+      }),
+    );
 
     await this.audit.record({
       action: 'customs.edi.credential.verify',

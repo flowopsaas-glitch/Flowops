@@ -517,48 +517,53 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
   // ── Step 4: Persist as AiEvents + broadcast ───────────────────────────────
 
   private async persistAndBroadcast(companyId: string, report: IntelligenceReport) {
-    // Store summary event
-    await (this.prisma.aiEvent as any).create({
-      data: {
-        companyId,
-        type:     'COMPETITIVE_INTELLIGENCE',
-        title:    `Weekly Intel: ${report.insights.length} findings`,
-        body:     report.summary,
-        severity: report.insights.some(i => i.threatLevel === 'CRITICAL') ? 'critical'
-                : report.insights.some(i => i.threatLevel === 'HIGH')     ? 'warning'
-                : 'info',
-        resolved: false,
-        metadata: JSON.stringify(report),
-      },
-    });
-
-    // Store EVERY insight as an individually trackable action item — not just
-    // HIGH/CRITICAL — so no recommendation is lost. Deduped by a stable
-    // sourceId so the weekly re-run doesn't pile up duplicates OR resurrect
-    // items you've already actioned (resolved/dismissed).
-    for (const insight of report.insights) {
-      const sourceId = this.intelKey(insight);
-      const existing = await (this.prisma.aiEvent as any).findFirst({
-        where: { companyId, type: 'COMPETITOR_THREAT', sourceId },
-        select: { id: true },
-      });
-      if (existing) continue; // already tracked — leave its status alone
-      await (this.prisma.aiEvent as any).create({
+    // One tenant context for the summary event AND every insight row: they are
+    // one report's worth of writes, and the dedupe check below must see the
+    // rows written above it.
+    await this.prisma.withTenant(companyId, async (tx) => {
+      // Store summary event
+      await tx.aiEvent.create({
         data: {
           companyId,
-          type:       'COMPETITOR_THREAT',
-          title:      `${insight.competitor}: ${String(insight.finding).slice(0, 80)}`,
-          body:       insight.recommendation,
-          severity:   this.severityFromThreat(insight.threatLevel),
-          sourceType: 'INTEL',
-          sourceId,
-          resolved:   false,
-          dismissed:  false,
-          metadata:   JSON.stringify(insight),
+          type:     'COMPETITIVE_INTELLIGENCE',
+          title:    `Weekly Intel: ${report.insights.length} findings`,
+          body:     report.summary,
+          severity: report.insights.some(i => i.threatLevel === 'CRITICAL') ? 'critical'
+                  : report.insights.some(i => i.threatLevel === 'HIGH')     ? 'warning'
+                  : 'info',
+          resolved: false,
+          metadata: JSON.stringify(report),
         },
       });
-    }
 
+      // Store EVERY insight as an individually trackable action item — not just
+      // HIGH/CRITICAL — so no recommendation is lost. Deduped by a stable
+      // sourceId so the weekly re-run doesn't pile up duplicates OR resurrect
+      // items you've already actioned (resolved/dismissed).
+      for (const insight of report.insights) {
+        const sourceId = this.intelKey(insight);
+        const existing = await tx.aiEvent.findFirst({
+          where: { companyId, type: 'COMPETITOR_THREAT', sourceId },
+          select: { id: true },
+        });
+        if (existing) continue; // already tracked — leave its status alone
+        await tx.aiEvent.create({
+          data: {
+            companyId,
+            type:       'COMPETITOR_THREAT',
+            title:      `${insight.competitor}: ${String(insight.finding).slice(0, 80)}`,
+            body:       insight.recommendation,
+            severity:   this.severityFromThreat(insight.threatLevel),
+            sourceType: 'INTEL',
+            sourceId,
+            resolved:   false,
+            dismissed:  false,
+            metadata:   JSON.stringify(insight),
+          },
+        });
+      }
+
+    });
     // Broadcast to connected clients
     this.gateway.broadcastToCompany(companyId, 'intel-report', {
       type:   'COMPETITIVE_INTELLIGENCE',
@@ -610,22 +615,24 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
     if (decision !== 'resolved' && decision !== 'dismissed') return;
     try {
       const m = typeof metadata === 'string' ? JSON.parse(metadata) : (metadata || {});
-      await (this.prisma.aiEvent as any).create({
-        data: {
-          companyId,
-          type:       'INTEL_DECISION',
-          title:      `CLAW memory: ${decision === 'resolved' ? 'actioned' : 'dismissed'} ${m.competitor || 'competitor'} threat`,
-          body:       `Strategic decision recorded for CLAW's competitive memory — "${String(m.finding || '').slice(0, 120)}" → ${decision}.`,
-          severity:   'info',
-          sourceType: 'CLAW_LEARNING',
-          resolved:   true,
-          dismissed:  false,
-          metadata:   JSON.stringify({
-            competitor: m.competitor, finding: m.finding,
-            threatLevel: m.threatLevel, decision, at: new Date().toISOString(),
-          }),
-        },
-      });
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.aiEvent.create({
+          data: {
+            companyId,
+            type:       'INTEL_DECISION',
+            title:      `CLAW memory: ${decision === 'resolved' ? 'actioned' : 'dismissed'} ${m.competitor || 'competitor'} threat`,
+            body:       `Strategic decision recorded for CLAW's competitive memory — "${String(m.finding || '').slice(0, 120)}" → ${decision}.`,
+            severity:   'info',
+            sourceType: 'CLAW_LEARNING',
+            resolved:   true,
+            dismissed:  false,
+            metadata:   JSON.stringify({
+              competitor: m.competitor, finding: m.finding,
+              threatLevel: m.threatLevel, decision, at: new Date().toISOString(),
+            }),
+          },
+        }),
+      );
     } catch { /* learning is best-effort — never block the status change */ }
   }
 
@@ -652,21 +659,39 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
   async getActionItems(companyId: string, includeClosed = false) {
     const where: any = { companyId, type: { in: ACTIONABLE_TYPES } };
     if (!includeClosed) { where.resolved = false; where.dismissed = false; }
-    const rows = await (this.prisma.aiEvent as any).findMany({
-      where, orderBy: { createdAt: 'desc' }, take: 100,
-    });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.aiEvent.findMany({
+        where, orderBy: { createdAt: 'desc' }, take: 100,
+      }),
+    );
     return this.withScore(rows);
   }
 
   /** Tenant: mark one action item open|resolved|dismissed. */
   async setActionStatus(companyId: string, id: string, status: string) {
-    const ev = await (this.prisma.aiEvent as any).findFirst({
-      where: { id, companyId, type: { in: ACTIONABLE_TYPES } },
-      select: { id: true, metadata: true },
+    // One tenant context, and the write is scoped by companyId rather than by
+    // id alone: the lookup authorises the change, so the change must be made
+    // on the same transaction and against the same company.
+    // The learning record must capture the item's ORIGINAL metadata — the
+    // finding the human acted on — not the row as it looks after we appended
+    // the resolution note to it.
+    const { updated, originalMetadata } = await this.prisma.withTenant(companyId, async (tx) => {
+      const ev = await tx.aiEvent.findFirst({
+        where: { id, companyId, type: { in: ACTIONABLE_TYPES } },
+        select: { id: true, metadata: true },
+      });
+      if (!ev) throw new NotFoundException('Action item not found');
+      const res = await tx.aiEvent.updateMany({
+        where: { id, companyId },
+        data: this.statusData(status),
+      });
+      if (res.count === 0) throw new NotFoundException('Action item not found');
+      return {
+        updated: await tx.aiEvent.findFirst({ where: { id, companyId } }),
+        originalMetadata: ev.metadata,
+      };
     });
-    if (!ev) throw new NotFoundException('Action item not found');
-    const updated = await (this.prisma.aiEvent as any).update({ where: { id }, data: this.statusData(status) });
-    await this.recordDecisionLearning(companyId, ev.metadata, status);
+    await this.recordDecisionLearning(companyId, originalMetadata, status);
     return updated;
   }
 
@@ -722,23 +747,35 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
     if (!clean) return null;
     const slug = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
     const sourceId = `upgrade:${slug}`;
-    const existing = await (this.prisma.aiEvent as any).findFirst({
-      where: { companyId, type: 'PLATFORM_UPGRADE', sourceId },
-      select: { id: true },
-    });
-    if (existing) return existing;
-    return (this.prisma.aiEvent as any).create({
-      data: {
-        companyId,
-        type:       'PLATFORM_UPGRADE',
-        title:      `Upgrade idea: ${clean.slice(0, 80)}`,
-        body:       'CLAW market-gap analysis suggests evaluating this capability. Mark Done once shipped, or Dismiss if it is not a fit.',
-        severity:   'info',
-        sourceType: 'CLAW_SUGGESTION',
-        resolved:   false,
-        dismissed:  false,
-        metadata:   JSON.stringify({ feature: clean, threatLevel: 'MEDIUM', kind: 'upgrade' }),
-      },
+    // NOTE: this is still a check-then-insert, and `withTenant` does NOT make it
+    // atomic — it only shares one connection within a single call. Two
+    // concurrent suggestions for the same slug can each find nothing and both
+    // insert, because neither transaction sees the other's uncommitted row.
+    //
+    // The real fix is a `@@unique([companyId, type, sourceId])` on AiEvent plus a
+    // P2002 catch here, which needs a migration; it is tracked rather than
+    // silently assumed. What the tenant context DOES guarantee is that both
+    // statements run as this company, so a duplicate inserted this way is still
+    // this tenant's row and never another's.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.aiEvent.findFirst({
+        where: { companyId, type: 'PLATFORM_UPGRADE', sourceId },
+        select: { id: true },
+      });
+      if (existing) return existing;
+      return tx.aiEvent.create({
+        data: {
+          companyId,
+          type:       'PLATFORM_UPGRADE',
+          title:      `Upgrade idea: ${clean.slice(0, 80)}`,
+          body:       'CLAW market-gap analysis suggests evaluating this capability. Mark Done once shipped, or Dismiss if it is not a fit.',
+          severity:   'info',
+          sourceType: 'CLAW_SUGGESTION',
+          resolved:   false,
+          dismissed:  false,
+          metadata:   JSON.stringify({ feature: clean, threatLevel: 'MEDIUM', kind: 'upgrade' }),
+        },
+      });
     });
   }
 
@@ -1074,10 +1111,12 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
   // ── Public helper: latest report for dashboard ────────────────────────────
 
   async getLatestReport(companyId: string): Promise<IntelligenceReport | null> {
-    const event = await (this.prisma.aiEvent as any).findFirst({
-      where: { companyId, type: 'COMPETITIVE_INTELLIGENCE' },
-      orderBy: { createdAt: 'desc' },
-    });
+    const event = await this.prisma.withTenant(companyId, (tx) =>
+      tx.aiEvent.findFirst({
+        where: { companyId, type: 'COMPETITIVE_INTELLIGENCE' },
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
 
     if (!event?.metadata) return null;
 
@@ -1089,11 +1128,13 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
   }
 
   async getInsights(companyId: string, limit = 20) {
-    return (this.prisma.aiEvent as any).findMany({
-      where: { companyId, type: { in: ['COMPETITIVE_INTELLIGENCE', 'COMPETITOR_THREAT'] } },
-      orderBy: { createdAt: 'desc' },
-      take: limit,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.aiEvent.findMany({
+        where: { companyId, type: { in: ['COMPETITIVE_INTELLIGENCE', 'COMPETITOR_THREAT'] } },
+        orderBy: { createdAt: 'desc' },
+        take: limit,
+      }),
+    );
   }
 
   // ── Platform-wide views (owner console) ───────────────────────────────────

@@ -192,7 +192,10 @@ export class AiAutonomyService {
     const handled = { resolved: true, needsOpsAction: false, status: 'RESOLVED' };
 
     try {
-      await this.prisma.$transaction(async (tx) => {
+      // withTenant, not $transaction: the sweep has no tenant of its own, but
+      // every row this writes belongs to one. Naming it here is what makes the
+      // waybill create and the hub update run under RLS for that company.
+      await this.prisma.withTenant(String(item.companyId), async (tx) => {
         // Every field is coerced to a concrete type on purpose. Prisma's
         // create input is a union of the checked form (relation `company`) and
         // the unchecked form (scalar `companyId`), and an `any`-typed field
@@ -233,10 +236,12 @@ export class AiAutonomyService {
       // already promoted on an earlier sweep, so mark it handled instead of
       // leaving it to be re-promoted — and re-LLM'd — every four hours.
       if (error?.code === 'P2002') {
-        await (this.prisma as any).emailHubItem.updateMany({
-          where: { id: item.id, companyId: item.companyId },
-          data: handled,
-        });
+        await this.prisma.withTenant(String(item.companyId), (tx) =>
+          tx.emailHubItem.updateMany({
+            where: { id: item.id, companyId: item.companyId },
+            data: handled,
+          }),
+        );
         this.logger.warn(
           `EmailHubItem ${item.id}: waybill ${trackingNumber} already exists — marked handled without promoting again.`,
         );

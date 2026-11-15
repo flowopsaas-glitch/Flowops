@@ -25,13 +25,13 @@ export class AiEventsController {
 
   @Get()
   async list(@CurrentUser() user: { companyId: string }) {
-    return this.aiEventsService.list(user.companyId as any);
+    return this.aiEventsService.list(user.companyId);
   }
 
   /** Queue counters for the High Risk Queue header cards. */
   @Get('stats')
   async stats(@CurrentUser() user: { companyId: string }) {
-    return this.aiEventsService.stats(user.companyId as any);
+    return this.aiEventsService.stats(user.companyId);
   }
 
   // 🚀 FIX: The missing Copilot Endpoint
@@ -60,13 +60,13 @@ export class AiEventsController {
   @Post('action/verify-pod')
   @HttpCode(HttpStatus.OK)
   async verifyPod(@CurrentUser() user: { companyId: string }) {
-    return this.aiEventsService.verifyCompliance(user.companyId as any);
+    return this.aiEventsService.verifyCompliance(user.companyId);
   }
 
   @Post('action/repair-billing')
   @HttpCode(HttpStatus.OK)
   async repairBilling(@CurrentUser() user: { companyId: string }) {
-    return this.aiEventsService.repairInvoicing(user.companyId as any);
+    return this.aiEventsService.repairInvoicing(user.companyId);
   }
 
   @Post('logic/learn')
@@ -93,7 +93,7 @@ export class AiEventsController {
       throw new BadRequestException('Incomplete correction data: type and new value are required');
     }
 
-    return this.aiEventsService.learnFromCorrection(Number(companyId), patternData);
+    return this.aiEventsService.learnFromCorrection(companyId, patternData);
   }
 
   @Post(':id/resolve')
@@ -104,7 +104,7 @@ export class AiEventsController {
     @Body('note') note?: string,
   ) {
     const resolutionNote = note || 'Resolved via AI Claw workflow';
-    return this.aiEventsService.resolve(id as any, user.companyId as any, resolutionNote);
+    return this.aiEventsService.resolve(id, user.companyId, resolutionNote);
   }
 
   /** Dismiss (hide) an event from the queue — tenant-scoped, soft. */
@@ -114,6 +114,6 @@ export class AiEventsController {
     @Param('id') id: string,
     @CurrentUser() user: { companyId: string },
   ) {
-    return this.aiEventsService.dismiss(id as any, user.companyId as any);
+    return this.aiEventsService.dismiss(id, user.companyId);
   }
 }
