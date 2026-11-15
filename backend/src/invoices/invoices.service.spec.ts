@@ -1,3 +1,5 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
+import { cronLockStub } from '../testing/cron-lock-double';
 import { Test } from '@nestjs/testing';
 import { InvoicesService } from './invoices.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -88,6 +90,9 @@ describe('InvoicesService (financial integrity)', () => {
         { provide: EventsGateway, useValue: {} },
         { provide: EmailService, useValue: {} },
         { provide: PaystackService, useValue: {} },
+        // CronLockService is @Global in the app, but a RootTestModule only
+        // resolves what it declares. The stub runs the cron body directly.
+        { provide: CronLockService, useValue: cronLockStub() },
       ],
     }).compile();
     svc = module.get(InvoicesService);

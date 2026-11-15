@@ -1,3 +1,5 @@
+import { CronLockService } from '../common/cron-lock/cron-lock.service';
+import { cronLockStub } from '../testing/cron-lock-double';
 import { Test } from '@nestjs/testing';
 import { WebhooksService } from './webhooks.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -44,6 +46,7 @@ describe('WebhooksService', () => {
       providers: [
         WebhooksService,
         { provide: PrismaService, useValue: prisma },
+        { provide: CronLockService, useValue: cronLockStub() },
       ],
     }).compile();
     app = module;
