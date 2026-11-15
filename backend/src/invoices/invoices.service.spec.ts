@@ -6,7 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { EventsGateway } from '../gateway/events.gateway';
 import { EmailService } from '../email/email.service';
 import { PaystackService } from '../paystack/paystack.service';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 
 /**
  * Financial-integrity tests:
@@ -107,6 +107,57 @@ describe('InvoicesService (financial integrity)', () => {
       ],
     }).compile();
     svc = module.get(InvoicesService);
+  });
+
+  describe('getShareLink', () => {
+    /** Token minting is the one place two callers can race on a read. */
+    it('mints a token on first view and returns the same one thereafter', async () => {
+      (prisma.invoice.findFirst as jest.Mock).mockResolvedValue({
+        id: 'inv1', companyId: 'co1', publicToken: null,
+      });
+      (prisma.__tx.invoice.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+
+      const first = await svc.getShareLink('inv1', 'co1');
+      expect(first.token).toBeTruthy();
+
+      // Second view sees the minted token and must not mint again.
+      (prisma.invoice.findFirst as jest.Mock).mockResolvedValue({
+        id: 'inv1', companyId: 'co1', publicToken: first.token,
+      });
+      const second = await svc.getShareLink('inv1', 'co1');
+      expect(second.token).toBe(first.token);
+      expect(prisma.__tx.invoice.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('hands back the winning token when another caller minted first', async () => {
+      // Both callers read null...
+      (prisma.invoice.findFirst as jest.Mock).mockResolvedValue({
+        id: 'inv1', companyId: 'co1', publicToken: null,
+      });
+      // ...this caller's mint matches no row, because the other one got there.
+      (prisma.__tx.invoice.updateMany as jest.Mock).mockResolvedValue({ count: 0 });
+      // The re-read inside the loser's path returns the winner's token.
+      (prisma.invoice.findFirst as jest.Mock)
+        .mockResolvedValueOnce({ id: 'inv1', companyId: 'co1', publicToken: null })
+        .mockResolvedValueOnce({ id: 'inv1', companyId: 'co1', publicToken: 'token-winner' });
+
+      const link = await svc.getShareLink('inv1', 'co1');
+
+      // Not a fresh token: the one already handed out. A new one here would
+      // silently kill the link the tenant had already sent.
+      expect(link.token).toBe('token-winner');
+      // The predicate is what makes that possible — the mint demands the
+      // field still be null, so the loser cannot overwrite it.
+      expect(prisma.__tx.invoice.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'inv1', companyId: 'co1', publicToken: null } }),
+      );
+    });
+
+    it('refuses an invoice belonging to another company', async () => {
+      (prisma.invoice.findFirst as jest.Mock).mockResolvedValue(null);
+      await expect(svc.getShareLink('inv1', 'other-co')).rejects.toThrow(NotFoundException);
+      expect(prisma.__tx.invoice.updateMany).not.toHaveBeenCalled();
+    });
   });
 
   describe('create', () => {

@@ -94,10 +94,16 @@ export class InvoicesService {
    * Tenant-scoped: only the owning company can mint/read the link.
    */
   async getShareLink(id: string, companyId: string): Promise<{ token: string; path: string }> {
-    // One tenant context for the read and the mint: two concurrent first
-    // views would otherwise both read "no token" and each write a different
-    // one, leaving the share link the tenant already sent out pointing at
-    // whichever lost the race.
+    // One tenant context for the read and the mint.
+    //
+    // The mint is a compare-and-set on "still has no token", and that is the
+    // part that matters: at READ COMMITTED two concurrent first views both
+    // read null, and a plain update from each would let the second overwrite
+    // the token the first had already handed out — the link the tenant sent
+    // would go dead. Requiring `publicToken: null` in the predicate means the
+    // loser matches no row, and instead of minting again it reads back the
+    // token that won. A transaction alone does not give you this; the
+    // predicate does.
     const { inv, token } = await this.prisma.withTenant(companyId, async (tx) => {
       const inv = await tx.invoice.findFirst({
         where: { id, companyId },
@@ -108,10 +114,19 @@ export class InvoicesService {
       let token = (inv as any).publicToken as string | null;
       if (!token) {
         token = randomUUID();
-        await tx.invoice.update({
-          where: { id: inv.id },
+        const minted = await tx.invoice.updateMany({
+          where: { id: inv.id, companyId, publicToken: null },
           data: { publicToken: token } as any,
         });
+        if (minted.count === 0) {
+          // Lost the race: another view minted one first. Hand back the token
+          // that won rather than a fresh one nobody has seen.
+          const current = await tx.invoice.findFirst({
+            where: { id: inv.id, companyId },
+            select: { publicToken: true },
+          });
+          token = ((current as any)?.publicToken as string | null) ?? token;
+        }
       }
       return { inv, token };
     });

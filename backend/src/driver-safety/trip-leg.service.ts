@@ -143,9 +143,16 @@ export class TripLegService {
     companyId: string,
     tripId: string,
   ) {
-    // One tenant context for the whole derivation: the trip check authorises
-    // the legs, and the "already linked" test must see the legs written by
-    // this same run rather than re-reading on a second connection.
+    // The trip check and the session scan share one tenant context, so the
+    // sessions come from the same snapshot as the trip that authorises them.
+    //
+    // The leg writes below deliberately do NOT join it: one transaction held
+    // open across every insert would lock the trip for the length of the loop.
+    // The cost is that `tripLegs: { none: {} }` is evaluated in this snapshot
+    // while the creates land in later ones, so two concurrent derivations can
+    // still both claim a session. That window is pre-existing — it was wider
+    // when every statement ran on its own connection — and is noted here
+    // rather than closed.
     const { trip, sessions } = await this.prisma.withTenant(companyId, async (tx) => {
       const trip = await tx.trip.findFirst({
         where: { id: tripId, companyId },
