@@ -404,6 +404,33 @@ export class FakePrisma {
     return this.$transaction(fn) as Promise<T>;
   }
 
+  /**
+   * Mirrors `PrismaService.scoped`, and needs to exist for the same reason
+   * `withTenant` does.
+   *
+   * `scoped` is the primitive a helper called from more than one place uses to
+   * join a transaction it was handed — or open one when it was not. The moment
+   * a service adopted it, every double that only stubbed `withTenant` started
+   * failing with "scoped is not a function". Where the call sits inside a
+   * try/catch (the process-control audit trail swallows failures by design)
+   * that failure is INVISIBLE: the test simply observes the effect never
+   * happening, which reads as a domain bug rather than a missing stub.
+   *
+   * The guard is kept: an empty companyId must fail here as it does in
+   * production, so a service that forgets the tenant cannot pass unnoticed.
+   */
+  async scoped<T>(
+    companyId: string,
+    tx: FakePrisma | undefined,
+    fn: (db: FakePrisma) => Promise<T>,
+  ): Promise<T> {
+    // Reusing a caller's transaction is the whole point — it must not queue
+    // behind a second one, which would make a nested call serialise against
+    // itself and deadlock exactly where the real client does not.
+    if (tx) return fn(tx);
+    return this.withTenant(companyId, fn);
+  }
+
   async $executeRaw(strings: TemplateStringsArray | any, ...values: any[]) {
     const sql = Array.isArray(strings) ? strings.join('?') : String(strings);
     if (sql.includes('INSERT INTO sku_sequences')) {
