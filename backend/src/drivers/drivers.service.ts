@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
@@ -46,6 +47,29 @@ export class DriversService {
   ) {}
 
   /**
+   * Run `fn` with the tenant already established, reusing a caller's client.
+   *
+   * `withTenant` opens a real transaction, and a Prisma interactive
+   * transaction is pinned to ONE pooled connection. Nesting it - a wrapped
+   * method calling another wrapped method - therefore holds two connections
+   * where one would do and, once the pool is saturated, deadlocks waiting for
+   * a second connection the outer transaction is still holding.
+   *
+   * So a method that reads for ownership and then writes takes an optional
+   * `tx`: pass it and the read joins that transaction, omit it and this opens
+   * one. Either way the query runs with app.company_id set - a caller cannot
+   * get an unprotected read by forgetting to wrap.
+   */
+  private runScoped<T>(
+    companyId: string,
+    tx: Prisma.TransactionClient | undefined,
+    fn: (db: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    if (tx) return fn(tx);
+    return this.prisma.withTenant(companyId, fn);
+  }
+
+  /**
    * Whitelist + normalise a driver payload from the UI into valid Prisma data.
    * The create/update forms send a `pin` field (4–6 digits) which must be
    * hashed into `driverPin` — spreading it raw made Prisma reject the whole
@@ -81,9 +105,13 @@ export class DriversService {
     return rows.map(withoutDriverSecrets);
   }
 
-  async findOne(id: string, companyId: string) {
-    const driver = await this.prisma.withTenant(companyId, (tx) =>
-      tx.driver.findFirst({ where: { id, companyId } }),
+  /**
+   * `tx` lets a caller pass the client from its own `withTenant` so this
+   * ownership read joins that transaction instead of nesting a second one.
+   */
+  async findOne(id: string, companyId: string, tx?: Prisma.TransactionClient) {
+    const driver = await this.runScoped(companyId, tx, (db) =>
+      db.driver.findFirst({ where: { id, companyId } }),
     );
     if (!driver) throw new NotFoundException('Driver not found');
     return withoutDriverSecrets(driver);
@@ -111,9 +139,14 @@ export class DriversService {
   }
 
   async update(id: string, companyId: string, dto: any) {
-    await this.findOne(id, companyId);
+    // Hash first: normaliseDriverData runs bcrypt at 12 rounds, and a
+    // transaction holds its connection for its whole body. There is no reason
+    // to pin one while the CPU is busy.
     const data = await this.normaliseDriverData(dto);
-    return withoutDriverSecrets(await this.prisma.driver.update({ where: { id }, data: data as any }));
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.findOne(id, companyId, tx);
+      return withoutDriverSecrets(await tx.driver.update({ where: { id }, data: data as any }));
+    });
   }
 
   async updateLocation(id: string, companyId: string, lat: number, lng: number) {
@@ -129,18 +162,24 @@ export class DriversService {
   }
 
   async remove(id: string, companyId: string) {
-    await this.findOne(id, companyId);
-    return withoutDriverSecrets(await this.prisma.driver.update({ where: { id }, data: { isActive: false } }));
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.findOne(id, companyId, tx);
+      return withoutDriverSecrets(
+        await tx.driver.update({ where: { id }, data: { isActive: false } }),
+      );
+    });
   }
 
   // ── Fleet maintenance ─────────────────────────────────────────────────────
 
   async getServiceHistory(driverId: string, companyId: string) {
-    await this.findOne(driverId, companyId); // ownership check
-    return this.prisma.vehicleService.findMany({
-      where: { driverId },
-      orderBy: { servicedAt: 'desc' },
-      take: 100,
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.findOne(driverId, companyId, tx); // ownership check
+      return tx.vehicleService.findMany({
+        where: { driverId },
+        orderBy: { servicedAt: 'desc' },
+        take: 100,
+      });
     });
   }
 
@@ -152,14 +191,20 @@ export class DriversService {
   async updateOdometer(driverId: string, companyId: string, dto: {
     currentKm: number; nextServiceKm?: number; nextServiceDate?: string;
   }) {
-    await this.findOne(driverId, companyId);
-    return this.prisma.driver.update({
-      where: { id: driverId },
-      data: {
-        currentKm: dto.currentKm,
-        ...(dto.nextServiceKm   && { nextServiceKm: dto.nextServiceKm }),
-        ...(dto.nextServiceDate && { nextServiceDate: new Date(dto.nextServiceDate) }),
-      },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.findOne(driverId, companyId, tx);
+      // Redacted like every other row-shaped return here. The raw row carries
+      // driverPin and ratingToken, and the header of this file promises that
+      // no response in this service serves either - this call was the one
+      // place that promise did not hold.
+      return withoutDriverSecrets(await tx.driver.update({
+        where: { id: driverId },
+        data: {
+          currentKm: dto.currentKm,
+          ...(dto.nextServiceKm   && { nextServiceKm: dto.nextServiceKm }),
+          ...(dto.nextServiceDate && { nextServiceDate: new Date(dto.nextServiceDate) }),
+        },
+      }));
     });
   }
 
@@ -168,43 +213,51 @@ export class DriversService {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    // NOT wrapped in withTenant, deliberately.
+    // Each aggregate gets its OWN withTenant rather than sharing one.
     //
-    // Every other read in this service runs inside withTenant so RLS sees the
-    // tenant. This one does not, because a $transaction binds a single
-    // connection: these five aggregates currently run in parallel across the
-    // pool, and wrapping them would serialise them onto one connection — the
-    // field-ops board is a dashboard, and that is the wrong place to trade
-    // latency. Each query already filters on companyId.
+    // A withTenant is a transaction and a Prisma interactive transaction is
+    // pinned to a single connection, so putting several inside one would queue
+    // them behind each other on that connection. The field-ops board is a
+    // dashboard and that is the wrong place to trade latency. One transaction
+    // each keeps them on separate connections and therefore parallel, while
+    // still setting app.company_id for every query. (Same shape as
+    // profitability-snapshot.service.ts, which parallelises its reads this way.)
     //
-    // Revisit when the pool is sized for it, or if these aggregates are ever
-    // moved behind a cache. Tracked as remaining work by the Phase 2 readout.
-    const [drivers, activeCollections, activeShipments] = await Promise.all([
-      this.prisma.driver.findMany({
-        where: { companyId, isActive: true },
-        orderBy: [{ status: 'asc' }, { name: 'asc' }],
-      }),
-      this.prisma.collection.findMany({
-        where: { companyId, driverId: { not: null }, status: { in: ['IN_PROGRESS', 'ASSIGNED'] } },
-        select: { id: true, driverId: true, clientName: true, pickupAddress: true, status: true },
-      }),
-      this.prisma.shipment.findMany({
-        where: { companyId, status: { in: ['PENDING', 'IN_TRANSIT'] }, driverId: { not: null } },
-        select: { id: true, driverId: true, status: true, waybill: { select: { trackingNumber: true, recipientName: true } } },
-      }),
-      this.prisma.waybill.groupBy({
-        by: ['companyId'],
-        where: { companyId, status: 'DELIVERED', updatedAt: { gte: today } },
-        _count: { _all: true },
-      }),
+    // The trade is atomicity: these are independent point-in-time reads, not
+    // one consistent snapshot. That is what a polling board wants - a row
+    // written between two of them simply appears on the next poll.
+    //
+    // The delivered-waybill count that used to run here was dropped: its
+    // result was never destructured, so it cost a query on every poll and
+    // produced nothing.
+    const [drivers, activeCollections, activeShipments, collectedToday] = await Promise.all([
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.findMany({
+          where: { companyId, isActive: true },
+          orderBy: [{ status: 'asc' }, { name: 'asc' }],
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.collection.findMany({
+          where: { companyId, driverId: { not: null }, status: { in: ['IN_PROGRESS', 'ASSIGNED'] } },
+          select: { id: true, driverId: true, clientName: true, pickupAddress: true, status: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipment.findMany({
+          where: { companyId, status: { in: ['PENDING', 'IN_TRANSIT'] }, driverId: { not: null } },
+          select: { id: true, driverId: true, status: true, waybill: { select: { trackingNumber: true, recipientName: true } } },
+        }),
+      ),
+      // Per-driver delivery counts today.
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.collection.groupBy({
+          by: ['driverId'],
+          where: { companyId, driverId: { not: null }, status: 'COLLECTED', updatedAt: { gte: today } },
+          _count: { _all: true },
+        }),
+      ),
     ]);
-
-    // Per-driver delivery counts today from shipments
-    const collectedToday = await this.prisma.collection.groupBy({
-      by: ['driverId'],
-      where: { companyId, driverId: { not: null }, status: 'COLLECTED', updatedAt: { gte: today } },
-      _count: { _all: true },
-    });
     const collectedMap = new Map(collectedToday.map(c => [c.driverId, c._count._all]));
     const colsByDriver = new Map<string, any[]>();
     for (const c of activeCollections) {
@@ -239,17 +292,17 @@ export class DriversService {
   async fleetDashboard(companyId: string) {
     const drivers = await this.prisma.withTenant(companyId, (tx) =>
       tx.driver.findMany({
-      where: { companyId, isActive: true },
-      select: {
-        id: true, name: true, vehicleType: true, vehicleReg: true, status: true,
-        currentKm: true, nextServiceKm: true, nextServiceDate: true, vehicleNotes: true,
-        services: {
-          orderBy: { servicedAt: 'desc' },
-          take: 1,
-          select: { servicedAt: true, serviceType: true },
+        where: { companyId, isActive: true },
+        select: {
+          id: true, name: true, vehicleType: true, vehicleReg: true, status: true,
+          currentKm: true, nextServiceKm: true, nextServiceDate: true, vehicleNotes: true,
+          services: {
+            orderBy: { servicedAt: 'desc' },
+            take: 1,
+            select: { servicedAt: true, serviceType: true },
+          },
         },
-      },
-      orderBy: { name: 'asc' },
+        orderBy: { name: 'asc' },
       }),
     );
 
@@ -268,24 +321,27 @@ export class DriversService {
 
   /** Set or change a driver's 4–6 digit portal PIN (admin action). */
   async setPin(id: string, companyId: string, pin: string) {
-    await this.findOne(id, companyId);
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const bcrypt = require('bcrypt') as typeof import('bcrypt');
+    // Hash before opening the transaction, for the same reason as update().
     const hash = await bcrypt.hash(String(pin), 12);
-    return this.prisma.driver.update({
-      where: { id },
-      data: { driverPin: hash },
-      select: { id: true, name: true, phone: true },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.findOne(id, companyId, tx);
+      return tx.driver.update({
+        where: { id },
+        data: { driverPin: hash },
+        select: { id: true, name: true, phone: true },
+      });
     });
   }
 
   /** Clear a driver's PIN so they must set a new one on next login. */
   async resetPin(id: string, companyId: string) {
-    await this.findOne(id, companyId);
-    return this.prisma.driver.update({
-      where: { id },
-      data: { driverPin: null },
-      select: { id: true, name: true, phone: true },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.findOne(id, companyId, tx);
+      return tx.driver.update({
+        where: { id },
+        data: { driverPin: null },
+        select: { id: true, name: true, phone: true },
+      });
     });
   }
 }

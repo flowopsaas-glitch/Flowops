@@ -188,6 +188,40 @@ describe('DriversService credential redaction', () => {
       expect(removed.isActive).toBe(false);
     });
 
+    it('updateOdometer does not return the stored hash', async () => {
+      // Regression: this was the one row-shaped return in the service that
+      // answered with the raw row - driverPin and ratingToken included -
+      // while the header of drivers.service.ts claimed every one was
+      // redacted. Nothing covered it, so it survived that audit.
+      const prisma = makePrisma();
+      prisma.driver.findFirst.mockResolvedValue(storedDriver());
+      prisma.driver.update.mockResolvedValue(storedDriver({ currentKm: 41250, nextServiceKm: 45000 }));
+
+      const updated = (await makeService(prisma).updateOdometer('drv-1', 'co-1', {
+        currentKm: 41250,
+        nextServiceKm: 45000,
+      })) as unknown as Record<string, unknown>;
+
+      expectRedacted(updated);
+      expect(updated.currentKm).toBe(41250);
+      expect(updated.nextServiceKm).toBe(45000);
+    });
+
+    it('a write opens one tenant transaction, not one per method it calls', async () => {
+      const prisma = makePrisma();
+      prisma.driver.findFirst.mockResolvedValue(storedDriver());
+      prisma.driver.update.mockResolvedValue(storedDriver());
+
+      await makeService(prisma).update('drv-1', 'co-1', { name: 'Sipho D.' });
+
+      // findOne() is tenant-scoped too, but it is handed the caller's tx
+      // instead of opening a transaction of its own. Nesting withTenant would
+      // pin two pooled connections to one request and can deadlock once the
+      // pool is saturated.
+      expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+      expect(prisma.withTenant).toHaveBeenCalledWith('co-1', expect.any(Function));
+    });
+
     it('setPin and resetPin still answer with an explicit id/name/phone select', async () => {
       const prisma = makePrisma();
       prisma.driver.findFirst.mockResolvedValue(storedDriver());
