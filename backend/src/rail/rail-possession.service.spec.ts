@@ -5,6 +5,7 @@
  * Detection is ADVISORY: it raises the alarm (audit + AiEvent + banner) and never blocks a consignment. A consignment that
  * cannot be checked is reported as such, never assumed clear.
  */
+import { cronLockStub } from '../testing/cron-lock-double';
 import { BadRequestException, ConflictException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { FakeTable, snapshot } from '../../test/support/in-memory-db';
@@ -32,7 +33,7 @@ function make(opts: { entitled?: boolean } = {}) {
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
   const outbox = { enqueue: jest.fn().mockResolvedValue('ob1') };
-  const svc = new RailPossessionService(prisma as any, billing as any, audit as any, outbox as any);
+  const svc = new RailPossessionService(prisma as any, billing as any, audit as any, outbox as any, cronLockStub());
 
   const seedWindow = (over: Record<string, any> = {}) =>
     windows.seed({

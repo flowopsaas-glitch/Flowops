@@ -2,6 +2,7 @@
  * Slot applications, Annexure 25 self-screening, operator compliance, the corridor-envelope check and
  * the 60-day mobilisation sweeps — Wave 2. Prisma is an in-memory fake (backend/test/support).
  */
+import { cronLockStub } from '../testing/cron-lock-double';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { FakeTable, snapshot } from '../../test/support/in-memory-db';
@@ -51,7 +52,7 @@ function make(opts: { entitled?: boolean } = {}) {
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue(undefined) };
   const outbox = { enqueue: jest.fn().mockResolvedValue('ob1') };
-  const svc = new RailSlotService(prisma as any, billing as any, audit as any, outbox as any);
+  const svc = new RailSlotService(prisma as any, billing as any, audit as any, outbox as any, cronLockStub());
 
   const seedApp = (over: Record<string, any> = {}) =>
     apps.seed({

@@ -7,6 +7,7 @@
  * tested by BEHAVIOUR (tenant B really cannot see tenant A's rows), not just by
  * asserting which arguments were passed.
  */
+import { cronLockStub } from '../testing/cron-lock-double';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import {
   DeviationStatus, EscalationStage, HandshakeReportStatus, UserRole,
@@ -239,6 +240,7 @@ function makeService(opts: { entitled?: boolean } = {}) {
   const networks = new RailNetworkService(prisma as any);
   const svc = new RailHandshakeService(
     prisma as any, billing as any, audit as any, outbox as any, networks,
+    cronLockStub(),
   );
   return { svc, db, prisma, billing, audit, outbox, networks, seedReport, seedDeviation };
 }

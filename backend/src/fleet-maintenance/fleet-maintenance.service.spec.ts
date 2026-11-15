@@ -1,3 +1,4 @@
+import { cronLockStub } from '../testing/cron-lock-double';
 import { ConflictException } from '@nestjs/common';
 import { FleetMaintenanceService } from './fleet-maintenance.service';
 
@@ -47,7 +48,7 @@ function makeHarness() {
     },
     $transaction: jest.fn(async (callback: (client: any) => unknown) => callback(tx)),
   };
-  const service = new FleetMaintenanceService(prisma as any, {} as any);
+  const service = new FleetMaintenanceService(prisma as any, {} as any, cronLockStub());
   return { service, prisma, tx, rows, driver };
 }
 

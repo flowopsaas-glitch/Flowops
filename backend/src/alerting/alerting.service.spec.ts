@@ -1,3 +1,4 @@
+import { cronLockStub } from '../testing/cron-lock-double';
 import { AlertingService } from './alerting.service';
 
 /**
@@ -79,7 +80,7 @@ function makeHarness(opts: { companies?: any[]; strictUnique?: boolean } = {}) {
   const config: any = { get: jest.fn((k: string) => (k === 'OWNER_SEED_EMAIL' ? OWNER : undefined)) };
   const audit: any = { record: jest.fn(async (r: any) => { auditRows.push(r); return r; }) };
 
-  return { prisma, email, config, audit, emails, alerts, svc: new AlertingService(prisma, email, config, audit) };
+  return { prisma, email, config, audit, emails, alerts, svc: new AlertingService(prisma, email, config, audit, cronLockStub()) };
 }
 
 describe('AlertingService — a rule fires once, and a collision does not stop the rest', () => {

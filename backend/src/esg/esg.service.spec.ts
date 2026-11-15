@@ -1,3 +1,4 @@
+import { cronLockStub } from '../testing/cron-lock-double';
 import { EsgService } from './esg.service';
 
 /**
@@ -81,7 +82,7 @@ function makeHarness() {
     __reports: reports,
   };
 
-  return { prisma, svc: new EsgService(prisma) };
+  return { prisma, svc: new EsgService(prisma, cronLockStub()) };
 }
 
 const seedDriver = (h: any, vehicleType: string, over: any = {}) =>

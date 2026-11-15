@@ -1,3 +1,4 @@
+import { cronLockStub } from '../testing/cron-lock-double';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { AiAutonomyService } from './ai-autonomy.service';
@@ -113,6 +114,7 @@ describe('AiAutonomyService — email to waybill promotion', () => {
       discovery,
       { capture: jest.fn() } as any,
       { get: () => '' } as any,
+      cronLockStub(),
     );
 
     return { service, prisma, discovery, waybills, hubWrites, items };

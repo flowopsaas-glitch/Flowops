@@ -1,3 +1,4 @@
+import { cronLockStub } from '../testing/cron-lock-double';
 import { FleetIntelligenceService } from './fleet-intelligence.service';
 
 /**
@@ -61,7 +62,7 @@ function makeHarness() {
     __shipments: shipments,
   };
 
-  return { prisma, svc: new FleetIntelligenceService(prisma) };
+  return { prisma, svc: new FleetIntelligenceService(prisma, cronLockStub()) };
 }
 
 /** A waybill addressed so that extractZone() yields `zone`. */

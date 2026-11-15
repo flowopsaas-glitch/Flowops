@@ -1,3 +1,4 @@
+import { cronLockStub } from '../testing/cron-lock-double';
 import { ForbiddenException } from '@nestjs/common';
 import { AutopilotService } from './autopilot.service';
 
@@ -149,7 +150,7 @@ function makeHarness(opts: {
     notifications,
     staffNotifications,
     emits,
-    svc: new AutopilotService(prisma, billing, clawLogic, config, gateway, notifications as any),
+    svc: new AutopilotService(prisma, billing, clawLogic, config, gateway, notifications as any, cronLockStub()),
   };
 }
 
