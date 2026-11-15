@@ -433,6 +433,12 @@ export const METHOD_SCOPE = [
 
   // ── Token-gated public surfaces ─────────────────────────────────────────
   {
+    file: 'src/dispatch/live-tracking-link.service.ts',
+    method: 'getTrackingData',
+    reason:
+      'Unauthenticated by design: this is the recipient-facing tracking page. The unguessable liveTrackingToken IS the authorisation, and no companyId exists until that row has been read — the same shape as a login looking a user up before a tenant is known. Everything the method reads AFTER the token resolves is scoped: the stops-ahead count runs in withTenant(waybill.companyId) and carries an explicit companyId it did not have before, so only the token lookup itself is bare.',
+  },
+  {
     file: 'src/invoices/public-invoice.controller.ts',
     method: 'viewInvoice',
     reason:

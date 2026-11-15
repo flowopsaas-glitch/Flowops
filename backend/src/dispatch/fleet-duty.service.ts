@@ -29,29 +29,35 @@ export class FleetDutyService {
     const startOfDay = new Date(now);
     startOfDay.setHours(0, 0, 0, 0);
 
-    const [drivers, duties, shipments] = await Promise.all([
-      this.prisma.driver.findMany({
-        where: { companyId, isActive: true },
-        select: { id: true, name: true, phone: true, vehicleReg: true },
-        orderBy: { name: 'asc' },
-      }),
-      this.prisma.driverDuty.findMany({
-        where: { companyId, status: 'ACTIVE' },
-      }),
-      this.prisma.shipment.findMany({
-        where: {
-          companyId,
-          driverId: { not: null },
-          status: { in: ['PENDING', 'IN_TRANSIT', 'DELIVERED'] },
-        },
-        select: {
-          driverId: true,
-          status: true,
-          updatedAt: true,
-          waybill: { select: { podDeliveredAt: true } },
-        },
-      }),
-    ]);
+    // One tenant context for all three, so the board is one moment rather than
+    // three: a duty that ended between the first read and the last would leave
+    // the board showing a driver on shift with no duty row to explain it. The
+    // three queries queue on one connection, which is the price.
+    const [drivers, duties, shipments] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.driver.findMany({
+          where: { companyId, isActive: true },
+          select: { id: true, name: true, phone: true, vehicleReg: true },
+          orderBy: { name: 'asc' },
+        }),
+        tx.driverDuty.findMany({
+          where: { companyId, status: 'ACTIVE' },
+        }),
+        tx.shipment.findMany({
+          where: {
+            companyId,
+            driverId: { not: null },
+            status: { in: ['PENDING', 'IN_TRANSIT', 'DELIVERED'] },
+          },
+          select: {
+            driverId: true,
+            status: true,
+            updatedAt: true,
+            waybill: { select: { podDeliveredAt: true } },
+          },
+        }),
+      ]),
+    );
 
     const dutyByDriver = new Map<string, any>();
     for (const d of duties) dutyByDriver.set(d.driverId, d);
@@ -102,17 +108,21 @@ export class FleetDutyService {
    * dispatchers cannot both win; the closure is attributed and audited.
    */
   async forceEndDuty(companyId: string, dutyId: string, actor: ForceEndActor = {}, note?: string) {
-    const duty = await this.prisma.driverDuty.findFirst({ where: { id: dutyId, companyId } });
-    if (!duty) throw new NotFoundException('Duty not found');
-    if (duty.status !== 'ACTIVE') {
-      throw new ConflictException(`This duty already ended at ${duty.endedAt?.toISOString() ?? 'an earlier time'}`);
-    }
-
     const actorName = (actor.name ?? actor.userId ?? 'dispatcher').toString().slice(0, 120);
     const endedAt = new Date();
     const reason = (note ?? '').trim().slice(0, 500);
 
-    const updated = await this.prisma.$transaction(async (tx) => {
+    // The lookup authorises the write, so it joins the same tenant context as
+    // the compare-and-set instead of running on the connection before it.
+    // withTenant is that transaction, not a replacement for it: the CAS still
+    // commits atomically and the outbox row still lands with the duty.
+    const { duty, updated } = await this.prisma.withTenant(companyId, async (tx) => {
+      const duty = await tx.driverDuty.findFirst({ where: { id: dutyId, companyId } });
+      if (!duty) throw new NotFoundException('Duty not found');
+      if (duty.status !== 'ACTIVE') {
+        throw new ConflictException(`This duty already ended at ${duty.endedAt?.toISOString() ?? 'an earlier time'}`);
+      }
+
       const u = await tx.driverDuty.updateMany({
         where: { id: dutyId, companyId, status: 'ACTIVE' },
         data: {
@@ -132,7 +142,7 @@ export class FleetDutyService {
           reason: reason || null,
         });
       }
-      return u;
+      return { duty, updated: u };
     });
     if (updated.count === 0) {
       throw new ConflictException('This duty was already ended by someone else.');

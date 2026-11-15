@@ -52,48 +52,93 @@ function makeHarness(opts: { compliantIds?: string[] } = {}) {
     { id: 'drv-2', companyId: 'co-1', name: 'Thabo', status: 'AVAILABLE', isActive: true, lastLat: -26.22, lastLng: 28.06 },
   ];
 
-  const tx = {
+  // Every model call records which tenant context it ran in. The client and
+  // the transaction handle expose the very same mocks, so `toHaveBeenCalled`
+  // on a model cannot tell a scoped statement from an unscoped one — and
+  // neither can counting withTenant calls, because a statement moved out of
+  // the closure but left inside the wrapper keeps the count at one.
+  // `current` is the context a call lands in, or null when none is open.
+  // Save-and-restore rather than a bare flag: it has to survive a context
+  // closing and another opening afterwards, and a recorder that only ever
+  // raises the flag reports every later statement as scoped.
+  const finished: string[][] = [];
+  const unscoped: string[] = [];
+  let current: string[] | null = null;
+  const track = (name: string, fn: any) =>
+    jest.fn(async (...args: any[]) => {
+      (current ?? unscoped).push(name);
+      return fn(...args);
+    });
+
+  const reads = {
+    waybill: { findFirst: track('waybill.findFirst', async () => ({ ...waybill, status: db.waybillStatus })) },
+    driver: { findMany: track('driver.findMany', async () => drivers.map((d) => ({ ...d, driverId: d.id }))) },
+    shipment: {
+      findMany: track('shipment.findMany', async () => []),
+      // Current-load query: no active shipments for anyone.
+      groupBy: track('shipment.groupBy', async () => []),
+    },
+    safetyAlert: { groupBy: track('safetyAlert.groupBy', async () => []) },
+    trackingEvent: { count: track('trackingEvent.count', async () => 0) },
+  };
+
+  const writes = {
     // The claim. `count: 0` means somebody else already moved the waybill.
     waybill: {
-      updateMany: jest.fn(async ({ where, data }: any) => {
+      updateMany: track('waybill.updateMany', async ({ where, data }: any) => {
         const statusOk = !where.status?.in || where.status.in.includes(db.waybillStatus);
         if (!statusOk) return { count: 0 };
         db.waybillStatus = data.status ?? db.waybillStatus;
         return { count: 1 };
       }),
-      findFirst: jest.fn(async () => ({ ...waybill, status: db.waybillStatus })),
     },
     shipment: {
-      findFirst: jest.fn(async () => null),
-      create: jest.fn(async ({ data }: any) => {
+      findFirst: track('shipment.findFirst', async () => null),
+      create: track('shipment.create', async ({ data }: any) => {
         db.assignedDriverId = data.driverId;
         return { id: 'shp-1', ...data };
       }),
-      update: jest.fn(async ({ data }: any) => {
+      update: track('shipment.update', async ({ data }: any) => {
         db.assignedDriverId = data.driverId ?? db.assignedDriverId;
         return { id: 'shp-1', ...data };
       }),
     },
     trackingEvent: {
-      create: jest.fn(async ({ data }: any) => {
+      create: track('trackingEvent.create', async ({ data }: any) => {
         db.events.push(data);
         return { id: `evt-${db.events.length}`, ...data };
       }),
     },
   };
 
-  const prisma = {
-    waybill: { findFirst: jest.fn(async () => ({ ...waybill, status: db.waybillStatus })) },
-    driver: { findMany: jest.fn(async () => drivers.map((d) => ({ ...d, driverId: d.id }))) },
-    shipment: {
-      findMany: jest.fn(async () => []),
-      findFirst: jest.fn(async () => null),
-      // Current-load query: no active shipments for anyone.
-      groupBy: jest.fn(async () => []),
-    },
+  const tx = {
+    waybill: { ...reads.waybill, ...writes.waybill },
+    driver: reads.driver,
+    shipment: { ...reads.shipment, ...writes.shipment },
+    safetyAlert: reads.safetyAlert,
+    trackingEvent: { ...reads.trackingEvent, ...writes.trackingEvent },
+  };
+
+  const prisma: any = {
+    ...tx,
     waybillCounts: {},
-    trackingEvent: { count: jest.fn(async () => 0) },
-    $transaction: jest.fn(async (fn: any) => fn(tx)),
+    withTenant: jest.fn(async (companyId: string, fn: (db: unknown) => Promise<unknown>) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      const previous = current;
+      const opened: string[] = [];
+      current = opened;
+      try {
+        return await fn(tx);
+      } finally {
+        current = previous;
+        finished.push(opened);
+      }
+    }),
+    scoped: jest.fn(async (companyId: string, db: unknown, fn: (d: unknown) => Promise<unknown>) =>
+      db ? fn(db) : prisma.withTenant(companyId, fn),
+    ),
   };
 
   const compliance = {
@@ -118,17 +163,19 @@ function makeHarness(opts: { compliantIds?: string[] } = {}) {
   };
 
   const svc = new AutoDispatchService(prisma as any, compliance as any);
-  return { svc, prisma, tx, db, compliance, waybill };
+  return { svc, prisma, tx, db, compliance, waybill, finished, unscoped };
 }
 
 describe('AutoDispatchService — read-only preview', () => {
   it('suggest() returns candidates without writing anything', async () => {
-    const { svc, prisma, tx, db } = makeHarness();
+    const { svc, prisma, tx, db, ...h } = makeHarness();
 
     const candidates = await svc.suggest('co-1', 'wb-1');
 
     expect(candidates.length).toBeGreaterThan(0);
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    // Reads are scoped now; what must still hold is that nothing was written.
+    expect(prisma.withTenant).toHaveBeenCalled();
+    expect(h.unscoped).toEqual([]);
     expect(tx.waybill.updateMany).not.toHaveBeenCalled();
     expect(tx.shipment.create).not.toHaveBeenCalled();
     expect(tx.trackingEvent.create).not.toHaveBeenCalled();
@@ -151,16 +198,35 @@ describe('AutoDispatchService — read-only preview', () => {
 });
 
 describe('AutoDispatchService — atomic assignment', () => {
+  it('leaves no statement outside a tenant context across a full dispatch', async () => {
+    const { svc, unscoped } = makeHarness();
+
+    await svc.suggest('co-1', 'wb-1');
+    await svc.dispatch('co-1', 'wb-1', { mode: 'INTELLIGENT' });
+
+    // Every read and write in both paths, asserted in one place. A statement
+    // reverted to a bare `this.prisma.<model>` is named here rather than left
+    // for a reader to notice.
+    expect(unscoped).toEqual([]);
+  });
+
   it('assigns in one transaction: claim + shipment + audit event', async () => {
-    const { svc, prisma, tx, db } = makeHarness();
+    const { svc, tx, db, finished, unscoped } = makeHarness();
 
     const result = await svc.dispatch('co-1', 'wb-1', { mode: 'INTELLIGENT' });
 
     expect(result.assigned).toBe(true);
-    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
     expect(tx.waybill.updateMany).toHaveBeenCalled();
     expect(tx.trackingEvent.create).toHaveBeenCalled();
     expect(db.assignedDriverId).toBeTruthy();
+
+    // The claim and the audit event have to land in the same context. Counting
+    // contexts proves nothing here — dispatch opens several for its read-only
+    // ranking pass — so this asserts the two writes share one.
+    const assignment = finished.filter((c) => c.includes('waybill.updateMany'));
+    expect(assignment.length).toBe(1);
+    expect(assignment[0]).toContain('trackingEvent.create');
+    expect(unscoped).toEqual([]);
   });
 
   it('REGRESSION: a second dispatch on an already-claimed waybill is refused, not re-assigned', async () => {
