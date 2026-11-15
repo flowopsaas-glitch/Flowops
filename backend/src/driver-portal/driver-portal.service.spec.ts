@@ -380,7 +380,7 @@ describe("DriverPortalService", () => {
       // withTenant IS the transaction now, so this counts contexts rather
       // than $transaction calls. Three, and only the third one mutates: the
       // manifest read and the candidate lookup open their own short-lived
-      // contexts so a slow compliance check never holds row locks, and the
+      // contexts so the candidate scan stays out of the mutating block, and the
       // claim + both waybill moves + the handover are the single block after
       // them. The assertion that matters is the companyId: every context is
       // scoped to the caller's tenant.
