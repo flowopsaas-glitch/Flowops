@@ -185,6 +185,12 @@ export const METHOD_SCOPE = [
       'Public SSO login discovery. The tenant is derived from the email domain because the user has not authenticated yet — there is no session and no company to scope by. It selects companyId alone and returns only a start URL; no tenant row is disclosed.',
   },
   {
+    file: 'src/ai/ai.watchdog.ts',
+    method: 'handleAutomaticHealing',
+    reason:
+      'Platform health probe (@Cron EVERY_HOUR). It counts active companies and probes database connectivity across the platform, which is the whole point — there is no single tenant to scope by. It writes nothing tenant-owned. NOTE: this file is not a *.service.ts, so tenant-scope-audit does not scan it; tenant-context-coverage does, and this entry is live there. Do not delete it as "dead".',
+  },
+  {
     file: 'src/ai/competitive-intelligence.service.ts',
     method: 'generateBuildPlan',
     reason:
