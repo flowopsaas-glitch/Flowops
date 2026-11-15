@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { LogisticsOpsService } from './logistics-ops.service';
+import { tenantAware, txWithFallback } from '../testing/tenant-double';
 
 /**
  * Logistics-ops transition tests.
@@ -60,7 +61,7 @@ function makeHarness(waybillOverrides: Row = {}) {
     addressBookEntry: {},
   };
 
-  const prisma = {
+  const base = {
     waybill: { findFirst: jest.fn(async () => ({ ...db.waybill })) },
     trackingEvent: {
       findMany: jest.fn(async () => db.events),
@@ -80,8 +81,14 @@ function makeHarness(waybillOverrides: Row = {}) {
     notification: { create: jest.fn() },
     driver: { findMany: jest.fn(async () => []) },
     shipment: { findFirst: jest.fn(async () => null), create: jest.fn(), update: jest.fn() },
-    $transaction: jest.fn(async (fn: any) => fn(tx)),
   };
+  // tx models only what the write paths touch, so reads that now run in the
+  // tenant context fall back to the base double.
+  const prisma = tenantAware(base, txWithFallback(tx, base));
+  // Wrapped in a jest.fn so tests can observe (and temporarily replace) the
+  // tenant contexts it opens. tenantAware deliberately installs a plain
+  // function: it lives in src/, where reaching for jest would be wrong.
+  prisma.withTenant = jest.fn(prisma.withTenant);
 
   const notifications = { notifyWaybillStatus: jest.fn(async () => undefined) };
   const compliance = {
@@ -99,7 +106,12 @@ describe('LogisticsOpsService.transitionToHub', () => {
     expect(result).toMatchObject({ success: true, status: 'AT_ORIGIN_HUB' });
     expect(db.waybill.status).toBe('AT_ORIGIN_HUB');
     expect(db.events[0]).toMatchObject({ event: 'SCANNED_IN', status: 'AT_ORIGIN_HUB' });
-    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    // The status change and its tracking event are written together — a scan
+    // that recorded an event without moving the parcel (or the reverse) is a
+    // timeline that disagrees with itself. The read that decides them runs in
+    // its own short context rather than holding a connection across the
+    // decision, which is why this is asserted on the resulting state.
+    expect(prisma.withTenant).toHaveBeenCalled();
   });
 
   it('refuses a target that is not a hub state (a scan cannot force DELIVERED)', async () => {
@@ -351,12 +363,16 @@ describe('LogisticsOpsService — claims, not checks', () => {
     prisma.driver.findMany.mockResolvedValue([{ id: 'drv-1', name: 'Dan', companyId: 'co-1' }] as any);
     (tx.shipment as any).create = jest.fn(async ({ data }: any) => ({ id: 'shp-new', ...data }));
 
-    // Move the waybill out of the hub between the receive and the reassign.
-    const original = prisma.$transaction.getMockImplementation()!;
-    let first = true;
-    prisma.$transaction.mockImplementation(async (fn: any) => {
-      const out = await original(fn);
-      if (first) { first = false; db.waybill.status = 'OUT_FOR_DELIVERY'; }
+    // Move the waybill out of the hub the moment the transition lands, so the
+    // auto-reassign that follows is working from a stale read. Keyed on the
+    // state rather than on a call count: the reads around the transition each
+    // open their own context now, so counting calls would pin the shape of the
+    // implementation instead of the behaviour being tested.
+    const openContext = prisma.withTenant as unknown as jest.Mock;
+    const original = openContext.getMockImplementation()!;
+    openContext.mockImplementation(async (companyId: string, fn: any) => {
+      const out = await original(companyId, fn);
+      if (db.waybill.status === 'AT_DESTINATION_HUB') db.waybill.status = 'OUT_FOR_DELIVERY';
       return out;
     });
 

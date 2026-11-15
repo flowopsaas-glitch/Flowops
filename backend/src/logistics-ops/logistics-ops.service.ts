@@ -65,7 +65,8 @@ export class LogisticsOpsService {
     driverSignatureBase64?: string;
     collectionPhotoBase64?: string;
   }) {
-    const wb = await this.prisma.waybill.findFirst({ where: { id: waybillId, companyId } });
+    const wb = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
     if (!wb) throw new NotFoundException('Waybill not found');
 
     if (!['PENDING', 'COLLECTED'].includes(wb.status)) {
@@ -87,7 +88,7 @@ export class LogisticsOpsService {
       data.status = 'COLLECTED';
     }
 
-    const updated = await this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
       // Compare-and-set on the status we validated, so a concurrent transition
       // cannot be silently overwritten (the POC fields still get written).
       const claimed = await tx.waybill.updateMany({
@@ -124,7 +125,8 @@ export class LogisticsOpsService {
     companyId: string,
     dto: { reason: string; reasonCode?: string; rescheduleHours?: number },
   ) {
-    const wb = await this.prisma.waybill.findFirst({ where: { id: waybillId, companyId } });
+    const wb = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
     if (!wb) throw new NotFoundException('Waybill not found');
 
     if (!ATTEMPTABLE_STATUSES.includes(wb.status)) {
@@ -166,7 +168,7 @@ export class LogisticsOpsService {
       ? `Delivery attempt ${newAttemptCount}/${maxAttempts} failed: ${dto.reason}. Max attempts reached — returning to sender.`
       : `Delivery attempt ${newAttemptCount}/${maxAttempts} failed: ${dto.reason}. Next attempt scheduled.`;
 
-    const updated = await this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
       // Optimistic concurrency on attemptCount: two drivers tapping "failed"
       // at once must not both increment from the same base. The loser retries
       // against fresh state instead of double-counting an attempt.
@@ -228,10 +230,11 @@ export class LogisticsOpsService {
     nextAttemptAt?: string,
     actor?: { id?: string; role?: string },
   ) {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: waybillId, companyId, status: { in: ['FAILED_DELIVERY', 'RETURNED'] } },
-      select: { id: true, trackingNumber: true, status: true, attemptCount: true, maxAttempts: true },
-    });
+    const waybill = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { id: waybillId, companyId, status: { in: ['FAILED_DELIVERY', 'RETURNED'] } },
+        select: { id: true, trackingNumber: true, status: true, attemptCount: true, maxAttempts: true },
+      }));
     if (!waybill) throw new NotFoundException('Open delivery exception not found');
 
     const normalised = String(action ?? '').toUpperCase().trim();
@@ -252,7 +255,7 @@ export class LogisticsOpsService {
       throw new BadRequestException('Only failed deliveries can be confirmed for reattempt');
     }
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
       let status = waybill.status;
       if (normalised === 'REATTEMPT_CONFIRMED') {
         guardTransition(waybill.status, 'OUT_FOR_DELIVERY', {
@@ -305,14 +308,15 @@ export class LogisticsOpsService {
     });
 
     if (normalised === 'ESCALATION_STARTED' || normalised === 'RETURN_CONFIRMED') {
-      await this.prisma.notification.create({
-        data: {
-          companyId,
-          title: normalised === 'ESCALATION_STARTED' ? 'Delivery exception escalated' : 'Return to sender confirmed',
-          body: `${waybill.trackingNumber}: ${note?.trim() || normalised.toLowerCase().replaceAll('_', ' ')}`,
-          type: 'DISPATCH',
-        },
-      });
+      await this.prisma.withTenant(companyId, (tx) =>
+      tx.notification.create({
+          data: {
+            companyId,
+            title: normalised === 'ESCALATION_STARTED' ? 'Delivery exception escalated' : 'Return to sender confirmed',
+            body: `${waybill.trackingNumber}: ${note?.trim() || normalised.toLowerCase().replaceAll('_', ' ')}`,
+            type: 'DISPATCH',
+          },
+        }));
     }
 
     return result;
@@ -335,19 +339,21 @@ export class LogisticsOpsService {
   async getAddressBook(companyId: string, type?: string) {
     const where: any = { companyId, isActive: true };
     if (type && type !== 'ALL') where.type = type;
-    return this.prisma.addressBookEntry.findMany({
-      where,
-      orderBy: [{ usageCount: 'desc' }, { name: 'asc' }],
-      take: 200,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.addressBookEntry.findMany({
+        where,
+        orderBy: [{ usageCount: 'desc' }, { name: 'asc' }],
+        take: 200,
+      }));
   }
 
   async createAddress(companyId: string, dto: any) {
     // withCompanyId strips client-supplied companyId/id/timestamps and pins the
     // tenant from the session, so a body cannot create a row in another tenant.
-    return this.prisma.addressBookEntry.create({
-      data: withCompanyId(companyId, dto) as any,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.addressBookEntry.create({
+        data: withCompanyId(companyId, dto) as any,
+      }));
   }
 
   async updateAddress(id: string, companyId: string, dto: any) {
@@ -355,29 +361,33 @@ export class LogisticsOpsService {
     // another tenant now matches 0 rows and surfaces as NotFound.
     const patch = withCompanyId(companyId, dto) as any;
     delete patch.companyId; // never allow a tenant to be rewritten
-    const result = await this.prisma.addressBookEntry.updateMany({
-      where: { id, companyId },
-      data: patch,
-    });
+    const result = await this.prisma.withTenant(companyId, (tx) =>
+      tx.addressBookEntry.updateMany({
+        where: { id, companyId },
+        data: patch,
+      }));
     if (result.count === 0) throw new NotFoundException('Address not found');
-    return this.prisma.addressBookEntry.findFirstOrThrow({ where: { id, companyId } });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.addressBookEntry.findFirstOrThrow({ where: { id, companyId } }));
   }
 
   async deleteAddress(id: string, companyId: string) {
-    const result = await this.prisma.addressBookEntry.updateMany({
-      where: { id, companyId },
-      data: { isActive: false },
-    });
+    const result = await this.prisma.withTenant(companyId, (tx) =>
+      tx.addressBookEntry.updateMany({
+        where: { id, companyId },
+        data: { isActive: false },
+      }));
     if (result.count === 0) throw new NotFoundException('Address not found');
     return { deleted: true };
   }
 
   /** Increment usage count when an address is used (call from waybill/collection creation) */
   async markAddressUsed(id: string, companyId: string) {
-    const result = await this.prisma.addressBookEntry.updateMany({
-      where: { id, companyId },
-      data: { usageCount: { increment: 1 }, lastUsedAt: new Date() },
-    });
+    const result = await this.prisma.withTenant(companyId, (tx) =>
+      tx.addressBookEntry.updateMany({
+        where: { id, companyId },
+        data: { usageCount: { increment: 1 }, lastUsedAt: new Date() },
+      }));
     if (result.count === 0) throw new NotFoundException('Address not found');
     return { ok: true };
   }
@@ -396,10 +406,17 @@ export class LogisticsOpsService {
    * numbers for recipient names and addresses.
    */
   async getTrackingTimeline(trackingNumber: string) {
+    // The public tracking page: a recipient opens this from a link with no
+    // session and no JWT, so there is no tenant to scope by — the row has to
+    // be found by its tracking number first. That makes this lookup the one
+    // unavoidable unscoped read, the same shape as a Paystack callback
+    // arriving with a reference.
     const wb = await this.prisma.waybill.findFirst({
       where: { trackingNumber },
       select: {
-        id: true, trackingNumber: true, status: true,
+        // Carried through so everything AFTER this lookup can be scoped: the
+        // moment the row is read, its company is known.
+        id: true, companyId: true, trackingNumber: true, status: true,
         podDeliveredAt: true, pocCollectedAt: true,
         attemptCount: true, maxAttempts: true, returnToSender: true,
         createdAt: true, updatedAt: true,
@@ -407,11 +424,13 @@ export class LogisticsOpsService {
     });
     if (!wb) throw new NotFoundException('Waybill not found');
 
-    const events = await this.prisma.trackingEvent.findMany({
-      where: { waybillId: wb.id },
-      orderBy: { createdAt: 'asc' },
-      select: { event: true, status: true, createdAt: true, location: true },
-    });
+    // Everything below runs in the tenant of the waybill just resolved.
+    const events = await this.prisma.withTenant(wb.companyId, (tx) =>
+      tx.trackingEvent.findMany({
+        where: { waybillId: wb.id },
+        orderBy: { createdAt: 'asc' },
+        select: { event: true, status: true, createdAt: true, location: true },
+      }));
 
     return {
       trackingNumber: wb.trackingNumber,
@@ -441,7 +460,8 @@ export class LogisticsOpsService {
     lat?: number;
     lng?: number;
   }, user?: any) {
-    const wb = await this.prisma.waybill.findFirst({ where: { id: waybillId, companyId } });
+    const wb = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
     if (!wb) throw new NotFoundException('Waybill not found');
 
     return this.createEvent(waybillId, companyId, {
@@ -474,7 +494,8 @@ export class LogisticsOpsService {
       );
     }
 
-    const wb = await this.prisma.waybill.findFirst({ where: { id: waybillId, companyId } });
+    const wb = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
     if (!wb) throw new NotFoundException('Waybill not found');
 
     const target = status as WaybillStatus;
@@ -499,7 +520,7 @@ export class LogisticsOpsService {
       ? `Parcel scanned into ${location ?? 'origin hub'}. Awaiting sorting and dispatch.`
       : `Parcel arrived at ${location ?? 'destination hub'}. Ready for last-mile assignment.`;
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
       // Compare-and-set: if another scan/branch receive moved this waybill
       // first, we must not overwrite it (that is how timelines run backwards).
       const claimed = await tx.waybill.updateMany({
@@ -545,15 +566,16 @@ export class LogisticsOpsService {
    * into the depot. These are the parcels waiting on AT_ORIGIN_HUB scan-in.
    */
   async pendingHubReceive(companyId: string) {
-    const rows = await this.prisma.waybill.findMany({
-      where: { companyId, status: 'COLLECTED' },
-      orderBy: { updatedAt: 'asc' },
-      take: 200,
-      select: {
-        id: true, trackingNumber: true, senderName: true, senderAddress: true,
-        recipientName: true, recipientAddress: true, description: true, updatedAt: true,
-      },
-    });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findMany({
+        where: { companyId, status: 'COLLECTED' },
+        orderBy: { updatedAt: 'asc' },
+        take: 200,
+        select: {
+          id: true, trackingNumber: true, senderName: true, senderAddress: true,
+          recipientName: true, recipientAddress: true, description: true, updatedAt: true,
+        },
+      }));
     return { count: rows.length, waybills: rows };
   }
 
@@ -573,10 +595,11 @@ export class LogisticsOpsService {
     for (const rawRef of refs ?? []) {
       const ref = String(rawRef ?? '').trim();
       if (!ref) continue;
-      const wb = await this.prisma.waybill.findFirst({
-        where: { companyId, OR: [{ id: ref }, { trackingNumber: ref }] },
-        select: { id: true, trackingNumber: true, status: true },
-      });
+      const wb = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+          where: { companyId, OR: [{ id: ref }, { trackingNumber: ref }] },
+          select: { id: true, trackingNumber: true, status: true },
+        }));
       if (!wb) { notFound.push(ref); continue; }
       if (wb.status === 'AT_ORIGIN_HUB') { already.push(wb.trackingNumber); continue; }
       try {
@@ -608,17 +631,18 @@ export class LogisticsOpsService {
    *    reported (no silent catch that hides a stuck parcel).
    */
   private async autoReassignAtDestination(waybillId: string, companyId: string, location?: string) {
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true, status: 'AVAILABLE' },
-      orderBy: { lastSeen: 'desc' },
-      take: 10,
-      select: {
-        id: true, name: true, companyId: true, isActive: true, status: true,
-        licenseExpiry: true, insuranceExpiry: true, backgroundCheckExpiry: true,
-        nextServiceDate: true, currentKm: true, nextServiceKm: true,
-        complianceHold: true, complianceHoldReason: true,
-      },
-    });
+    const drivers = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { companyId, isActive: true, status: 'AVAILABLE' },
+        orderBy: { lastSeen: 'desc' },
+        take: 10,
+        select: {
+          id: true, name: true, companyId: true, isActive: true, status: true,
+          licenseExpiry: true, insuranceExpiry: true, backgroundCheckExpiry: true,
+          nextServiceDate: true, currentKm: true, nextServiceKm: true,
+          complianceHold: true, complianceHoldReason: true,
+        },
+      }));
 
     const eligible = this.compliance
       .filterDispatchable(drivers.map((d) => ({ ...d, driverId: d.id, name: d.name })))
@@ -640,7 +664,7 @@ export class LogisticsOpsService {
 
     const driver = eligible[0];
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.withTenant(companyId, async (tx) => {
       // The waybill must still be at the destination hub, otherwise another
       // process (a manual dispatcher, a second scan) already moved it.
       //
@@ -735,9 +759,10 @@ export class LogisticsOpsService {
   }) {
     // Audit rows for transitions are NOT best-effort: a state change without a
     // timeline entry is unauditable, so this propagates failures to the caller.
-    return this.prisma.trackingEvent.create({
-      data: { waybillId, ...withCompanyId(companyId, data) },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.trackingEvent.create({
+        data: { waybillId, ...withCompanyId(companyId, data) },
+      }));
   }
 }
 

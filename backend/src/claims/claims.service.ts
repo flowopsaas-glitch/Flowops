@@ -71,10 +71,11 @@ export class ClaimsService {
   // ── Create ────────────────────────────────────────────────────────────────
 
   async create(companyId: string, actor: ClaimActor, dto: CreateClaimDto): Promise<ClaimWithEvents> {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: dto.waybillId, companyId },
-      select: { id: true, trackingNumber: true, recipientName: true },
-    });
+    const waybill = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { id: dto.waybillId, companyId },
+        select: { id: true, trackingNumber: true, recipientName: true },
+      }));
     if (!waybill) {
       // Same answer for "does not exist" and "belongs to another tenant": the
       // second must not be discoverable by trying ids.
@@ -92,7 +93,7 @@ export class ClaimsService {
     for (let attempt = 1; attempt <= MAX_NUMBER_ATTEMPTS; attempt += 1) {
       const number = await this.nextNumber(companyId);
       try {
-        const claim = await this.prisma.$transaction(async (tx) => {
+        const claim = await this.prisma.withTenant(companyId, async (tx) => {
           const created = await tx.claim.create({
             data: {
               number,
@@ -168,25 +169,28 @@ export class ClaimsService {
       ];
     }
 
-    return this.prisma.claim.findMany({
-      where,
-      orderBy: [{ createdAt: 'desc' }],
-      take: Math.min(Math.max(query.limit ?? 100, 1), 200),
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.claim.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }],
+        take: Math.min(Math.max(query.limit ?? 100, 1), 200),
+      }));
   }
 
   async get(companyId: string, id: string): Promise<ClaimWithEvents> {
-    const claim = await this.prisma.claim.findFirst({ where: { id, companyId } });
+    const claim = await this.prisma.withTenant(companyId, (tx) =>
+      tx.claim.findFirst({ where: { id, companyId } }));
     if (!claim) throw new NotFoundException('Claim not found');
     return { ...claim, events: await this.eventsFor(companyId, id) };
   }
 
   /** Portfolio view: what is open, what it is worth, what is near its SLA. */
   async summary(companyId: string) {
-    const claims = await this.prisma.claim.findMany({
-      where: { companyId },
-      select: { status: true, type: true, claimedAmount: true, approvedAmount: true, respondBy: true },
-    });
+    const claims = await this.prisma.withTenant(companyId, (tx) =>
+      tx.claim.findMany({
+        where: { companyId },
+        select: { status: true, type: true, claimedAmount: true, approvedAmount: true, respondBy: true },
+      }));
 
     const now = Date.now();
     const byStatus: Record<string, number> = {};
@@ -226,7 +230,7 @@ export class ClaimsService {
       );
     }
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.withTenant(companyId, async (tx) => {
       // Re-read inside the transaction: this is the row the decision is made
       // on, not the one read before the request was validated. Assessing an
       // already-reviewed claim records the assessment without moving it, so
@@ -282,7 +286,7 @@ export class ClaimsService {
     const approvedAmount = roundMoney(dto.approvedAmount);
     const check = checkApprovalAmount(approvedAmount, claim.claimedAmount, claim.liabilityCap);
     if (!check.ok) throw new BadRequestException(check.reason);
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.withTenant(companyId, async (tx) => {
       const fromStatus = await this.claimStatus(
         tx, companyId, claim.id, 'APPROVED',
         { approvedAmount, approvedById: actor?.id ?? null },
@@ -312,7 +316,7 @@ export class ClaimsService {
       throw new BadRequestException('Give a reason for the rejection — the client sees this.');
     }
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.withTenant(companyId, async (tx) => {
       const fromStatus = await this.claimStatus(
         tx, companyId, claim.id, 'REJECTED',
         { rejectionReason: reason, closedAt: new Date() },
@@ -337,7 +341,7 @@ export class ClaimsService {
   async withdraw(companyId: string, actor: ClaimActor, id: string, dto: WithdrawClaimDto = {}): Promise<ClaimWithEvents> {
     const claim = await this.requireTransition(companyId, id, 'WITHDRAWN');
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.withTenant(companyId, async (tx) => {
       const fromStatus = await this.claimStatus(
         tx, companyId, claim.id, 'WITHDRAWN',
         { closedAt: new Date() },
@@ -376,7 +380,7 @@ export class ClaimsService {
 
     const creditNoteNumber = await this.nextCreditNoteNumber(companyId);
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.withTenant(companyId, async (tx) => {
       // Claim the transition BEFORE raising the credit note. The order is the
       // point of this method: a caller that loses the race must leave nothing
       // behind, and a credit note is a financial instrument rather than an
@@ -450,16 +454,17 @@ export class ClaimsService {
     const description = (dto.description ?? '').trim();
     if (description.length < 2) throw new BadRequestException('A note needs some text.');
 
-    await this.prisma.claimEvent.create({
-      data: {
-        claimId: claim.id,
-        companyId,
-        type: 'NOTE_ADDED',
-        actorId: actor?.id ?? null,
-        actorName: actor?.name ?? null,
-        description,
-      },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.claimEvent.create({
+        data: {
+          claimId: claim.id,
+          companyId,
+          type: 'NOTE_ADDED',
+          actorId: actor?.id ?? null,
+          actorName: actor?.name ?? null,
+          description,
+        },
+      }));
 
     return this.get(companyId, claim.id);
   }
@@ -475,7 +480,7 @@ export class ClaimsService {
     const priorRefs = Array.isArray(existing.refs) ? (existing.refs as string[]) : [];
     const merged = Array.from(new Set([...priorRefs, ...refs]));
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.withTenant(companyId, async (tx) => {
       await tx.claim.update({
         where: { id: claim.id },
         data: { evidence: asJson({ ...existing, refs: merged }) },
@@ -499,7 +504,8 @@ export class ClaimsService {
   // ── Internals ─────────────────────────────────────────────────────────────
 
   private async requireClaim(companyId: string, id: string): Promise<Claim> {
-    const claim = await this.prisma.claim.findFirst({ where: { id, companyId } });
+    const claim = await this.prisma.withTenant(companyId, (tx) =>
+      tx.claim.findFirst({ where: { id, companyId } }));
     if (!claim) throw new NotFoundException('Claim not found');
     return claim;
   }
@@ -564,29 +570,32 @@ export class ClaimsService {
   }
 
   private async eventsFor(companyId: string, claimId: string): Promise<ClaimEvent[]> {
-    return this.prisma.claimEvent.findMany({
-      where: { claimId, companyId },
-      orderBy: [{ createdAt: 'asc' }],
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.claimEvent.findMany({
+        where: { claimId, companyId },
+        orderBy: [{ createdAt: 'asc' }],
+      }));
   }
 
   private async nextNumber(companyId: string): Promise<string> {
     const year = new Date().getFullYear();
-    const last = await this.prisma.claim.findFirst({
-      where: { companyId, number: { startsWith: `CLM-${year}-` } },
-      orderBy: { number: 'desc' },
-      select: { number: true },
-    });
+    const last = await this.prisma.withTenant(companyId, (tx) =>
+      tx.claim.findFirst({
+        where: { companyId, number: { startsWith: `CLM-${year}-` } },
+        orderBy: { number: 'desc' },
+        select: { number: true },
+      }));
     return nextClaimNumber(last?.number, year);
   }
 
   private async nextCreditNoteNumber(companyId: string): Promise<string> {
     const year = new Date().getFullYear();
-    const last = await this.prisma.creditNote.findFirst({
-      where: { companyId, number: { startsWith: `CN-${year}-` } },
-      orderBy: { number: 'desc' },
-      select: { number: true },
-    });
+    const last = await this.prisma.withTenant(companyId, (tx) =>
+      tx.creditNote.findFirst({
+        where: { companyId, number: { startsWith: `CN-${year}-` } },
+        orderBy: { number: 'desc' },
+        select: { number: true },
+      }));
     const prefix = `CN-${year}-`;
     const sequence = last?.number?.startsWith(prefix)
       ? Number.parseInt(last.number.slice(prefix.length), 10) + 1
