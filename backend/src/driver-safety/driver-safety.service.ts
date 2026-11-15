@@ -77,10 +77,12 @@ export class DriverSafetyService {
       throw new ForbiddenException('An authenticated user of this tenant is required to act on a driver');
     }
     if (String(user.role) === UserRole.DRIVER) {
-      const mine = await this.prisma.driver.findFirst({
-        where: { userId: user.id, companyId },
-        select: { id: true, name: true },
-      });
+      const mine = await this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.findFirst({
+          where: { userId: user.id, companyId },
+          select: { id: true, name: true },
+        }),
+      );
       if (!mine) {
         throw new ForbiddenException('Your user account is not linked to a driver record in this company');
       }
@@ -92,10 +94,12 @@ export class DriverSafetyService {
     if (!requestedDriverId) {
       throw new BadRequestException('driverId is required when acting on a driver\'s behalf');
     }
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: requestedDriverId, companyId },
-      select: { id: true, name: true },
-    });
+    const driver = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findFirst({
+        where: { id: requestedDriverId, companyId },
+        select: { id: true, name: true },
+      }),
+    );
     if (!driver) throw new NotFoundException('Driver not found in your company');
     return driver;
   }
@@ -119,9 +123,11 @@ export class DriverSafetyService {
     speed?: number,
   ): Promise<{ inZone: boolean; alerts: any[]; refused?: string }> {
     // Get all active zones for this company
-    const zones = await this.prisma.safetyZone.findMany({
-      where: { companyId, isActive: true },
-    });
+    const zones = await this.prisma.withTenant(companyId, (tx) =>
+      tx.safetyZone.findMany({
+        where: { companyId, isActive: true },
+      }),
+    );
 
     if (zones.length === 0) return { inZone: false, alerts: [] };
 
@@ -149,10 +155,12 @@ export class DriverSafetyService {
           // or sent. A driver who is not in this company gets no alert row and
           // no push — and the refusal is reported, not hidden behind a
           // reassuring `inZone: false`.
-          subject = await this.prisma.driver.findFirst({
-            where: { id: driverId, companyId },
-            select: { id: true, name: true },
-          });
+          subject = await this.prisma.withTenant(companyId, (tx) =>
+            tx.driver.findFirst({
+              where: { id: driverId, companyId },
+              select: { id: true, name: true },
+            }),
+          );
           if (!subject) {
             this.logger.warn(
               `Safety check refused: driver ${driverId} is not in company ${companyId}`,
@@ -191,22 +199,24 @@ export class DriverSafetyService {
     const name = driverName ?? 'Driver';
 
     // 1. Create audit record
-    const alert = await this.prisma.safetyAlert.create({
-      data: {
-        companyId,
-        driverId,
-        driverName: name,
-        zoneId: zone.id,
-        zoneName: zone.name,
-        riskLevel: zone.riskLevel,
-        lat,
-        lng,
-        speed: speed ?? null,
-        driverNotified: zone.notifyDriver,
-        dispatchNotified: zone.notifyDispatch,
-        adminNotified: zone.notifyAdmin,
-      },
-    });
+    const alert = await this.prisma.withTenant(companyId, (tx) =>
+      tx.safetyAlert.create({
+        data: {
+          companyId,
+          driverId,
+          driverName: name,
+          zoneId: zone.id,
+          zoneName: zone.name,
+          riskLevel: zone.riskLevel,
+          lat,
+          lng,
+          speed: speed ?? null,
+          driverNotified: zone.notifyDriver,
+          dispatchNotified: zone.notifyDispatch,
+          adminNotified: zone.notifyAdmin,
+        },
+      }),
+    );
 
     const alertMessage = zone.alertMessage ??
       this.getDefaultAlertMessage(zone.riskLevel, zone.name);
@@ -240,14 +250,21 @@ export class DriverSafetyService {
       });
 
       // Also create persistent notification
-      await this.prisma.notification.create({
-        data: {
-          companyId,
-          title: `⚠️ Driver Safety Alert`,
-          body: `${name} entered ${zone.riskLevel} risk zone: ${zone.name}. GPS: ${lat.toFixed(4)}, ${lng.toFixed(4)}`,
-          type: 'SAFETY_ALERT',
-        },
-      }).catch(() => { /* best-effort */ });
+      // Best-effort by design, which is exactly why it needs the tenant
+      // context: a failure here is swallowed, so a missing withTenant would
+      // not throw — it would silently write no notification at all.
+      await this.prisma
+        .withTenant(companyId, (tx) =>
+          tx.notification.create({
+            data: {
+              companyId,
+              title: `⚠️ Driver Safety Alert`,
+              body: `${name} entered ${zone.riskLevel} risk zone: ${zone.name}. GPS: ${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+              type: 'SAFETY_ALERT',
+            },
+          }),
+        )
+        .catch(() => { /* best-effort */ });
     }
 
     // 4. Notify ADMIN via email (for CRITICAL/HIGH zones)
@@ -276,10 +293,12 @@ export class DriverSafetyService {
     speed?: number,
   ) {
     // Find company admins
-    const admins = await this.prisma.user.findMany({
-      where: { companyId, role: { in: ['ADMIN', 'COMPANY_ADMIN'] }, isActive: true },
-      select: { email: true, name: true },
-    });
+    const admins = await this.prisma.withTenant(companyId, (tx) =>
+      tx.user.findMany({
+        where: { companyId, role: { in: ['ADMIN', 'COMPANY_ADMIN'] }, isActive: true },
+        select: { email: true, name: true },
+      }),
+    );
 
     const mapLink = `https://www.google.com/maps?q=${lat},${lng}`;
     const riskColor = zone.riskLevel === 'CRITICAL' ? '#ef4444' : '#f59e0b';
@@ -321,17 +340,21 @@ export class DriverSafetyService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async getZones(companyId: string) {
-    return this.prisma.safetyZone.findMany({
-      where: { companyId },
-      orderBy: [{ riskLevel: 'desc' }, { name: 'asc' }],
-      include: { _count: { select: { alerts: true } } },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.safetyZone.findMany({
+        where: { companyId },
+        orderBy: [{ riskLevel: 'desc' }, { name: 'asc' }],
+        include: { _count: { select: { alerts: true } } },
+      }),
+    );
   }
 
   async createZone(companyId: string, dto: any) {
-    return this.prisma.safetyZone.create({
-      data: { ...dto, companyId },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.safetyZone.create({
+        data: { ...dto, companyId },
+      }),
+    );
   }
 
   async updateZone(id: string, companyId: string, dto: any) {
@@ -343,16 +366,22 @@ export class DriverSafetyService {
     // re-home it. Setting it explicitly makes the tenant of record the
     // authenticated one, never the requested one.
     const { companyId: _ignored, ...rest } = dto ?? {};
-    const res = await this.prisma.safetyZone.updateMany({
-      where: { id, companyId },
-      data: { ...rest, companyId },
+    // One tenant context for the write and the read-back: on two connections
+    // the read can miss a write that has committed but is not yet visible.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const res = await tx.safetyZone.updateMany({
+        where: { id, companyId },
+        data: { ...rest, companyId },
+      });
+      if (res.count === 0) throw new NotFoundException('Safety zone not found');
+      return tx.safetyZone.findFirst({ where: { id, companyId } });
     });
-    if (res.count === 0) throw new NotFoundException('Safety zone not found');
-    return this.prisma.safetyZone.findFirst({ where: { id, companyId } });
   }
 
   async deleteZone(id: string, companyId: string) {
-    const res = await this.prisma.safetyZone.deleteMany({ where: { id, companyId } });
+    const res = await this.prisma.withTenant(companyId, (tx) =>
+      tx.safetyZone.deleteMany({ where: { id, companyId } }),
+    );
     if (res.count === 0) throw new NotFoundException('Safety zone not found');
     return { deleted: true };
   }
@@ -362,12 +391,14 @@ export class DriverSafetyService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async getAlerts(companyId: string, limit = 50) {
-    return this.prisma.safetyAlert.findMany({
-      where: { companyId },
-      orderBy: { createdAt: 'desc' },
-      take: limit,
-      include: { zone: { select: { name: true, riskLevel: true } } },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.safetyAlert.findMany({
+        where: { companyId },
+        orderBy: { createdAt: 'desc' },
+        take: limit,
+        include: { zone: { select: { name: true, riskLevel: true } } },
+      }),
+    );
   }
 
   /**
@@ -377,12 +408,16 @@ export class DriverSafetyService {
    * read back) another tenant's alert.
    */
   async acknowledgeAlert(alertId: string, companyId: string) {
-    const res = await this.prisma.safetyAlert.updateMany({
-      where: { id: alertId, companyId },
-      data: { acknowledged: true, acknowledgedAt: new Date() },
+    // One tenant context for the write and the read-back, so the read cannot
+    // miss a write that committed on a different connection.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const res = await tx.safetyAlert.updateMany({
+        where: { id: alertId, companyId },
+        data: { acknowledged: true, acknowledgedAt: new Date() },
+      });
+      if (res.count === 0) throw new NotFoundException('Safety alert not found');
+      return tx.safetyAlert.findFirst({ where: { id: alertId, companyId } });
     });
-    if (res.count === 0) throw new NotFoundException('Safety alert not found');
-    return this.prisma.safetyAlert.findFirst({ where: { id: alertId, companyId } });
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -403,12 +438,6 @@ export class DriverSafetyService {
       countryCode = company?.country ?? 'ZA';
     }
 
-    const existing = await this.prisma.safetyZone.count({ where: { companyId } });
-    if (existing > 0) {
-      this.logger.log(`Company ${companyId} already has ${existing} safety zones — skipping seed`);
-      return { seeded: false, existing, country: countryCode };
-    }
-
     const zones = countryCode === 'ALL'
       ? [...SAFETY_ZONES_ZA, ...SAFETY_ZONES_ZW, ...SAFETY_ZONES_KE, ...SAFETY_ZONES_NG, ...SAFETY_ZONES_MZ, ...SAFETY_ZONES_GH, ...SAFETY_ZONES_BW]
       : this.getZonesForCountry(countryCode);
@@ -417,16 +446,34 @@ export class DriverSafetyService {
       return { seeded: false, existing: 0, country: countryCode, message: `No pre-configured hotspots for country ${countryCode}. Add zones manually.` };
     }
 
-    const result = await this.prisma.safetyZone.createMany({
-      data: zones.map(z => ({
-        ...z,
-        companyId,
-        alertMessage: this.getDefaultAlertMessage(z.riskLevel, z.name),
-        notifyDriver: true,
-        notifyDispatch: true,
-        notifyAdmin: z.riskLevel === 'CRITICAL' || z.riskLevel === 'HIGH',
-        isActive: true,
-      })),
+    // The emptiness check and the insert share one transaction, so the seed
+    // cannot interleave with a concurrent seed for the same company.
+    // NOTE: this is still not airtight. SafetyZone has no unique constraint on
+    // the zone a seed would produce, so two concurrent seeds on different
+    // connections can each read zero and both insert. Closing it properly
+    // needs a migration; the transaction narrows the window rather than
+    // pretending to close it.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.safetyZone.count({ where: { companyId } });
+      if (existing > 0) {
+        this.logger.log(`Company ${companyId} already has ${existing} safety zones — skipping seed`);
+        return { seeded: false, existing, country: countryCode };
+      }
+
+      const result = await tx.safetyZone.createMany({
+        data: zones.map(z => ({
+          ...z,
+          companyId,
+          alertMessage: this.getDefaultAlertMessage(z.riskLevel, z.name),
+          notifyDriver: true,
+          notifyDispatch: true,
+          notifyAdmin: z.riskLevel === 'CRITICAL' || z.riskLevel === 'HIGH',
+          isActive: true,
+        })),
+      });
+
+      this.logger.log(`Seeded ${result.count} safety zones (${countryCode}) for company ${companyId}`);
+      return { seeded: true, count: result.count, country: countryCode };
     });
 
     this.logger.log(`Seeded ${result.count} safety zones (${countryCode}) for company ${companyId}`);
@@ -444,38 +491,51 @@ export class DriverSafetyService {
     // written into the zone's name and description, so an unscoped lookup both
     // disclosed another company's driver and blamed them for a permanent 500 m
     // zone that alerts every driver who enters it.
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: driverId, companyId },
-      select: { id: true, name: true },
-    });
-    if (!driver) throw new NotFoundException('Driver not found in your company');
-    const zone = await this.prisma.safetyZone.create({
-      data: {
-        companyId,
-        name: dto.name ?? `Reported by ${driver?.name ?? 'driver'} — ${new Date().toLocaleDateString()}`,
-        description: dto.description ?? `Community-reported danger zone. Reported by driver ${driver?.name ?? driverId}.`,
-        lat: dto.lat,
-        lng: dto.lng,
-        radiusM: 500, // Default 500m for driver-reported zones
-        riskLevel: (dto.riskLevel as any) ?? 'MEDIUM',
-        source: 'COMMUNITY',
-        alertMessage: this.getDefaultAlertMessage(dto.riskLevel ?? 'MEDIUM', dto.name ?? 'Reported danger zone'),
-        notifyDriver: true,
-        notifyDispatch: true,
-        notifyAdmin: true,
-        isActive: true,
-      },
+    // The driver read authorises the name that is written into the zone, so
+    // the two share one tenant context: the row the guard approved is the row
+    // whose name lands on the record.
+    const { zone, driverName } = await this.prisma.withTenant(companyId, async (tx) => {
+      const driver = await tx.driver.findFirst({
+        where: { id: driverId, companyId },
+        select: { id: true, name: true },
+      });
+      if (!driver) throw new NotFoundException('Driver not found in your company');
+      const created = await tx.safetyZone.create({
+        data: {
+          companyId,
+          name: dto.name ?? `Reported by ${driver?.name ?? 'driver'} — ${new Date().toLocaleDateString()}`,
+          description: dto.description ?? `Community-reported danger zone. Reported by driver ${driver?.name ?? driverId}.`,
+          lat: dto.lat,
+          lng: dto.lng,
+          radiusM: 500, // Default 500m for driver-reported zones
+          riskLevel: (dto.riskLevel as any) ?? 'MEDIUM',
+          source: 'COMMUNITY',
+          alertMessage: this.getDefaultAlertMessage(dto.riskLevel ?? 'MEDIUM', dto.name ?? 'Reported danger zone'),
+          notifyDriver: true,
+          notifyDispatch: true,
+          notifyAdmin: true,
+          isActive: true,
+        },
+      });
+      return { zone: created, driverName: driver?.name ?? 'A driver' };
     });
 
     // Notify admin about the new community report
-    await this.prisma.notification.create({
-      data: {
-        companyId,
-        title: '🚨 New danger zone reported by driver',
-        body: `${driver?.name ?? 'A driver'} flagged a dangerous area at GPS ${dto.lat.toFixed(4)}, ${dto.lng.toFixed(4)}${dto.name ? ` (${dto.name})` : ''}. Review in Safety Zones.`,
-        type: 'SAFETY_ALERT',
-      },
-    }).catch(() => { /* best-effort */ });
+    // Best-effort, and the driver's name is no longer in scope after the
+    // closure above, so the notification reads the name back from the zone it
+    // just wrote rather than re-deriving it.
+    await this.prisma
+      .withTenant(companyId, (tx) =>
+        tx.notification.create({
+          data: {
+            companyId,
+            title: '🚨 New danger zone reported by driver',
+            body: `${driverName} flagged a dangerous area at GPS ${dto.lat.toFixed(4)}, ${dto.lng.toFixed(4)}${dto.name ? ` (${dto.name})` : ''}. Review in Safety Zones.`,
+            type: 'SAFETY_ALERT',
+          },
+        }),
+      )
+      .catch(() => { /* best-effort */ });
 
     this.logger.log(`Community safety zone reported by driver ${driverId}: ${zone.name}`);
 
