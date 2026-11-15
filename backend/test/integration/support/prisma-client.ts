@@ -52,18 +52,24 @@ export interface IntegrationDatabase {
  * also has the one method `PrismaService` adds that services actually call:
  * `withTenant`.
  *
- * Without it, a service that establishes tenant context works in production
- * and dies here with `withTenant is not a function`. That failure mode is
- * worse than an inconvenience: it exerts quiet pressure to leave services
- * unwrapped so they stay testable — the harness arguing against the very
- * isolation it is meant to verify. So the double supplies the method, and
- * `withTenantContext` below implements it the same way the real service does.
+ * Without them, a service that establishes tenant context works in production
+ * and dies here with `withTenant is not a function` — or, since `scoped` was
+ * added, `scoped is not a function`. That failure mode is worse than an
+ * inconvenience: it exerts quiet pressure to leave services unwrapped so they
+ * stay testable — the harness arguing against the very isolation it is meant
+ * to verify. So the double supplies both methods, and `withTenantContext`
+ * below implements them the same way the real service does.
  */
 export type TenantAwarePrismaClient = PrismaClient & {
   withTenant<T>(
     companyId: string,
     fn: (tx: Prisma.TransactionClient) => Promise<T>,
     options?: { maxWait?: number; timeout?: number },
+  ): Promise<T>;
+  scoped<T>(
+    companyId: string,
+    tx: Prisma.TransactionClient | undefined,
+    fn: (db: Prisma.TransactionClient) => Promise<T>,
   ): Promise<T>;
 };
 
@@ -97,6 +103,28 @@ export function withTenantContext<TClient extends PrismaClient>(
       await tx.$executeRaw`SELECT set_config('app.company_id', ${companyId}, true)`;
       return fn(tx as Prisma.TransactionClient);
     }, options);
+  };
+
+  // `scoped` is the second isolation primitive, and it needs to be here for
+  // exactly the reason `withTenant` does. It is what a helper called from more
+  // than one place uses to join a transaction it was handed — or open one when
+  // it was not. The warehouse-management put-away path is reached both from
+  // goods receiving (inside a transaction) and from a direct call (outside
+  // one), so it can use nothing else.
+  //
+  // Without it here, the first service to adopt `scoped` died with
+  // "this.prisma.scoped is not a function" — under integration test only,
+  // while passing every unit test whose double happened to stub it. That is
+  // the pressure described above, aimed at the newer primitive.
+  client.scoped = async function scoped<T>(
+    companyId: string,
+    tx: Prisma.TransactionClient | undefined,
+    fn: (db: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    // Same contract as the service: reuse the caller's transaction, which
+    // already has app.company_id set; only open one when there is none.
+    if (tx) return fn(tx);
+    return client.withTenant(companyId, fn);
   };
 
   return client;
