@@ -43,6 +43,7 @@ const storedDriver = (over: Record<string, unknown> = {}) => ({
 type MockPrisma = {
   driver: Record<string, jest.Mock>;
   withTenant: jest.Mock;
+  scoped: jest.Mock;
 };
 
 const makePrisma = (): MockPrisma => {
@@ -57,6 +58,12 @@ const makePrisma = (): MockPrisma => {
   // Reads now run inside withTenant so RLS sees the tenant. `tx` is the
   // client, so hand the callback the double itself.
   prisma.withTenant = jest.fn((_companyId: string, fn: (tx: MockPrisma) => unknown) => fn(prisma));
+  // `scoped` mirrors PrismaService.scoped: reuse a threaded-in tx, else open
+  // one. Reusing is what keeps a write to a single transaction per request.
+  prisma.scoped = jest.fn(
+    (_companyId: string, tx: MockPrisma | undefined, fn: (db: MockPrisma) => unknown) =>
+      fn(tx ?? prisma),
+  );
   return prisma;
 };
 

@@ -36,6 +36,12 @@ function makeHarness(note: Row) {
     withTenant: async (_companyId: string, fn: (tx: any) => Promise<any>) =>
       fn(prismaProxy),
 
+    // scoped mirrors PrismaService.scoped: reuse the tx a caller already
+    // holds, otherwise open one. Reusing is what lets a write and the
+    // ownership read it depends on share a single transaction.
+    scoped: async (_companyId: string, tx: any, fn: (db: any) => Promise<any>) =>
+      fn(tx ?? prismaProxy),
+
     creditNote: {
       findUnique: async ({ where }: any) =>
         where.id === db.note.id ? { ...db.note } : null,

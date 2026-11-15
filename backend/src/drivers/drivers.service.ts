@@ -47,29 +47,6 @@ export class DriversService {
   ) {}
 
   /**
-   * Run `fn` with the tenant already established, reusing a caller's client.
-   *
-   * `withTenant` opens a real transaction, and a Prisma interactive
-   * transaction is pinned to ONE pooled connection. Nesting it - a wrapped
-   * method calling another wrapped method - therefore holds two connections
-   * where one would do and, once the pool is saturated, deadlocks waiting for
-   * a second connection the outer transaction is still holding.
-   *
-   * So a method that reads for ownership and then writes takes an optional
-   * `tx`: pass it and the read joins that transaction, omit it and this opens
-   * one. Either way the query runs with app.company_id set - a caller cannot
-   * get an unprotected read by forgetting to wrap.
-   */
-  private runScoped<T>(
-    companyId: string,
-    tx: Prisma.TransactionClient | undefined,
-    fn: (db: Prisma.TransactionClient) => Promise<T>,
-  ): Promise<T> {
-    if (tx) return fn(tx);
-    return this.prisma.withTenant(companyId, fn);
-  }
-
-  /**
    * Whitelist + normalise a driver payload from the UI into valid Prisma data.
    * The create/update forms send a `pin` field (4–6 digits) which must be
    * hashed into `driverPin` — spreading it raw made Prisma reject the whole
@@ -110,7 +87,7 @@ export class DriversService {
    * ownership read joins that transaction instead of nesting a second one.
    */
   async findOne(id: string, companyId: string, tx?: Prisma.TransactionClient) {
-    const driver = await this.runScoped(companyId, tx, (db) =>
+    const driver = await this.prisma.scoped(companyId, tx, (db) =>
       db.driver.findFirst({ where: { id, companyId } }),
     );
     if (!driver) throw new NotFoundException('Driver not found');

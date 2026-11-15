@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   ApplyCreditNoteDto, CreateNoteDto, UpdateNoteDto,
@@ -30,35 +31,45 @@ export class AccountingService {
         { clientName: { contains: s, mode: 'insensitive' } },
       ];
     }
-    return this.prisma.creditNote.findMany({
-      where, include: { items: true }, orderBy: { createdAt: 'desc' }, take: 200,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.creditNote.findMany({
+        where, include: { items: true }, orderBy: { createdAt: 'desc' }, take: 200,
+      }),
+    );
   }
 
-  async getCreditNote(id: string, companyId: string) {
-    const cn = await this.prisma.creditNote.findFirst({ where: { id, companyId }, include: { items: true } });
+  /**
+   * `tx` lets a caller hand in the client from its own `withTenant`, so this
+   * read joins that transaction instead of nesting a second one.
+   */
+  async getCreditNote(id: string, companyId: string, tx?: Prisma.TransactionClient) {
+    const cn = await this.prisma.scoped(companyId, tx, (db) =>
+      db.creditNote.findFirst({ where: { id, companyId }, include: { items: true } }),
+    );
     if (!cn) throw new NotFoundException('Credit note not found');
     return cn;
   }
 
   async createCreditNote(companyId: string, dto: CreateNoteDto) {
     const { subtotal, tax, total, items } = this.computeTotals(dto);
-    const number = await this.nextNumber(companyId, 'CN', 'creditNote');
-    return this.prisma.creditNote.create({
-      data: {
-        number, companyId,
-        clientName: dto.clientName, clientEmail: dto.clientEmail,
-        invoiceId: dto.invoiceId ?? null, reason: dto.reason,
-        subtotal, tax, total,
-        items: { create: items },
-      },
-      include: { items: true },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      // Numbered inside the transaction, so the count and the row it numbers
+      // commit together.
+      const number = await this.nextNumber(companyId, 'CN', 'creditNote', tx);
+      return tx.creditNote.create({
+        data: {
+          number, companyId,
+          clientName: dto.clientName, clientEmail: dto.clientEmail,
+          invoiceId: dto.invoiceId ?? null, reason: dto.reason,
+          subtotal, tax, total,
+          items: { create: items },
+        },
+        include: { items: true },
+      });
     });
   }
 
   async updateCreditNote(id: string, companyId: string, dto: UpdateNoteDto) {
-    const cn = await this.getCreditNote(id, companyId);
-    if (cn.status !== 'DRAFT') throw new BadRequestException('Only DRAFT credit notes can be edited');
     const patch: any = {
       clientName: dto.clientName, clientEmail: dto.clientEmail,
       invoiceId: dto.invoiceId, reason: dto.reason,
@@ -66,13 +77,21 @@ export class AccountingService {
     if (dto.items) {
       const { subtotal, tax, total } = this.computeTotals({ items: dto.items, taxRate: dto.taxRate });
       Object.assign(patch, { subtotal, tax, total });
-      await this.prisma.creditNoteItem.deleteMany({ where: { creditNoteId: id } });
       patch.items = { create: this.lineItems(dto.items) };
     }
     // The edit is multi-step (replace line items, then update the note), so
     // the claim and the edit are one transaction: without it a crash between
     // them leaves a note whose items were deleted but never recreated.
+    //
+    // The deleteMany used to sit OUTSIDE this transaction, which defeated that
+    // protection: a claim that lost the race threw 409 after the lines had
+    // already gone, so a REJECTED edit still destroyed the note's items. The
+    // read is inside too, so the DRAFT check sees the same snapshot the claim
+    // is about to test.
     return this.prisma.withTenant(companyId, async (tx) => {
+      const cn = await this.getCreditNote(id, companyId, tx);
+      if (cn.status !== 'DRAFT') throw new BadRequestException('Only DRAFT credit notes can be edited');
+      if (dto.items) await tx.creditNoteItem.deleteMany({ where: { creditNoteId: id } });
       await claimTransition(
         () => tx.creditNote.updateMany({ where: { id, companyId, status: 'DRAFT' }, data: { status: 'DRAFT' } }),
         'Credit note is no longer a draft — it may have just been issued.',
@@ -83,25 +102,32 @@ export class AccountingService {
   }
 
   async issueCreditNote(id: string, companyId: string) {
-    const cn = await this.getCreditNote(id, companyId);
-    if (cn.status !== 'DRAFT') throw new BadRequestException(`Cannot issue a ${cn.status} credit note`);
-    // Issuing twice would re-stamp issuedAt and, worse, let two callers each
-    // believe they were the one that moved it. The WHERE is the real guard.
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+    // One transaction for the read, the claim and the re-read: the read joins
+    // the claim's snapshot, and the returned note is read back inside the same
+    // tenant context rather than on a separate unprotected connection.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const cn = await this.getCreditNote(id, companyId, tx);
+      if (cn.status !== 'DRAFT') throw new BadRequestException(`Cannot issue a ${cn.status} credit note`);
+      // Issuing twice would re-stamp issuedAt and, worse, let two callers each
+      // believe they were the one that moved it. The WHERE is the real guard.
+      await claimTransition(
         () => tx.creditNote.updateMany({
           where: { id, companyId, status: 'DRAFT' },
           data: { status: 'ISSUED', issuedAt: new Date() },
         }),
         'Credit note was issued by someone else.',
-      ),
-    );
-    return this.prisma.creditNote.findUniqueOrThrow({ where: { id }, include: { items: true } });
+      );
+      return tx.creditNote.findUniqueOrThrow({ where: { id }, include: { items: true } });
+    });
   }
 
   /** Offset an issued credit note against an invoice (records appliedAmount). */
   async applyCreditNote(id: string, companyId: string, dto: ApplyCreditNoteDto) {
-    const cn = await this.getCreditNote(id, companyId);
+    // The ownership read and the invoice check now run INSIDE the transaction,
+    // so every query in this method - including the ones that gate a money
+    // movement - is covered by RLS and sees the same snapshot as the claim.
+    return this.prisma.withTenant(companyId, async (tx) => {
+    const cn = await this.getCreditNote(id, companyId, tx);
     if (cn.status !== 'ISSUED') throw new BadRequestException('Only ISSUED credit notes can be applied');
 
     const remaining = Money.subtract(cn.total, cn.appliedAmount);
@@ -113,7 +139,7 @@ export class AccountingService {
 
     const invoiceId = dto.invoiceId ?? cn.invoiceId ?? undefined;
     if (invoiceId) {
-      const inv = await this.prisma.invoice.findFirst({ where: { id: invoiceId, companyId } });
+      const inv = await tx.invoice.findFirst({ where: { id: invoiceId, companyId } });
       if (!inv) throw new BadRequestException('Target invoice not found for this company');
     }
 
@@ -132,9 +158,10 @@ export class AccountingService {
     // It runs inside withTenant() for two reasons: the claim and the status
     // update must commit together or not at all (a claimed amount with a stale
     // status would let the note be applied again), and it sets app.company_id
-    // so row-level security covers these writes too.
-    return this.prisma.withTenant(companyId, async (tx) => {
-      const claim = await tx.creditNote.updateMany({
+    // so row-level security covers these writes too. That transaction is the
+    // one opened at the top of this method - the read and the invoice check
+    // are inside it too, so they cannot run on a connection with no tenant.
+    const claim = await tx.creditNote.updateMany({
         where: {
           id,
           companyId,
@@ -168,18 +195,18 @@ export class AccountingService {
   }
 
   async voidCreditNote(id: string, companyId: string) {
-    const cn = await this.getCreditNote(id, companyId);
-    if (cn.status === 'APPLIED') throw new BadRequestException('Cannot void an already-applied credit note');
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const cn = await this.getCreditNote(id, companyId, tx);
+      if (cn.status === 'APPLIED') throw new BadRequestException('Cannot void an already-applied credit note');
+      await claimTransition(
         () => tx.creditNote.updateMany({
           where: { id, companyId, status: { not: 'APPLIED' } },
           data: { status: 'VOID' },
         }),
         'Credit note was applied by someone else and can no longer be voided.',
-      ),
-    );
-    return this.prisma.creditNote.findUniqueOrThrow({ where: { id }, include: { items: true } });
+      );
+      return tx.creditNote.findUniqueOrThrow({ where: { id }, include: { items: true } });
+    });
   }
 
   // ════════════════════════════ DEBIT NOTES ════════════════════════════
@@ -194,35 +221,43 @@ export class AccountingService {
         { clientName: { contains: s, mode: 'insensitive' } },
       ];
     }
-    return this.prisma.debitNote.findMany({
-      where, include: { items: true }, orderBy: { createdAt: 'desc' }, take: 200,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.debitNote.findMany({
+        where, include: { items: true }, orderBy: { createdAt: 'desc' }, take: 200,
+      }),
+    );
   }
 
-  async getDebitNote(id: string, companyId: string) {
-    const dn = await this.prisma.debitNote.findFirst({ where: { id, companyId }, include: { items: true } });
+  /**
+   * `tx` lets a caller hand in the client from its own `withTenant`, so this
+   * read joins that transaction instead of nesting a second one.
+   */
+  async getDebitNote(id: string, companyId: string, tx?: Prisma.TransactionClient) {
+    const dn = await this.prisma.scoped(companyId, tx, (db) =>
+      db.debitNote.findFirst({ where: { id, companyId }, include: { items: true } }),
+    );
     if (!dn) throw new NotFoundException('Debit note not found');
     return dn;
   }
 
   async createDebitNote(companyId: string, dto: CreateNoteDto) {
     const { subtotal, tax, total, items } = this.computeTotals(dto);
-    const number = await this.nextNumber(companyId, 'DN', 'debitNote');
-    return this.prisma.debitNote.create({
-      data: {
-        number, companyId,
-        clientName: dto.clientName, clientEmail: dto.clientEmail,
-        invoiceId: dto.invoiceId ?? null, reason: dto.reason,
-        subtotal, tax, total,
-        items: { create: items },
-      },
-      include: { items: true },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const number = await this.nextNumber(companyId, 'DN', 'debitNote', tx);
+      return tx.debitNote.create({
+        data: {
+          number, companyId,
+          clientName: dto.clientName, clientEmail: dto.clientEmail,
+          invoiceId: dto.invoiceId ?? null, reason: dto.reason,
+          subtotal, tax, total,
+          items: { create: items },
+        },
+        include: { items: true },
+      });
     });
   }
 
   async updateDebitNote(id: string, companyId: string, dto: UpdateNoteDto) {
-    const dn = await this.getDebitNote(id, companyId);
-    if (dn.status !== 'DRAFT') throw new BadRequestException('Only DRAFT debit notes can be edited');
     const patch: any = {
       clientName: dto.clientName, clientEmail: dto.clientEmail,
       invoiceId: dto.invoiceId, reason: dto.reason,
@@ -230,10 +265,15 @@ export class AccountingService {
     if (dto.items) {
       const { subtotal, tax, total } = this.computeTotals({ items: dto.items, taxRate: dto.taxRate });
       Object.assign(patch, { subtotal, tax, total });
-      await this.prisma.debitNoteItem.deleteMany({ where: { debitNoteId: id } });
       patch.items = { create: this.lineItems(dto.items) };
     }
+    // The deleteMany used to sit outside this transaction, so a claim that lost
+    // the race threw 409 after the lines had already gone - a REJECTED edit
+    // still destroyed the note's items. Inside now; see updateCreditNote.
     return this.prisma.withTenant(companyId, async (tx) => {
+      const dn = await this.getDebitNote(id, companyId, tx);
+      if (dn.status !== 'DRAFT') throw new BadRequestException('Only DRAFT debit notes can be edited');
+      if (dto.items) await tx.debitNoteItem.deleteMany({ where: { debitNoteId: id } });
       await claimTransition(
         () => tx.debitNote.updateMany({ where: { id, companyId, status: 'DRAFT' }, data: { status: 'DRAFT' } }),
         'Debit note is no longer a draft — it may have just been issued.',
@@ -244,39 +284,43 @@ export class AccountingService {
   }
 
   async issueDebitNote(id: string, companyId: string) {
-    const dn = await this.getDebitNote(id, companyId);
-    if (dn.status !== 'DRAFT') throw new BadRequestException(`Cannot issue a ${dn.status} debit note`);
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const dn = await this.getDebitNote(id, companyId, tx);
+      if (dn.status !== 'DRAFT') throw new BadRequestException(`Cannot issue a ${dn.status} debit note`);
+      await claimTransition(
         () => tx.debitNote.updateMany({
           where: { id, companyId, status: 'DRAFT' },
           data: { status: 'ISSUED', issuedAt: new Date() },
         }),
         'Debit note was issued by someone else.',
-      ),
-    );
-    return this.prisma.debitNote.findUniqueOrThrow({ where: { id }, include: { items: true } });
+      );
+      return tx.debitNote.findUniqueOrThrow({ where: { id }, include: { items: true } });
+    });
   }
 
   async settleDebitNote(id: string, companyId: string) {
-    const dn = await this.getDebitNote(id, companyId);
-    if (dn.status !== 'ISSUED') throw new BadRequestException('Only ISSUED debit notes can be settled');
-    // Settling twice would post the settlement twice against the same note.
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const dn = await this.getDebitNote(id, companyId, tx);
+      if (dn.status !== 'ISSUED') throw new BadRequestException('Only ISSUED debit notes can be settled');
+      // Settling twice would post the settlement twice against the same note.
+      await claimTransition(
         () => tx.debitNote.updateMany({
           where: { id, companyId, status: 'ISSUED' },
           data: { status: 'SETTLED', settledAt: new Date() },
         }),
         'Debit note was settled by someone else.',
-      ),
-    );
-    return this.prisma.debitNote.findUniqueOrThrow({ where: { id }, include: { items: true } });
+      );
+      return tx.debitNote.findUniqueOrThrow({ where: { id }, include: { items: true } });
+    });
   }
 
   async voidDebitNote(id: string, companyId: string) {
-    await this.getDebitNote(id, companyId); // existence/tenancy check (throws 404)
-    return this.prisma.debitNote.update({ where: { id }, data: { status: 'VOID' }, include: { items: true } });
+    // One transaction for the tenancy check and the write it gates, so the
+    // write cannot proceed on a connection that lost its tenant context.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.getDebitNote(id, companyId, tx); // existence/tenancy check (throws 404)
+      return tx.debitNote.update({ where: { id }, data: { status: 'VOID' }, include: { items: true } });
+    });
   }
 
   // ════════════════════════════ STATEMENTS ════════════════════════════
@@ -291,23 +335,35 @@ export class AccountingService {
     const to = toStr ? new Date(toStr) : new Date();
     to.setHours(23, 59, 59, 999);
 
+    // One withTenant per read, not one around all four: a transaction is
+    // pinned to a single connection, so sharing one would queue these behind
+    // each other. Separate transactions keep them parallel and still set
+    // app.company_id for every query.
     const [invoices, payments, creditNotes, debitNotes] = await Promise.all([
-      this.prisma.invoice.findMany({
-        where: { companyId, clientName, status: { not: 'DRAFT' } },
-        select: { invoiceNumber: true, total: true, createdAt: true, sentAt: true },
-      }),
-      this.prisma.payment.findMany({
-        where: { companyId, status: 'SUCCESS', invoice: { clientName } },
-        select: { reference: true, amount: true, paidAt: true, createdAt: true },
-      }),
-      this.prisma.creditNote.findMany({
-        where: { companyId, clientName, status: { in: ['ISSUED', 'APPLIED'] } },
-        select: { number: true, total: true, issuedAt: true, createdAt: true },
-      }),
-      this.prisma.debitNote.findMany({
-        where: { companyId, clientName, status: { in: ['ISSUED', 'SETTLED'] } },
-        select: { number: true, total: true, issuedAt: true, createdAt: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.invoice.findMany({
+          where: { companyId, clientName, status: { not: 'DRAFT' } },
+          select: { invoiceNumber: true, total: true, createdAt: true, sentAt: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.payment.findMany({
+          where: { companyId, status: 'SUCCESS', invoice: { clientName } },
+          select: { reference: true, amount: true, paidAt: true, createdAt: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.creditNote.findMany({
+          where: { companyId, clientName, status: { in: ['ISSUED', 'APPLIED'] } },
+          select: { number: true, total: true, issuedAt: true, createdAt: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.debitNote.findMany({
+          where: { companyId, clientName, status: { in: ['ISSUED', 'SETTLED'] } },
+          select: { number: true, total: true, issuedAt: true, createdAt: true },
+        }),
+      ),
     ]);
 
     type Line = { date: Date; ref: string; description: string; debit: number; credit: number };
@@ -350,10 +406,12 @@ export class AccountingService {
 
   async getAgeAnalysis(companyId: string) {
     const now = Date.now();
-    const invoices = await this.prisma.invoice.findMany({
-      where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
-      select: { clientName: true, total: true, dueDate: true },
-    });
+    const invoices = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.findMany({
+        where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
+        select: { clientName: true, total: true, dueDate: true },
+      }),
+    );
 
     const blank = () => ({ current: 0, d30: 0, d60: 0, d90: 0, d90plus: 0, total: 0 });
     const byClient: Record<string, ReturnType<typeof blank>> = {};
@@ -388,22 +446,30 @@ export class AccountingService {
   // ════════════════════════ SALESPEOPLE + COMMISSION ════════════════════════
 
   listSalespeople(companyId: string) {
-    return this.prisma.salesperson.findMany({ where: { companyId }, orderBy: { name: 'asc' } });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.salesperson.findMany({ where: { companyId }, orderBy: { name: 'asc' } }),
+    );
   }
 
   createSalesperson(companyId: string, dto: CreateSalespersonDto) {
-    return this.prisma.salesperson.create({
-      data: {
-        companyId, name: dto.name, email: dto.email,
-        defaultCommissionPct: dto.defaultCommissionPct ?? 0,
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.salesperson.create({
+        data: {
+          companyId, name: dto.name, email: dto.email,
+          defaultCommissionPct: dto.defaultCommissionPct ?? 0,
+        },
+      }),
+    );
   }
 
   async updateSalesperson(id: string, companyId: string, dto: UpdateSalespersonDto) {
-    const sp = await this.prisma.salesperson.findFirst({ where: { id, companyId } });
-    if (!sp) throw new NotFoundException('Salesperson not found');
-    return this.prisma.salesperson.update({ where: { id }, data: dto });
+    // One transaction for the tenancy check and the write it gates, so the
+    // write cannot proceed on a connection that lost its tenant context.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const sp = await tx.salesperson.findFirst({ where: { id, companyId } });
+      if (!sp) throw new NotFoundException('Salesperson not found');
+      return tx.salesperson.update({ where: { id }, data: dto });
+    });
   }
 
   listCommissions(companyId: string, q: any = {}) {
@@ -411,17 +477,23 @@ export class AccountingService {
     if (q.salespersonId) where.salespersonId = q.salespersonId;
     if (q.periodMonth) where.periodMonth = q.periodMonth;
     if (q.status) where.status = q.status;
-    return this.prisma.commission.findMany({
-      where,
-      include: { salesperson: { select: { id: true, name: true } }, invoice: { select: { invoiceNumber: true, clientName: true } } },
-      orderBy: { createdAt: 'desc' },
-      take: 500,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.commission.findMany({
+        where,
+        include: { salesperson: { select: { id: true, name: true } }, invoice: { select: { invoiceNumber: true, clientName: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: 500,
+      }),
+    );
   }
 
   /** Generate commission records from invoices PAID in the given month. */
   async generateCommissions(companyId: string, dto: GenerateCommissionDto) {
-    const sp = await this.prisma.salesperson.findFirst({ where: { id: dto.salespersonId, companyId } });
+    // One transaction for the whole generate: the "does this invoice already
+    // have a commission" read and the createMany that follows it commit
+    // together, so two callers cannot both see an empty set and insert twice.
+    return this.prisma.withTenant(companyId, async (tx) => {
+    const sp = await tx.salesperson.findFirst({ where: { id: dto.salespersonId, companyId } });
     if (!sp) throw new NotFoundException('Salesperson not found');
 
     const ratePct = dto.ratePct ?? sp.defaultCommissionPct;
@@ -436,12 +508,12 @@ export class AccountingService {
     const where: any = { companyId, status: 'PAID', paidAt: { gte: start, lte: end } };
     if (dto.invoiceIds?.length) where.id = { in: dto.invoiceIds };
 
-    const invoices = await this.prisma.invoice.findMany({
+    const invoices = await tx.invoice.findMany({
       where, select: { id: true, subtotal: true, total: true },
     });
 
     // Skip invoices that already have a commission for this salesperson + period.
-    const existing = await this.prisma.commission.findMany({
+    const existing = await tx.commission.findMany({
       where: { companyId, salespersonId: sp.id, periodMonth: dto.periodMonth, invoiceId: { in: invoices.map((i) => i.id) } },
       select: { invoiceId: true },
     });
@@ -459,7 +531,7 @@ export class AccountingService {
         };
       });
 
-    if (toCreate.length) await this.prisma.commission.createMany({ data: toCreate });
+    if (toCreate.length) await tx.commission.createMany({ data: toCreate });
 
     const totalAmount = Money.sum(toCreate.map((c) => c.amount));
     return {
@@ -470,27 +542,39 @@ export class AccountingService {
       skipped: invoices.length - toCreate.length,
       totalCommission: totalAmount,
     };
+    });
   }
 
   async setCommissionStatus(id: string, companyId: string, status: 'APPROVED' | 'PAID' | 'VOID') {
-    const c = await this.prisma.commission.findFirst({ where: { id, companyId } });
-    if (!c) throw new NotFoundException('Commission not found');
-    const data: any = { status };
-    if (status === 'APPROVED') data.approvedAt = new Date();
-    if (status === 'PAID') { data.paidAt = new Date(); if (!c.approvedAt) data.approvedAt = new Date(); }
-    return this.prisma.commission.update({ where: { id }, data });
+    // One transaction for the tenancy check and the write it gates.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const c = await tx.commission.findFirst({ where: { id, companyId } });
+      if (!c) throw new NotFoundException('Commission not found');
+      const data: any = { status };
+      if (status === 'APPROVED') data.approvedAt = new Date();
+      if (status === 'PAID') { data.paidAt = new Date(); if (!c.approvedAt) data.approvedAt = new Date(); }
+      return tx.commission.update({ where: { id }, data });
+    });
   }
 
   async commissionSummary(companyId: string, periodMonth?: string) {
     const where: any = { companyId };
     if (periodMonth) where.periodMonth = periodMonth;
-    const rows = await this.prisma.commission.groupBy({
-      by: ['salespersonId', 'status'],
-      where,
-      _sum: { amount: true },
-      _count: { _all: true },
-    });
-    const people = await this.prisma.salesperson.findMany({ where: { companyId }, select: { id: true, name: true } });
+    // One withTenant each so the two reads stay parallel; they are independent
+    // lookups, not a snapshot that has to agree.
+    const [rows, people] = await Promise.all([
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.commission.groupBy({
+          by: ['salespersonId', 'status'],
+          where,
+          _sum: { amount: true },
+          _count: { _all: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.salesperson.findMany({ where: { companyId }, select: { id: true, name: true } }),
+      ),
+    ]);
     const nameOf = new Map(people.map((p) => [p.id, p.name]));
 
     const out: Record<string, any> = {};
@@ -511,7 +595,9 @@ export class AccountingService {
     const stamp = new Date().toISOString().slice(0, 10);
     switch (type) {
       case 'invoices': {
-        const rows = await this.prisma.invoice.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' } });
+        const rows = await this.prisma.withTenant(companyId, (tx) =>
+          tx.invoice.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' } }),
+        );
         const csv = this.toCsv(
           ['Date', 'Invoice', 'Client', 'Status', 'Subtotal', 'VAT', 'Total', 'Due', 'Paid'],
           rows.map((r) => [d(r.createdAt), r.invoiceNumber, r.clientName, r.status, r.subtotal, r.tax, r.total, d(r.dueDate), d(r.paidAt)]),
@@ -519,7 +605,9 @@ export class AccountingService {
         return { filename: `invoices-${stamp}.csv`, csv };
       }
       case 'credit-notes': {
-        const rows = await this.prisma.creditNote.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' } });
+        const rows = await this.prisma.withTenant(companyId, (tx) =>
+          tx.creditNote.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' } }),
+        );
         const csv = this.toCsv(
           ['Date', 'Credit Note', 'Client', 'Status', 'Subtotal', 'VAT', 'Total', 'Applied', 'Invoice'],
           rows.map((r) => [d(r.createdAt), r.number, r.clientName, r.status, r.subtotal, r.tax, r.total, r.appliedAmount, r.invoiceId ?? '']),
@@ -527,7 +615,9 @@ export class AccountingService {
         return { filename: `credit-notes-${stamp}.csv`, csv };
       }
       case 'payments': {
-        const rows = await this.prisma.payment.findMany({ where: { companyId, status: 'SUCCESS' }, orderBy: { createdAt: 'desc' } });
+        const rows = await this.prisma.withTenant(companyId, (tx) =>
+          tx.payment.findMany({ where: { companyId, status: 'SUCCESS' }, orderBy: { createdAt: 'desc' } }),
+        );
         const csv = this.toCsv(
           ['Date', 'Reference', 'Customer', 'Channel', 'Amount', 'Currency'],
           rows.map((r) => [d(r.paidAt ?? r.createdAt), r.reference, r.customerName ?? '', r.paystackChannel ?? '', r.amount, r.currency]),
@@ -553,11 +643,21 @@ export class AccountingService {
     to.setHours(23, 59, 59, 999);
     const within = { gte: from, lte: to };
 
+    // One withTenant per document type so the four stay parallel. A journal is
+    // assembled from four independent reads, not from one consistent snapshot.
     const [invoices, payments, creditNotes, debitNotes] = await Promise.all([
-      this.prisma.invoice.findMany({ where: { companyId, status: { not: 'DRAFT' }, createdAt: within } }),
-      this.prisma.payment.findMany({ where: { companyId, status: 'SUCCESS', createdAt: within } }),
-      this.prisma.creditNote.findMany({ where: { companyId, status: { in: ['ISSUED', 'APPLIED'] }, createdAt: within } }),
-      this.prisma.debitNote.findMany({ where: { companyId, status: { in: ['ISSUED', 'SETTLED'] }, createdAt: within } }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.invoice.findMany({ where: { companyId, status: { not: 'DRAFT' }, createdAt: within } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.payment.findMany({ where: { companyId, status: 'SUCCESS', createdAt: within } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.creditNote.findMany({ where: { companyId, status: { in: ['ISSUED', 'APPLIED'] }, createdAt: within } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.debitNote.findMany({ where: { companyId, status: { in: ['ISSUED', 'SETTLED'] }, createdAt: within } }),
+      ),
     ]);
 
     const rows: (string | number)[][] = [];
@@ -602,28 +702,45 @@ export class AccountingService {
    */
   async aiAssist(companyId: string) {
     const now = Date.now();
+    // One withTenant per read so all six stay parallel. getAgeAnalysis opens
+    // its own, which is the point of `scoped`-style reuse: a caller that
+    // already has a transaction joins it, one that does not opens one, and
+    // either way every query carries app.company_id.
+    //
+    // The trade is atomicity: this is a briefing over six point-in-time reads,
+    // not a snapshot. A payment landing mid-briefing simply shows up next time.
     const [aging, openInvoices, clients, creditNotes, commissions, paidLast30] = await Promise.all([
       this.getAgeAnalysis(companyId),
-      this.prisma.invoice.findMany({
-        where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
-        select: { invoiceNumber: true, clientName: true, clientEmail: true, total: true, dueDate: true },
-      }),
-      this.prisma.client.findMany({
-        where: { companyId },
-        select: { name: true, creditLimit: true, paymentTerms: true, billingType: true, email: true },
-      }),
-      this.prisma.creditNote.findMany({
-        where: { companyId, status: 'ISSUED' },
-        select: { number: true, clientName: true, total: true, appliedAmount: true },
-      }),
-      this.prisma.commission.aggregate({
-        where: { companyId, status: { in: ['PENDING', 'APPROVED'] } },
-        _sum: { amount: true }, _count: { _all: true },
-      }),
-      this.prisma.invoice.aggregate({
-        where: { companyId, status: 'PAID', paidAt: { gte: new Date(now - 30 * 86400000) } },
-        _sum: { total: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.invoice.findMany({
+          where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
+          select: { invoiceNumber: true, clientName: true, clientEmail: true, total: true, dueDate: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.client.findMany({
+          where: { companyId },
+          select: { name: true, creditLimit: true, paymentTerms: true, billingType: true, email: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.creditNote.findMany({
+          where: { companyId, status: 'ISSUED' },
+          select: { number: true, clientName: true, total: true, appliedAmount: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.commission.aggregate({
+          where: { companyId, status: { in: ['PENDING', 'APPROVED'] } },
+          _sum: { amount: true }, _count: { _all: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.invoice.aggregate({
+          where: { companyId, status: 'PAID', paidAt: { gte: new Date(now - 30 * 86400000) } },
+          _sum: { total: true },
+        }),
+      ),
     ]);
 
     const creditLimitOf = new Map(clients.map((c) => [c.name, c.creditLimit ?? null]));
@@ -748,9 +865,16 @@ export class AccountingService {
     return { subtotal, tax, total, items };
   }
 
-  private async nextNumber(companyId: string, prefix: string, model: 'creditNote' | 'debitNote'): Promise<string> {
+  private async nextNumber(
+    companyId: string,
+    prefix: string,
+    model: 'creditNote' | 'debitNote',
+    tx?: Prisma.TransactionClient,
+  ): Promise<string> {
     const year = new Date().getFullYear();
-    const count = await (this.prisma as any)[model].count({ where: { companyId } });
+    const count = await this.prisma.scoped<number>(companyId, tx, (db) =>
+      (db as any)[model].count({ where: { companyId } }),
+    );
     return `${prefix}-${year}-${String(count + 1).padStart(4, '0')}`;
   }
 
