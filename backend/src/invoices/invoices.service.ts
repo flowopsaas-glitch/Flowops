@@ -5,6 +5,7 @@ import { Cron } from '@nestjs/schedule';
 import { Money } from '../common/money.util';
 
 import { PrismaService } from '../prisma/prisma.service';
+import type { Prisma } from '@prisma/client';
 import { classifyRow, epodState, holdReason, isBillableProof } from '../billing/proof-payment.rules';
 import { EventsGateway } from '../gateway/events.gateway';
 import { EmailService } from '../email/email.service';
@@ -34,9 +35,11 @@ export class InvoicesService {
       where.status = 'SENT';
       where.dueDate = { lt: new Date() };
     }
-    return this.prisma.invoice.findMany({
-      where, include: { items: true }, orderBy: { createdAt: 'desc' }, take: 100,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.findMany({
+        where, include: { items: true }, orderBy: { createdAt: 'desc' }, take: 100,
+      }),
+    );
   }
 
   async getSupervisorView(companyId: string) {
@@ -44,17 +47,23 @@ export class InvoicesService {
   }
 
   async getMetrics(companyId: string) {
-    const [outstanding, collected, total] = await Promise.all([
-      this.prisma.invoice.aggregate({
-        where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
-        _sum: { total: true },
-      }),
-      this.prisma.invoice.aggregate({
-        where: { companyId, status: 'PAID' },
-        _sum: { total: true },
-      }),
-      this.prisma.invoice.count({ where: { companyId } }),
-    ]);
+    // One tenant context rather than three: these figures are combined into a
+    // single collection rate, so they should be read from one snapshot. On
+    // three separate connections an invoice paid between the first and second
+    // query is counted by neither.
+    const [outstanding, collected, total] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.invoice.aggregate({
+          where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
+          _sum: { total: true },
+        }),
+        tx.invoice.aggregate({
+          where: { companyId, status: 'PAID' },
+          _sum: { total: true },
+        }),
+        tx.invoice.count({ where: { companyId } }),
+      ]),
+    );
 
     const out = outstanding._sum.total ?? 0;
     const col = collected._sum.total ?? 0;
@@ -68,9 +77,11 @@ export class InvoicesService {
   }
 
   async findOne(id: string, companyId: string) {
-    const inv = await this.prisma.invoice.findFirst({
-      where: { id, companyId }, include: { items: true, payments: true },
-    });
+    const inv = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.findFirst({
+        where: { id, companyId }, include: { items: true, payments: true },
+      }),
+    );
     if (!inv) throw new NotFoundException('Invoice not found');
     return inv;
   }
@@ -83,20 +94,27 @@ export class InvoicesService {
    * Tenant-scoped: only the owning company can mint/read the link.
    */
   async getShareLink(id: string, companyId: string): Promise<{ token: string; path: string }> {
-    const inv = await this.prisma.invoice.findFirst({
-      where: { id, companyId },
-      select: { id: true, publicToken: true },
-    });
-    if (!inv) throw new NotFoundException('Invoice not found');
-
-    let token = (inv as any).publicToken as string | null;
-    if (!token) {
-      token = randomUUID();
-      await this.prisma.invoice.update({
-        where: { id: inv.id },
-        data: { publicToken: token } as any,
+    // One tenant context for the read and the mint: two concurrent first
+    // views would otherwise both read "no token" and each write a different
+    // one, leaving the share link the tenant already sent out pointing at
+    // whichever lost the race.
+    const { inv, token } = await this.prisma.withTenant(companyId, async (tx) => {
+      const inv = await tx.invoice.findFirst({
+        where: { id, companyId },
+        select: { id: true, publicToken: true },
       });
-    }
+      if (!inv) throw new NotFoundException('Invoice not found');
+
+      let token = (inv as any).publicToken as string | null;
+      if (!token) {
+        token = randomUUID();
+        await tx.invoice.update({
+          where: { id: inv.id },
+          data: { publicToken: token } as any,
+        });
+      }
+      return { inv, token };
+    });
     return { token, path: `/api/v1/portal/invoices/${inv.id}/view?token=${token}` };
   }
 
@@ -104,10 +122,12 @@ export class InvoicesService {
 
   async getArAging(companyId: string) {
     const now = new Date();
-    const invoices = await this.prisma.invoice.findMany({
-      where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
-      select: { id: true, invoiceNumber: true, clientName: true, total: true, dueDate: true, createdAt: true },
-    });
+    const invoices = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.findMany({
+        where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
+        select: { id: true, invoiceNumber: true, clientName: true, total: true, dueDate: true, createdAt: true },
+      }),
+    );
 
     const buckets = {
       current:   { label: 'Current',      days: '0',   amount: 0, count: 0, invoices: [] as typeof invoices },
@@ -151,33 +171,39 @@ export class InvoicesService {
     const months: { month: string; billed: number; collected: number; outstanding: number }[] = [];
     const now = new Date();
 
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const end = new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59);
+    // ONE tenant context for all six months. Twelve separate transactions
+    // would each take their own snapshot, so a payment recorded mid-walk
+    // would be counted in one month's `billed` and another's `collected`
+    // while the months in between silently lost it.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      for (let i = 5; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        const end = new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59);
 
-      const [billed, paid] = await Promise.all([
-        this.prisma.invoice.aggregate({
-          where: { companyId, createdAt: { gte: d, lte: end } },
-          _sum: { total: true }, _count: { id: true },
-        }),
-        this.prisma.invoice.aggregate({
-          where: { companyId, status: 'PAID', paidAt: { gte: d, lte: end } },
-          _sum: { total: true },
-        }),
-      ]);
+        const [billed, paid] = await Promise.all([
+          tx.invoice.aggregate({
+            where: { companyId, createdAt: { gte: d, lte: end } },
+            _sum: { total: true }, _count: { id: true },
+          }),
+          tx.invoice.aggregate({
+            where: { companyId, status: 'PAID', paidAt: { gte: d, lte: end } },
+            _sum: { total: true },
+          }),
+        ]);
 
-      const billedAmt   = billed._sum.total ?? 0;
-      const collectedAmt = paid._sum.total ?? 0;
+        const billedAmt   = billed._sum.total ?? 0;
+        const collectedAmt = paid._sum.total ?? 0;
 
-      months.push({
-        month:      d.toLocaleDateString('en-ZA', { month: 'short', year: '2-digit' }),
-        billed:     billedAmt,
-        collected:  collectedAmt,
-        outstanding: billedAmt - collectedAmt,
-      });
-    }
+        months.push({
+          month:      d.toLocaleDateString('en-ZA', { month: 'short', year: '2-digit' }),
+          billed:     billedAmt,
+          collected:  collectedAmt,
+          outstanding: billedAmt - collectedAmt,
+        });
+      }
 
-    return months;
+      return months;
+    });
   }
 
   // ── Payment reminder email ─────────────────────────────────────────────────
@@ -211,10 +237,12 @@ export class InvoicesService {
     const sent = await this.email.send({ to: inv.clientEmail, subject, html, text });
 
     // Track the reminder timestamp regardless (so the UI reflects the attempt).
-    await this.prisma.invoice.update({
-      where: { id },
-      data: { sentAt: new Date() },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.update({
+        where: { id },
+        data: { sentAt: new Date() },
+      }),
+    );
 
     return {
       sent,
@@ -230,13 +258,15 @@ export class InvoicesService {
   // ── Client-level metrics ───────────────────────────────────────────────────
 
   async getClientMetrics(companyId: string) {
-    const invoices = await this.prisma.invoice.findMany({
-      where: { companyId },
-      select: {
-        clientName: true, total: true, status: true,
-        dueDate: true, paidAt: true, sentAt: true, createdAt: true,
-      },
-    });
+    const invoices = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.findMany({
+        where: { companyId },
+        select: {
+          clientName: true, total: true, status: true,
+          dueDate: true, paidAt: true, sentAt: true, createdAt: true,
+        },
+      }),
+    );
 
     const clients: Record<string, {
       name: string; totalBilled: number; totalPaid: number;
@@ -427,7 +457,17 @@ export class InvoicesService {
     createdAt: true,
   } as const;
 
-  private async getUnbilledWaybillPage(companyId: string, db: any, cursor?: string) {
+  /**
+   * Typed as a transaction client rather than `any` because that type is the
+   * contract: every caller must hand over a client that is already inside a
+   * tenant context. `any` left the obligation invisible, and the coverage
+   * scanner could not see it either.
+   */
+  private async getUnbilledWaybillPage(
+    companyId: string,
+    db: Prisma.TransactionClient,
+    cursor?: string,
+  ) {
     return db.waybill.findMany({
       where: this.unbilledWaybillWhere(companyId),
       select: this.unbilledWaybillSelect,
@@ -439,7 +479,11 @@ export class InvoicesService {
 
   /** UI preview is intentionally separate from the fully paged billing worker. */
   async getUnbilledWaybills(companyId: string) {
-    return this.getUnbilledWaybillPage(companyId, this.prisma);
+    // The paged billing worker passes its own tx; this UI preview path is the
+    // only caller that has none, so it opens the context.
+    return this.prisma.withTenant(companyId, (tx) =>
+      this.getUnbilledWaybillPage(companyId, tx),
+    );
   }
 
   /**
@@ -481,22 +525,24 @@ export class InvoicesService {
     }> = [];
 
     // ROAD — disputed ePODs that still hold the money.
-    const disputedPods = await this.prisma.electronicPod.findMany({
-      where: {
-        companyId,
-        status: 'DISPUTED',
-        OR: [{ disputeResolution: null }, { disputeResolution: 'UPHELD' }],
-      },
-      include: {
-        waybill: {
-          select: {
-            trackingNumber: true, totalAmount: true, senderName: true, recipientName: true, createdAt: true,
+    const disputedPods = await this.prisma.withTenant(companyId, (tx) =>
+      tx.electronicPod.findMany({
+        where: {
+          companyId,
+          status: 'DISPUTED',
+          OR: [{ disputeResolution: null }, { disputeResolution: 'UPHELD' }],
+        },
+        include: {
+          waybill: {
+            select: {
+              trackingNumber: true, totalAmount: true, senderName: true, recipientName: true, createdAt: true,
+            },
           },
         },
-      },
-      orderBy: { updatedAt: 'asc' },
-      take: 50,
-    });
+        orderBy: { updatedAt: 'asc' },
+        take: 50,
+      }),
+    );
     for (const pod of disputedPods) {
       const upheld = pod.disputeResolution === 'UPHELD';
       holds.push({
@@ -555,12 +601,14 @@ export class InvoicesService {
     }> = [];
 
     // ROAD — delivered waybills + their POD state.
-    const waybills = await this.prisma.waybill.findMany({
-      where: { companyId, status: 'DELIVERED', totalAmount: { gt: 0 } },
-      include: { electronicPods: { orderBy: { capturedAt: 'desc' }, take: 1 } },
-      orderBy: { createdAt: 'desc' },
-      take: 25,
-    });
+    const waybills = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findMany({
+        where: { companyId, status: 'DELIVERED', totalAmount: { gt: 0 } },
+        include: { electronicPods: { orderBy: { capturedAt: 'desc' }, take: 1 } },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
+      }),
+    );
     for (const wb of waybills) {
       const pod = wb.electronicPods?.[0];
       const state = epodState(pod ? { status: pod.status, disputeResolution: (pod as any).disputeResolution } : null);
@@ -652,20 +700,25 @@ export class InvoicesService {
       },
     } as any;
 
-    const [billedCount, unbilledAgg, unbilledList, heldAgg] = await Promise.all([
-      this.prisma.waybill.count({ where: { ...billableWhere, invoiceItem: { isNot: null } } }),
-      this.prisma.waybill.aggregate({
+    // One tenant context: these four are reported together as a leakage
+    // figure, so they must come from one snapshot. Read separately, a
+    // waybill invoiced between the count and the aggregate is included in
+    // `billedCount` and also in the unbilled value at risk.
+    const [billedCount, unbilledAgg, unbilledList, heldAgg] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+      tx.waybill.count({ where: { ...billableWhere, invoiceItem: { isNot: null } } }),
+      tx.waybill.aggregate({
         where: { ...billableWhere, ...notHeldPod, invoiceItem: { is: null } },
         _count: { _all: true },
         _sum: { totalAmount: true },
       }),
-      this.prisma.waybill.findMany({
+      tx.waybill.findMany({
         where: { ...billableWhere, ...notHeldPod, invoiceItem: { is: null } },
         select: { id: true, trackingNumber: true, recipientName: true, totalAmount: true, updatedAt: true },
         orderBy: { updatedAt: 'asc' }, // oldest unbilled first
         take: 500,
       }),
-      this.prisma.waybill.aggregate({
+      tx.waybill.aggregate({
         where: {
           ...billableWhere,
           invoiceItem: { is: null },
@@ -681,7 +734,8 @@ export class InvoicesService {
         _count: { _all: true },
         _sum: { totalAmount: true },
       }),
-    ]);
+      ]),
+    );
 
     const unbilledCount = unbilledAgg._count._all;
     const unbilledValue = Math.round(unbilledAgg._sum.totalAmount ?? 0);
@@ -839,14 +893,19 @@ export class InvoicesService {
       deliveryCount,
     }));
     try {
-      await this.prisma.notification.create({
-        data: {
-          companyId: company.id,
-          title: `Monthly statement generated · ${invoice.invoiceNumber}`,
-          body: `${deliveryCount} deliveries bundled — total R${total.toFixed(2)}, due ${dueDate.toLocaleDateString('en-ZA')}.`,
-          type: 'INVOICE_GENERATED',
-        },
-      });
+      // Deliberately OUTSIDE the generating transaction: the invoice is
+      // already committed, and a notification that fails must not roll it
+      // back. It gets its own short tenant context instead of none.
+      await this.prisma.withTenant(company.id, (tx) =>
+        tx.notification.create({
+          data: {
+            companyId: company.id,
+            title: `Monthly statement generated · ${invoice.invoiceNumber}`,
+            body: `${deliveryCount} deliveries bundled — total R${total.toFixed(2)}, due ${dueDate.toLocaleDateString('en-ZA')}.`,
+            type: 'INVOICE_GENERATED',
+          },
+        }),
+      );
     } catch (err: any) {
       this.logger.warn(`Auto-invoice notification failed: ${err?.message ?? err}`);
     }
@@ -981,7 +1040,10 @@ export class InvoicesService {
     const tax = Money.percent(subtotal, vatRate);
     const total = Money.add(subtotal, tax);
 
-    return this.prisma.$transaction(async (tx: any) => {
+    // withTenant IS an interactive transaction that also sets app.company_id,
+    // so the sequence lock, the eligibility check and the insert stay atomic
+    // exactly as before, and every statement becomes tenant-scoped.
+    return this.prisma.withTenant(companyId, async (tx) => {
       await this.lockInvoiceSequence(tx, companyId);
       if (waybillIds.length) {
         const eligible = await tx.waybill.findMany({
@@ -1027,10 +1089,12 @@ export class InvoicesService {
       throw new BadRequestException(`A ${invoice.status} invoice cannot be marked SENT`);
     }
 
-    const result = await this.prisma.invoice.updateMany({
-      where: { id, companyId, status: 'DRAFT' },
-      data: { status: 'SENT', sentAt: new Date() },
-    });
+    const result = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.updateMany({
+        where: { id, companyId, status: 'DRAFT' },
+        data: { status: 'SENT', sentAt: new Date() },
+      }),
+    );
     if (result.count === 1) return this.findOne(id, companyId);
 
     // Another request changed the invoice after the initial read. Treat an
@@ -1167,23 +1231,29 @@ export class InvoicesService {
 
   // List invoices awaiting manual payment approval (SENT or OVERDUE)
   async getPendingPayment(companyId: string) {
-    return this.prisma.invoice.findMany({
-      where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
-      include: { items: true, payments: true },
-      orderBy: [{ status: 'asc' }, { dueDate: 'asc' }],
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.findMany({
+        where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
+        include: { items: true, payments: true },
+        orderBy: [{ status: 'asc' }, { dueDate: 'asc' }],
+      }),
+    );
   }
 
   // ── Drafts ──────────────────────────────────────────────────────────
 
   async findDrafts(companyId: string) {
-    return this.prisma.invoiceDraft.findMany({
-      where: { companyId, finalized: false }, orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.invoiceDraft.findMany({
+        where: { companyId, finalized: false }, orderBy: { createdAt: 'desc' },
+      }),
+    );
   }
 
   async findDraft(id: string, companyId: string) {
-    const d = await this.prisma.invoiceDraft.findFirst({ where: { id, companyId } });
+    const d = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoiceDraft.findFirst({ where: { id, companyId } }),
+    );
     if (!d) throw new NotFoundException('Draft not found');
     return d;
   }
@@ -1206,10 +1276,12 @@ export class InvoicesService {
   async finalizeDraft(id: string, companyId: string) {
     const draft = await this.findDraft(id, companyId);
     const invoice = await this.create(companyId, draft.draftData || {});
-    await this.prisma.invoiceDraft.update({
-      where: { id },
-      data: { finalized: true, finalizedAt: new Date(), invoiceId: invoice.id },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoiceDraft.update({
+        where: { id },
+        data: { finalized: true, finalizedAt: new Date(), invoiceId: invoice.id },
+      }),
+    );
     return invoice;
   }
 }

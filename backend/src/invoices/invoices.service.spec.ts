@@ -24,6 +24,13 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
   const paymentCreate = jest.fn().mockResolvedValue({ id: 'pay1' });
   const invoiceUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
   const invoiceFindUnique = jest.fn().mockResolvedValue({ id: 'inv1', status: 'PAID' });
+  // Shared for the same reason as the three above: findOne(), getPendingPayment()
+  // and the notification write now run inside withTenant(), so they reach `tx`.
+  // Sharing keeps assertions written against `prisma.invoice.findFirst` testing
+  // the real call rather than a mock nothing calls any more.
+  const invoiceFindFirst = jest.fn();
+  const invoiceFindMany = jest.fn().mockResolvedValue([]);
+  const notificationCreate = jest.fn().mockResolvedValue({ id: 'notification-1' });
 
   const tx = {
     $queryRaw: jest.fn((strings: TemplateStringsArray) =>
@@ -35,10 +42,13 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
       update: jest.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'inv1', ...data })),
       updateMany: invoiceUpdateMany,
       findUnique: invoiceFindUnique,
+      findFirst: invoiceFindFirst,
+      findMany: invoiceFindMany,
       findUniqueOrThrow: jest
         .fn()
         .mockResolvedValue({ id: 'inv1', status: 'PAID', items: [], payments: [] }),
     },
+    notification: { create: notificationCreate },
     invoiceItem: {
       createMany: jest.fn().mockResolvedValue({ count: 0 }),
     },
@@ -54,13 +64,14 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
       update: jest.fn().mockResolvedValue({ id: 'inv1', status: 'PAID' }),
       updateMany: invoiceUpdateMany,
       findUnique: invoiceFindUnique,
-      findFirst: jest.fn(),
+      findFirst: invoiceFindFirst,
+      findMany: invoiceFindMany,
     },
     payment: {
       create: paymentCreate,
     },
     notification: {
-      create: jest.fn().mockResolvedValue({ id: 'notification-1' }),
+      create: notificationCreate,
     },
     company: {
       findUnique: jest.fn().mockResolvedValue({ id: 'co1', name: 'Acme' }),
