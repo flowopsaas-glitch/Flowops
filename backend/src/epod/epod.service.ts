@@ -75,26 +75,28 @@ export class EpodService {
 
     // Load the waybill WITH its assigned shipment/driver so we can enforce the
     // real logistics procedure (correct lifecycle + assigned-driver custody).
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: dto.waybillId, companyId },
-      include: {
-        shipments: {
-          select: { id: true, driverId: true, status: true },
-          orderBy: { createdAt: 'desc' },
-          take: 1,
+    const waybill = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { id: dto.waybillId, companyId },
+        include: {
+          shipments: {
+            select: { id: true, driverId: true, status: true },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
         },
-      },
-    });
+      }));
     if (!waybill) throw new NotFoundException('Waybill not found');
 
     // ── Idempotency / duplicate capture ─────────────────────────────────────
     if (waybill.podDeliveredAt || waybill.status === 'DELIVERED') {
       throw new ConflictException('An ePOD has already been captured for this waybill');
     }
-    const existingPod = await this.prisma.electronicPod.findFirst({
-      where: { waybillId: dto.waybillId, companyId },
-      select: { id: true, status: true },
-    });
+    const existingPod = await this.prisma.withTenant(companyId, (tx) =>
+      tx.electronicPod.findFirst({
+        where: { waybillId: dto.waybillId, companyId },
+        select: { id: true, status: true },
+      }));
     if (existingPod) {
       throw new ConflictException(
         `An ePOD (${existingPod.id}, ${existingPod.status}) already exists for this waybill`,
@@ -108,16 +110,12 @@ export class EpodService {
     let callerDriverId: string | null = null;
     if (actor.driverId) {
       // Driver-portal caller: confirm the id really is a driver in this tenant.
-      const driver = await this.prisma.driver.findFirst({
-        where: { id: actor.driverId, companyId },
-        select: { id: true },
-      });
+      const driver = await this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.findFirst({ where: { id: actor.driverId, companyId }, select: { id: true } }));
       callerDriverId = driver?.id ?? null;
     } else if (actor.userId) {
-      const driver = await this.prisma.driver.findFirst({
-        where: { userId: actor.userId, companyId },
-        select: { id: true },
-      });
+      const driver = await this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.findFirst({ where: { userId: actor.userId, companyId }, select: { id: true } }));
       callerDriverId = driver?.id ?? null;
     }
 
@@ -177,16 +175,14 @@ export class EpodService {
 
     // An ops capture on behalf of a driver must name a driver in this tenant.
     if (isOps && dto.driverId) {
-      const named = await this.prisma.driver.findFirst({
-        where: { id: dto.driverId, companyId },
-        select: { id: true },
-      });
+      const named = await this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.findFirst({ where: { id: dto.driverId, companyId }, select: { id: true } }));
       if (!named) throw new BadRequestException('driverId does not belong to this company');
     }
 
     const deliveredAt = new Date();
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
       // Compare-and-set: the delivery claim. Two concurrent captures cannot both
       // match `podDeliveredAt: null` — the row lock serialises them.
       const claim = await tx.waybill.updateMany({
@@ -274,30 +270,33 @@ export class EpodService {
     if (query?.status) where.status = query.status;
     if (query?.waybillId) where.waybillId = query.waybillId;
 
-    return this.prisma.electronicPod.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.electronicPod.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+      }));
   }
 
   async findOne(id: string, companyId: string) {
-    const epod = await this.prisma.electronicPod.findFirst({ where: { id, companyId } });
+    const epod = await this.prisma.withTenant(companyId, (tx) =>
+      tx.electronicPod.findFirst({ where: { id, companyId } }));
     if (!epod) throw new NotFoundException('ePOD not found');
     return epod;
   }
 
   async findByWaybill(waybillId: string, companyId: string) {
-    return this.prisma.electronicPod.findFirst({
-      where: { waybillId, companyId },
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.electronicPod.findFirst({
+        where: { waybillId, companyId },
+        orderBy: { createdAt: 'desc' },
+      }));
   }
 
   async verify(id: string, companyId: string, dto: VerifyEpodDto) {
     const epod = await this.findOne(id, companyId);
     // CAS so two verifiers cannot both "win" and so a DISPUTED POD cannot be
     // quietly flipped back to VERIFIED.
-    const updated = await this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
       const u = await tx.electronicPod.updateMany({
         where: { id, companyId, status: 'CAPTURED' },
         data: { status: 'VERIFIED', verifiedBy: dto.verifiedBy, verifiedAt: new Date() },
@@ -318,7 +317,7 @@ export class EpodService {
   async dispute(id: string, companyId: string, dto: DisputeEpodDto) {
     if (!dto?.reason?.trim()) throw new BadRequestException('A dispute reason is required');
     const epod = await this.findOne(id, companyId);
-    const updated = await this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
       const u = await tx.electronicPod.updateMany({
         where: { id, companyId, status: { not: 'DISPUTED' } },
         data: { status: 'DISPUTED', disputeReason: dto.reason },
@@ -353,7 +352,7 @@ export class EpodService {
     const resolvedBy = (dto.resolvedBy ?? '').trim().slice(0, 160) || 'unspecified';
     const resolvedAt = new Date();
 
-    const updated = await this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
       const u = await tx.electronicPod.updateMany({
         where: { id, companyId, status: 'DISPUTED', disputeResolvedAt: null },
         data: {
@@ -387,12 +386,15 @@ export class EpodService {
    * "0% verified" as if verification were failing.
    */
   async getStats(companyId: string) {
-    const [total, captured, verified, disputed] = await Promise.all([
-      this.prisma.electronicPod.count({ where: { companyId } }),
-      this.prisma.electronicPod.count({ where: { companyId, status: 'CAPTURED' } }),
-      this.prisma.electronicPod.count({ where: { companyId, status: 'VERIFIED' } }),
-      this.prisma.electronicPod.count({ where: { companyId, status: 'DISPUTED' } }),
-    ]);
+    // One tenant context for all four, so they stay parallel rather than
+    // being serialised into a chain of separate transactions.
+    const [total, captured, verified, disputed] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.electronicPod.count({ where: { companyId } }),
+        tx.electronicPod.count({ where: { companyId, status: 'CAPTURED' } }),
+        tx.electronicPod.count({ where: { companyId, status: 'VERIFIED' } }),
+        tx.electronicPod.count({ where: { companyId, status: 'DISPUTED' } }),
+      ]));
     return {
       total,
       captured,

@@ -51,9 +51,10 @@ export class ProductMasterService {
   async createProduct(companyId: string, actor: ActorContext, dto: any) {
     this.assertEnabled();
 
-    const existing = await this.prisma.product.findFirst({
-      where: { companyId, code: dto.code },
-    });
+    const existing = await this.prisma.withTenant(companyId, (tx) =>
+      tx.product.findFirst({
+        where: { companyId, code: dto.code },
+      }));
     if (existing) {
       throw new ConflictException(`Product ${dto.code} already exists in this tenant`);
     }
@@ -65,32 +66,34 @@ export class ProductMasterService {
       unitOfMeasure: dto.unitOfMeasure,
     });
 
-    const duplicate = await this.prisma.product.findFirst({
-      where: { companyId, attributeFingerprint: fingerprint, status: { not: 'RETIRED' as any } },
-      select: { id: true, code: true, name: true },
-    });
+    const duplicate = await this.prisma.withTenant(companyId, (tx) =>
+      tx.product.findFirst({
+        where: { companyId, attributeFingerprint: fingerprint, status: { not: 'RETIRED' as any } },
+        select: { id: true, code: true, name: true },
+      }));
 
-    const product = await this.prisma.product.create({
-      data: {
-        companyId,
-        code: dto.code,
-        name: dto.name,
-        description: dto.description ?? null,
-        category: dto.category ?? null,
-        subCategory: dto.subCategory ?? null,
-        brand: dto.brand ?? null,
-        unitOfMeasure: dto.unitOfMeasure ?? 'EA',
-        status: 'DRAFT',
-        weightKg: dto.weightKg ?? null,
-        volumeCbm: dto.volumeCbm ?? null,
-        dimensions: dto.dimensions ?? null,
-        isHazardous: dto.isHazardous ?? false,
-        hazardousClass: dto.hazardousClass ?? null,
-        requiresBatchTracking: dto.requiresBatchTracking ?? false,
-        requiresSerialTracking: dto.requiresSerialTracking ?? false,
-        attributeFingerprint: fingerprint,
-      },
-    });
+    const product = await this.prisma.withTenant(companyId, (tx) =>
+      tx.product.create({
+        data: {
+          companyId,
+          code: dto.code,
+          name: dto.name,
+          description: dto.description ?? null,
+          category: dto.category ?? null,
+          subCategory: dto.subCategory ?? null,
+          brand: dto.brand ?? null,
+          unitOfMeasure: dto.unitOfMeasure ?? 'EA',
+          status: 'DRAFT',
+          weightKg: dto.weightKg ?? null,
+          volumeCbm: dto.volumeCbm ?? null,
+          dimensions: dto.dimensions ?? null,
+          isHazardous: dto.isHazardous ?? false,
+          hazardousClass: dto.hazardousClass ?? null,
+          requiresBatchTracking: dto.requiresBatchTracking ?? false,
+          requiresSerialTracking: dto.requiresSerialTracking ?? false,
+          attributeFingerprint: fingerprint,
+        },
+      }));
 
     await this.audit(companyId, actor, {
       productId: product.id,
@@ -111,42 +114,44 @@ export class ProductMasterService {
   ) {
     this.assertEnabled();
     const search = filters?.search?.trim();
-    return this.prisma.product.findMany({
-      where: {
-        companyId,
-        status: filters?.status as any,
-        ...(search
-          ? {
-              OR: [
-                { code: { contains: search, mode: 'insensitive' as const } },
-                { name: { contains: search, mode: 'insensitive' as const } },
-                { brand: { contains: search, mode: 'insensitive' as const } },
-              ],
-            }
-          : {}),
-      },
-      orderBy: [{ status: 'asc' }, { code: 'asc' }],
-      take: 300,
-      include: {
-        _count: { select: { variants: true } },
-        variants: {
-          select: { id: true, code: true, name: true, sku: true, status: true },
-          orderBy: { code: 'asc' },
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.product.findMany({
+        where: {
+          companyId,
+          status: filters?.status as any,
+          ...(search
+            ? {
+                OR: [
+                  { code: { contains: search, mode: 'insensitive' as const } },
+                  { name: { contains: search, mode: 'insensitive' as const } },
+                  { brand: { contains: search, mode: 'insensitive' as const } },
+                ],
+              }
+            : {}),
         },
-      },
-    });
+        orderBy: [{ status: 'asc' }, { code: 'asc' }],
+        take: 300,
+        include: {
+          _count: { select: { variants: true } },
+          variants: {
+            select: { id: true, code: true, name: true, sku: true, status: true },
+            orderBy: { code: 'asc' },
+          },
+        },
+      }));
   }
 
   async getProduct(companyId: string, productId: string) {
     this.assertEnabled();
-    const product = await this.prisma.product.findFirst({
-      where: { id: productId, companyId },
-      include: {
-        variants: { orderBy: { code: 'asc' } },
-        aliases: true,
-        auditEvents: { orderBy: { createdAt: 'desc' }, take: 100 },
-      },
-    });
+    const product = await this.prisma.withTenant(companyId, (tx) =>
+      tx.product.findFirst({
+        where: { id: productId, companyId },
+        include: {
+          variants: { orderBy: { code: 'asc' } },
+          aliases: true,
+          auditEvents: { orderBy: { createdAt: 'desc' }, take: 100 },
+        },
+      }));
     if (!product) throw new NotFoundException('Product not found');
     return product;
   }
@@ -154,9 +159,10 @@ export class ProductMasterService {
   async updateProduct(companyId: string, actor: ActorContext, productId: string, dto: any) {
     this.assertEnabled();
 
-    const product = await this.prisma.product.findFirst({
-      where: { id: productId, companyId },
-    });
+    const product = await this.prisma.withTenant(companyId, (tx) =>
+      tx.product.findFirst({
+        where: { id: productId, companyId },
+      }));
     if (!product) throw new NotFoundException('Product not found');
 
     const revisionCheck = checkRevision(product.revision, dto.revision);
@@ -175,25 +181,26 @@ export class ProductMasterService {
       );
     }
 
-    const updated = await this.prisma.product.update({
-      where: { id: productId },
-      data: {
-        name: dto.name ?? undefined,
-        description: dto.description ?? undefined,
-        category: dto.category ?? undefined,
-        subCategory: dto.subCategory ?? undefined,
-        brand: dto.brand ?? undefined,
-        unitOfMeasure: dto.unitOfMeasure ?? undefined,
-        weightKg: dto.weightKg ?? undefined,
-        volumeCbm: dto.volumeCbm ?? undefined,
-        dimensions: dto.dimensions ?? undefined,
-        isHazardous: dto.isHazardous ?? undefined,
-        hazardousClass: dto.hazardousClass ?? undefined,
-        requiresBatchTracking: dto.requiresBatchTracking ?? undefined,
-        requiresSerialTracking: dto.requiresSerialTracking ?? undefined,
-        revision: { increment: 1 },
-      },
-    });
+    const updated = await this.prisma.withTenant(companyId, (tx) =>
+      tx.product.update({
+        where: { id: productId },
+        data: {
+          name: dto.name ?? undefined,
+          description: dto.description ?? undefined,
+          category: dto.category ?? undefined,
+          subCategory: dto.subCategory ?? undefined,
+          brand: dto.brand ?? undefined,
+          unitOfMeasure: dto.unitOfMeasure ?? undefined,
+          weightKg: dto.weightKg ?? undefined,
+          volumeCbm: dto.volumeCbm ?? undefined,
+          dimensions: dto.dimensions ?? undefined,
+          isHazardous: dto.isHazardous ?? undefined,
+          hazardousClass: dto.hazardousClass ?? undefined,
+          requiresBatchTracking: dto.requiresBatchTracking ?? undefined,
+          requiresSerialTracking: dto.requiresSerialTracking ?? undefined,
+          revision: { increment: 1 },
+        },
+      }));
 
     await this.audit(companyId, actor, {
       productId,
@@ -223,12 +230,14 @@ export class ProductMasterService {
     where: Record<string, unknown>,
     data: Record<string, unknown>,
   ) {
-    const claimed = await this.prisma.product.updateMany({
-      where: { id: productId, companyId, ...where },
-      data: data as any,
-    });
+    const claimed = await this.prisma.withTenant(companyId, (tx) =>
+      tx.product.updateMany({
+        where: { id: productId, companyId, ...where },
+        data: data as any,
+      }));
     if (claimed.count === 0) return null;
-    return this.prisma.product.findFirst({ where: { id: productId, companyId } });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.product.findFirst({ where: { id: productId, companyId } }));
   }
 
   /** Refuse a move whose conditional write matched nothing, naming the status
@@ -239,10 +248,11 @@ export class ProductMasterService {
     productId: string,
     action: string,
   ): Promise<never> {
-    const current = await this.prisma.product.findFirst({
-      where: { id: productId, companyId },
-      select: { status: true },
-    });
+    const current = await this.prisma.withTenant(companyId, (tx) =>
+      tx.product.findFirst({
+        where: { id: productId, companyId },
+        select: { status: true },
+      }));
     throw new ConflictException(
       `Product is ${current?.status ?? 'unavailable'} and cannot be ${action}`,
     );
@@ -340,10 +350,11 @@ export class ProductMasterService {
 
     const fingerprint = computeAttributeFingerprint(attributes);
 
-    const existingFingerprint = await this.prisma.productVariant.findFirst({
-      where: { companyId, attributeFingerprint: fingerprint },
-      select: { id: true, code: true, sku: true, productId: true },
-    });
+    const existingFingerprint = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.findFirst({
+        where: { companyId, attributeFingerprint: fingerprint },
+        select: { id: true, code: true, sku: true, productId: true },
+      }));
     if (existingFingerprint) {
       await this.audit(companyId, actor, {
         productId,
@@ -357,30 +368,32 @@ export class ProductMasterService {
       );
     }
 
-    const codeConflict = await this.prisma.productVariant.findFirst({
-      where: { companyId, code: dto.code },
-    });
+    const codeConflict = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.findFirst({
+        where: { companyId, code: dto.code },
+      }));
     if (codeConflict) {
       throw new ConflictException(`Variant code ${dto.code} already exists in this tenant`);
     }
 
-    const variant = await this.prisma.productVariant.create({
-      data: {
-        companyId,
-        productId,
-        code: dto.code,
-        name: dto.name,
-        description: dto.description ?? null,
-        attributes: attributes as any,
-        attributeFingerprint: fingerprint,
-        status: 'DRAFT',
-        weightKg: dto.weightKg ?? null,
-        volumeCbm: dto.volumeCbm ?? null,
-        dimensions: dto.dimensions ?? null,
-        reorderPoint: dto.reorderPoint ?? null,
-        reorderQuantity: dto.reorderQuantity ?? null,
-      },
-    });
+    const variant = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.create({
+        data: {
+          companyId,
+          productId,
+          code: dto.code,
+          name: dto.name,
+          description: dto.description ?? null,
+          attributes: attributes as any,
+          attributeFingerprint: fingerprint,
+          status: 'DRAFT',
+          weightKg: dto.weightKg ?? null,
+          volumeCbm: dto.volumeCbm ?? null,
+          dimensions: dto.dimensions ?? null,
+          reorderPoint: dto.reorderPoint ?? null,
+          reorderQuantity: dto.reorderQuantity ?? null,
+        },
+      }));
 
     await this.audit(companyId, actor, {
       productId,
@@ -395,16 +408,17 @@ export class ProductMasterService {
 
   async listVariants(companyId: string, filters?: { status?: string; productId?: string }) {
     this.assertEnabled();
-    return this.prisma.productVariant.findMany({
-      where: {
-        companyId,
-        status: filters?.status as any,
-        productId: filters?.productId,
-      },
-      orderBy: { code: 'asc' },
-      take: 500,
-      include: { product: { select: { code: true, name: true, status: true } } },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.findMany({
+        where: {
+          companyId,
+          status: filters?.status as any,
+          productId: filters?.productId,
+        },
+        orderBy: { code: 'asc' },
+        take: 500,
+        include: { product: { select: { code: true, name: true, status: true } } },
+      }));
   }
 
   async updateVariant(companyId: string, actor: ActorContext, variantId: string, dto: any) {
@@ -429,10 +443,11 @@ export class ProductMasterService {
     let fingerprint = variant.attributeFingerprint;
     if (dto.attributes) {
       fingerprint = computeAttributeFingerprint(dto.attributes);
-      const clash = await this.prisma.productVariant.findFirst({
-        where: { companyId, attributeFingerprint: fingerprint, id: { not: variantId } },
-        select: { code: true },
-      });
+      const clash = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.findFirst({
+          where: { companyId, attributeFingerprint: fingerprint, id: { not: variantId } },
+          select: { code: true },
+        }));
       if (clash) {
         throw new ConflictException(
           `Changing these attributes would collide with variant ${clash.code}`,
@@ -440,21 +455,22 @@ export class ProductMasterService {
       }
     }
 
-    const updated = await this.prisma.productVariant.update({
-      where: { id: variantId },
-      data: {
-        name: dto.name ?? undefined,
-        description: dto.description ?? undefined,
-        attributes: dto.attributes ?? undefined,
-        attributeFingerprint: fingerprint,
-        weightKg: dto.weightKg ?? undefined,
-        volumeCbm: dto.volumeCbm ?? undefined,
-        dimensions: dto.dimensions ?? undefined,
-        reorderPoint: dto.reorderPoint ?? undefined,
-        reorderQuantity: dto.reorderQuantity ?? undefined,
-        revision: { increment: 1 },
-      },
-    });
+    const updated = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.update({
+        where: { id: variantId },
+        data: {
+          name: dto.name ?? undefined,
+          description: dto.description ?? undefined,
+          attributes: dto.attributes ?? undefined,
+          attributeFingerprint: fingerprint,
+          weightKg: dto.weightKg ?? undefined,
+          volumeCbm: dto.volumeCbm ?? undefined,
+          dimensions: dto.dimensions ?? undefined,
+          reorderPoint: dto.reorderPoint ?? undefined,
+          reorderQuantity: dto.reorderQuantity ?? undefined,
+          revision: { increment: 1 },
+        },
+      }));
 
     await this.audit(companyId, actor, {
       variantId,
@@ -501,20 +517,22 @@ export class ProductMasterService {
     // a read, so two approvals in flight both clear it and both proceed —
     // writing the status twice and appending two VARIANT_APPROVED audit events.
     // The conditional write makes the ordering the database's problem.
-    const claimed = await this.prisma.productVariant.updateMany({
-      where: { id: variantId, companyId, status: { not: 'APPROVED' } },
-      data: {
-        status: approve ? 'APPROVED' : 'REJECTED',
-        approvedById: approve ? (actor.userId ?? 'SYSTEM') : null,
-        approvedByName: approve ? (actor.name ?? null) : null,
-        approvedAt: approve ? new Date() : null,
-      },
-    });
+    const claimed = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.updateMany({
+        where: { id: variantId, companyId, status: { not: 'APPROVED' } },
+        data: {
+          status: approve ? 'APPROVED' : 'REJECTED',
+          approvedById: approve ? (actor.userId ?? 'SYSTEM') : null,
+          approvedByName: approve ? (actor.name ?? null) : null,
+          approvedAt: approve ? new Date() : null,
+        },
+      }));
 
     if (claimed.count === 0) {
       // Already decided — by this caller's own read, or by a concurrent one.
       // Hand back what is stored rather than writing a second time.
-      return this.prisma.productVariant.findFirst({ where: { id: variantId, companyId } });
+      return this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.findFirst({ where: { id: variantId, companyId } }));
     }
 
     // Only the caller that WON the claim allocates. The SKU is allocated at
@@ -526,9 +544,10 @@ export class ProductMasterService {
       await this.allocateSku(companyId, actor, variantId);
     }
 
-    const updated = await this.prisma.productVariant.findFirst({
-      where: { id: variantId, companyId },
-    });
+    const updated = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.findFirst({
+        where: { id: variantId, companyId },
+      }));
 
     await this.audit(companyId, actor, {
       variantId,
@@ -571,7 +590,7 @@ export class ProductMasterService {
     const variant = await this.requireVariant(companyId, variantId);
     if (variant.sku) return { sku: variant.sku, allocated: false, variantId };
 
-    const allocated = await this.prisma.$transaction(async (tx) => {
+    const allocated = await this.prisma.withTenant(companyId, async (tx) => {
       await tx.$executeRaw`
         INSERT INTO sku_sequences (id, "companyId", "nextNumber", prefix, format, "updatedAt")
         VALUES (${`seq_${companyId}`}, ${companyId}, 1, 'SKU', 'SKU-{number:05d}', NOW())
@@ -650,31 +669,33 @@ export class ProductMasterService {
     const type = dto.type as AliasType;
     const value = normalizeAliasForType(type, dto.value);
 
-    const clash = await this.prisma.productAlias.findFirst({
-      where: {
-        companyId,
-        type,
-        value,
-        supplierRef: dto.supplierRef ?? null,
-        customerRef: dto.customerRef ?? null,
-      },
-      select: { id: true, productId: true, variantId: true },
-    });
+    const clash = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productAlias.findFirst({
+        where: {
+          companyId,
+          type,
+          value,
+          supplierRef: dto.supplierRef ?? null,
+          customerRef: dto.customerRef ?? null,
+        },
+        select: { id: true, productId: true, variantId: true },
+      }));
     if (clash) {
       throw new ConflictException(`Alias ${type}:${value} is already in use in this tenant`);
     }
 
-    const alias = await this.prisma.productAlias.create({
-      data: {
-        companyId,
-        productId: dto.productId ?? null,
-        variantId: dto.variantId ?? null,
-        type,
-        value,
-        supplierRef: dto.supplierRef ?? null,
-        customerRef: dto.customerRef ?? null,
-      },
-    });
+    const alias = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productAlias.create({
+        data: {
+          companyId,
+          productId: dto.productId ?? null,
+          variantId: dto.variantId ?? null,
+          type,
+          value,
+          supplierRef: dto.supplierRef ?? null,
+          customerRef: dto.customerRef ?? null,
+        },
+      }));
 
     await this.audit(companyId, actor, {
       productId: dto.productId ?? null,
@@ -689,10 +710,12 @@ export class ProductMasterService {
 
   async removeAlias(companyId: string, actor: ActorContext, aliasId: string) {
     this.assertEnabled();
-    const alias = await this.prisma.productAlias.findFirst({ where: { id: aliasId, companyId } });
+    const alias = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productAlias.findFirst({ where: { id: aliasId, companyId } }));
     if (!alias) throw new NotFoundException('Alias not found');
 
-    await this.prisma.productAlias.update({ where: { id: aliasId }, data: { isActive: false } });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.productAlias.update({ where: { id: aliasId }, data: { isActive: false } }));
 
     await this.audit(companyId, actor, {
       productId: alias.productId,
@@ -714,13 +737,14 @@ export class ProductMasterService {
   async resolveAlias(companyId: string, type: string, value: string) {
     this.assertEnabled();
     const normalized = normalizeAliasForType(type as AliasType, value);
-    const alias = await this.prisma.productAlias.findFirst({
-      where: { companyId, type, value: normalized, isActive: true },
-      include: {
-        variant: { select: { id: true, code: true, name: true, sku: true, status: true } },
-        product: { select: { id: true, code: true, name: true, status: true } },
-      },
-    });
+    const alias = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productAlias.findFirst({
+        where: { companyId, type, value: normalized, isActive: true },
+        include: {
+          variant: { select: { id: true, code: true, name: true, sku: true, status: true } },
+          product: { select: { id: true, code: true, name: true, status: true } },
+        },
+      }));
     if (alias) return { matched: true, alias };
     return { matched: false, alias: null };
   }
@@ -732,29 +756,32 @@ export class ProductMasterService {
     filters?: { productId?: string; variantId?: string },
   ) {
     this.assertEnabled();
-    return this.prisma.masterDataAuditEvent.findMany({
-      where: {
-        companyId,
-        productId: filters?.productId,
-        variantId: filters?.variantId,
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.masterDataAuditEvent.findMany({
+        where: {
+          companyId,
+          productId: filters?.productId,
+          variantId: filters?.variantId,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+      }));
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
 
   private async requireProduct(companyId: string, productId: string) {
-    const product = await this.prisma.product.findFirst({ where: { id: productId, companyId } });
+    const product = await this.prisma.withTenant(companyId, (tx) =>
+      tx.product.findFirst({ where: { id: productId, companyId } }));
     if (!product) throw new NotFoundException('Product not found');
     return product;
   }
 
   private async requireVariant(companyId: string, variantId: string) {
-    const variant = await this.prisma.productVariant.findFirst({
-      where: { id: variantId, companyId },
-    });
+    const variant = await this.prisma.withTenant(companyId, (tx) =>
+      tx.productVariant.findFirst({
+        where: { id: variantId, companyId },
+      }));
     if (!variant) throw new NotFoundException('Variant not found');
     return variant;
   }
@@ -773,20 +800,21 @@ export class ProductMasterService {
     },
   ) {
     try {
-      await this.prisma.masterDataAuditEvent.create({
-        data: {
-          companyId,
-          productId: event.productId ?? null,
-          variantId: event.variantId ?? null,
-          eventType: event.eventType,
-          actorId: actor.userId ?? 'SYSTEM',
-          actorName: actor.name ?? null,
-          beforeState: event.beforeState as any,
-          afterState: event.afterState as any,
-          description: event.description,
-          metadata: event.metadata as any,
-        },
-      });
+      await this.prisma.withTenant(companyId, (tx) =>
+      tx.masterDataAuditEvent.create({
+          data: {
+            companyId,
+            productId: event.productId ?? null,
+            variantId: event.variantId ?? null,
+            eventType: event.eventType,
+            actorId: actor.userId ?? 'SYSTEM',
+            actorName: actor.name ?? null,
+            beforeState: event.beforeState as any,
+            afterState: event.afterState as any,
+            description: event.description,
+            metadata: event.metadata as any,
+          },
+        }));
     } catch (err) {
       this.logger.error(
         `Failed to write MasterDataAuditEvent (${event.eventType}) for company ${companyId}: ${

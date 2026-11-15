@@ -36,6 +36,33 @@
  * usual shape when a test asserts on what happened *inside* the transaction);
  * the callback then receives that object instead of the double itself.
  */
+/**
+ * A transaction client that answers from `tx` first and falls back to `base`
+ * for anything `tx` does not define.
+ *
+ * Hand-written doubles usually model the transaction as a small object
+ * carrying only the models the original code wrote through — `waybill`,
+ * `shipment`, `trackingEvent` and nothing else. That is a fair model right up
+ * to the moment a READ moves into the tenant context: it reaches for a model
+ * that object never had, and the suite fails with `findMany is not a function`,
+ * which says nothing about what the test was written to pin.
+ *
+ * Models present on both are merged rather than replaced, so a model the
+ * override only partially stubs still exposes the base's other methods.
+ */
+export function txWithFallback<T extends object>(tx: T, base: any): T {
+  return new Proxy(tx, {
+    get(target: any, prop: string) {
+      if (!(prop in target)) return base[prop];
+      const over = target[prop];
+      const under = base[prop];
+      return under && over && typeof under === 'object' && typeof over === 'object'
+        ? { ...under, ...over }
+        : over;
+    },
+  });
+}
+
 export type TenantDouble = {
   withTenant: <T>(companyId: string, fn: (db: any) => Promise<T>) => Promise<T>;
   scoped: <T>(companyId: string, tx: any | undefined, fn: (db: any) => Promise<T>) => Promise<T>;

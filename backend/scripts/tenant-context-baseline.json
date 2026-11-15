@@ -1,7 +1,7 @@
 {
   "_why": "Bare tenant operations per module, at the time this was recorded. The invariant enforced by --check is that the TOTAL may never rise. Re-record only when coverage has genuinely improved, and say how in the commit.",
   "recorded": "2026-11-15",
-  "total": 942,
+  "total": 892,
   "byModule": {
     "accounting-integrations": 20,
     "ai": 32,
@@ -33,7 +33,6 @@
     "driver-safety": 39,
     "ecommerce": 5,
     "email-hub": 15,
-    "epod": 20,
     "esg": 6,
     "fleet-intelligence": 11,
     "fleet-maintenance": 10,
@@ -50,7 +49,6 @@
     "market-trends": 2,
     "notifications": 11,
     "order-flow": 9,
-    "product-master": 30,
     "push": 4,
     "quotes": 5,
     "rail": 170,
