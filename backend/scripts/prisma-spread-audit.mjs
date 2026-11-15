@@ -68,15 +68,50 @@ function parseModels(schema) {
   return models;
 }
 
-const DELEGATE_CALL =
-  /this\.prisma\s+as\s+any\)\.\[?\w+\]?[.?]\w+\(|prisma\.\w+\s+as\s+any\)\.\w+\(|this\.prisma\.\w+\.\w+\(/g;
+/**
+ * Call sites of a Prisma delegate. Every alternative puts the MODEL NAME in
+ * capture group 1, so `audit` reads `m[1]` without knowing which form matched.
+ *
+ * The first three are the bare-service forms. The transaction-client form is
+ * built per file (see `txClientNames`): as the codebase moves onto
+ * `withTenant`/`scoped`, writes are `tx.<model>.<op>(...)` and a scanner that
+ * only knew `this.prisma.` goes blind on exactly the code it exists to check —
+ * and goes blind quietly, because this ratchet reports per file and a file
+ * that drops out entirely is indistinguishable from one that was fixed. That
+ * is what happened during the warehouse-management conversion, so the blind
+ * spot is closed here rather than papered over with a re-baseline.
+ */
+const DELEGATE_PATTERNS = [
+  /this\.prisma\s+as\s+any\)\.\[?(\w+)\]?[.?]\w+\(/g,
+  /prisma\.\w+\s+as\s+any\)\.(\w+)\.\w+\(/g,
+  /this\.prisma\.(\w+)\.\w+\(/g,
+];
 
-/** The model a delegate call targets, or null when the name is dynamic. */
-function callModel(text) {
-  const cast = /as\s+any\)\.\[?(\w+)\]?[.?]\w+\(/.exec(text);
-  if (cast) return cast[1];
-  const plain = /this\.prisma\.(\w+)\.\w+\(/.exec(text);
-  return plain ? plain[1] : null;
+/**
+ * Identifiers holding a Prisma client or transaction client in one file.
+ *
+ * Collected only from binding forms that can be nothing else — the callback
+ * parameters of the tenant/transaction helpers, an explicitly typed
+ * `Prisma.TransactionClient`, and a `db: any = this.prisma` default. Names are
+ * never guessed: a bare `tx` in a file that binds no transaction callback is
+ * not treated as one, so an unrelated local cannot widen what this audits.
+ */
+function txClientNames(source) {
+  const names = new Set();
+  const add = (re) => {
+    for (const m of source.matchAll(re)) names.add(m[1]);
+  };
+  // withTenant(companyId, (tx) => ...) and the async form.
+  add(/\bwithTenant\s*\([^,()]*,\s*(?:async\s+)?\(?\s*(\w+)/g);
+  // scoped(companyId, tx, (db) => ...) and the async form.
+  add(/\bscoped\s*\([^,()]*,\s*[^,()]*,\s*(?:async\s+)?\(?\s*(\w+)/g);
+  // $transaction((tx) => ...) and the async form.
+  add(/\$transaction\s*\(\s*(?:async\s+)?\(?\s*(\w+)/g);
+  // An explicit annotation is an unambiguous statement of what the value is.
+  add(/(\w+)\s*:\s*(?:Prisma\.)?TransactionClient\b/g);
+  // A client threaded in by hand: recordMovement(..., db: any = this.prisma).
+  add(/(\w+)\s*:\s*any\s*=\s*this\.prisma\b/g);
+  return [...names];
 }
 
 const lower = (n) => n.charAt(0).toLowerCase() + n.slice(1);
@@ -391,8 +426,19 @@ export function audit(root = ROOT) {
 
   for (const file of files) {
     const source = readFileSync(file, 'utf8');
-    for (const m of source.matchAll(DELEGATE_CALL)) {
-      const called = callModel(m[0]);
+    const patterns = [
+      ...DELEGATE_PATTERNS,
+      ...txClientNames(source).map(
+        (n) => new RegExp(`\\b${n}\\.(\\w+)\\.\\w+\\(`, 'g'),
+      ),
+    ];
+    const matches = [];
+    for (const pattern of patterns) {
+      for (const m of source.matchAll(pattern)) matches.push(m);
+    }
+
+    for (const m of matches) {
+      const called = m[1];
       if (!called) continue; // dynamic model name
       const modelName = modelByKey.get(called);
       if (!modelName) continue; // unknown delegate — the key checker's job

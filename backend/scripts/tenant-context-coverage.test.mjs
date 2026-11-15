@@ -59,6 +59,60 @@ test('an operation inside a withTenant callback is contextualised', () => {
   assert.equal(r.summary.bare, 0);
 });
 
+test('an operation inside a scoped() callback is contextualised', () => {
+  // THE BLIND SPOT, part 1. `scoped(companyId, tx, fn)` is the tenant-scoping
+  // primitive for a helper that may or may not be handed a transaction: pass a
+  // tx and the query joins it, omit one and withTenant is opened. Either way
+  // app.company_id is set — that is the helper's contract, stated in its own
+  // doc comment. Counting only `withTenant` reported these as bare, which both
+  // understated coverage and punished the correct pattern: after the
+  // warehouse-management conversion, five properly-scoped operations showed up
+  // as unprotected, and drivers/accounting read 95%/96% when they were at 100%.
+  const r = scan(`
+    async get(companyId: string) {
+      return this.prisma.scoped(companyId, undefined, async (db) => {
+        return db.driver.findMany({ where: { companyId } });
+      });
+    }
+  `);
+  assert.equal(r.findings.length, 1);
+  assert.equal(r.findings[0].class, 'contextualised',
+    `a scoped() body must count as tenant context; got ${JSON.stringify(r.findings)}`);
+  assert.equal(r.summary.bare, 0);
+});
+
+test('an operation through a Prisma.TransactionClient parameter is contextualised', () => {
+  // THE BLIND SPOT, part 2. A helper that takes its client as a parameter is
+  // scoped by contract, not by anything visible at the call site: a
+  // Prisma.TransactionClient is only ever obtained from withTenant, so the
+  // context is real even though the establishing span lives in the caller.
+  // warehouse-management's recordMovement looked bare after all six callers
+  // were converted, purely because it receives its client instead of opening one.
+  const r = scan(`
+    async recordMovement(companyId: string, db: Prisma.TransactionClient) {
+      return db.stockMovement.create({ data: { companyId } });
+    }
+  `);
+  assert.equal(r.findings.length, 1);
+  assert.equal(r.findings[0].class, 'contextualised',
+    `a TransactionClient parameter must count as tenant context; got ${JSON.stringify(r.findings)}`);
+  assert.equal(r.summary.bare, 0);
+});
+
+test('a bare prisma call is still bare — the two rules above do not widen', () => {
+  // The risk of recognising `scoped` and typed tx params by contract is that
+  // either could start matching unrelated code. This pins the base case: an
+  // unscoped call on the plain service client is still reported.
+  const r = scan(`
+    async get(companyId: string) {
+      return this.prisma.driver.findMany({ where: { companyId } });
+    }
+  `);
+  assert.equal(r.findings.length, 1);
+  assert.equal(r.findings[0].class, 'bare');
+  assert.equal(r.summary.bare, 1);
+});
+
 test('an operation outside any withTenant callback is bare', () => {
   const r = scan(`
     async get(companyId: string) {

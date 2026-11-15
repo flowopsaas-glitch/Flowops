@@ -17,33 +17,51 @@ export class WarehouseAnalyticsService {
 
     const [movements, receipts, picks, counts, inventory, bins] =
       await Promise.all([
-        this.prisma.stockMovement.findMany({
-          where: { companyId, performedAt: { gte: since } },
-          select: { type: true, quantity: true, performedAt: true },
-        }),
-        this.prisma.goodsReceipt.findMany({
-          where: { companyId, createdAt: { gte: since } },
-          select: { status: true, expectedQty: true, receivedQty: true,
-            damagedQty: true, arrivedAt: true, completedAt: true },
-        }),
-        this.prisma.pickOrder.findMany({
-          where: { companyId, createdAt: { gte: since } },
-          select: { status: true, totalQty: true, pickedQty: true,
-            assignedAt: true, completedAt: true, totalLines: true, pickedLines: true },
-        }),
-        this.prisma.cycleCount.findMany({
-          where: { companyId, createdAt: { gte: since } },
-          select: { accuracyRate: true, totalVariances: true, varianceValue: true },
-        }),
-        this.prisma.inventoryItem.aggregate({
-          where: { companyId },
-          _count: { _all: true },
-          _sum: { quantityOnHand: true, quantityAllocated: true },
-        }),
-        this.prisma.binLocation.findMany({
-          where: { zone: { warehouse: { companyId } } },
-          select: { isEmpty: true, isBlocked: true },
-        }),
+        // One withTenant per read, not one around all six: a transaction is
+        // pinned to a single connection, so sharing one would queue them
+        // behind each other on it.
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.stockMovement.findMany({
+            where: { companyId, performedAt: { gte: since } },
+            select: { type: true, quantity: true, performedAt: true },
+          }),
+        ),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.goodsReceipt.findMany({
+            where: { companyId, createdAt: { gte: since } },
+            select: { status: true, expectedQty: true, receivedQty: true,
+              damagedQty: true, arrivedAt: true, completedAt: true },
+          }),
+        ),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.pickOrder.findMany({
+            where: { companyId, createdAt: { gte: since } },
+            select: { status: true, totalQty: true, pickedQty: true,
+              assignedAt: true, completedAt: true, totalLines: true, pickedLines: true },
+          }),
+        ),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.cycleCount.findMany({
+            where: { companyId, createdAt: { gte: since } },
+            select: { accuracyRate: true, totalVariances: true, varianceValue: true },
+          }),
+        ),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.inventoryItem.aggregate({
+            where: { companyId },
+            _count: { _all: true },
+            _sum: { quantityOnHand: true, quantityAllocated: true },
+          }),
+        ),
+        // Scoped too, and worth it: this one reaches the tenant through a
+        // three-level join (bin -> zone -> warehouse), so without tenant
+        // context it is tenant-safe only as long as that join is correct.
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.binLocation.findMany({
+            where: { zone: { warehouse: { companyId } } },
+            select: { isEmpty: true, isBlocked: true },
+          }),
+        ),
       ]);
 
 
