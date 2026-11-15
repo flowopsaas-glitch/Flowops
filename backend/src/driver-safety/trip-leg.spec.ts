@@ -21,6 +21,10 @@ describe('TripLegService', () => {
 
   beforeEach(() => {
     prisma = {
+      // Mirrors PrismaService.withTenant — see driver-safety.spec.ts.
+      withTenant: jest.fn(async (_companyId: string, fn: any) => fn(prisma)),
+      // Mirrors PrismaService.scoped — see driver-safety.spec.ts.
+      scoped: jest.fn(async (_companyId: string, tx: any, fn: any) => fn(tx ?? prisma)),
       driver: { findFirst: jest.fn() },
       trip: {
         create: jest.fn(),
@@ -382,6 +386,13 @@ describe('TripLegService', () => {
           certificateOfOriginRef: 'CO-2026-001',
         }),
       });
+
+      // The predicate alone used to be the only thing scoping this write. It
+      // is still there — extendedWhereUnique (GA since Prisma 5) makes the
+      // extra companyId an AND filter even though Trip has no compound
+      // unique — and the context is what makes it defence in depth rather
+      // than a single point of failure.
+      expect(prisma.withTenant).toHaveBeenCalledWith(COMPANY, expect.any(Function));
       expect(audit.record).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'trip.hs_origin_set' }),
       );
@@ -438,6 +449,13 @@ describe('TripLegService', () => {
           estimatedAt: expect.any(Date),
         }),
       });
+
+      // The predicate alone used to be the only thing scoping this write. It
+      // is still there — extendedWhereUnique (GA since Prisma 5) makes the
+      // extra companyId an AND filter even though Trip has no compound
+      // unique — and the context is what makes it defence in depth rather
+      // than a single point of failure.
+      expect(prisma.withTenant).toHaveBeenCalledWith(COMPANY, expect.any(Function));
       expect(audit.record).toHaveBeenCalledWith(
         expect.objectContaining({
           action: 'trip.duty_estimate_set',
@@ -473,6 +491,13 @@ describe('TripLegService', () => {
           capturedAt: expect.any(Date),
         }),
       });
+
+      // The predicate alone used to be the only thing scoping this write. It
+      // is still there — extendedWhereUnique (GA since Prisma 5) makes the
+      // extra companyId an AND filter even though Trip has no compound
+      // unique — and the context is what makes it defence in depth rather
+      // than a single point of failure.
+      expect(prisma.withTenant).toHaveBeenCalledWith(COMPANY, expect.any(Function));
       expect(audit.record).toHaveBeenCalledWith(
         expect.objectContaining({
           action: 'trip.duty_actual_set',

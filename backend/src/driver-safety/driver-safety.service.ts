@@ -475,9 +475,6 @@ export class DriverSafetyService {
       this.logger.log(`Seeded ${result.count} safety zones (${countryCode}) for company ${companyId}`);
       return { seeded: true, count: result.count, country: countryCode };
     });
-
-    this.logger.log(`Seeded ${result.count} safety zones (${countryCode}) for company ${companyId}`);
-    return { seeded: true, count: result.count, country: countryCode };
   }
 
   /** Community reporting — drivers flag new dangerous areas from mobile. */
@@ -494,7 +491,7 @@ export class DriverSafetyService {
     // The driver read authorises the name that is written into the zone, so
     // the two share one tenant context: the row the guard approved is the row
     // whose name lands on the record.
-    const { zone, driverName } = await this.prisma.withTenant(companyId, async (tx) => {
+    const { zone, driver } = await this.prisma.withTenant(companyId, async (tx) => {
       const driver = await tx.driver.findFirst({
         where: { id: driverId, companyId },
         select: { id: true, name: true },
@@ -517,7 +514,7 @@ export class DriverSafetyService {
           isActive: true,
         },
       });
-      return { zone: created, driverName: driver?.name ?? 'A driver' };
+      return { zone: created, driver };
     });
 
     // Notify admin about the new community report
@@ -530,7 +527,7 @@ export class DriverSafetyService {
           data: {
             companyId,
             title: '🚨 New danger zone reported by driver',
-            body: `${driverName} flagged a dangerous area at GPS ${dto.lat.toFixed(4)}, ${dto.lng.toFixed(4)}${dto.name ? ` (${dto.name})` : ''}. Review in Safety Zones.`,
+            body: `${driver?.name ?? 'A driver'} flagged a dangerous area at GPS ${dto.lat.toFixed(4)}, ${dto.lng.toFixed(4)}${dto.name ? ` (${dto.name})` : ''}. Review in Safety Zones.`,
             type: 'SAFETY_ALERT',
           },
         }),

@@ -56,6 +56,19 @@ describe('DriverSafetyService — who a safety action is about', () => {
 
   beforeEach(() => {
     prisma = {
+      /**
+       * Mirrors PrismaService.withTenant: runs the callback with a client that
+       * is already inside the tenant context. The service now opens a context
+       * for every query, so without this every test throws.
+       */
+      withTenant: jest.fn(async (_companyId: string, fn: any) => fn(prisma)),
+      /**
+       * Mirrors PrismaService.scoped: join the transaction the caller already
+       * holds, or open one. A service that adopted `scoped` against a double
+       * stubbing only `withTenant` fails with "scoped is not a function" — and
+       * inside a try/catch that failure is silent, so it must be here.
+       */
+      scoped: jest.fn(async (_companyId: string, tx: any, fn: any) => fn(tx ?? prisma)),
       driver: { findFirst: jest.fn() },
       safetyZone: { findMany: jest.fn().mockResolvedValue([]), create: jest.fn() },
       safetyAlert: { create: jest.fn().mockResolvedValue({ id: 'alert-1' }) },
@@ -486,6 +499,10 @@ describe('DriverSafetyService.acknowledgeAlert — tenant scoping', () => {
 
   beforeEach(() => {
     prisma = {
+      // The write and its read-back are one tenant context now, so the double
+      // has to supply it — and `scoped` alongside it, per the parity guard.
+      withTenant: jest.fn(async (_companyId: string, fn: any) => fn(prisma)),
+      scoped: jest.fn(async (_companyId: string, tx: any, fn: any) => fn(tx ?? prisma)),
       safetyAlert: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         findFirst: jest.fn().mockResolvedValue({ id: 'alert-1', acknowledged: true }),
