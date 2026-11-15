@@ -79,6 +79,38 @@ export class PrismaService
     }, options);
   }
 
+  /**
+   * Run `fn` with the tenant established, reusing a caller's transaction.
+   *
+   * `withTenant` opens a real transaction, and a Prisma interactive
+   * transaction is pinned to ONE pooled connection. Nesting it - a wrapped
+   * method calling another wrapped method - therefore holds two connections
+   * per request and, once the pool is saturated, deadlocks waiting for a
+   * second connection the outer transaction is still holding.
+   *
+   * That makes naive conversion order-dependent: wrapping a shared read like
+   * `findOne` breaks every caller that is already itself wrapped. `scoped`
+   * removes the ordering problem. Pass the `tx` you already hold and the query
+   * joins your transaction; omit it and one is opened. Either way the query
+   * runs with app.company_id set, so a caller cannot obtain an unprotected
+   * read by forgetting to wrap.
+   *
+   * Use this for any helper called from more than one place, and `withTenant`
+   * only at the outermost point of a request.
+   *
+   * The `companyId` guard still applies when this opens a transaction, and is
+   * skipped when reusing a `tx` - the transaction already has its context, and
+   * re-asserting it would cost a round trip to set the same value.
+   */
+  async scoped<T>(
+    companyId: string,
+    tx: Prisma.TransactionClient | undefined,
+    fn: (db: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    if (tx) return fn(tx);
+    return this.withTenant(companyId, fn);
+  }
+
   async onModuleInit() {
     await this.$connect();
     this.logger.log('Database connected');

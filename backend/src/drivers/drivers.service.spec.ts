@@ -32,8 +32,10 @@ describe('legacy driver service-log route', () => {
       },
     };
     // Reads run inside withTenant so RLS sees the tenant; tx is the client, so
-    // the callback gets the whole double back.
+    // the callback gets the whole double back. `scoped` behaves like the real
+    // PrismaService method: reuse a tx when one is threaded in, else open one.
     prisma.withTenant = jest.fn((_c: string, fn: any) => fn(prisma));
+    prisma.scoped = jest.fn((_c: string, tx: any, fn: any) => fn(tx ?? prisma));
     const logService = jest.fn().mockResolvedValue(persisted);
     const fleet = { logService } as unknown as FleetMaintenanceService;
     const service = new DriversService(prisma, {} as BillingService, fleet);
@@ -65,6 +67,7 @@ describe('legacy driver service-log route', () => {
       driver: { findFirst: jest.fn().mockResolvedValue(null) },
     } as any;
     (prisma as any).withTenant = jest.fn((_c: string, fn: any) => fn(prisma));
+    (prisma as any).scoped = jest.fn((_c: string, tx: any, fn: any) => fn(tx ?? prisma));
     const fleet = { logService: jest.fn() } as unknown as FleetMaintenanceService;
     const service = new DriversService(prisma, {} as BillingService, fleet);
 

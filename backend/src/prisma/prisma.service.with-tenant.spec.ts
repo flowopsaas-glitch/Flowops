@@ -17,6 +17,7 @@
  * while `scripts/tenant-context-coverage.mjs` still counted the operations
  * inside it as `contextualised`.
  */
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from './prisma.service';
 
 /**
@@ -130,5 +131,78 @@ describe('withTenant', () => {
     // absence of one, and it must not reach set_config.
     const { service } = harness();
     await expect(service.withTenant('   ', async () => null)).rejects.toThrow(/non-empty/);
+  });
+});
+
+describe('scoped', () => {
+  /**
+   * `scoped` exists because naive conversion is order-dependent. `withTenant`
+   * pins a transaction to one pooled connection, so wrapping a helper that an
+   * already-wrapped method calls would nest transactions: two connections per
+   * request, and a deadlock once the pool is saturated. `scoped` lets a caller
+   * hand in the transaction it already holds, so the query joins it instead.
+   */
+  const fakeTx = () =>
+    ({ $executeRaw: async () => 1 }) as unknown as Prisma.TransactionClient;
+
+  it('opens a transaction when no client is threaded in', async () => {
+    const { service, executed } = harness();
+    const result = await service.scoped('acme', undefined, async () => 'done');
+
+    expect(result).toEqual('done');
+    expect(executed).toHaveLength(1);
+    expect(executed[0].companyId).toEqual('acme');
+  });
+
+  it('reuses a threaded-in client rather than nesting a transaction', async () => {
+    const { service, executed } = harness();
+    const tx = fakeTx();
+    let seen: unknown;
+
+    await service.scoped('acme', tx, async (db) => {
+      seen = db;
+    });
+
+    // The caller's own client, not a new one.
+    expect(seen).toBe(tx);
+    // No set_config: the transaction it belongs to already has its context,
+    // and re-asserting it would cost a round trip to set the same value.
+    expect(executed).toHaveLength(0);
+  });
+
+  it('returns the callback value in both modes', async () => {
+    const { service } = harness();
+    await expect(service.scoped('acme', undefined, async () => 1)).resolves.toEqual(1);
+    await expect(service.scoped('acme', fakeTx(), async () => 2)).resolves.toEqual(2);
+  });
+
+  it('still refuses an empty tenant id when it has to open a transaction', async () => {
+    // The guard belongs to withTenant and must not be bypassable by going
+    // through scoped. Otherwise every caller would become a way to run with
+    // isolation switched off while the audit still counted it as covered.
+    const { service, executed } = harness();
+    await expect(service.scoped('', undefined, async () => 'done')).rejects.toThrow(
+      /non-empty companyId/,
+    );
+    expect(executed).toHaveLength(0);
+  });
+
+  it('lets a write and the ownership read it depends on share one transaction', async () => {
+    // The pattern this enables: the write opens the transaction, the helper is
+    // handed the tx, and the pair cost one connection instead of two.
+    const { service, executed } = harness();
+    const order: string[] = [];
+
+    await service.withTenant('acme', async (tx) => {
+      order.push('write-begin');
+      await service.scoped('acme', tx, async () => {
+        order.push('ownership-read');
+      });
+      order.push('write-commit');
+    });
+
+    expect(order).toEqual(['write-begin', 'ownership-read', 'write-commit']);
+    // One set_config for the whole unit of work, not one per method.
+    expect(executed).toHaveLength(1);
   });
 });
