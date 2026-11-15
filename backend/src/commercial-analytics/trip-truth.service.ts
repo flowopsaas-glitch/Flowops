@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { odometerSpan, type OdometerReading } from './odometer';
 import { CommercialAnalyticsService } from './commercial-analytics.service';
@@ -125,13 +126,15 @@ export class TripTruthService {
     // All entries that could belong to this period's trips: directly linked
     // to a delivered waybill (whenever recorded — the entry names the trip),
     // or recorded inside the period (pool candidates).
-    const entries = await this.prisma.tripCostEntry.findMany({
-      where: {
-        companyId,
-        OR: [{ waybillId: { in: [...deliveredIds] } }, { occurredAt: { gte: start, lt: end } }],
-      },
-      select: { id: true, driverId: true, waybillId: true, manifestId: true, type: true, amount: true, occurredAt: true },
-    });
+    const entries = await this.prisma.withTenant(companyId, (tx) =>
+      tx.tripCostEntry.findMany({
+        where: {
+          companyId,
+          OR: [{ waybillId: { in: [...deliveredIds] } }, { occurredAt: { gte: start, lt: end } }],
+        },
+        select: { id: true, driverId: true, waybillId: true, manifestId: true, type: true, amount: true, occurredAt: true },
+      }),
+    );
 
     let unallocatedCost = 0;
     let unallocatedEntries = 0;
@@ -157,10 +160,12 @@ export class TripTruthService {
       }
     }
     if (manifestPools.size > 0) {
-      const links = await this.prisma.manifestWaybill.findMany({
-        where: { manifestId: { in: [...manifestPools.keys()] } },
-        select: { manifestId: true, waybillId: true },
-      });
+      const links = await this.prisma.withTenant(companyId, (tx) =>
+        tx.manifestWaybill.findMany({
+          where: { manifestId: { in: [...manifestPools.keys()] } },
+          select: { manifestId: true, waybillId: true },
+        }),
+      );
       const manifestTrips = new Map<string, string[]>();
       for (const l of links) {
         if (!deliveredIds.has(l.waybillId)) continue;
@@ -218,10 +223,12 @@ export class TripTruthService {
 
     // Existing exception states, so recompute preserves acknowledgements
     // and only notifies on a genuine transition into below-cost.
-    const existingRows = await this.prisma.deliveryCostAllocation.findMany({
-      where: { companyId, waybillId: { in: [...deliveredIds] } },
-      select: { waybillId: true, exceptionStatus: true },
-    });
+    const existingRows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.deliveryCostAllocation.findMany({
+        where: { companyId, waybillId: { in: [...deliveredIds] } },
+        select: { waybillId: true, exceptionStatus: true },
+      }),
+    );
     const existingException = new Map(existingRows.map((r) => [r.waybillId, r.exceptionStatus]));
 
     // Write one allocation per delivered waybill.
@@ -296,16 +303,24 @@ export class TripTruthService {
         clientName: w.senderName,
         ...(data as object),
       };
-      return this.prisma.deliveryCostAllocation.upsert({
-        where: { waybillId: w.id },
-        create: { companyId, waybillId: w.id, ...base },
-        update: base,
-      });
+      return (db: Prisma.TransactionClient) =>
+        db.deliveryCostAllocation.upsert({
+          where: { waybillId: w.id },
+          create: { companyId, waybillId: w.id, ...base },
+          update: base,
+        });
     });
-    // Sequential chunks: a failed write leaves earlier rows valid and a
-    // re-run converges (upserts are idempotent).
+    // Sequential chunks of 200, each inside its own tenant context: a failed
+    // write leaves earlier rows valid and a re-run converges (upserts are
+    // idempotent). Deferring the calls to here, rather than firing them all
+    // inside the map above, is what actually makes 200 the ceiling on
+    // concurrency - the promises used to be created eagerly, so the chunking
+    // only throttled when they were awaited, not when they were issued.
     for (let i = 0; i < writes.length; i += 200) {
-      await Promise.all(writes.slice(i, i + 200));
+      const chunk = writes.slice(i, i + 200);
+      await this.prisma.withTenant(companyId, (tx) =>
+        Promise.all(chunk.map((write) => write(tx))),
+      );
     }
 
     // ── Below-cost exception lifecycle (Slice 3) ──────────────────────────
@@ -315,29 +330,35 @@ export class TripTruthService {
     // fire once per transition into OPEN — never per recompute.
     const now = new Date();
     const newlyOpened: typeof computed = [];
-    const exceptionWrites: Promise<unknown>[] = [];
+    const exceptionWrites: ((db: Prisma.TransactionClient) => Promise<unknown>)[] = [];
     for (const c of computed) {
       const prev = existingException.get(c.waybillId) ?? null;
       const belowCost =
         (c.provenance === 'MEASURED' || c.provenance === 'ALLOCATED') && c.grossMargin < 0;
       if (belowCost && (prev === null || prev === 'RESOLVED')) {
-        exceptionWrites.push(
-          this.prisma.deliveryCostAllocation.updateMany({
+        exceptionWrites.push((db: Prisma.TransactionClient) =>
+          db.deliveryCostAllocation.updateMany({
             where: { waybillId: c.waybillId, companyId },
             data: { exceptionStatus: 'OPEN', exceptionAt: now, exceptionBy: null, exceptionNote: null },
           }),
         );
         newlyOpened.push(c);
       } else if (!belowCost && (prev === 'OPEN' || prev === 'ACKNOWLEDGED')) {
-        exceptionWrites.push(
-          this.prisma.deliveryCostAllocation.updateMany({
+        exceptionWrites.push((db: Prisma.TransactionClient) =>
+          db.deliveryCostAllocation.updateMany({
             where: { waybillId: c.waybillId, companyId },
             data: { exceptionStatus: 'RESOLVED', exceptionAt: now, exceptionBy: null },
           }),
         );
       }
     }
-    await Promise.all(exceptionWrites);
+    // One context for the whole batch: the exception lifecycle is a single
+    // logical transition of one period, and an empty batch opens no connection.
+    if (exceptionWrites.length > 0) {
+      await this.prisma.withTenant(companyId, (tx) =>
+        Promise.all(exceptionWrites.map((write) => write(tx))),
+      );
+    }
 
     if (newlyOpened.length > 0) {
       const worst = newlyOpened.reduce((a, b) => (b.grossMargin < a.grossMargin ? b : a));
@@ -354,9 +375,11 @@ export class TripTruthService {
       );
     }
 
-    const exceptionsOpen = await this.prisma.deliveryCostAllocation.count({
-      where: { companyId, period: targetPeriod, exceptionStatus: { in: ['OPEN', 'ACKNOWLEDGED'] } },
-    });
+    const exceptionsOpen = await this.prisma.withTenant(companyId, (tx) =>
+      tx.deliveryCostAllocation.count({
+        where: { companyId, period: targetPeriod, exceptionStatus: { in: ['OPEN', 'ACKNOWLEDGED'] } },
+      }),
+    );
 
     return {
       period: targetPeriod,
@@ -392,27 +415,34 @@ export class TripTruthService {
     const limit = Math.min(200, Math.max(1, query.limit ?? 100));
     const offset = Math.max(0, query.offset ?? 0);
 
-    const [rows, filteredTotal, periodRows, delivered] = await Promise.all([
-      this.prisma.deliveryCostAllocation.findMany({
-        where,
-        orderBy: [{ grossMargin: 'asc' }],
-        take: limit,
-        skip: offset,
-      }),
-      this.prisma.deliveryCostAllocation.count({ where }),
-      this.prisma.deliveryCostAllocation.findMany({
-        where: { companyId, period: targetPeriod },
-        select: { waybillId: true, provenance: true, revenue: true, totalCost: true, grossMargin: true },
-      }),
-      this.findDelivered(companyId, start, end, true),
-    ]);
+    const [rows, filteredTotal, periodRows, delivered] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.deliveryCostAllocation.findMany({
+            where,
+            orderBy: [{ grossMargin: 'asc' }],
+            take: limit,
+            skip: offset,
+          }),
+          tx.deliveryCostAllocation.count({ where }),
+          tx.deliveryCostAllocation.findMany({
+            where: { companyId, period: targetPeriod },
+            select: { waybillId: true, provenance: true, revenue: true, totalCost: true, grossMargin: true },
+          }),
+          // Reuses the transaction rather than opening a nested one.
+          this.findDelivered(companyId, start, end, true, tx),
+        ]),
+    );
 
     const tracking = new Map<string, string>();
     if (rows.length > 0) {
-      const waybills = await this.prisma.waybill.findMany({
-        where: { id: { in: rows.map((r) => r.waybillId) }, companyId },
-        select: { id: true, trackingNumber: true },
-      });
+      const waybills = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where: { id: { in: rows.map((r) => r.waybillId) }, companyId },
+          select: { id: true, trackingNumber: true },
+        }),
+      );
       for (const w of waybills) tracking.set(w.id, w.trackingNumber);
     }
 
@@ -442,78 +472,83 @@ export class TripTruthService {
   }
 
   async getTrip(companyId: string, waybillId: string) {
-    const allocation = await this.prisma.deliveryCostAllocation.findFirst({
-      where: { waybillId, companyId },
-    });
-    if (!allocation) throw new NotFoundException('No computed cost for this trip yet — run Recompute');
+    // One tenant context for the whole detail view: the allocation, the
+    // waybill and its three cost pools must all come from the same
+    // company, and one transaction also gives them one snapshot.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const allocation = await tx.deliveryCostAllocation.findFirst({
+        where: { waybillId, companyId },
+      });
+      if (!allocation) throw new NotFoundException('No computed cost for this trip yet — run Recompute');
 
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: waybillId, companyId },
-      select: {
-        id: true, trackingNumber: true, status: true, senderName: true,
-        podDeliveredAt: true, updatedAt: true,
-        manifestWaybills: { select: { manifestId: true, manifest: { select: { driverId: true } } } },
-      },
-    });
-    if (!waybill) throw new NotFoundException('Waybill not found');
+      const waybill = await tx.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: {
+          id: true, trackingNumber: true, status: true, senderName: true,
+          podDeliveredAt: true, updatedAt: true,
+          manifestWaybills: { select: { manifestId: true, manifest: { select: { driverId: true } } } },
+        },
+      });
+      if (!waybill) throw new NotFoundException('Waybill not found');
 
-    const deliveredAt = waybill.podDeliveredAt ?? waybill.updatedAt;
-    const manifestIds = waybill.manifestWaybills.map((m) => m.manifestId);
-    const driverId = allocation.driverId
-      ?? waybill.manifestWaybills.find((m) => m.manifest.driverId)?.manifest.driverId
-      ?? null;
+      const deliveredAt = waybill.podDeliveredAt ?? waybill.updatedAt;
+      const manifestIds = waybill.manifestWaybills.map((m) => m.manifestId);
+      const driverId = allocation.driverId
+        ?? waybill.manifestWaybills.find((m) => m.manifest.driverId)?.manifest.driverId
+        ?? null;
 
-    const entrySelect = {
-      id: true, type: true, amount: true, litres: true, odometerKm: true,
-      note: true, occurredAt: true, source: true, driverId: true,
-    } as const;
+      const entrySelect = {
+        id: true, type: true, amount: true, litres: true, odometerKm: true,
+        note: true, occurredAt: true, source: true, driverId: true,
+      } as const;
 
-    const [direct, manifestPool, driverDayPool] = await Promise.all([
-      this.prisma.tripCostEntry.findMany({
-        where: { companyId, waybillId },
-        select: entrySelect,
-        orderBy: { occurredAt: 'asc' },
-      }),
-      manifestIds.length > 0
-        ? this.prisma.tripCostEntry.findMany({
-            where: { companyId, manifestId: { in: manifestIds }, waybillId: null },
-            select: entrySelect,
-            orderBy: { occurredAt: 'asc' },
-          })
-        : Promise.resolve([]),
-      driverId
-        ? this.prisma.tripCostEntry.findMany({
-            where: {
-              companyId,
-              driverId,
-              waybillId: null,
-              manifestId: null,
-              occurredAt: {
-                gte: new Date(`${dayKey(deliveredAt)}T00:00:00.000Z`),
-                lt: new Date(`${dayKey(deliveredAt)}T23:59:59.999Z`),
+      const [direct, manifestPool, driverDayPool] = await Promise.all([
+        tx.tripCostEntry.findMany({
+          where: { companyId, waybillId },
+          select: entrySelect,
+          orderBy: { occurredAt: 'asc' },
+        }),
+        manifestIds.length > 0
+          ? tx.tripCostEntry.findMany({
+              where: { companyId, manifestId: { in: manifestIds }, waybillId: null },
+              select: entrySelect,
+              orderBy: { occurredAt: 'asc' },
+            })
+          : Promise.resolve([]),
+        driverId
+          ? tx.tripCostEntry.findMany({
+              where: {
+                companyId,
+                driverId,
+                waybillId: null,
+                manifestId: null,
+                occurredAt: {
+                  gte: new Date(`${dayKey(deliveredAt)}T00:00:00.000Z`),
+                  lt: new Date(`${dayKey(deliveredAt)}T23:59:59.999Z`),
+                },
               },
-            },
-            select: entrySelect,
-            orderBy: { occurredAt: 'asc' },
-          })
-        : Promise.resolve([]),
-    ]);
+              select: entrySelect,
+              orderBy: { occurredAt: 'asc' },
+            })
+          : Promise.resolve([]),
+      ]);
 
-    return {
-      allocation,
-      waybill: {
-        id: waybill.id,
-        trackingNumber: waybill.trackingNumber,
-        status: waybill.status,
-        clientName: waybill.senderName,
-        deliveredAt: deliveredAt.toISOString(),
-      },
-      sources: {
-        direct,
-        manifestPool,
-        driverDayPool,
-      },
-    };
+      return {
+        allocation,
+        waybill: {
+          id: waybill.id,
+          trackingNumber: waybill.trackingNumber,
+          status: waybill.status,
+          clientName: waybill.senderName,
+          deliveredAt: deliveredAt.toISOString(),
+        },
+        sources: {
+          direct,
+          manifestPool,
+          driverDayPool,
+        },
+      };
+    });
   }
 
   // ── Below-cost exception queue (Slice 3) ─────────────────────────────────
@@ -528,26 +563,32 @@ export class TripTruthService {
         ? query.status
         : { in: ['OPEN', 'ACKNOWLEDGED'] },
     };
-    const [rows, openCount, ackCount] = await Promise.all([
-      this.prisma.deliveryCostAllocation.findMany({
-        where,
-        orderBy: [{ exceptionAt: 'desc' }],
-        take: 100,
-      }),
-      this.prisma.deliveryCostAllocation.count({
-        where: { companyId, period: targetPeriod, exceptionStatus: 'OPEN' },
-      }),
-      this.prisma.deliveryCostAllocation.count({
-        where: { companyId, period: targetPeriod, exceptionStatus: 'ACKNOWLEDGED' },
-      }),
-    ]);
+    const [rows, openCount, ackCount] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.deliveryCostAllocation.findMany({
+            where,
+            orderBy: [{ exceptionAt: 'desc' }],
+            take: 100,
+          }),
+          tx.deliveryCostAllocation.count({
+            where: { companyId, period: targetPeriod, exceptionStatus: 'OPEN' },
+          }),
+          tx.deliveryCostAllocation.count({
+            where: { companyId, period: targetPeriod, exceptionStatus: 'ACKNOWLEDGED' },
+          }),
+        ]),
+    );
 
     const tracking = new Map<string, string>();
     if (rows.length > 0) {
-      const waybills = await this.prisma.waybill.findMany({
-        where: { id: { in: rows.map((r) => r.waybillId) }, companyId },
-        select: { id: true, trackingNumber: true },
-      });
+      const waybills = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where: { id: { in: rows.map((r) => r.waybillId) }, companyId },
+          select: { id: true, trackingNumber: true },
+        }),
+      );
       for (const w of waybills) tracking.set(w.id, w.trackingNumber);
     }
 
@@ -568,26 +609,31 @@ export class TripTruthService {
     if (!['OPEN', 'ACKNOWLEDGED', 'RESOLVED'].includes(status)) {
       throw new BadRequestException('status must be OPEN, ACKNOWLEDGED or RESOLVED');
     }
-    const existing = await this.prisma.deliveryCostAllocation.findFirst({
-      where: { waybillId, companyId },
-      select: { id: true, exceptionStatus: true, exceptionNote: true },
+    // Read-modify-write in ONE tenant context. Split across connections the
+    // row this check approved was not necessarily the row the update hit, and
+    // the read-back could return a row another request had just written.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.deliveryCostAllocation.findFirst({
+        where: { waybillId, companyId },
+        select: { id: true, exceptionStatus: true, exceptionNote: true },
+      });
+      if (!existing || !existing.exceptionStatus) {
+        throw new NotFoundException('No below-cost exception recorded for this trip');
+      }
+      await tx.deliveryCostAllocation.updateMany({
+        where: { waybillId, companyId },
+        data: {
+          exceptionStatus: status as 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED',
+          exceptionNote:
+            typeof dto.note === 'string' && dto.note.trim()
+              ? dto.note.trim().slice(0, 500)
+              : existing.exceptionNote,
+          exceptionBy: actorId ?? null,
+          exceptionAt: new Date(),
+        },
+      });
+      return tx.deliveryCostAllocation.findFirst({ where: { waybillId, companyId } });
     });
-    if (!existing || !existing.exceptionStatus) {
-      throw new NotFoundException('No below-cost exception recorded for this trip');
-    }
-    await this.prisma.deliveryCostAllocation.updateMany({
-      where: { waybillId, companyId },
-      data: {
-        exceptionStatus: status as 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED',
-        exceptionNote:
-          typeof dto.note === 'string' && dto.note.trim()
-            ? dto.note.trim().slice(0, 500)
-            : existing.exceptionNote,
-        exceptionBy: actorId ?? null,
-        exceptionAt: new Date(),
-      },
-    });
-    return this.prisma.deliveryCostAllocation.findFirst({ where: { waybillId, companyId } });
   }
 
   // ── Per-truck month-end pack + loaded/empty km (Slices 4–5) ─────────────
@@ -616,21 +662,27 @@ export class TripTruthService {
     const targetPeriod = period || this.currentPeriod();
     const { start, end } = this.periodRange(targetPeriod);
 
-    const [rows, companyDrivers, readings] = await Promise.all([
-      this.prisma.deliveryCostAllocation.findMany({ where: { companyId, period: targetPeriod } }),
-      this.prisma.driver.findMany({ where: { companyId }, select: { id: true } }),
-      this.prisma.tripCostEntry.findMany({
-        where: { companyId, occurredAt: { gte: start, lt: end }, odometerKm: { not: null } },
-        select: { driverId: true, odometerKm: true, occurredAt: true },
-      }),
-    ]);
+    const [rows, companyDrivers, readings] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.deliveryCostAllocation.findMany({ where: { companyId, period: targetPeriod } }),
+          tx.driver.findMany({ where: { companyId }, select: { id: true } }),
+          tx.tripCostEntry.findMany({
+            where: { companyId, occurredAt: { gte: start, lt: end }, odometerKm: { not: null } },
+            select: { driverId: true, odometerKm: true, occurredAt: true },
+          }),
+        ]),
+    );
     const companyDriverIds = companyDrivers.map((d) => d.id);
 
     const services = companyDriverIds.length
-      ? await this.prisma.vehicleService.findMany({
-          where: { driverId: { in: companyDriverIds }, servicedAt: { gte: start, lt: end } },
-          select: { driverId: true, cost: true, kmAtService: true, servicedAt: true },
-        })
+      ? await this.prisma.withTenant(companyId, (tx) =>
+          tx.vehicleService.findMany({
+            where: { driverId: { in: companyDriverIds }, servicedAt: { gte: start, lt: end } },
+            select: { driverId: true, cost: true, kmAtService: true, servicedAt: true },
+          }),
+        )
       : [];
 
     // Odometer evidence per driver: fuel-entry readings + service readings.
@@ -713,10 +765,12 @@ export class TripTruthService {
 
     const driverIds = [...trucks.keys()];
     const driverDetails = driverIds.length
-      ? await this.prisma.driver.findMany({
-          where: { companyId, id: { in: driverIds } },
-          select: { id: true, name: true, vehicleReg: true },
-        })
+      ? await this.prisma.withTenant(companyId, (tx) =>
+          tx.driver.findMany({
+            where: { companyId, id: { in: driverIds } },
+            select: { id: true, name: true, vehicleReg: true },
+          }),
+        )
       : [];
     const detailOf = new Map(driverDetails.map((d) => [d.id, d]));
 
@@ -839,9 +893,23 @@ export class TripTruthService {
 
   // ── Helpers ──────────────────────────────────────────────────────────────
 
-  private async findDelivered(companyId: string, start: Date, end: Date): Promise<DeliveredWaybill[]>;
-  private async findDelivered(companyId: string, start: Date, end: Date, idsOnly: true): Promise<{ id: string }[]>;
-  private async findDelivered(companyId: string, start: Date, end: Date, idsOnly = false) {
+  private async findDelivered(
+    companyId: string, start: Date, end: Date,
+    idsOnly?: false, tx?: Prisma.TransactionClient,
+  ): Promise<DeliveredWaybill[]>;
+  private async findDelivered(
+    companyId: string, start: Date, end: Date,
+    idsOnly: true, tx?: Prisma.TransactionClient,
+  ): Promise<{ id: string }[]>;
+  /**
+   * `scoped`, not `withTenant`: callers in listTrips and getTruckPack already
+   * hold a transaction, and a nested interactive transaction would pin a
+   * second pooled connection the outer one is still holding.
+   */
+  private async findDelivered(
+    companyId: string, start: Date, end: Date,
+    idsOnly = false, tx?: Prisma.TransactionClient,
+  ) {
     // A delivery counts in the period it was delivered: POD timestamp when
     // present, else the last status update. (The commercial dashboard keys
     // on createdAt; Trip Truth deliberately uses delivery time.)
@@ -854,18 +922,22 @@ export class TripTruthService {
       ],
     };
     if (idsOnly) {
-      return this.prisma.waybill.findMany({ where, select: { id: true } });
+      return this.prisma.scoped(companyId, tx, (db) =>
+        db.waybill.findMany({ where, select: { id: true } }),
+      );
     }
-    return this.prisma.waybill.findMany({
-      where,
-      select: {
-        id: true, trackingNumber: true, totalAmount: true, senderName: true,
-        senderAddress: true, recipientAddress: true,
-        senderLat: true, senderLng: true, recipientLat: true, recipientLng: true,
-        weight: true, podDeliveredAt: true, updatedAt: true,
-        manifestWaybills: { select: { manifest: { select: { driverId: true } } } },
-      },
-    }) as Promise<DeliveredWaybill[]>;
+    return this.prisma.scoped(companyId, tx, (db) =>
+      db.waybill.findMany({
+        where,
+        select: {
+          id: true, trackingNumber: true, totalAmount: true, senderName: true,
+          senderAddress: true, recipientAddress: true,
+          senderLat: true, senderLng: true, recipientLat: true, recipientLng: true,
+          weight: true, podDeliveredAt: true, updatedAt: true,
+          manifestWaybills: { select: { manifest: { select: { driverId: true } } } },
+        },
+      }),
+    ) as Promise<DeliveredWaybill[]>;
   }
 
   private currentPeriod(): string {

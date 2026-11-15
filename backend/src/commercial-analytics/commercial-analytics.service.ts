@@ -24,23 +24,29 @@ export class CommercialAnalyticsService {
   // ═══════════════════════════════════════════════════════════════════════
 
   async getConfig(companyId: string) {
-    let cfg = await this.prisma.commercialConfig.findUnique({
-      where: { companyId },
-    });
-    if (!cfg) {
-      cfg = await this.prisma.commercialConfig.create({
-        data: { companyId },
+    // One tenant context for the read-then-create so the row this company
+    // lazily gets cannot be created for a company it does not belong to.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      let cfg = await tx.commercialConfig.findUnique({
+        where: { companyId },
       });
-    }
-    return cfg;
+      if (!cfg) {
+        cfg = await tx.commercialConfig.create({
+          data: { companyId },
+        });
+      }
+      return cfg;
+    });
   }
 
   async updateConfig(companyId: string, dto: any) {
-    return this.prisma.commercialConfig.upsert({
-      where: { companyId },
-      create: withCompanyId(companyId, dto),
-      update: withCompanyId(companyId, dto),
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.commercialConfig.upsert({
+        where: { companyId },
+        create: withCompanyId(companyId, dto),
+        update: withCompanyId(companyId, dto),
+      }),
+    );
   }
 
 
@@ -56,23 +62,27 @@ export class CommercialAnalyticsService {
     const { start: prevStart, end: prevEnd } = this.periodRange(prevPeriod);
 
     // Current period metrics
-    const [waybills, invoiceAgg, prevInvoiceAgg] = await Promise.all([
-      this.prisma.waybill.findMany({
-        where: { companyId, status: 'DELIVERED', createdAt: { gte: start, lt: end } },
-        select: {
-          id: true, totalAmount: true, senderAddress: true,
-          recipientAddress: true, weight: true, createdAt: true,
-        },
-      }),
-      this.prisma.invoice.aggregate({
-        where: { companyId, status: 'PAID', paidAt: { gte: start, lt: end } },
-        _sum: { total: true }, _count: { id: true },
-      }),
-      this.prisma.invoice.aggregate({
-        where: { companyId, status: 'PAID', paidAt: { gte: prevStart, lt: prevEnd } },
-        _sum: { total: true }, _count: { id: true },
-      }),
-    ]);
+    const [waybills, invoiceAgg, prevInvoiceAgg] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.waybill.findMany({
+            where: { companyId, status: 'DELIVERED', createdAt: { gte: start, lt: end } },
+            select: {
+              id: true, totalAmount: true, senderAddress: true,
+              recipientAddress: true, weight: true, createdAt: true,
+            },
+          }),
+          tx.invoice.aggregate({
+            where: { companyId, status: 'PAID', paidAt: { gte: start, lt: end } },
+            _sum: { total: true }, _count: { id: true },
+          }),
+          tx.invoice.aggregate({
+            where: { companyId, status: 'PAID', paidAt: { gte: prevStart, lt: prevEnd } },
+            _sum: { total: true }, _count: { id: true },
+          }),
+        ]),
+    );
 
     const totalRevenue = invoiceAgg._sum.total || 0;
     const prevRevenue = prevInvoiceAgg._sum.total || 0;
@@ -208,15 +218,19 @@ export class CommercialAnalyticsService {
     const prevPeriod = this.prevPeriod(targetPeriod);
     const { start: prevStart, end: prevEnd } = this.periodRange(prevPeriod);
 
-    const [quotes, prevQuotes] = await Promise.all([
-      this.prisma.quote.findMany({
-        where: { companyId, createdAt: { gte: start, lt: end } },
-        select: { id: true, price: true, accepted: true, clientName: true },
-      }),
-      this.prisma.quote.count({
-        where: { companyId, createdAt: { gte: prevStart, lt: prevEnd } },
-      }),
-    ]);
+    const [quotes, prevQuotes] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.quote.findMany({
+            where: { companyId, createdAt: { gte: start, lt: end } },
+            select: { id: true, price: true, accepted: true, clientName: true },
+          }),
+          tx.quote.count({
+            where: { companyId, createdAt: { gte: prevStart, lt: prevEnd } },
+          }),
+        ]),
+    );
 
     const total = quotes.length;
     const accepted = quotes.filter(q => q.accepted).length;
@@ -253,18 +267,24 @@ export class CommercialAnalyticsService {
   // ═══════════════════════════════════════════════════════════════════════
 
   async getRateCardPerformance(companyId: string) {
-    const rateCards = await this.prisma.rateCard.findMany({
-      where: { companyId },
-      select: {
-        id: true, name: true, fromZone: true, toZone: true,
-        basePrice: true, pricePerKg: true, isActive: true,
-      },
-    });
-
-    const quotes = await this.prisma.quote.findMany({
-      where: { companyId },
-      select: { price: true, accepted: true, fromAddress: true, toAddress: true },
-    });
+    // Both reads feed one report, so they share a single tenant context —
+    // the rate cards and the quotes must come from the same company.
+    const { rateCards, quotes } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => ({
+        rateCards: await tx.rateCard.findMany({
+          where: { companyId },
+          select: {
+            id: true, name: true, fromZone: true, toZone: true,
+            basePrice: true, pricePerKg: true, isActive: true,
+          },
+        }),
+        quotes: await tx.quote.findMany({
+          where: { companyId },
+          select: { price: true, accepted: true, fromAddress: true, toAddress: true },
+        }),
+      }),
+    );
 
     // Calculate utilisation per rate card (simplified: match by zone)
     const cards = rateCards.map(rc => {
@@ -319,17 +339,21 @@ export class CommercialAnalyticsService {
     const months: { period: string; revenue: number }[] = [];
     const now = new Date();
 
-    for (let i = 11; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const end = new Date(d.getFullYear(), d.getMonth() + 1, 1);
-      const period = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    // One tenant context for the whole 12-month sweep: opening one per month
+    // would mean twelve round trips to set the same RLS variable.
+    await this.prisma.withTenant(companyId, async (tx) => {
+      for (let i = 11; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        const end = new Date(d.getFullYear(), d.getMonth() + 1, 1);
+        const period = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 
-      const agg = await this.prisma.invoice.aggregate({
-        where: { companyId, status: 'PAID', paidAt: { gte: d, lt: end } },
-        _sum: { total: true },
-      });
-      months.push({ period, revenue: agg._sum.total || 0 });
-    }
+        const agg = await tx.invoice.aggregate({
+          where: { companyId, status: 'PAID', paidAt: { gte: d, lt: end } },
+          _sum: { total: true },
+        });
+        months.push({ period, revenue: agg._sum.total || 0 });
+      }
+    });
 
     // Simple linear regression + seasonal adjustment
     const values = months.map(m => m.revenue);
@@ -397,10 +421,12 @@ export class CommercialAnalyticsService {
     }
 
     // Pipeline (accepted quotes not yet invoiced — future revenue)
-    const pipeline = await this.prisma.quote.aggregate({
-      where: { companyId, accepted: true },
-      _sum: { price: true }, _count: { id: true },
-    });
+    const pipeline = await this.prisma.withTenant(companyId, (tx) =>
+      tx.quote.aggregate({
+        where: { companyId, accepted: true },
+        _sum: { price: true }, _count: { id: true },
+      }),
+    );
 
     const monthlyGrowthRate = yMean > 0
       ? Math.round((slope / yMean) * 1000) / 10 : 0;
@@ -429,14 +455,16 @@ export class CommercialAnalyticsService {
     const d60 = new Date(now); d60.setDate(d60.getDate() - 60);
     const d90 = new Date(now); d90.setDate(d90.getDate() - 90);
 
-    const invoices = await this.prisma.invoice.findMany({
-      where: { companyId },
-      select: {
-        clientName: true, total: true, status: true,
-        createdAt: true, paidAt: true, dueDate: true,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const invoices = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.findMany({
+        where: { companyId },
+        select: {
+          clientName: true, total: true, status: true,
+          createdAt: true, paidAt: true, dueDate: true,
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
 
     // Group by client
     const clientMap: Record<string, any[]> = {};

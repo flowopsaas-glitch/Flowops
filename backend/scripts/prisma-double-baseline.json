@@ -1,5 +1,5 @@
 {
-  "_why": "Test doubles that define withTenant but not scoped. A service using scoped against one of these fails with \"scoped is not a function\" — invisibly, if the call sits in a try/catch. This list must SHRINK; it must never grow.",
+  "_why": "Test doubles that define withTenant but not scoped. A service using scoped against one of these fails with \"scoped is not a function\" \u2014 invisibly, if the call sits in a try/catch. This list must SHRINK; it must never grow.",
   "_howToFix": "Add scoped to the double: reuse the tx when one is given, otherwise delegate to its withTenant. See src/testing/fake-prisma.ts for the reference implementation.",
   "missingScoped": [
     "src/accounting-integrations/accounting-integrations.service.spec.ts",
@@ -18,7 +18,6 @@
     "src/invoices/invoices.service.spec.ts",
     "src/live-tracking/live-tracking.service.spec.ts",
     "src/logistics-analytics/logistics-analytics.service.spec.ts",
-    "src/maintenance/maintenance.service.spec.ts",
     "src/manifests/manifests.service.spec.ts",
     "src/onboarding/onboarding.service.spec.ts",
     "src/order-flow/order-flow.service.spec.ts",

@@ -157,6 +157,7 @@ function makePrisma(seed: {
   };
 
   const boundTenants: string[] = [];
+  const savepoints: string[] = [];
   const prisma: any = {
     maintenanceAsset: {
       findFirst: async ({ where, include }: any = {}) => {
@@ -301,9 +302,24 @@ function makePrisma(seed: {
       boundTenants.push(companyId);
       return fn(prisma);
     },
+
+    // Mirrors PrismaService.scoped: joins the caller's transaction when one is
+    // passed, opens one when it is not. Sharing one in-memory `state` either
+    // way is faithful here — what the specs assert on is which rows each
+    // company can reach, not connection identity.
+    scoped: async (companyId: string, tx: any, fn: (client: any) => Promise<any>) =>
+      (tx ? fn(tx) : prisma.withTenant(companyId, fn)),
+
+    // Raw SQL, only used here for SAVEPOINT / ROLLBACK TO / RELEASE. The
+    // statements are recorded so a spec can prove the retry path brackets
+    // each attempt — see "recovers a job-number collision".
+    $executeRawUnsafe: async (sql: string) => {
+      savepoints.push(sql);
+      return 1;
+    },
   };
 
-  return { prisma, state, boundTenants };
+  return { prisma, state, boundTenants, savepoints };
 }
 
 function asset(overrides: Record<string, any> = {}) {
@@ -1340,5 +1356,158 @@ describe('concurrent status transitions', () => {
     );
     expect(cancelled).toHaveLength(1);
     expect(state.jobs[0].status).toBe('CANCELLED');
+  });
+});
+
+// ── Tenant context ────────────────────────────────────────────────────────
+//
+// `boundTenants` records every company the double was asked to bind. It is
+// the cheapest possible proof of the property these conversions exist for:
+// every query now runs with app.company_id set, and a helper called from inside
+// an open transaction JOINS it (`scoped`) rather than opening a second one —
+// which would pin two pooled connections and deadlock under load.
+
+describe('tenant context', () => {
+  it('binds the company on a standalone read', async () => {
+    const { prisma, boundTenants } = makePrisma({
+      assets: [asset()],
+      jobs: [job()],
+    });
+    const service = new MaintenanceService(prisma);
+
+    await service.getJob(COMPANY, 'job-1');
+
+    // Called straight from the controller there is no caller transaction, so
+    // the read must open one itself rather than run unprotected.
+    expect(boundTenants).toEqual([COMPANY]);
+  });
+
+  it('completeJob binds once, with its helpers joining that transaction', async () => {
+    const { prisma, boundTenants } = makePrisma({
+      assets: [asset()],
+      jobs: [
+        job({
+          status: 'IN_PROGRESS',
+          startedAt: new Date('2026-11-01T07:00:00.000Z'),
+          reportedAt: new Date('2026-11-01T06:00:00.000Z'),
+        }),
+      ],
+    });
+    const service = new MaintenanceService(prisma);
+
+    await service.completeJob(COMPANY, ACTOR, 'job-1', {
+      workPerformed: 'Replaced seal kit',
+      completedAt: new Date('2026-11-01T09:30:00.000Z').toISOString(),
+      warrantyTermDays: 30,
+    });
+
+    // ONE binding, despite the method touching requireJob, the meter, the
+    // conditional status claim, the audit event and getJob for the response.
+    // Each of those opening its own context would mean five nested
+    // transactions where the real client would deadlock.
+    expect(boundTenants).toEqual([COMPANY]);
+  });
+
+  it('listAssets binds once, with lastServiceByAsset joining that transaction', async () => {
+    const { prisma, boundTenants } = makePrisma({ assets: [asset()], jobs: [] });
+    const service = new MaintenanceService(prisma);
+
+    await service.listAssets(COMPANY);
+
+    // listAssets reads the register and then asks a private helper for the
+    // last service per unit. If that helper opened its own context this would
+    // be 2 — a nested transaction per fleet page.
+    expect(boundTenants).toEqual([COMPANY]);
+  });
+
+  it('binds the company on asset writes too', async () => {
+    const { prisma, boundTenants } = makePrisma({ assets: [asset()] });
+    const service = new MaintenanceService(prisma);
+
+    await service.recordMeter(COMPANY, ACTOR, 'asset-1', { reading: 1250, source: 'MANUAL' as any });
+
+    expect(boundTenants).toEqual([COMPANY]);
+  });
+
+  it('never binds a company other than the caller’s', async () => {
+    const { prisma, boundTenants } = makePrisma({
+      assets: [asset({ companyId: 'other-co' })],
+      jobs: [job({ companyId: 'other-co' })],
+    });
+    const service = new MaintenanceService(prisma);
+
+    await service.listAssets(COMPANY);
+    await service.getJob(COMPANY, 'job-1').catch(() => undefined);
+    await service.summary(COMPANY).catch(() => undefined);
+
+    expect(boundTenants.length).toBeGreaterThan(0);
+    expect(new Set(boundTenants)).toEqual(new Set([COMPANY]));
+  });
+});
+
+// ── Job-number allocation under collision ─────────────────────────────────
+//
+// The retry loop runs INSIDE createJob's tenant transaction now. On PostgreSQL
+// that is only safe because each attempt is bracketed by a savepoint: a failed
+// INSERT aborts the whole transaction, and without a rollback point the second
+// attempt would be refused with "current transaction is aborted" (25P02).
+// These tests make the double collide on the first number and assert that the
+// retry both happened and was bracketed.
+
+describe('job number allocation', () => {
+  it('brackets every attempt with a savepoint so a collision can be retried', async () => {
+    const { prisma, state, savepoints } = makePrisma({ assets: [asset()], jobs: [] });
+    const service = new MaintenanceService(prisma);
+
+    // The double always hands back the same "highest" number, so the derived
+    // next number collides with the row the previous attempt just inserted —
+    // the same shape as two cards raised in the same second.
+    let calls = 0;
+    prisma.maintenanceJob.create = async ({ data }: any) => {
+      calls += 1;
+      if (calls === 1) {
+        const err: any = new Error('Unique constraint failed');
+        err.code = 'P2002';
+        throw err;
+      }
+      const row = { id: 'job-1', createdAt: NOW, ...data };
+      state.jobs.push(row);
+      return row;
+    };
+
+    const created = await service.createJob(COMPANY, ACTOR, {
+      assetId: 'asset-1',
+      type: 'BREAKDOWN',
+      faultDescription: 'Hydraulic leak at the mast',
+    } as any);
+
+    expect(calls).toBe(2); // retried, not given up on
+    expect(created).toBeTruthy();
+    expect(savepoints).toEqual([
+      'SAVEPOINT job_number_attempt_0',
+      'ROLLBACK TO SAVEPOINT job_number_attempt_0',
+      'RELEASE SAVEPOINT job_number_attempt_0',
+      'SAVEPOINT job_number_attempt_1',
+      'RELEASE SAVEPOINT job_number_attempt_1',
+    ]);
+  });
+
+  it('gives up with a Conflict after the attempt budget, not a raw P2002', async () => {
+    const { prisma } = makePrisma({ assets: [asset()], jobs: [] });
+    const service = new MaintenanceService(prisma);
+
+    prisma.maintenanceJob.create = async () => {
+      const err: any = new Error('Unique constraint failed');
+      err.code = 'P2002';
+      throw err;
+    };
+
+    await expect(
+      service.createJob(COMPANY, ACTOR, {
+        assetId: 'asset-1',
+        type: 'BREAKDOWN',
+        faultDescription: 'Hydraulic leak at the mast',
+      } as any),
+    ).rejects.toThrow(/Could not allocate a job number/);
   });
 });
