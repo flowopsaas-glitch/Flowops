@@ -79,8 +79,22 @@ function makeHarness(opts: {
     ],
   };
 
+  // Shared by the top level and by `tx`. The pre-claim read runs on its own
+  // connection, deliberately OUTSIDE the approval transaction: it has to be
+  // able to observe a count another caller has already flipped to APPROVED,
+  // which is what lets the loser of a race report `alreadyApproved` instead of
+  // throwing. Inside the transaction it would be serialised behind the winner
+  // and that path would be unreachable.
+  const cycleCountFindFirst = jest.fn(async ({ where }: any) => {
+    if (where.id !== cc.id) return null;
+    if (where.companyId && where.companyId !== cc.companyId) return null;
+    if (where.status && where.status !== cc.status) return null;
+    return { ...cc, lines: cc.lines.map((l) => ({ ...l })) };
+  });
+
   const tx = {
     cycleCount: {
+      findFirst: cycleCountFindFirst,
       updateMany: jest.fn(async ({ where, data }: any) => {
         cycleCountUpdates.push({ where, data });
         if (
@@ -138,16 +152,9 @@ function makeHarness(opts: {
   // which would look like a failure but prove nothing about behaviour.
   const prisma = {
     ...tx,
-    cycleCount: {
-      ...tx.cycleCount,
-      findFirst: jest.fn(async ({ where }: any) => {
-        if (where.id !== cc.id) return null;
-        if (where.companyId && where.companyId !== cc.companyId) return null;
-        if (where.status && where.status !== cc.status) return null;
-        return { ...cc, lines: cc.lines.map((l) => ({ ...l })) };
-      }),
-    },
+    cycleCount: { ...tx.cycleCount, findFirst: cycleCountFindFirst },
     withTenant: jest.fn(async (_companyId: string, fn: any) => fn(tx)),
+    scoped: jest.fn(async (_companyId: string, _t: any, fn: any) => fn(tx)),
   };
 
   return {

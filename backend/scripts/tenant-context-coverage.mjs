@@ -118,17 +118,32 @@ function walk(dir) {
 }
 
 /**
- * The character span of a `withTenant(...)` call: from its open paren to the
+ * The character span of a tenant-context call: from its open paren to the
  * matching close. Using the call's own parens (rather than the callback's
  * braces) covers both body shapes —
  *   withTenant(id, async (tx) => { ... })   block body
  *   withTenant(id, (tx) => tx.a.update())   expression body
  * — because in both the call's closing paren comes after the callback ends.
  * Anything inside the span runs with `app.company_id` set.
+ *
+ * `scoped(companyId, tx, fn)` counts as well, and it matters that it does.
+ * `scoped` is the tenant-scoping primitive for a helper that may or may not be
+ * handed a transaction: pass a `tx` and the query joins it, omit one and
+ * `withTenant` is opened. Either way app.company_id is set — that is the whole
+ * point of the helper, and it is stated in its own doc comment. Counting only
+ * `withTenant` therefore under-reported coverage for the code using the helper
+ * as intended, and did so in a way that punished the right pattern: the
+ * warehouse-management conversion showed five "bare" operations that were in
+ * fact fully scoped.
+ *
+ * Note what this does NOT change: `scoped` reusing a caller's tx opens no new
+ * transaction, so nesting `scoped` inside `withTenant` is safe and is the
+ * designed usage. Only `withTenant` inside `withTenant` deadlocks, and that is
+ * rls-nesting-check.mjs's job, not this file's.
  */
-function withTenantSpans(source) {
+function tenantContextSpans(source) {
   const spans = [];
-  const re = /\.withTenant\s*\(/g;
+  const re = /\.(?:withTenant|scoped)\s*\(/g;
   for (let m = re.exec(source); m; m = re.exec(source)) {
     const open = m.index + m[0].length - 1; // m[0] ends at the call's '('
     let depth = 0;
@@ -181,8 +196,26 @@ for (const file of files) {
   // Match against the comment-blanked copy; report against the original, so the
   // snippet a developer sees is the real line of code.
   const scan = blankComments(source);
-  const spans = withTenantSpans(scan);
+  const spans = tenantContextSpans(scan);
   const exemptReason = platformByFile.get(rel);
+
+  // Identifiers declared as a transaction client in this file, e.g.
+  //   `recordMovement(..., db: Prisma.TransactionClient)`.
+  //
+  // An op written through one of these is scoped by CONTRACT, not by anything
+  // visible at the call site: in this codebase a Prisma.TransactionClient is
+  // only ever obtained from withTenant, so the context is real even though the
+  // establishing span is in the caller. Without this rule a helper that takes
+  // its client as a parameter is reported bare no matter how carefully every
+  // caller scopes it — which is what warehouse-management's `recordMovement`
+  // looked like after all six of its callers were converted. The alternative
+  // would be wrapping the body in `scoped` purely to satisfy this scanner, and
+  // `scoped` with a tx supplied is a no-op: a real wrapper is not worth
+  // replacing with a decorative one.
+  const txClientParams = new Set();
+  for (const m of scan.matchAll(/(\w+)\s*:\s*(?:Prisma\.)?TransactionClient\b/g)) {
+    txClientParams.add(m[1]);
+  }
 
   for (const match of scan.matchAll(CALL)) {
     const model = match[1];
@@ -190,12 +223,24 @@ for (const file of files) {
     const op = match[0].match(/\.(\w+)\s*\($/)?.[1] ?? '?';
     const line = source.slice(0, match.index).split('\n').length;
     const inSpan = spans.some(([a, b]) => match.index >= a && match.index <= b);
+    // `this.prisma.x.op(` -> 'this.prisma'; `db.x.op(` -> 'db'.
+    const receiver = match[0].startsWith('this.')
+      ? 'this.prisma'
+      : match[0].slice(0, match[0].indexOf('.'));
+    const viaTxParam = txClientParams.has(receiver);
+    const txParamReason = viaTxParam
+      ? 'through a Prisma.TransactionClient parameter: context comes from the caller, '
+        + 'which can only have obtained it from withTenant'
+      : '';
 
     let cls;
     let detail;
     if (inSpan) {
       cls = 'contextualised';
-      detail = 'inside withTenant(): app.company_id is set, RLS is active';
+      detail = 'inside a tenant context (withTenant/scoped): app.company_id is set, RLS is active';
+    } else if (viaTxParam) {
+      cls = 'contextualised';
+      detail = txParamReason;
     } else if (exemptReason) {
       cls = 'exempt';
       detail = exemptReason;

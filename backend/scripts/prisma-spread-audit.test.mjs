@@ -50,16 +50,29 @@ const backend = join(dirname(fileURLToPath(import.meta.url)), '..');
  */
 const BASELINE = {
   'src/branches/branches.service.ts': 2,
+  'src/claims/claims.service.ts': 2,
   'src/driver-safety/driver-safety.service.ts': 2,
   'src/email-hub/email-hub.service.ts': 2,
   'src/logistics-ops/logistics-ops.service.ts': 1,
   'src/manifests/manifests.service.ts': 1,
   'src/notifications/notifications.service.ts': 1,
   'src/owner/owner.service.ts': 1,
-  'src/rail/rail-slot.service.ts': 1,
+  'src/rail/rail-change.service.ts': 1,
+  'src/rail/rail-manifest.service.ts': 2,
+  'src/rail/rail-slot.service.ts': 2,
+  'src/rail/rail-telemetry.service.ts': 1,
   'src/shipments/shipments.service.ts': 1,
-  'src/warehouse-management/warehouse-management.service.ts': 2,
+  'src/warehouse-management/warehouse-management.service.ts': 3,
 };
+// RAISED — not because code got worse, but because the scanner got
+// STRICTER. It previously matched only `this.prisma.<model>.<op>(`, so every
+// write made through a transaction client (`tx.`, `db.`) was invisible to it.
+// Converting warehouse-management to RLS exposed this: the file dropped out of
+// the report entirely and looked like a fix, when in truth its spreads had
+// merely gone unseen. `txClientNames` now resolves transaction-client bindings
+// per file, which recovered 10 findings across claims, rail and warehouse that
+// were always there. These entries record the gap honestly so it can be closed;
+// none is a new spread, and none is the defect class (unknown-key is still 0).
 
 
 const FIXTURE_DIR = join(backend, 'src', '__spread-audit-fixture__');
@@ -141,6 +154,79 @@ export class ProbeService {
 `, (findings) => {
     assert.equal(findings.length, 0,
       `a Json column is free-form; got ${JSON.stringify(findings)}`);
+  });
+});
+
+test('prisma spread audit: SEES a spread written through a transaction client', () => {
+  // THE BLIND SPOT. A scanner that only knew `this.prisma.` reported nothing
+  // for a `tx.<model>.<op>` write, so converting a module to RLS made it look
+  // like its spreads had been fixed when they had only gone invisible. Files
+  // are counted here, so "no findings for this file" and "this file is clean"
+  // were the same signal — the worst possible failure mode for a ratchet,
+  // because it fails silently and in the direction of looking better.
+  withFixture(`
+@Injectable()
+export class ProbeService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async broken(id: string) {
+    const patch = { notARealColumn: 1 };
+    return this.prisma.withTenant('c-1', async (tx) =>
+      tx.waybill.update({ where: { id }, data: { ...patch } }));
+  }
+}
+`, (findings) => {
+    const bad = findings.filter((f) => f.kind === 'unknown-key');
+    assert.equal(bad.length, 1,
+      `a bad column written through tx must still be caught; got ${JSON.stringify(findings)}`);
+    assert.match(bad[0].detail, /notARealColumn/);
+  });
+});
+
+test('prisma spread audit: SEES a spread through a scoped/threaded client', () => {
+  // `scoped(companyId, tx, (db) => ...)` and a hand-threaded
+  // `db: any = this.prisma` are the other two binding forms in use.
+  withFixture(`
+@Injectable()
+export class ProbeService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async broken(id: string, tx: Prisma.TransactionClient) {
+    const patch = { notARealColumn: 1 };
+    return this.prisma.scoped('c-1', tx, async (db) =>
+      db.waybill.update({ where: { id }, data: { ...patch } }));
+  }
+}
+`, (findings) => {
+    const bad = findings.filter((f) => f.kind === 'unknown-key');
+    assert.equal(bad.length, 1,
+      `a bad column written through a scoped db must still be caught; got ${JSON.stringify(findings)}`);
+    assert.match(bad[0].detail, /notARealColumn/);
+  });
+});
+
+test('prisma spread audit: does NOT treat an unrelated local as a prisma client', () => {
+  // The flip side of resolving names: a variable called `tx` that is not a
+  // transaction client must not widen what gets audited. Here `tx` is a
+  // money amount, and the real occurrence of the name is never bound as a
+  // client — so the unknown column must NOT be reported, proving the scanner
+  // is not matching on the bare identifier alone.
+  withFixture(`
+@Injectable()
+export class ProbeService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async fine(id: string) {
+    const tx = { total: 10 };
+    return this.prisma.waybill.update({ where: { id }, data: { notARealColumn: tx.total } });
+  }
+}
+`, (findings) => {
+    const viaTxClient = findings.filter(
+      (f) => f.kind === 'unknown-key' && f.expr.includes('tx.'),
+    );
+    assert.equal(viaTxClient.length, 0,
+      `a non-client local must not be treated as a delegate; got ${JSON.stringify(findings)}`);
   });
 });
 
