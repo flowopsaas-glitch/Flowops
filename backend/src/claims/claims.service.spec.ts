@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { ClaimsService } from './claims.service';
+import { tenantAware } from '../testing/tenant-double';
 import type { CreateClaimDto } from './dto/claims.dto';
 
 /**
@@ -130,6 +131,10 @@ function makePrisma(seed: { waybills?: any[]; claims?: any[]; creditNotes?: any[
       },
     },
   };
+  // The double is its own transaction client ($transaction hands the callback
+  // `prisma` itself), so withTenant does the same — every assertion keeps
+  // inspecting the one set of fakes.
+  tenantAware(prisma, prisma);
 
   return { prisma, state };
 }
