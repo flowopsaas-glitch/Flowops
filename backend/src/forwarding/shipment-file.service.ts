@@ -33,9 +33,12 @@ export class ShipmentFileService {
     const year = new Date().getFullYear();
     const prefix = direction === 'EXPORT' ? 'EXP' : 'IMP';
     const yearStart = new Date(year, 0, 1);
-    const count = await this.prisma.shipmentFile.count({
-      where: { companyId, createdAt: { gte: yearStart } },
-    });
+    const count = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.count({ where: { companyId, createdAt: { gte: yearStart } } }));
+    // Derived from a count, so two files created together get the same number.
+    // Unlike a claim or version number there is no unique index to collide
+    // against, so it cannot be retried — closing this properly needs a
+    // per-tenant sequence, the way skuSequences does for SKUs.
     return `${prefix}-${year}-${String(count + 1).padStart(5, '0')}`;
   }
 
@@ -44,15 +47,16 @@ export class ShipmentFileService {
   async create(companyId: string, dto: CreateShipmentFileDto) {
     await this.assertEntitled(companyId);
     const fileNumber = await this.nextFileNumber(companyId, dto.direction);
-    return this.prisma.shipmentFile.create({
-      data: {
-        ...dto,
-        fileNumber,
-        companyId,
-        etd: dto.etd ? new Date(dto.etd) : null,
-        eta: dto.eta ? new Date(dto.eta) : null,
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.create({
+        data: {
+          ...dto,
+          fileNumber,
+          companyId,
+          etd: dto.etd ? new Date(dto.etd) : null,
+          eta: dto.eta ? new Date(dto.eta) : null,
+        },
+      }));
   }
 
   async list(companyId: string, filters: ListFilters) {
@@ -68,28 +72,30 @@ export class ShipmentFileService {
         { consigneeName: { contains: filters.q, mode: 'insensitive' } },
       ];
     }
-    return this.prisma.shipmentFile.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      take: 100,
-      include: {
-        _count: { select: { containers: true, cargo: true, charges: true, documents: true } },
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+        include: {
+          _count: { select: { containers: true, cargo: true, charges: true, documents: true } },
+        },
+      }));
   }
 
   async get(companyId: string, id: string) {
     await this.assertEntitled(companyId);
-    const file = await this.prisma.shipmentFile.findFirst({
-      where: { id, companyId },
-      include: {
-        containers: true,
-        cargo: true,
-        charges: true,
-        documents: { orderBy: { createdAt: 'desc' } },
-        milestones: { orderBy: { reachedAt: 'asc' } },
-      },
-    });
+    const file = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findFirst({
+        where: { id, companyId },
+        include: {
+          containers: true,
+          cargo: true,
+          charges: true,
+          documents: { orderBy: { createdAt: 'desc' } },
+          milestones: { orderBy: { reachedAt: 'asc' } },
+        },
+      }));
     if (!file) throw new NotFoundException('Shipment file not found');
     return file;
   }
@@ -100,7 +106,8 @@ export class ShipmentFileService {
     const data: any = { ...dto };
     if (dto.etd !== undefined) data.etd = dto.etd ? new Date(dto.etd) : null;
     if (dto.eta !== undefined) data.eta = dto.eta ? new Date(dto.eta) : null;
-    const { count } = await this.prisma.shipmentFile.updateMany({ where: { id, companyId }, data });
+    const { count } = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.updateMany({ where: { id, companyId }, data }));
     if (count === 0) throw new NotFoundException('Shipment file not found');
     return this.get(companyId, id);
   }
@@ -114,10 +121,11 @@ export class ShipmentFileService {
     // A cancelled file is terminal. The status is part of the WHERE so a
     // milestone racing this call cannot land afterwards and quietly un-cancel
     // the file — the old plain update on the id alone always won.
-    const { count } = await this.prisma.shipmentFile.updateMany({
-      where: { id, companyId, status: { not: 'CANCELLED' } as any },
-      data: { status: 'CANCELLED' },
-    });
+    const { count } = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.updateMany({
+        where: { id, companyId, status: { not: 'CANCELLED' } as any },
+        data: { status: 'CANCELLED' },
+      }));
     if (count === 0) {
       throw new ConflictException('The shipment file changed while it was being cancelled.');
     }
@@ -169,7 +177,7 @@ export class ShipmentFileService {
 
     // Tracked event (surfaces in AI Control Tower; best-effort).
     try {
-      await (this.prisma as any).aiEvent.create({
+      await this.prisma.withTenant(companyId, (tx) => (tx as any).aiEvent.create({
         data: {
           companyId,
           type: 'FORWARDING_MILESTONE',
@@ -180,7 +188,7 @@ export class ShipmentFileService {
           sourceId: id,
           resolved: true,
         },
-      });
+      }));
     } catch { /* event logging is best-effort */ }
 
     return updated;
@@ -191,15 +199,17 @@ export class ShipmentFileService {
   async attachDocument(companyId: string, id: string, dto: { type: string; fileName: string; fileKey: string }) {
     await this.assertEntitled(companyId);
     await this.get(companyId, id);
-    return this.prisma.shipmentDocument.create({
-      data: { fileId: id, type: dto.type, fileName: dto.fileName, fileKey: dto.fileKey },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentDocument.create({
+        data: { fileId: id, type: dto.type, fileName: dto.fileName, fileKey: dto.fileKey },
+      }));
   }
 
   async removeDocument(companyId: string, id: string, documentId: string) {
     await this.assertEntitled(companyId);
     await this.get(companyId, id);
-    await this.prisma.shipmentDocument.deleteMany({ where: { id: documentId, fileId: id } });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentDocument.deleteMany({ where: { id: documentId, fileId: id } }));
     return { deleted: true };
   }
 
@@ -213,15 +223,16 @@ export class ShipmentFileService {
   async createDeliveryFromFile(companyId: string, id: string) {
     await this.assertEntitled(companyId);
     const file = await this.get(companyId, id);
-    const collection = await this.prisma.collection.create({
-      data: {
-        companyId,
-        clientName: file.consigneeName || 'Consignee',
-        clientPhone: '',
-        pickupAddress: file.pod || 'To be confirmed',
-        notes: `Domestic leg for forwarding file ${file.fileNumber} (${file.direction} ${file.mode}). Complete consignee phone & address.`,
-      },
-    });
+    const collection = await this.prisma.withTenant(companyId, (tx) =>
+      tx.collection.create({
+        data: {
+          companyId,
+          clientName: file.consigneeName || 'Consignee',
+          clientPhone: '',
+          pickupAddress: file.pod || 'To be confirmed',
+          notes: `Domestic leg for forwarding file ${file.fileNumber} (${file.direction} ${file.mode}). Complete consignee phone & address.`,
+        },
+      }));
     return { collectionId: collection.id, fileNumber: file.fileNumber };
   }
 }

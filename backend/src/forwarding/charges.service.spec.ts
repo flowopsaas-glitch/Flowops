@@ -1,31 +1,45 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ChargesService } from './charges.service';
+import { tenantAware } from '../testing/tenant-double';
 
 describe('ChargesService invoice generation', () => {
-  const file = { id: 'file-1', fileNumber: 'F-001', consigneeName: 'Consignee Ltd' };
+  const file = { id: 'file-1', companyId: 'company-1', fileNumber: 'F-001', consigneeName: 'Consignee Ltd' };
   const charges = [
     { currency: 'ZAR', sell: 100, invoiceTo: 'Customer Ltd' },
     { currency: 'ZAR', sell: 50, invoiceTo: 'Customer Ltd' },
   ];
 
   function makeHarness(chargeRows: any[] = charges) {
+    // The real ownership filter is `where: { id, companyId }`, so the double
+    // has to honour companyId to be able to tell an in-tenant file from an
+    // out-of-tenant one. A findFirst that returned the file unconditionally
+    // could not express the thing these tests exist to check.
+    const findFile = jest.fn(async ({ where }: any) =>
+      where?.id === file.id && where?.companyId === file.companyId ? file : null,
+    );
+    // shipmentFile is on tx as well as on the double: the real transaction
+    // client exposes every model, and assertFile() reaches it from inside the
+    // tenant context as well as before it.
     const tx = {
       $queryRaw: jest.fn().mockResolvedValue([]),
+      shipmentFile: { findFirst: findFile },
       invoice: {
         findFirst: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue({ id: 'invoice-1', invoiceNumber: 'F-001-INV' }),
       },
       shipmentCharge: { findMany: jest.fn().mockResolvedValue(chargeRows) },
     };
-    const prisma = {
-      shipmentFile: { findFirst: jest.fn().mockResolvedValue(file) },
-      shipmentCharge: {
-        findMany: jest.fn().mockResolvedValue(chargeRows),
-        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+    const prisma = tenantAware(
+      {
+        shipmentFile: { findFirst: findFile },
+        shipmentCharge: {
+          findMany: jest.fn().mockResolvedValue(chargeRows),
+          deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
       },
-      $transaction: jest.fn(async (callback: (client: any) => unknown) => callback(tx)),
-    } as unknown as PrismaService & { __tx: typeof tx };
+      tx,
+    ) as unknown as PrismaService & { __tx: typeof tx };
     (prisma as any).__tx = tx;
     return { service: new ChargesService(prisma), prisma, tx };
   }
@@ -60,11 +74,12 @@ describe('ChargesService invoice generation', () => {
   });
 
   it('does not generate an invoice for a file outside the caller tenant', async () => {
-    const { service, prisma } = makeHarness();
-    (prisma.shipmentFile.findFirst as jest.Mock).mockResolvedValue(null);
+    const { service, tx } = makeHarness();
 
     await expect(service.generateInvoice('company-2', 'file-1')).rejects.toThrow(NotFoundException);
-    expect((prisma as any).$transaction).not.toHaveBeenCalled();
+    // The real point: no invoice is minted for a file this tenant does not own.
+    expect(tx.invoice.create).not.toHaveBeenCalled();
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
   });
 
   it('reads the charges inside the lock, not before it', async () => {
@@ -151,10 +166,10 @@ describe('ChargesService charge removal', () => {
   const file = { id: 'file-1', fileNumber: 'F-001', consigneeName: 'Consignee Ltd' };
 
   function makeHarness(deleteCount: number) {
-    const prisma = {
+    const prisma = tenantAware({
       shipmentFile: { findFirst: jest.fn().mockResolvedValue(file) },
       shipmentCharge: { findMany: jest.fn().mockResolvedValue([]), deleteMany: jest.fn().mockResolvedValue({ count: deleteCount }) },
-    } as unknown as PrismaService;
+    }) as unknown as PrismaService;
     return { service: new ChargesService(prisma), prisma };
   }
 
@@ -185,10 +200,10 @@ describe('ChargesService totals', () => {
   const file = { id: 'file-1', fileNumber: 'F-001', consigneeName: 'Consignee Ltd' };
 
   function makeHarness(rows: any[]) {
-    const prisma = {
+    const prisma = tenantAware({
       shipmentFile: { findFirst: jest.fn().mockResolvedValue(file) },
       shipmentCharge: { findMany: jest.fn().mockResolvedValue(rows), deleteMany: jest.fn() },
-    } as unknown as PrismaService;
+    }) as unknown as PrismaService;
     return { service: new ChargesService(prisma), prisma };
   }
 

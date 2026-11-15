@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { NotFoundException } from '@nestjs/common';
 import { CustomsService } from './customs.service';
+import { tenantAware } from '../testing/tenant-double';
 import { estimateImportDuty, SA_VAT_RATE, SA_IMPORT_UPLIFTMENT } from '../public-tools/sa-import-duty';
 
 /**
@@ -30,13 +31,13 @@ const cargo = (over: Partial<any> = {}) => ({
 });
 
 function makeService(file: any) {
-  const prisma: any = {
+  const prisma: any = tenantAware({
     shipmentFile: {
       findFirst: jest.fn(async ({ where }: any) =>
         file && where.id === file.id && where.companyId === file.companyId ? file : null,
       ),
     },
-  };
+  });
   const svc = Object.create(CustomsService.prototype) as CustomsService;
   Object.assign(svc as any, { prisma });
   return { svc, prisma };

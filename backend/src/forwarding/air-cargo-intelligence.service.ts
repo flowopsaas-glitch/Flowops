@@ -434,7 +434,8 @@ export class AirCargoIntelligenceService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async trackFlight(companyId: string, fileId: string): Promise<FlightTrackingResult> {
-    const file = await this.prisma.shipmentFile.findFirst({
+    const file = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findFirst({
       where: { id: fileId, companyId, mode: 'AIR' },
       select: {
         id: true, fileNumber: true, vesselVoyage: true, // vesselVoyage stores flight number for AIR mode
@@ -442,7 +443,7 @@ export class AirCargoIntelligenceService {
         grossWeightKg: true, volumeCbm: true,
         milestones: { orderBy: { reachedAt: 'desc' }, take: 1 },
       },
-    });
+    }));
 
     if (!file) throw new Error('Shipment file not found or not air mode');
 
@@ -689,10 +690,11 @@ export class AirCargoIntelligenceService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async generateAwbData(companyId: string, fileId: string): Promise<AwbData> {
-    const file = await this.prisma.shipmentFile.findFirst({
+    const file = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findFirst({
       where: { id: fileId, companyId, mode: 'AIR' },
       include: { cargo: true, charges: true },
-    });
+    }));
 
     if (!file) throw new Error('Air shipment file not found');
 
@@ -778,10 +780,11 @@ export class AirCargoIntelligenceService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async getCustomsPreClearance(companyId: string, fileId: string): Promise<CustomsPreClearance> {
-    const file = await this.prisma.shipmentFile.findFirst({
+    const file = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findFirst({
       where: { id: fileId, companyId, mode: 'AIR' },
       include: { cargo: true, documents: true, milestones: { orderBy: { reachedAt: 'desc' }, take: 1 } },
-    });
+    }));
 
     if (!file) throw new Error('Air shipment file not found');
 
@@ -856,14 +859,15 @@ export class AirCargoIntelligenceService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async getUldTracking(companyId: string, fileId: string): Promise<UldUnit[]> {
-    const file = await this.prisma.shipmentFile.findFirst({
+    const file = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findFirst({
       where: { id: fileId, companyId, mode: 'AIR' },
       select: {
         id: true, fileNumber: true, status: true,
         vesselVoyage: true, pol: true, pod: true,
         containers: true, // ULDs stored as "containers" in the shared schema
       },
-    });
+    }));
 
     if (!file) throw new Error('Air shipment file not found');
 
@@ -929,6 +933,9 @@ export class AirCargoIntelligenceService {
   async monitorInTransitFlights() {
     this.logger.log('✈️ AIR CARGO INTELLIGENCE: Monitoring in-transit air shipments...');
 
+    // Like the vessel sweep, this reads across tenants by design — one airport
+    // congestion feed serves everyone and a cron has no tenant to scope by.
+    // Each write below re-enters the tenant of the file it is updating.
     const airFiles = await this.prisma.shipmentFile.findMany({
       where: { mode: 'AIR', status: { in: ['DEPARTED', 'LOADED', 'CARGO_RECEIVED'] } },
       select: { id: true, companyId: true, fileNumber: true, vesselVoyage: true, pod: true, eta: true, etd: true },
@@ -944,7 +951,8 @@ export class AirCargoIntelligenceService {
 
         // Flag files at critically congested airports
         if (congestion && congestion.congestionLevel === 'CRITICAL') {
-          await this.prisma.shipmentFile.update({
+          await this.prisma.withTenant(file.companyId, (tx) =>
+            tx.shipmentFile.update({
             where: { id: file.id },
             data: {
               aiRiskScore: Math.min(100, Math.round(congestion.totalAvgDelayHours * 1.2)),
@@ -952,7 +960,7 @@ export class AirCargoIntelligenceService {
                 `Cargo handling: ${congestion.avgCargoHandlingHours}h, Customs: ${congestion.avgCustomsClearanceHours}h. ` +
                 `Plan for ${congestion.totalAvgDelayHours}h total ground time.`,
             },
-          });
+            }));
           alertCount++;
         }
 
@@ -960,14 +968,15 @@ export class AirCargoIntelligenceService {
         if (file.eta && hoursInTransit > 0) {
           const expectedHours = (new Date(file.eta).getTime() - (etd?.getTime() || Date.now())) / 3_600_000;
           if (hoursInTransit > expectedHours * 1.5 && hoursInTransit > 12) {
-            await this.prisma.shipmentFile.update({
+            await this.prisma.withTenant(file.companyId, (tx) =>
+              tx.shipmentFile.update({
               where: { id: file.id },
               data: {
                 aiRiskScore: Math.min(100, Math.round(70 + (hoursInTransit - expectedHours) / 2)),
                 aiRiskNote: `Air cargo has been in transit ${Math.round(hoursInTransit)}h (expected ~${Math.round(expectedHours)}h). ` +
                   `Possible transit delay, missed connection, or off-load. Contact airline.`,
               },
-            });
+              }));
             alertCount++;
           }
         }

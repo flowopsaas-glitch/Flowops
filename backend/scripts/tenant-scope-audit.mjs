@@ -57,7 +57,7 @@ const ROOT = process.argv.includes('--root')
   ? process.argv[process.argv.indexOf('--root') + 1]
   : 'src';
 
-const OPS = ['update', 'updateMany', 'delete', 'deleteMany', 'findUnique', 'findFirst'];
+const OPS = ['update', 'updateMany', 'delete', 'deleteMany', 'findUnique', 'findFirst', 'findMany'];
 const CALL = new RegExp(
   `(?:this\\.)?(?:prisma|tx|db|trx)\\.(\\w+)\\.(${OPS.join('|')})\\s*\\(`,
   'g',
@@ -104,6 +104,146 @@ function extractArgs(source, startIndex) {
 }
 
 const stripStrings = (s) => s.replace(/'[^']*'|"[^"]*"|`[^`]*`/g, "''");
+
+/**
+ * The `where` clause of a Prisma argument object, and only the where clause.
+ *
+ * Slicing from `where:` to the end of the arguments also captured `select`,
+ * `include`, `orderBy`, `take` and `data`. That made the "already scoped" test
+ * below answer the wrong question: a query like
+ *
+ *     where: { mode: 'OCEAN' }, select: { id: true, companyId: true }
+ *
+ * was waved through as tenant-scoped because the word companyId appeared
+ * somewhere in the arguments. It does not — selecting a column is not
+ * filtering by it. That query reads across every tenant on the platform, and
+ * the audit was reporting it as nothing at all.
+ *
+ * So: find the top-level `where:` key and take only its balanced object.
+ */
+/**
+ * Index of the TOP-LEVEL `where:` key, or -1.
+ *
+ * A plain regex search for the first `where:` finds the first one ANYWHERE,
+ * which for `findMany({ where, include: { jobs: { where: { status } } } })` is
+ * the nested one inside `include`. That object is a filter on the joined rows,
+ * not on the rows being fetched, so reading it answers a question nobody
+ * asked — and reporting the top-level query as unscoped.
+ */
+function topLevelWhereKey(text) {
+  const clean = stripStrings(text);
+  let depth = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '{' || ch === '[') depth++;
+    else if (ch === '}' || ch === ']') depth--;
+    else if (depth === 1 && /^where\s*:/.test(clean.slice(i))) return i;
+  }
+  return -1;
+}
+
+function whereClause(args, methodText = '') {
+  const at = topLevelWhereKey(args);
+  if (at >= 0) {
+    const obj = balancedObjectFrom(args, at);
+    // `where: { ...billableWhere, ... }` — the filter is assembled elsewhere,
+    // so the names it spreads have to be resolved too.
+    return `${obj}\n${variableDefinitions(spreadNames(obj), methodText)}`;
+  }
+  if (isShorthandWhere(args)) return variableDefinitions(['where'], methodText);
+  return args;
+}
+
+/** `findMany({ where, orderBy })` — the filter arrives as a bare identifier. */
+function isShorthandWhere(text) {
+  const clean = stripStrings(text);
+  let depth = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '{' || ch === '[') depth++;
+    else if (ch === '}' || ch === ']') depth--;
+    else if (depth === 1 && /^where\s*[,\}]/.test(clean.slice(i))) return true;
+  }
+  return false;
+}
+
+/** Take the balanced `{ … }` beginning at or after `from`. */
+function balancedObjectFrom(text, from) {
+  let i = text.indexOf('{', from);
+  if (i < 0) return text.slice(from); // `where: someVariable` — keep the old behaviour
+  let depth = 0;
+  for (let j = i; j < text.length; j++) {
+    const ch = text[j];
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return text.slice(from, j + 1);
+    }
+  }
+  return text.slice(from); // unbalanced: fall back rather than guess
+}
+
+const spreadNames = (text) => [...text.matchAll(/\.\.\.([A-Za-z_$][\w$]*)/g)].map((m) => m[1]);
+
+/**
+ * Every line of `methodText` that builds one of `names`: its declaration and
+ * each later mutation.
+ *
+ * This is what makes the shorthand form legible. A list endpoint assembles its
+ * filter over twenty lines and hands it over as `findMany({ where, take })`,
+ * so the arguments contain no `where:` at all and there is nothing to read.
+ * Taking the whole argument list does not help either — `orderBy`, `take` and
+ * `include` say nothing about tenancy.
+ *
+ * Resolving the variable answers the actual question: is the object handed to
+ * Prisma the one that names companyId?
+ */
+function variableDefinitions(names, methodText) {
+  if (!names.length) return '';
+  const lines = methodText.split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!names.some((n) => declaresOrMutates(lines[i], n))) continue;
+    // Extend to the end of the statement. `const where = {` on its own names
+    // nothing — the filter is written over the lines that follow, and a
+    // scanner that read only the declaration would report a correctly-scoped
+    // query as unscoped.
+    let j = i;
+    let chunk = lines[i];
+    let depth = bracketDepth(chunk);
+    while (depth > 0 && j + 1 < lines.length) {
+      j += 1;
+      chunk += `\n${lines[j]}`;
+      depth += bracketDepth(lines[j]);
+    }
+    out.push(chunk);
+    i = j;
+  }
+  // One level of indirection: `const billableWhere = { ...base }`.
+  const nested = spreadNames(out.join('\n')).filter((n) => !names.includes(n));
+  return nested.length
+    ? `${out.join('\n')}\n${variableDefinitions(nested, methodText)}`
+    : out.join('\n');
+}
+
+/** Net bracket depth of a line, so a statement can be followed to its end. */
+function bracketDepth(text) {
+  const clean = stripStrings(text);
+  let depth = 0;
+  for (const ch of clean) {
+    if (ch === '{' || ch === '[' || ch === '(') depth++;
+    else if (ch === '}' || ch === ']' || ch === ')') depth--;
+  }
+  return depth;
+}
+
+/** True when `line` declares `name` (`const where = { … }`) or mutates it (`where.status = …`). */
+function declaresOrMutates(line, name) {
+  const trimmed = line.trimStart();
+  if (trimmed.startsWith(`${name}.`) || trimmed.startsWith(`${name}[`)) return true;
+  if (new RegExp('(?:const|let|var)\\s+' + name + '\\b').test(line)) return true;
+  return new RegExp('\\b' + name + '\\s*=\\s*[{[]').test(line);
+}
 
 /** Identifiers in a `where` clause — the things a guarding statement could name. */
 function identifiersIn(whereText) {
@@ -306,13 +446,16 @@ for (const file of files) {
 
   for (const match of source.matchAll(CALL)) {
     const args = extractArgs(source, match.index);
-    const where = /where\s*:\s*/.test(args) ? args.slice(args.search(/where\s*:\s*/)) : args;
 
     const model = match[1];
     const op = match[2];
     const line = source.slice(0, match.index).split('\n').length;
     const method = enclosingMethod(lines, lineOffsets, line, match.index);
     const name = methodName(lines, method.start);
+
+    // Resolved after the method is known: the shorthand `{ where }` form can
+    // only be understood by looking at where that variable came from.
+    const where = whereClause(args, method.text);
 
     // RLS beats everything: inside withTenant the database enforces the boundary
     // whether or not the where clause repeats companyId. Checked BEFORE the

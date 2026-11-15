@@ -60,14 +60,15 @@ export class ClearingAgentHandoffTransport implements CustomsEdiTransport {
 
     // 3. Internal staff notification (bell), best-effort.
     try {
-      await this.prisma.notification.create({
-        data: {
-          companyId: cred.companyId,
-          title: `Declaration handed to clearing agent · ${declaration.lrn ?? declaration.id}`,
-          body: `SAD500 package ${emailed ? 'emailed to' : 'prepared for'} ${agent ?? 'the clearing agent'}. Awaiting SARS lodgement + MRN.`,
-          type: 'CUSTOMS_HANDOFF',
-        },
-      });
+      await this.prisma.withTenant(cred.companyId, (tx) =>
+        tx.notification.create({
+          data: {
+            companyId: cred.companyId,
+            title: `Declaration handed to clearing agent · ${declaration.lrn ?? declaration.id}`,
+            body: `SAD500 package ${emailed ? 'emailed to' : 'prepared for'} ${agent ?? 'the clearing agent'}. Awaiting SARS lodgement + MRN.`,
+            type: 'CUSTOMS_HANDOFF',
+          },
+        }));
     } catch (err: any) {
       this.logger.warn(`Handoff notification failed: ${err?.message ?? err}`);
     }

@@ -56,8 +56,10 @@ export class ForwardingOverviewService {
 
     // Pull the working set once: files (with cheap counts), containers (demurrage
     // inputs), declarations (customs queue) and open disbursements (exposure).
-    const [files, containers, declarations, openDisb] = await Promise.all([
-      this.prisma.shipmentFile.findMany({
+    // All four read from the same tenant, so they run inside one tenant
+    // context and stay parallel rather than being serialised into a chain.
+    const [files, containers, declarations, openDisb] = await this.prisma.withTenant(companyId, (tx) => Promise.all([
+      tx.shipmentFile.findMany({
         where: { companyId },
         orderBy: { createdAt: 'desc' },
         take: 500,
@@ -68,7 +70,7 @@ export class ForwardingOverviewService {
           _count: { select: { documents: true, cargo: true, containers: true } },
         },
       }),
-      this.prisma.shipmentContainer.findMany({
+      tx.shipmentContainer.findMany({
         where: { file: { companyId } },
         select: {
           id: true, containerNo: true, fileId: true,
@@ -76,15 +78,15 @@ export class ForwardingOverviewService {
           file: { select: { fileNumber: true, status: true } },
         },
       }),
-      this.prisma.customsDeclaration.findMany({
+      tx.customsDeclaration.findMany({
         where: { companyId },
         select: { id: true, fileId: true, status: true, lrn: true, mrn: true },
       }),
-      this.prisma.disbursement.findMany({
+      tx.disbursement.findMany({
         where: { companyId, status: { in: ['OUTSTANDING', 'INVOICED'] } },
         select: { amount: true },
       }),
-    ]);
+    ]));
 
     const fileById = new Map(files.map((f) => [f.id, f]));
     const open = files.filter((f) => !CLOSED_STATUSES.includes(f.status));
