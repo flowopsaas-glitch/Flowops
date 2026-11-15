@@ -221,11 +221,16 @@ describe('Waybill rating token is not served on row-shaped responses', () => {
   });
 
   it('the public rating lookup never selects the token into its response', () => {
-    const source = fs.readFileSync(path.join(__dirname, 'waybills.service.ts'), 'utf8');
+    // These two moved to waybill-public.service.ts when the tenant-scoped
+    // module was split from its three unauthenticated endpoints, so the guard
+    // follows them rather than quietly asserting against an empty slice — a
+    // slice that would still pass `not.toMatch` and prove nothing.
+    const source = fs.readFileSync(path.join(__dirname, 'waybill-public.service.ts'), 'utf8');
     const publicRating = source.slice(
       source.indexOf('async getPublicRating('),
       source.indexOf('async submitRating('),
     );
+    expect(publicRating).not.toBe('');
     expect(publicRating).toMatch(/select: \{/);
     expect(publicRating).not.toMatch(/ratingToken: true/);
   });

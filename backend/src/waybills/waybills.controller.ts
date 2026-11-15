@@ -12,6 +12,7 @@ import {
   RecordDeliveryDto,
   CommitInboxDto,
 } from './dto/waybill.dto';
+import { WaybillPublicService } from './waybill-public.service';
 import { WaybillsService } from './waybills.service';
 import { LabelService } from './label.service';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -28,6 +29,11 @@ export class WaybillsController {
   constructor(
     private readonly svc: WaybillsService,
     private readonly labels: LabelService,
+    // The three endpoints reachable without a tenant: rating pages and the
+    // public POD view. Kept apart from WaybillsService so the unscoped surface
+    // is one small named file rather than three exceptions buried in a large
+    // one — see that file's header for why they cannot carry a tenant.
+    private readonly publicSvc: WaybillPublicService,
   ) {}
 
   // ── Parcel label printing (PDF) ───────────────────────────────────
@@ -219,7 +225,7 @@ export class WaybillsController {
   @Public()
   @Get('waybills/rate/:token')
   getPublicRating(@Param('token') token: string) {
-    return this.svc.getPublicRating(token);
+    return this.publicSvc.getPublicRating(token);
   }
 
   /** POST /waybills/rate/:token — public, submits rating */
@@ -229,7 +235,7 @@ export class WaybillsController {
     @Param('token') token: string,
     @Body() body: { rating: number; note?: string },
   ) {
-    return this.svc.submitRating(token, body);
+    return this.publicSvc.submitRating(token, body);
   }
 
   /** POST /waybills/:id/notify-eta — dispatcher triggers ETA + stops-ahead */
@@ -288,7 +294,7 @@ export class WaybillsController {
   @Public()
   @Get('waybills/public/:id')
   publicView(@Param('id') id: string, @Query('t') token?: string) {
-    return this.svc.getPublicView(id, token);
+    return this.publicSvc.getPublicView(id, token);
   }
 
   // ── Inbox (AI extraction) ────────────────────────────────────────

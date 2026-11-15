@@ -1,8 +1,8 @@
 {
   "_why": "Remaining Phase 2 work. MECHANICAL must only fall, never rise.",
   "recorded": "2026-11-15",
-  "mechanical": 771,
+  "mechanical": 730,
   "global": 9,
-  "unclassified": 264,
-  "bare": 1044
+  "unclassified": 252,
+  "bare": 991
 }

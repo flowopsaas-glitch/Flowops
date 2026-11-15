@@ -47,6 +47,11 @@ export const PLATFORM_SCOPE = [
       'Payment callbacks arrive with a reference and no tenant context; the payment row is found by reference and carries its own companyId.',
   },
   {
+    file: 'src/waybills/waybill-public.service.ts',
+    reason:
+      'Public rating and proof-of-delivery pages. A customer opens these from a link with no session and no JWT, so there is no tenant in scope until the row is found by its unguessable ratingToken — the same shape as a Paystack callback arriving with a reference. Only the token lookups are unscoped; once a row is read its companyId is known and every later query runs through withTenant, including the rating write. Split out of waybills.service.ts so the exception is this file and nothing else.',
+  },
+  {
     file: 'src/alerting/alerting.service.ts',
     reason:
       'platformAlert is platform-level, and the sweeps that deactivate companies iterate companies rather than being scoped to one.',
@@ -154,12 +159,6 @@ export const METHOD_SCOPE = [
     file: 'src/fleet-maintenance/fleet-maintenance.service.ts',
     method: 'updateDriverNextService',
     reason: 'Private continuation of logService(companyId, dto) — the driver was resolved in that scoped call.',
-  },
-  {
-    file: 'src/waybills/waybills.service.ts',
-    method: 'aiExtract',
-    reason:
-      'Private. Only called from uploadInbox(companyId, file) with the id of the inbox row that method just created for that company, and from the deprecated stubExtract. The item cannot be another tenant’s.',
   },
   {
     file: 'src/forwarding/customs-declaration.service.ts',
