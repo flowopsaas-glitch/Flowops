@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';
 import { ConsolidationService } from './consolidation.service';
+import { tenantAware } from '../testing/tenant-double';
 import { PrismaService } from '../prisma/prisma.service';
 import { StateConflictError } from '../common/state-transition';
 
@@ -57,7 +58,7 @@ function makePrisma(files: File[]) {
     return true;
   };
 
-  const prisma = {
+  const prisma = tenantAware({
     shipmentFile: {
       findFirst: jest.fn(async ({ where }: any) => {
         const row = db.files.find((f) => matches(f, where));
@@ -78,20 +79,24 @@ function makePrisma(files: File[]) {
       ),
       count: jest.fn(async ({ where }: any) => db.files.filter((f) => matches(f, where ?? {})).length),
     },
-    // Must behave like the real interactive transaction: a throw inside the
-    // callback discards every write made inside it. A mock that simply
-    // forwards to the callback would let a rolled-back write survive and
-    // would make the atomicity test pass for the wrong reason.
-    $transaction: jest.fn(async (fn: any) => {
-      const snapshot = db.files.map((f) => ({ ...f }));
-      try {
-        return await fn(prisma);
-      } catch (err) {
-        db.files.length = 0;
-        db.files.push(...snapshot);
-        throw err;
-      }
-    }),
+  });
+
+  // Must behave like the real interactive transaction: a throw inside the
+  // callback discards every write made inside it. A mock that simply
+  // forwards to the callback would let a rolled-back write survive and
+  // would make the atomicity test pass for the wrong reason.
+  prisma.withTenant = async (companyId: string, fn: any) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('withTenant requires a non-empty companyId');
+    }
+    const snapshot = db.files.map((f) => ({ ...f }));
+    try {
+      return await fn(prisma);
+    } catch (err) {
+      db.files.length = 0;
+      db.files.push(...snapshot);
+      throw err;
+    }
   };
 
   return { prisma: prisma as any, db };

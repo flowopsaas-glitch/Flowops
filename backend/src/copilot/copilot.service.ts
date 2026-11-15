@@ -241,7 +241,12 @@ export class CopilotService {
       orderBy: { _count: { driverId: 'desc' } }, take: 5,
     });
     if (!grouped.length) return { answer: `No completed deliveries${tf.label ? ' ' + tf.label : ''} to rank drivers by yet.`, value: null, intent: 'top_drivers', matched: true };
-    const drivers = await this.prisma.driver.findMany({ where: { id: { in: grouped.map((g) => g.driverId!) } }, select: { id: true, name: true } });
+    // The ids came from a tenant-scoped groupBy, so they can only be this
+    // company's drivers — but "can only be" is an argument about the code
+    // above, not a guarantee the database enforces. Entering the tenant makes
+    // it one, and costs nothing.
+    const drivers = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({ where: { id: { in: grouped.map((g) => g.driverId!) } }, select: { id: true, name: true } }));
     const nameOf = new Map(drivers.map((d) => [d.id, d.name]));
     const rows = grouped.map((g) => ({ driver: nameOf.get(g.driverId!) ?? 'Unknown', deliveries: g._count._all }));
     return {

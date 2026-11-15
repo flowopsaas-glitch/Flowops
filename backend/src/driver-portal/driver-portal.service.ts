@@ -42,36 +42,62 @@ export class DriverPortalService {
   ) {}
 
   /**
+   * The tenant a driver belongs to.
+   *
+   * A driver-portal request carries a driver token, not a company token, so
+   * the company is not known until the driver row has been read — the same
+   * shape as a login looking a user up by email. Reading it once here means
+   * every query below runs inside that tenant instead of resting on
+   * `where: { driverId }` alone, which is an application filter the database
+   * does not enforce.
+   *
+   * It also keeps the boundary correct if a driver is ever moved between
+   * companies: the tenant comes from the current row, not from a claim minted
+   * when they last logged in.
+   */
+  private async tenantFor(driverId: string): Promise<string> {
+    const driver = await this.prisma.driver.findFirst({
+      where: { id: driverId },
+      select: { companyId: true },
+    });
+    if (!driver) throw new NotFoundException('Driver not found');
+    return driver.companyId;
+  }
+
+  /**
    * Returns all active jobs for a driver as a flat array.
    * The driver portal dashboard filters this array:
    *   - status === 'PENDING'    → rendered as "Collections"
    *   - status !== 'PENDING'    → rendered as "Deliveries"
    */
   async getDriverJobs(driverId: string) {
-    const [collections, shipments] = await Promise.all([
-      this.prisma.collection.findMany({
-        where: { driverId, status: { in: ['ASSIGNED', 'PENDING', 'IN_PROGRESS'] } },
-        orderBy: { createdAt: 'desc' },
-      }),
-      this.prisma.shipment.findMany({
-        where: { driverId, status: { in: ['PENDING', 'IN_TRANSIT'] } },
-        orderBy: { createdAt: 'desc' },
-      }),
-    ]);
+    const companyId = await this.tenantFor(driverId);
+    const [collections, shipments] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.collection.findMany({
+          where: { driverId, status: { in: ['ASSIGNED', 'PENDING', 'IN_PROGRESS'] } },
+          orderBy: { createdAt: 'desc' },
+        }),
+        tx.shipment.findMany({
+          where: { driverId, status: { in: ['PENDING', 'IN_TRANSIT'] } },
+          orderBy: { createdAt: 'desc' },
+        }),
+      ]));
 
     // Fetch waybill details separately (avoids Prisma include type issues)
     const wbIds = shipments.map(s => s.waybillId);
     const waybills = wbIds.length
-      ? await this.prisma.waybill.findMany({
-          where: { id: { in: wbIds } },
-          select: {
-            id: true, trackingNumber: true, status: true,
-            recipientName: true, recipientPhone: true, recipientAddress: true,
-            recipientLat: true, recipientLng: true,
-            senderName: true, senderAddress: true,
-            weight: true, totalAmount: true, codAmount: true, codCollected: true,
-          },
-        })
+      ? await this.prisma.withTenant(companyId, (tx) =>
+          tx.waybill.findMany({
+            where: { id: { in: wbIds } },
+            select: {
+              id: true, trackingNumber: true, status: true,
+              recipientName: true, recipientPhone: true, recipientAddress: true,
+              recipientLat: true, recipientLng: true,
+              senderName: true, senderAddress: true,
+              weight: true, totalAmount: true, codAmount: true, codCollected: true,
+            },
+          }))
       : [];
     const wbMap = Object.fromEntries(waybills.map(w => [w.id, w]));
 
@@ -129,14 +155,15 @@ export class DriverPortalService {
     });
 
     // ── Linehaul manifests assigned to this driver ──────────────────────────
-    const manifests = await this.prisma.manifest.findMany({
-      where: { driverId, dispatched: false },
-      include: {
-        branch: { select: { name: true, address: true } },
-        _count: { select: { waybills: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const manifests = await this.prisma.withTenant(companyId, (tx) =>
+      tx.manifest.findMany({
+        where: { driverId, dispatched: false },
+        include: {
+          branch: { select: { name: true, address: true } },
+          _count: { select: { waybills: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }));
 
     const linehaulJobs = manifests.map(m => ({
       id: m.id,
@@ -670,11 +697,13 @@ export class DriverPortalService {
 
   /** The driver's most recent cost entries (their own record, token-scoped). */
   async listDriverCosts(driverId: string, limit = 30) {
-    return this.prisma.tripCostEntry.findMany({
-      where: { driverId },
-      orderBy: { occurredAt: 'desc' },
-      take: Math.min(100, Math.max(1, limit)),
-    });
+    const companyId = await this.tenantFor(driverId);
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.tripCostEntry.findMany({
+        where: { driverId },
+        orderBy: { occurredAt: 'desc' },
+        take: Math.min(100, Math.max(1, limit)),
+      }));
   }
 
   /** GET /driver-portal/modes — the five crafts, what this driver may drive, and the active duty. */
@@ -894,12 +923,14 @@ export class DriverPortalService {
   }
 
   async getMessages(driverId: string, limit = 50, skip = 0) {
-    const msgs = await this.prisma.driverChatMessage.findMany({
-      where: { driverId },
-      orderBy: { createdAt: 'asc' },
-      take: limit,
-      skip,
-    });
+    const companyId = await this.tenantFor(driverId);
+    const msgs = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driverChatMessage.findMany({
+        where: { driverId },
+        orderBy: { createdAt: 'asc' },
+        take: limit,
+        skip,
+      }));
     return msgs;
   }
 

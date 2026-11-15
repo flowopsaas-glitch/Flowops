@@ -205,10 +205,11 @@ export class RailService {
     // Dangerous-goods readiness for the list badge. Only wagons that are themselves flagged are loaded
     // (a handful), never every wagon of every consignment.
     const dgWagons = rows.length
-      ? await this.prisma.wagon.findMany({
-          where: { consignmentId: { in: rows.map((r) => r.id) }, isDangerousGoods: true },
-          select: { consignmentId: true, wagonNumber: true, isDangerousGoods: true, unNumber: true, imdgClass: true, placardRef: true, emergencyContact24h: true, msdsDocumentUrl: true },
-        })
+      ? await this.prisma.withTenant(companyId, (tx) =>
+          tx.wagon.findMany({
+            where: { consignmentId: { in: rows.map((r) => r.id) }, isDangerousGoods: true },
+            select: { consignmentId: true, wagonNumber: true, isDangerousGoods: true, unNumber: true, imdgClass: true, placardRef: true, emergencyContact24h: true, msdsDocumentUrl: true },
+          }))
       : [];
     return rows.map((r) => {
       const dg = evaluateDangerousGoods(r, dgWagons.filter((w) => w.consignmentId === r.id));

@@ -48,10 +48,11 @@ Give up to 3 candidates, most likely first. Goods: "${description.slice(0, 400)}
    * score + note on the file so the console can rank by risk.
    */
   async assessRisk(companyId: string, fileId: string) {
-    const file = await this.prisma.shipmentFile.findFirst({
-      where: { id: fileId, companyId },
-      include: { milestones: true },
-    });
+    const file = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findFirst({
+        where: { id: fileId, companyId },
+        include: { milestones: true },
+      }));
     if (!file) throw new NotFoundException('Shipment file not found');
 
     let score = 0;
@@ -80,10 +81,11 @@ Give up to 3 candidates, most likely first. Goods: "${description.slice(0, 400)}
     if (ai?.note) aiNote = String(ai.note).slice(0, 300);
 
     const note = aiNote || (reasons.length ? reasons.join('; ') : 'No significant risk signals.');
-    await this.prisma.shipmentFile.update({
-      where: { id: fileId },
-      data: { aiRiskScore: score, aiRiskNote: note },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.update({
+        where: { id: fileId },
+        data: { aiRiskScore: score, aiRiskNote: note },
+      }));
     return { riskScore: score, riskNote: note, reasons };
   }
 

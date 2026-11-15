@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { claimTransition, claimTransitionOf } from '../common/state-transition';
 
@@ -11,8 +12,9 @@ import { claimTransition, claimTransitionOf } from '../common/state-transition';
 export class ConsolidationService {
   constructor(private readonly prisma: PrismaService) {}
 
-  private async getOwned(companyId: string, id: string) {
-    const f = await this.prisma.shipmentFile.findFirst({ where: { id, companyId } });
+  /** `tx` lets a caller fold this check into the transaction it already holds. */
+  private async getOwned(companyId: string, id: string, tx?: Prisma.TransactionClient) {
+    const f = await this.prisma.scoped(companyId, tx, (db) => db.shipmentFile.findFirst({ where: { id, companyId } }));
     if (!f) throw new NotFoundException('Shipment file not found');
     return f;
   }
@@ -27,10 +29,11 @@ export class ConsolidationService {
     if (f.masterFileId) throw new BadRequestException('A house file cannot also be a master. Detach it first.');
     return claimTransition(
       () =>
-        this.prisma.shipmentFile.updateMany({
-          where: { id, companyId, masterFileId: null },
-          data: { isMaster: true },
-        }),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.shipmentFile.updateMany({
+            where: { id, companyId, masterFileId: null },
+            data: { isMaster: true },
+          })),
       'That file became a house file while you were promoting it. Nothing was changed.',
     ).then(() => this.getOwned(companyId, id));
   }
@@ -56,7 +59,10 @@ export class ConsolidationService {
     // markAsMaster (or a competing attachHouse) loses instead of silently
     // producing a file that is both master and house, or a house under two
     // masters.
-    await this.prisma.$transaction(async (tx) => {
+    // withTenant, not a bare $transaction: both writes inside are filtered by
+    // companyId in their WHERE clause, and under RLS a statement that names no
+    // tenant is a statement the database will not let through.
+    await this.prisma.withTenant(companyId, async (tx) => {
       await tx.shipmentFile.updateMany({
         where: { id: masterId, companyId, masterFileId: null },
         data: { isMaster: true },
@@ -81,24 +87,27 @@ export class ConsolidationService {
 
   /** Remove a house from its master. */
   async detachHouse(companyId: string, masterId: string, houseId: string) {
-    await this.getOwned(companyId, masterId);
-    await this.prisma.shipmentFile.updateMany({
-      where: { id: houseId, companyId, masterFileId: masterId },
-      data: { masterFileId: null },
+    await this.prisma.withTenant(companyId, async (tx) => {
+      await this.getOwned(companyId, masterId, tx);
+      await tx.shipmentFile.updateMany({
+        where: { id: houseId, companyId, masterFileId: masterId },
+        data: { masterFileId: null },
+      });
     });
     return this.getConsolidation(companyId, masterId);
   }
 
   /** Master view: the master + its house files + an aggregated summary. */
   async getConsolidation(companyId: string, masterId: string) {
-    const master = await this.prisma.shipmentFile.findFirst({
-      where: { id: masterId, companyId },
-      include: {
-        houseFiles: {
-          include: { _count: { select: { containers: true, cargo: true } } },
+    const master = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findFirst({
+        where: { id: masterId, companyId },
+        include: {
+          houseFiles: {
+            include: { _count: { select: { containers: true, cargo: true } } },
+          },
         },
-      },
-    });
+      }));
     if (!master) throw new NotFoundException('Master file not found');
 
     const houses = (master as any).houseFiles || [];
@@ -113,7 +122,8 @@ export class ConsolidationService {
 
   /** Files that can be attached as houses to the given master (same tenant, free, not masters). */
   async attachableHouses(companyId: string, masterId: string) {
-    return this.prisma.shipmentFile.findMany({
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findMany({
       where: {
         companyId,
         id: { not: masterId },
@@ -124,6 +134,6 @@ export class ConsolidationService {
       select: { id: true, fileNumber: true, direction: true, mode: true, consigneeName: true, pod: true },
       orderBy: { createdAt: 'desc' },
       take: 50,
-    });
+      }));
   }
 }

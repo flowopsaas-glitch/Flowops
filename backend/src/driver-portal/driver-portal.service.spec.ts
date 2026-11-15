@@ -50,7 +50,13 @@ describe("DriverPortalService", () => {
         findMany: jest.fn().mockResolvedValue([]),
         update: jest.fn(),
       },
-      driver: { findFirst: jest.fn(), findMany: jest.fn(), findUnique: jest.fn() },
+      // tenantFor() resolves the tenant from the driver row, so this lookup has
+      // to answer with a company — and no other assertion in this suite reads it.
+      driver: {
+        findFirst: jest.fn(async () => ({ id: "driver-1", companyId: "company-1" })),
+        findMany: jest.fn(),
+        findUnique: jest.fn(),
+      },
       driverChatMessage: {
         findMany: jest.fn(),
         create: jest.fn(),
@@ -91,7 +97,7 @@ describe("DriverPortalService", () => {
         },
         $queryRaw: jest.fn(async () => []),
         driver: {
-          findFirst: jest.fn(async () => p.driver?.currentResult ?? { allowedModes: ['BAKKIE','TRUCK'], vehicleReg: 'CA-123' }),
+          findFirst: jest.fn(async () => p.driver?.currentResult ?? { id: "driver-1", companyId: "company-1", allowedModes: ['BAKKIE','TRUCK'], vehicleReg: 'CA-123' }),
           updateMany: jest.fn(async () => ({ count: 1 })),
         },
         driverDuty: {
@@ -105,8 +111,24 @@ describe("DriverPortalService", () => {
           create: jest.fn(async ({ data }: any) => ({ id: 'duty-new', status: 'ACTIVE', ...data })),
         },
       };
-      p.__tx = t;
-      return t;
+      // Reads that run inside withTenant() reach models this helper never
+      // stubbed. Fall through to the base double so an assertion written
+      // against `prisma.<model>` still sees the call.
+      const client = new Proxy(t, {
+        get: (target: any, prop: string) => {
+          if (!(prop in target)) return p[prop];
+          const base = p[prop];
+          const over = target[prop];
+          // Merged per model, not replaced: this helper only stubs the methods
+          // the linehaul path writes through, and a read moved into withTenant()
+          // must still reach the base double's findMany.
+          return base && over && typeof base === "object" && typeof over === "object"
+            ? { ...base, ...over }
+            : over;
+        },
+      });
+      p.__tx = client;
+      return client;
     }
     notifications = {
       notifyWaybillStatus: jest.fn().mockResolvedValue(undefined),

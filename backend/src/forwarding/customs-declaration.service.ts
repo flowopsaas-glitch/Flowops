@@ -1,4 +1,5 @@
 import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CustomsService } from './customs.service';
 import { CustomsEdiCredentialService } from './customs-edi/customs-edi-credential.service';
@@ -30,11 +31,13 @@ export class CustomsDeclarationService {
     private readonly transports: CustomsEdiTransportFactory,
   ) {}
 
-  private async getFile(companyId: string, fileId: string) {
-    const f = await this.prisma.shipmentFile.findFirst({
-      where: { id: fileId, companyId },
-      include: { cargo: true },
-    });
+  /** `tx` lets a caller fold this check into the transaction it already holds. */
+  private async getFile(companyId: string, fileId: string, tx?: Prisma.TransactionClient) {
+    const f = await this.prisma.scoped(companyId, tx, (db) =>
+      db.shipmentFile.findFirst({
+        where: { id: fileId, companyId },
+        include: { cargo: true },
+      }));
     if (!f) throw new NotFoundException('Shipment file not found');
     return f;
   }
@@ -64,10 +67,15 @@ export class CustomsDeclarationService {
       generatedAt: new Date().toISOString(),
     };
 
-    const existingDraft = await this.prisma.customsDeclaration.findFirst({
-      where: { fileId, status: 'DRAFT' },
-      orderBy: { createdAt: 'desc' },
-    });
+    // The draft lookup is unscoped by companyId in its WHERE — an oversight
+    // rather than a decision, since the declaration is a child of a file this
+    // tenant already proved it owns. Entering the tenant context here is what
+    // makes the omission harmless; the fileId came from getFile() above.
+    const existingDraft = await this.prisma.withTenant(companyId, (tx) =>
+      tx.customsDeclaration.findFirst({
+        where: { fileId, companyId, status: 'DRAFT' },
+        orderBy: { createdAt: 'desc' },
+      }));
 
     const data = {
       type: file.direction,
@@ -78,22 +86,31 @@ export class CustomsDeclarationService {
       vatTotal: estimate.totals.vat,
     };
 
+    // Updating the existing draft by id alone is the one place a bare write
+    // would be genuinely dangerous: the id came from a row found under a
+    // different filter than the one being written. The tenant context makes
+    // the write and the lookup agree.
     if (existingDraft) {
-      return this.prisma.customsDeclaration.update({ where: { id: existingDraft.id }, data });
+      return this.prisma.withTenant(companyId, (tx) =>
+        tx.customsDeclaration.update({ where: { id: existingDraft.id }, data }));
     }
-    return this.prisma.customsDeclaration.create({ data: { ...data, fileId, companyId } });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.customsDeclaration.create({ data: { ...data, fileId, companyId } }));
   }
 
   async getForFile(companyId: string, fileId: string) {
-    await this.getFile(companyId, fileId);
-    return this.prisma.customsDeclaration.findFirst({
-      where: { fileId, companyId },
-      orderBy: { createdAt: 'desc' },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.getFile(companyId, fileId, tx);
+      return tx.customsDeclaration.findFirst({
+        where: { fileId, companyId },
+        orderBy: { createdAt: 'desc' },
+      });
     });
   }
 
-  private async getDeclaration(companyId: string, id: string) {
-    const d = await this.prisma.customsDeclaration.findFirst({ where: { id, companyId } });
+  private async getDeclaration(companyId: string, id: string, tx?: Prisma.TransactionClient) {
+    const d = await this.prisma.scoped(companyId, tx, (db) =>
+      db.customsDeclaration.findFirst({ where: { id, companyId } }));
     if (!d) throw new NotFoundException('Declaration not found');
     return d;
   }
@@ -269,15 +286,16 @@ export class CustomsDeclarationService {
     // together (an automated CUSRES and an operator recording what the agent
     // told them) used to both write, and the notification went out for the one
     // that lost — so the app announced a status the declaration does not hold.
-    const { count } = await this.prisma.customsDeclaration.updateMany({
-      where: { id, companyId, status: existing.status as any },
-      data: {
-        status: status as any,
-        mrn: mrn ?? undefined,
-        responseNote: note ?? undefined,
-        responseAt: new Date(),
-      },
-    });
+    const { count } = await this.prisma.withTenant(companyId, (tx) =>
+      tx.customsDeclaration.updateMany({
+        where: { id, companyId, status: existing.status as any },
+        data: {
+          status: status as any,
+          mrn: mrn ?? undefined,
+          responseNote: note ?? undefined,
+          responseAt: new Date(),
+        },
+      }));
     if (count === 0) {
       throw new ConflictException(
         `The declaration was already moved to another status while this response was being recorded.`,
@@ -305,14 +323,15 @@ export class CustomsDeclarationService {
       /* best-effort */
     }
     try {
-      await (this.prisma as any).notification.create({
-        data: {
-          companyId,
-          title: `Customs ${status.toLowerCase()} · ${existing.lrn ?? id}`,
-          body: `SARS response recorded${mrn ? ` — MRN ${mrn}` : ''}.${note ? ` ${note}` : ''}`,
-          type: 'CUSTOMS_RESPONSE',
-        },
-      });
+      await this.prisma.withTenant(companyId, (tx) =>
+        (tx as any).notification.create({
+          data: {
+            companyId,
+            title: `Customs ${status.toLowerCase()} · ${existing.lrn ?? id}`,
+            body: `SARS response recorded${mrn ? ` — MRN ${mrn}` : ''}.${note ? ` ${note}` : ''}`,
+            type: 'CUSTOMS_RESPONSE',
+          },
+        }));
     } catch {
       /* best-effort */
     }

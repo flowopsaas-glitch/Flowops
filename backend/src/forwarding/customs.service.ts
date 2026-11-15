@@ -17,10 +17,11 @@ export class CustomsService {
 
 
   async estimate(companyId: string, fileId: string) {
-    const file = await this.prisma.shipmentFile.findFirst({
-      where: { id: fileId, companyId },
-      include: { cargo: true },
-    });
+    const file = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findFirst({
+        where: { id: fileId, companyId },
+        include: { cargo: true },
+      }));
     if (!file) throw new NotFoundException('Shipment file not found');
 
     // The duty arithmetic lives in ONE place (public-tools/sa-import-duty.ts),

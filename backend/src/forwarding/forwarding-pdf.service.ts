@@ -31,14 +31,20 @@ export class ForwardingPdfService {
 
 
   async generate(companyId: string, fileId: string, type: DocType) {
-    const file: any = await this.prisma.shipmentFile.findFirst({
-      where: { id: fileId, companyId },
-      include: { cargo: true, containers: true, charges: true },
-    });
-    if (!file) throw new NotFoundException('Shipment file not found');
-    file.company = await this.prisma.company.findUnique({
-      where: { id: companyId },
-      select: { name: true, brandName: true },
+    // Both reads in one tenant context: the file and the company it belongs to
+    // are two halves of the document header, and a PDF must not be stamped
+    // with a brand read from a different connection than the file.
+    const file: any = await this.prisma.withTenant(companyId, async (tx) => {
+      const found: any = await tx.shipmentFile.findFirst({
+        where: { id: fileId, companyId },
+        include: { cargo: true, containers: true, charges: true },
+      });
+      if (!found) throw new NotFoundException('Shipment file not found');
+      found.company = await tx.company.findUnique({
+        where: { id: companyId },
+        select: { name: true, brandName: true },
+      });
+      return found;
     });
 
     let estimate: any = null;

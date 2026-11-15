@@ -125,14 +125,15 @@ export class VesselTrackingService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async trackVessel(companyId: string, fileId: string): Promise<VesselTrackingResult> {
-    const file = await this.prisma.shipmentFile.findFirst({
+    const file = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipmentFile.findFirst({
       where: { id: fileId, companyId, mode: 'OCEAN' },
       select: {
         id: true, fileNumber: true, vesselVoyage: true, vesselMmsi: true,
         pol: true, pod: true, eta: true, etd: true, status: true,
         milestones: { orderBy: { reachedAt: 'desc' }, take: 1 },
       },
-    });
+      }));
 
     if (!file) throw new Error('Shipment file not found or not ocean mode');
 
@@ -388,27 +389,37 @@ export class VesselTrackingService {
     if (departedFiles.length === 0) return;
 
     // Filter to only those with CRITICAL congestion (in-memory, no extra queries)
-    const criticalUpdates: Array<{ id: string; aiRiskScore: number; aiRiskNote: string }> = [];
+    // The sweep itself is platform-wide on purpose: one vessel congestion feed
+    // serves every tenant, and this cron has no tenant to scope by. The
+    // companyId is therefore carried on every row so the writes that follow
+    // can still be tenant-scoped — reading across tenants is the job, writing
+    // across them is not.
+    const criticalUpdates: Array<{ id: string; companyId: string; aiRiskScore: number; aiRiskNote: string }> = [];
     for (const file of departedFiles) {
       const congestion = this.getPortCongestion(file.pod || '');
       if (congestion && congestion.congestionLevel === 'CRITICAL' && file.eta) {
         criticalUpdates.push({
           id: file.id,
+          companyId: file.companyId,
           aiRiskScore: Math.min(100, (congestion.avgWaitDays * 8)),
           aiRiskNote: `Port ${congestion.portName} critically congested (${congestion.avgWaitDays}d avg wait). Expect ${congestion.avgWaitDays} additional days beyond carrier ETA. Demurrage risk HIGH.`,
         });
       }
     }
 
-    // Batch update only critical shipments (parallel, 10 at a time)
+    // Batch update only critical shipments (parallel, 10 at a time).
+    // Each update enters the tenant of its own file, so a row cannot be
+    // written by a connection that never named the tenant that owns it.
     if (criticalUpdates.length > 0) {
       for (let i = 0; i < criticalUpdates.length; i += 10) {
         const batch = criticalUpdates.slice(i, i + 10);
         await Promise.allSettled(batch.map(u =>
-          this.prisma.shipmentFile.update({
-            where: { id: u.id },
-            data: { aiRiskScore: u.aiRiskScore, aiRiskNote: u.aiRiskNote },
-          }),
+          this.prisma.withTenant(u.companyId, (tx) =>
+            tx.shipmentFile.update({
+              where: { id: u.id },
+              data: { aiRiskScore: u.aiRiskScore, aiRiskNote: u.aiRiskNote },
+            }),
+          ),
         ));
       }
     }

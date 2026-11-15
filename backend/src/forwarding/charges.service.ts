@@ -1,14 +1,17 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
 export class ChargesService {
   constructor(private readonly prisma: PrismaService) {}
 
-  private async assertFile(companyId: string, fileId: string) {
-    const f = await this.prisma.shipmentFile.findFirst({ where: { id: fileId, companyId }, select: { id: true, fileNumber: true, consigneeName: true } });
-    if (!f) throw new NotFoundException('Shipment file not found');
-    return f;
+  private async assertFile(companyId: string, fileId: string, tx?: Prisma.TransactionClient) {
+    return this.prisma.scoped(companyId, tx, async (db) => {
+      const f = await db.shipmentFile.findFirst({ where: { id: fileId, companyId }, select: { id: true, fileNumber: true, consigneeName: true } });
+      if (!f) throw new NotFoundException('Shipment file not found');
+      return f;
+    });
   }
 
   /**
@@ -18,8 +21,9 @@ export class ChargesService {
    * scoping that is active today; a transitive guarantee is one refactor away
    * from becoming none.
    */
-  private chargesFor(companyId: string, fileId: string) {
-    return this.prisma.shipmentCharge.findMany({ where: { fileId, file: { companyId } } });
+  private chargesFor(companyId: string, fileId: string, tx?: Prisma.TransactionClient) {
+    return this.prisma.scoped(companyId, tx, (db) =>
+      db.shipmentCharge.findMany({ where: { fileId, file: { companyId } } }));
   }
 
   async addCharge(
@@ -27,24 +31,26 @@ export class ChargesService {
     fileId: string,
     dto: { description: string; currency?: string; cost?: number; sell?: number; invoiceTo?: string },
   ) {
-    await this.assertFile(companyId, fileId);
-    return this.prisma.shipmentCharge.create({
-      data: {
-        fileId,
-        description: dto.description,
-        currency: (dto.currency || 'ZAR').toUpperCase(),
-        cost: dto.cost ?? 0,
-        sell: dto.sell ?? 0,
-        invoiceTo: dto.invoiceTo ?? null,
-      },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.assertFile(companyId, fileId, tx);
+      return tx.shipmentCharge.create({
+        data: {
+          fileId,
+          description: dto.description,
+          currency: (dto.currency || 'ZAR').toUpperCase(),
+          cost: dto.cost ?? 0,
+          sell: dto.sell ?? 0,
+          invoiceTo: dto.invoiceTo ?? null,
+        },
+      });
     });
   }
 
   /** Returns whether the charge existed. A missing charge is not a deletion. */
   async removeCharge(companyId: string, fileId: string, chargeId: string) {
-    await this.assertFile(companyId, fileId);
-    const { count } = await this.prisma.shipmentCharge.deleteMany({
-      where: { id: chargeId, fileId, file: { companyId } },
+    const { count } = await this.prisma.withTenant(companyId, async (tx) => {
+      await this.assertFile(companyId, fileId, tx);
+      return tx.shipmentCharge.deleteMany({ where: { id: chargeId, fileId, file: { companyId } } });
     });
     if (count === 0) throw new NotFoundException('Charge not found on this file');
     return { deleted: true };
@@ -52,8 +58,10 @@ export class ChargesService {
 
   /** Per-currency cost / sell / margin totals + overall margin %. */
   async totals(companyId: string, fileId: string) {
-    await this.assertFile(companyId, fileId);
-    const charges = await this.chargesFor(companyId, fileId);
+    const charges = await this.prisma.withTenant(companyId, async (tx) => {
+      await this.assertFile(companyId, fileId, tx);
+      return this.chargesFor(companyId, fileId, tx);
+    });
     const byCurrency: Record<string, { currency: string; cost: number; sell: number; margin: number; marginPct: number }> = {};
     for (const c of charges) {
       const cur = c.currency || 'ZAR';
@@ -78,7 +86,11 @@ export class ChargesService {
     const file = await this.assertFile(companyId, fileId);
     const invoiceNumber = `${file.fileNumber}-INV`;
 
-    return this.prisma.$transaction(async (tx: any) => {
+    // withTenant, not a bare $transaction: the advisory lock below is scoped
+    // per company, so the transaction it guards must be running as that
+    // company. Under a bare $transaction the lock still works, but every
+    // statement inside it would be issuing writes no tenant was named for.
+    return this.prisma.withTenant(companyId, async (tx: any) => {
       // Share the invoice-sequence lock with ordinary and monthly invoice
       // creation. The file-derived number remains stable, and the lookup makes
       // retries idempotent after a successful first request.

@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 const DAY_MS = 86_400_000;
@@ -13,9 +14,12 @@ const DAY_MS = 86_400_000;
 export class DemurrageService {
   constructor(private readonly prisma: PrismaService) {}
 
-  private async assertFile(companyId: string, fileId: string) {
-    const f = await this.prisma.shipmentFile.findFirst({ where: { id: fileId, companyId }, select: { id: true } });
-    if (!f) throw new NotFoundException('Shipment file not found');
+  /** `tx` lets a caller fold this check into the transaction it already holds. */
+  private async assertFile(companyId: string, fileId: string, tx?: Prisma.TransactionClient) {
+    return this.prisma.scoped(companyId, tx, async (db) => {
+      const f = await db.shipmentFile.findFirst({ where: { id: fileId, companyId }, select: { id: true } });
+      if (!f) throw new NotFoundException('Shipment file not found');
+    });
   }
 
   async setTerms(
@@ -24,20 +28,26 @@ export class DemurrageService {
     containerId: string,
     dto: { freeDays?: number; perDiemRate?: number; availableFrom?: string | null; returnedAt?: string | null },
   ) {
-    await this.assertFile(companyId, fileId);
     const data: any = {};
     if (dto.freeDays !== undefined) data.freeDays = dto.freeDays;
     if (dto.perDiemRate !== undefined) data.perDiemRate = dto.perDiemRate;
     if (dto.availableFrom !== undefined) data.availableFrom = dto.availableFrom ? new Date(dto.availableFrom) : null;
     if (dto.returnedAt !== undefined) data.returnedAt = dto.returnedAt ? new Date(dto.returnedAt) : null;
-    await this.prisma.shipmentContainer.updateMany({ where: { id: containerId, fileId }, data });
-    return this.prisma.shipmentContainer.findFirst({ where: { id: containerId, fileId } });
+    // Demurrage terms decide real money, so the ownership check and the write
+    // share one transaction rather than leaving a window between them.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.assertFile(companyId, fileId, tx);
+      await tx.shipmentContainer.updateMany({ where: { id: containerId, fileId }, data });
+      return tx.shipmentContainer.findFirst({ where: { id: containerId, fileId } });
+    });
   }
 
   /** Compute accruing demurrage/detention per container + file totals. */
   async calcForFile(companyId: string, fileId: string) {
-    await this.assertFile(companyId, fileId);
-    const containers = await this.prisma.shipmentContainer.findMany({ where: { fileId } });
+    const containers = await this.prisma.withTenant(companyId, async (tx) => {
+      await this.assertFile(companyId, fileId, tx);
+      return tx.shipmentContainer.findMany({ where: { fileId } });
+    });
     const now = Date.now();
 
     const lines = containers.map((c) => {

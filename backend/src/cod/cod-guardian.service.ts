@@ -272,10 +272,11 @@ export class CodGuardianService {
     // BATCH: Fetch all COD transactions for these waybills in ONE query
     const waybillIds = collectedWaybills.slice(0, 50).map(w => w.id);
     const existingTransactions = waybillIds.length > 0
-      ? await this.prisma.codTransaction.findMany({
-          where: { waybillId: { in: waybillIds }, type: 'COLLECTION' },
-          select: { waybillId: true },
-        })
+      ? await this.prisma.withTenant(companyId, (tx) =>
+          tx.codTransaction.findMany({
+            where: { waybillId: { in: waybillIds }, type: 'COLLECTION' },
+            select: { waybillId: true },
+          }))
       : [];
     const txWaybillIds = new Set(existingTransactions.map(t => t.waybillId));
 

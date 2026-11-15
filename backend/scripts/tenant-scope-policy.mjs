@@ -106,6 +106,146 @@ export const HOUSEKEEPING_MODELS = ['refreshToken', 'driverRefreshToken', 'owner
  * producing findings.
  */
 export const METHOD_SCOPE = [
+  // ── Cross-tenant cron sweeps ──────────────────────────────────────────────
+  // These two read across every tenant on purpose: one vessel congestion feed
+  // and one airport congestion feed serve the whole platform, and a scheduled
+  // job has no tenant to scope by — there is no request and no JWT. Only the
+  // sweep read is exempt. Every write it performs re-enters the tenant of the
+  // row being updated (see withTenant(file.companyId, …) at each update), so
+  // the exemption covers the read that has no tenant, not the writes that do.
+  {
+    file: 'src/forwarding/vessel-tracking.service.ts',
+    method: 'monitorInTransitVessels',
+    reason:
+      'Scheduled congestion sweep across all ocean files. No tenant exists to scope by; the reads are the sweep.',
+  },
+  {
+    file: 'src/forwarding/air-cargo-intelligence.service.ts',
+    method: 'monitorInTransitFlights',
+    reason:
+      'Scheduled congestion sweep across all air files. No tenant exists to scope by; the reads are the sweep.',
+  },
+  {
+    file: 'src/ai/competitive-intelligence.service.ts',
+    method: 'weeklyIntelligenceSweep',
+    reason:
+      'Scheduled competitive-intelligence sweep. Enumerates active companies and then works per tenant; the enumeration is the job.',
+  },
+  {
+    file: 'src/ai/competitive-intelligence.service.ts',
+    method: 'runSweepForPlatform',
+    reason:
+      'Platform-wide intelligence sweep behind the owner surface. Enumerates active companies, then works per tenant.',
+  },
+  {
+    file: 'src/autopilot/autopilot.service.ts',
+    method: 'scheduledSweep',
+    reason:
+      'Scheduled autopilot sweep over every company that has autopilot enabled. Enumerates companies, then acts per tenant.',
+  },
+  {
+    file: 'src/cod/cod-guardian.service.ts',
+    method: 'dailyCashPositionAlert',
+    reason:
+      'Scheduled cash-position report. Enumerates active companies, then computes each tenant’s position in its own context.',
+  },
+  {
+    file: 'src/esg/esg.service.ts',
+    method: 'computeAll',
+    reason: 'Scheduled ESG sweep. Enumerates active companies, then computes per tenant.',
+  },
+  {
+    file: 'src/fleet-intelligence/fleet-intelligence.service.ts',
+    method: 'dailySweep',
+    reason: 'Scheduled fleet analysis. Enumerates companies, then calls generateReport(companyId) per tenant.',
+  },
+  {
+    file: 'src/fleet-maintenance/fleet-maintenance.service.ts',
+    method: 'dailyMaintenanceSweep',
+    reason: 'Scheduled predictive-maintenance sweep. Enumerates active companies, then works per tenant.',
+  },
+  {
+    file: 'src/invoices/invoices.service.ts',
+    method: 'autoGenerateMonthlyInvoices',
+    reason:
+      'Monthly invoicing cron. Enumerates active companies, then generates each tenant’s invoices in its own context.',
+  },
+  {
+    file: 'src/rail/rail-handshake.service.ts',
+    method: 'scheduledEscalationSweep',
+    reason:
+      'Hourly escalation sweep over every operator’s active handshake reports. A report escalates on elapsed time, so the sweep cannot be scoped to one tenant without missing the others.',
+  },
+  {
+    file: 'src/intelligence/predictive-delivery.service.ts',
+    method: 'rebuildIntelligence',
+    reason: 'Scheduled zone-statistics rebuild. Enumerates active companies, then rebuilds per tenant.',
+  },
+  {
+    file: 'src/ai/ai-devops.service.ts',
+    method: 'suggestPlatformUpgrades',
+    reason:
+      'Owner-facing platform upgrade suggestions. Reads every active company when no companyId is supplied, and only that company when one is — the platform view is the point of the method.',
+  },
+
+  // ── Shared reference data ─────────────────────────────────────────────────
+  // These tables hold the rail network itself — corridors, yards, escalation
+  // ladders — which is the same for every operator on the platform. There is
+  // no companyId to filter on, and adding one would mean storing the same
+  // corridor once per tenant and letting them drift apart.
+  {
+    file: 'src/rail/rail-network.service.ts',
+    method: 'ladderFor',
+    reason:
+      'Rail escalation ladders are shared reference data keyed by network, not by tenant. Falls back to the built-in ladder when none is configured.',
+  },
+  {
+    file: 'src/rail/rail-slot.service.ts',
+    method: 'corridors',
+    reason:
+      'Private. Reads the shared rail-corridor catalogue, falling back to CORRIDOR_CATALOG when the table is empty. Shared reference data with no companyId.',
+  },
+  {
+    file: 'src/rail/rail-slot.service.ts',
+    method: 'yards',
+    reason:
+      'Private. Reads the shared rail-yard catalogue, falling back to YARD_CATALOG when the table is empty. Shared reference data with no companyId.',
+  },
+  {
+    file: 'src/rail/rail-weighbridge.service.ts',
+    method: 'corridors',
+    reason:
+      'Private. Reads the shared rail-corridor catalogue for axle-load limits, falling back to CORRIDOR_CATALOG. Shared reference data with no companyId.',
+  },
+
+  // ── Resolving a tenant before one is known ────────────────────────────────
+  {
+    file: 'src/ecommerce/ecommerce.service.ts',
+    method: 'resolveCompanyByShop',
+    reason:
+      'A Shopify webhook arrives with a shop domain and no tenant context. The company must be found by that domain — the same shape as a Paystack callback arriving with a reference.',
+  },
+  {
+    file: 'src/ecommerce/ecommerce.service.ts',
+    method: 'resolveCompanyBySource',
+    reason:
+      'A WooCommerce webhook arrives with a source string and no tenant context. The company must be found by that source.',
+  },
+  {
+    file: 'src/audit/audit.service.ts',
+    method: 'list',
+    reason:
+      'AuditLog has no companyId column — it is the platform-wide immutable trail of owner actions (approve, suspend, plan change, impersonate). Its only caller is owner.service.ts, behind the owner surface; a tenant JWT cannot reach it. The tenant-facing trail is AuditTrailService, which is scoped.',
+  },
+
+  // ── Resolving a tenant before one is known ────────────────────────────────
+  {
+    file: 'src/driver-portal/driver-portal.service.ts',
+    method: 'tenantFor',
+    reason:
+      'A driver-portal request carries a driver token, not a company token, so the company is not known until the driver row has been read — the same shape as a login looking a user up by email before any tenant exists. This is the single place that happens; every query after it runs in the tenant it returns. Resolving from the row rather than from a companyId in the JWT also keeps the boundary right if a driver is ever moved between companies.',
+  },
+
   // ── Driver portal: the tenant is the DRIVER, not a company ────────────────
   // Every one of these is reached as `req.driver.id` from the driver JWT, so
   // the scope is the driver. companyId would be the wrong key here.
@@ -159,11 +299,6 @@ export const METHOD_SCOPE = [
     file: 'src/fleet-maintenance/fleet-maintenance.service.ts',
     method: 'updateDriverNextService',
     reason: 'Private continuation of logService(companyId, dto) — the driver was resolved in that scoped call.',
-  },
-  {
-    file: 'src/forwarding/customs-declaration.service.ts',
-    method: 'buildForFile',
-    reason: 'Private. Operates on the draft declaration found for the tenant-scoped file in the same call.',
   },
   {
     file: 'src/rail/rail.service.ts',
