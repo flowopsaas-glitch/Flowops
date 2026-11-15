@@ -197,7 +197,14 @@ describe('CorridorCapacityPanel', () => {
     fireEvent.change(screen.getByLabelText('Corridor'), { target: { value: 'COR-ORE' } });
 
     // "20 theoretical" also appears in the summary above, so scope to the list.
-    await waitFor(() => expect(screen.getByText(/Capacity statements for COR-ORE/)).toBeTruthy());
+    // Wait on the statement itself, not the heading: the heading renders as
+    // soon as a corridor is chosen, before the fetch resolves, so waiting on
+    // it alone passes against an empty list and the assertions below race the
+    // load. (Reproduced by delaying the mocked fetch by 50ms.)
+    await waitFor(() => {
+      const l = screen.getByText(/Capacity statements for COR-ORE/).parentElement;
+      expect(l?.textContent).toContain('20 theoretical');
+    });
     const list = screen.getByText(/Capacity statements for COR-ORE/).parentElement;
     expect(list?.textContent).toContain('20 theoretical');
     expect(list?.textContent).toContain('13');

@@ -31,73 +31,90 @@ export class LeaderboardService {
     const { start, end } = this.periodRange(period);
 
     // Get all active drivers for this company
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true },
-      select: {
-        id: true, name: true, phone: true, vehicleType: true,
-        vehicleReg: true, status: true,
-      },
-    });
+    const drivers = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { companyId, isActive: true },
+        select: {
+          id: true, name: true, phone: true, vehicleType: true,
+          vehicleReg: true, status: true,
+        },
+      }),
+    );
 
     if (drivers.length === 0) return [];
 
     const driverIds = drivers.map(d => d.id);
 
-    // Parallel data fetching for all metrics
+    // Parallel data fetching for all metrics.
+    //
+    // Each metric gets its OWN withTenant rather than all of them sharing one:
+    // a transaction is pinned to a single connection, so six aggregates inside
+    // one would queue behind each other on it. One each keeps them parallel
+    // and still sets app.company_id for every query.
+    //
+    // The "total shipments assigned" aggregate that used to run first was
+    // dropped: its result was bound to _shipmentsByDriver and never read -
+    // it cost a query on every leaderboard load for nothing.
     const [
-      _shipmentsByDriver, // fetched for positional parity in Promise.all
       deliveredByDriver,
       failedByDriver,
       ratingsByDriver,
       codByDriver,
       collectionsByDriver,
     ] = await Promise.all([
-      // Total shipments assigned per driver this period
-      this.prisma.shipment.groupBy({
-        by: ['driverId'],
-        where: { companyId, driverId: { in: driverIds }, createdAt: { gte: start, lt: end } },
-        _count: { _all: true },
-      }),
       // Delivered shipments per driver
-      this.prisma.shipment.groupBy({
-        by: ['driverId'],
-        where: { companyId, driverId: { in: driverIds }, status: 'DELIVERED', deliveredAt: { gte: start, lt: end } },
-        _count: { _all: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipment.groupBy({
+          by: ['driverId'],
+          where: { companyId, driverId: { in: driverIds }, status: 'DELIVERED', deliveredAt: { gte: start, lt: end } },
+          _count: { _all: true },
+        }),
+      ),
       // Failed deliveries per driver (waybills assigned via shipments)
-      this.prisma.shipment.groupBy({
-        by: ['driverId'],
-        where: { companyId, driverId: { in: driverIds }, status: 'FAILED', createdAt: { gte: start, lt: end } },
-        _count: { _all: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipment.groupBy({
+          by: ['driverId'],
+          where: { companyId, driverId: { in: driverIds }, status: 'FAILED', createdAt: { gte: start, lt: end } },
+          _count: { _all: true },
+        }),
+      ),
       // Customer ratings on waybills delivered by driver (via shipments)
-      this.prisma.shipment.findMany({
-        where: {
-          companyId, driverId: { in: driverIds }, status: 'DELIVERED',
-          deliveredAt: { gte: start, lt: end },
-          waybill: { customerRating: { not: null } },
-        },
-        select: { driverId: true, waybill: { select: { customerRating: true } } },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipment.findMany({
+          where: {
+            companyId, driverId: { in: driverIds }, status: 'DELIVERED',
+            deliveredAt: { gte: start, lt: end },
+            waybill: { customerRating: { not: null } },
+          },
+          select: { driverId: true, waybill: { select: { customerRating: true } } },
+        }),
+      ),
       // COD collected per driver
-      this.prisma.codTransaction.groupBy({
-        by: ['walletId'],
-        where: { companyId, type: 'COLLECTION', createdAt: { gte: start, lt: end } },
-        _sum: { amount: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.codTransaction.groupBy({
+          by: ['walletId'],
+          where: { companyId, type: 'COLLECTION', createdAt: { gte: start, lt: end } },
+          _sum: { amount: true },
+        }),
+      ),
       // Collections completed per driver
-      this.prisma.collection.groupBy({
-        by: ['driverId'],
-        where: { companyId, driverId: { in: driverIds }, status: 'COLLECTED', updatedAt: { gte: start, lt: end } },
-        _count: { _all: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.collection.groupBy({
+          by: ['driverId'],
+          where: { companyId, driverId: { in: driverIds }, status: 'COLLECTED', updatedAt: { gte: start, lt: end } },
+          _count: { _all: true },
+        }),
+      ),
     ]);
 
-    // Get wallets to map walletId -> driverId
-    const wallets = await this.prisma.driverWallet.findMany({
-      where: { driverId: { in: driverIds } },
-      select: { id: true, driverId: true },
-    });
+    // Get wallets to map walletId -> driverId. Scoped here too: it filters on
+    // driverId alone, so without tenant context it is only transitively safe.
+    const wallets = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driverWallet.findMany({
+        where: { driverId: { in: driverIds } },
+        select: { id: true, driverId: true },
+      }),
+    );
     const walletToDriver = new Map(wallets.map(w => [w.id, w.driverId]));
 
     // Build lookup maps
