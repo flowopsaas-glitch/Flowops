@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   canRecordOutcome,
@@ -51,6 +52,13 @@ type Json = Record<string, unknown> | undefined;
  * default) nothing here may run, and in a production environment it stays off
  * even if the flag is set, unless PROCESS_CONTROL_PRODUCTION_ALLOWED=true.
  */
+/**
+ * How many times to re-derive a version number after losing the race for it.
+ * Two concurrent authors collide at most a couple of times in practice; the
+ * bound exists so a persistent collision reports a conflict instead of spinning.
+ */
+const MAX_VERSION_NUMBER_ATTEMPTS = 3;
+
 @Injectable()
 export class ProcessControlService {
   private readonly logger = new Logger(ProcessControlService.name);
@@ -73,26 +81,46 @@ export class ProcessControlService {
   async createDefinition(companyId: string, actor: ActorContext, dto: any) {
     this.assertEnabled();
 
-    const existing = await this.prisma.processDefinition.findFirst({
-      where: { companyId, code: dto.code },
-    });
-    if (existing) {
-      // Idempotent create: the same SOP key in the same tenant returns the
-      // existing definition rather than duplicating the standard.
-      return existing;
-    }
+    // Idempotent create: the same SOP key in the same tenant returns the
+    // existing definition rather than duplicating the standard.
+    //
+    // The check and the insert are separate statements, so two callers can both
+    // see "no definition yet" and both attempt the insert. The unique index on
+    // (companyId, code) lets exactly one win and gives the loser P2002. Left
+    // unhandled that escapes as a 500 — to precisely the replayed webhook or
+    // double-tapped button this method exists to absorb. So the loser re-reads
+    // and returns the winner's row, which is what the contract above promises.
+    //
+    // The re-read runs on a NEW connection, not the failed transaction: in
+    // PostgreSQL an error aborts the whole transaction, so every statement
+    // after it fails regardless of the catch.
+    const readExisting = (tx: Prisma.TransactionClient) =>
+      tx.processDefinition.findFirst({ where: { companyId, code: dto.code } });
 
-    const definition = await this.prisma.processDefinition.create({
-      data: {
-        companyId,
-        code: dto.code,
-        name: dto.name,
-        description: dto.description ?? null,
-        category: dto.category ?? null,
-        ownerRole: dto.ownerRole ?? null,
-        isActive: true,
-      },
-    });
+    const existing = await this.prisma.withTenant(companyId, readExisting);
+    if (existing) return existing;
+
+    let definition;
+    try {
+      definition = await this.prisma.withTenant(companyId, (tx) =>
+        tx.processDefinition.create({
+          data: {
+            companyId,
+            code: dto.code,
+            name: dto.name,
+            description: dto.description ?? null,
+            category: dto.category ?? null,
+            ownerRole: dto.ownerRole ?? null,
+            isActive: true,
+          },
+        }));
+    } catch (err: any) {
+      if (err?.code !== 'P2002') throw err;
+      const winner = await this.prisma.withTenant(companyId, readExisting);
+      if (!winner) throw err;
+      // Whoever won the race already wrote the audit trail for it.
+      return winner;
+    }
 
     await this.audit(companyId, actor, {
       definitionId: definition.id,
@@ -106,30 +134,32 @@ export class ProcessControlService {
 
   async listDefinitions(companyId: string) {
     this.assertEnabled();
-    return this.prisma.processDefinition.findMany({
-      where: { companyId },
-      orderBy: { createdAt: 'asc' },
-      include: {
-        currentVersion: true,
-        versions: { orderBy: { versionNumber: 'desc' }, select: versionSummarySelect() },
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.processDefinition.findMany({
+        where: { companyId },
+        orderBy: { createdAt: 'asc' },
+        include: {
+          currentVersion: true,
+          versions: { orderBy: { versionNumber: 'desc' }, select: versionSummarySelect() },
+        },
+      }));
   }
 
   async getDefinition(companyId: string, definitionId: string) {
     this.assertEnabled();
-    const definition = await this.prisma.processDefinition.findFirst({
-      where: { id: definitionId, companyId },
-      include: {
-        versions: {
-          orderBy: { versionNumber: 'desc' },
-          include: {
-            steps: { orderBy: { stepNumber: 'asc' } },
-            automationRules: true,
+    const definition = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processDefinition.findFirst({
+        where: { id: definitionId, companyId },
+        include: {
+          versions: {
+            orderBy: { versionNumber: 'desc' },
+            include: {
+              steps: { orderBy: { stepNumber: 'asc' } },
+              automationRules: true,
+            },
           },
         },
-      },
-    });
+      }));
     if (!definition) throw new NotFoundException('Process definition not found');
     return definition;
   }
@@ -141,23 +171,29 @@ export class ProcessControlService {
   async getProcessBook(companyId: string) {
     this.assertEnabled();
 
+    // One tenant context per read, so the two keep separate connections and
+    // still run concurrently. They are independent point-in-time reads, not a
+    // snapshot — right for a page an auditor refreshes, and wrong only if the
+    // two ever had to agree on a single instant.
     const [definitions, instanceStats] = await Promise.all([
-      this.prisma.processDefinition.findMany({
-        where: { companyId },
-        orderBy: { code: 'asc' },
-        include: {
-          currentVersion: { select: versionSummarySelect() },
-          versions: {
-            orderBy: { versionNumber: 'desc' },
-            select: { ...versionSummarySelect(), _count: { select: { steps: true, instances: true } } },
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.processDefinition.findMany({
+          where: { companyId },
+          orderBy: { code: 'asc' },
+          include: {
+            currentVersion: { select: versionSummarySelect() },
+            versions: {
+              orderBy: { versionNumber: 'desc' },
+              select: { ...versionSummarySelect(), _count: { select: { steps: true, instances: true } } },
+            },
           },
-        },
-      }),
-      this.prisma.processInstance.groupBy({
-        by: ['definitionId', 'status'],
-        where: { companyId },
-        _count: { _all: true },
-      }),
+        })),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.processInstance.groupBy({
+          by: ['definitionId', 'status'],
+          where: { companyId },
+          _count: { _all: true },
+        })),
     ]);
 
     const statsByDefinition = new Map<string, Record<string, number>>();
@@ -181,57 +217,60 @@ export class ProcessControlService {
 
   async listIncidents(companyId: string, filters?: { status?: string; severity?: string }) {
     this.assertEnabled();
-    return this.prisma.processIncident.findMany({
-      where: {
-        companyId,
-        status: filters?.status as any,
-        severity: filters?.severity as any,
-      },
-      orderBy: { detectedAt: 'desc' },
-      take: 200,
-      include: {
-        instance: {
-          select: { id: true, businessKey: true, status: true, definitionId: true, goodsReceiptId: true },
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.processIncident.findMany({
+        where: {
+          companyId,
+          status: filters?.status as any,
+          severity: filters?.severity as any,
         },
-        solutions: true,
-      },
-    });
+        orderBy: { detectedAt: 'desc' },
+        take: 200,
+        include: {
+          instance: {
+            select: { id: true, businessKey: true, status: true, definitionId: true, goodsReceiptId: true },
+          },
+          solutions: true,
+        },
+      }));
   }
 
   async listInstances(companyId: string, filters?: { status?: string; definitionId?: string }) {
     this.assertEnabled();
-    return this.prisma.processInstance.findMany({
-      where: {
-        companyId,
-        status: filters?.status as any,
-        definitionId: filters?.definitionId,
-      },
-      orderBy: { startedAt: 'desc' },
-      take: 200,
-      include: {
-        definition: { select: { code: true, name: true } },
-        version: { select: { versionNumber: true, status: true } },
-        currentStep: { select: { code: true, name: true, stepNumber: true } },
-        outcome: true,
-        _count: { select: { incidents: true } },
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.processInstance.findMany({
+        where: {
+          companyId,
+          status: filters?.status as any,
+          definitionId: filters?.definitionId,
+        },
+        orderBy: { startedAt: 'desc' },
+        take: 200,
+        include: {
+          definition: { select: { code: true, name: true } },
+          version: { select: { versionNumber: true, status: true } },
+          currentStep: { select: { code: true, name: true, stepNumber: true } },
+          outcome: true,
+          _count: { select: { incidents: true } },
+        },
+      }));
   }
 
   async getInstance(companyId: string, instanceId: string) {
     this.assertEnabled();
-    const instance = await this.prisma.processInstance.findFirst({
-      where: { id: instanceId, companyId },
-      include: {
-        definition: true,
-        version: { include: { steps: { orderBy: { stepNumber: 'asc' } } } },
-        currentStep: true,
-        stepInstances: { orderBy: [{ stepNumber: 'asc' }, { attempt: 'asc' }] },
-        incidents: { orderBy: { detectedAt: 'desc' }, include: { solutions: true } },
-        outcome: true,
-        auditEvents: { orderBy: { createdAt: 'desc' }, take: 100 },
-      },
-    });
+    const instance = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processInstance.findFirst({
+        where: { id: instanceId, companyId },
+        include: {
+          definition: true,
+          version: { include: { steps: { orderBy: { stepNumber: 'asc' } } } },
+          currentStep: true,
+          stepInstances: { orderBy: [{ stepNumber: 'asc' }, { attempt: 'asc' }] },
+          incidents: { orderBy: { detectedAt: 'desc' }, include: { solutions: true } },
+          outcome: true,
+          auditEvents: { orderBy: { createdAt: 'desc' }, take: 100 },
+        },
+      }));
     if (!instance) throw new NotFoundException('Process instance not found');
     return instance;
   }
@@ -241,9 +280,8 @@ export class ProcessControlService {
   async createVersion(companyId: string, actor: ActorContext, definitionId: string, dto: any) {
     this.assertEnabled();
 
-    const definition = await this.prisma.processDefinition.findFirst({
-      where: { id: definitionId, companyId },
-    });
+    const definition = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processDefinition.findFirst({ where: { id: definitionId, companyId } }));
     if (!definition) throw new NotFoundException('Process definition not found');
 
     const steps = (dto.steps ?? []) as any[];
@@ -252,26 +290,36 @@ export class ProcessControlService {
     }
     assertStepsAreWellFormed(steps);
 
-    const last = await this.prisma.processVersion.findFirst({
-      where: { definitionId },
-      orderBy: { versionNumber: 'desc' },
-      select: { versionNumber: true },
-    });
-    const versionNumber = (last?.versionNumber ?? 0) + 1;
-
     const automationRules = (dto.automationRules ?? []) as any[];
     const contentHash = computeVersionContentHash(steps, automationRules);
 
-    const version = await this.prisma.processVersion.create({
-      data: {
-        companyId,
-        definitionId,
-        versionNumber,
-        status: 'DRAFT',
-        contentHash,
-        createdById: actor.userId ?? null,
-        steps: {
-          create: steps.map((step) => ({
+    // The version number is a sequence computed as "highest so far + 1", so two
+    // concurrent authors of the same standard both read the same highest value
+    // and both try to insert the same number. The unique index on
+    // (definitionId, versionNumber) rejects the second with P2002 — the same
+    // shape as claim number allocation, and handled the same way: recompute and
+    // retry a bounded number of times, then say so rather than looping.
+    let version: any;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        version = await this.prisma.withTenant(companyId, async (tx) => {
+          const last = await tx.processVersion.findFirst({
+            where: { definitionId },
+            orderBy: { versionNumber: 'desc' },
+            select: { versionNumber: true },
+          });
+          const versionNumber = (last?.versionNumber ?? 0) + 1;
+
+          return tx.processVersion.create({
+            data: {
+              companyId,
+              definitionId,
+              versionNumber,
+              status: 'DRAFT',
+              contentHash,
+              createdById: actor.userId ?? null,
+              steps: {
+                create: steps.map((step) => ({
             companyId,
             stepNumber: step.stepNumber,
             code: step.code,
@@ -309,16 +357,28 @@ export class ProcessControlService {
               },
             }
           : {}),
-      },
-      include: { steps: { orderBy: { stepNumber: 'asc' } }, automationRules: true },
-    });
+            },
+            include: { steps: { orderBy: { stepNumber: 'asc' } }, automationRules: true },
+          });
+        });
+        break;
+      } catch (err: any) {
+        if (err?.code === 'P2002' && attempt < MAX_VERSION_NUMBER_ATTEMPTS) continue;
+        if (err?.code === 'P2002') {
+          throw new ConflictException(
+            'Could not allocate a version number for this standard. Please retry.',
+          );
+        }
+        throw err;
+      }
+    }
 
     await this.audit(companyId, actor, {
       definitionId,
       versionId: version.id,
       eventType: 'VERSION_CREATED',
-      description: `Version ${versionNumber} of ${definition.code} created with ${steps.length} step(s)`,
-      afterState: { versionNumber, contentHash },
+      description: `Version ${version.versionNumber} of ${definition.code} created with ${steps.length} step(s)`,
+      afterState: { versionNumber: version.versionNumber, contentHash },
     });
 
     return version;
@@ -327,9 +387,8 @@ export class ProcessControlService {
   async updateVersionSteps(companyId: string, actor: ActorContext, versionId: string, dto: any) {
     this.assertEnabled();
 
-    const version = await this.prisma.processVersion.findFirst({
-      where: { id: versionId, companyId },
-    });
+    const version = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processVersion.findFirst({ where: { id: versionId, companyId } }));
     if (!version) throw new NotFoundException('Process version not found');
     if (!isVersionEditable(version.status as ProcessLifecycleStatus)) {
       throw new ConflictException(
@@ -341,7 +400,11 @@ export class ProcessControlService {
     assertStepsAreWellFormed(steps);
 
     const contentHash = computeVersionContentHash(steps, []);
-    await this.prisma.$transaction(async (tx) => {
+    // withTenant rather than a bare $transaction: replacing the steps deletes
+    // every row for this version and writes new ones, and under RLS a plain
+    // transaction has no app.company_id set — the delete would be judged
+    // against no tenant at all. Same atomicity, plus the tenant context.
+    await this.prisma.withTenant(companyId, async (tx) => {
       await tx.processStepDefinition.deleteMany({ where: { versionId } });
       await tx.processStepDefinition.createMany({
         data: steps.map((step) => ({
@@ -375,10 +438,11 @@ export class ProcessControlService {
       afterState: { contentHash, stepCount: steps.length },
     });
 
-    return this.prisma.processVersion.findUnique({
-      where: { id: versionId },
-      include: { steps: { orderBy: { stepNumber: 'asc' } }, automationRules: true },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.processVersion.findUnique({
+        where: { id: versionId },
+        include: { steps: { orderBy: { stepNumber: 'asc' } }, automationRules: true },
+      }));
   }
 
   async transitionVersion(
@@ -390,10 +454,11 @@ export class ProcessControlService {
   ) {
     this.assertEnabled();
 
-    const version = await this.prisma.processVersion.findFirst({
-      where: { id: versionId, companyId },
-      include: { steps: true, definition: true },
-    });
+    const version = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processVersion.findFirst({
+        where: { id: versionId, companyId },
+        include: { steps: true, definition: true },
+      }));
     if (!version) throw new NotFoundException('Process version not found');
 
     const from = version.status as ProcessLifecycleStatus;
@@ -433,15 +498,37 @@ export class ProcessControlService {
       data.retiredById = actor.userId ?? 'SYSTEM';
     }
 
-    const updated = await this.prisma.processVersion.update({ where: { id: versionId }, data });
-
-    // An approved version becomes the definition's current standard.
-    if (target === 'APPROVED') {
-      await this.prisma.processDefinition.update({
-        where: { id: version.definitionId },
-        data: { currentVersionId: versionId },
+    // The version's new status and the definition's pointer at it are one
+    // fact: approving a version makes it the current standard. On separate
+    // connections a failure between them leaves a version marked APPROVED that
+    // nothing points at — the standard silently reverts to the old one while
+    // the Process Book reports the new one as live.
+    //
+    // The status is written with a compare-and-set against the status this
+    // call validated, because the lifecycle checks above all ran against the
+    // version as it was read. A concurrent transition in that window would
+    // otherwise be overwritten by our write.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const { count } = await tx.processVersion.updateMany({
+        where: { id: versionId, companyId, status: from as any },
+        data,
       });
-    }
+      if (count === 0) {
+        throw new ConflictException(
+          'This version was transitioned by someone else — no change was applied',
+        );
+      }
+
+      // An approved version becomes the definition's current standard.
+      if (target === 'APPROVED') {
+        await tx.processDefinition.update({
+          where: { id: version.definitionId },
+          data: { currentVersionId: versionId },
+        });
+      }
+
+      return tx.processVersion.findUnique({ where: { id: versionId } });
+    });
 
     const eventType =
       target === 'APPROVED'
@@ -478,32 +565,44 @@ export class ProcessControlService {
   async startInstance(companyId: string, actor: ActorContext, dto: any) {
     this.assertEnabled();
 
-    const definition = dto.definitionId
-      ? await this.prisma.processDefinition.findFirst({
-          where: { id: dto.definitionId, companyId },
-        })
-      : await this.prisma.processDefinition.findFirst({
-          where: { companyId, code: dto.definitionCode },
+    // The lookups that decide WHAT to execute share one tenant context: the
+    // definition, the idempotency check and the version are three views of the
+    // same starting state, and reading them separately would let a second
+    // start land between them.
+    const { definition, existing, version } = await this.prisma.withTenant(
+      companyId,
+      async (tx): Promise<{ definition: any; existing: any; version: any }> => {
+        const found = dto.definitionId
+          ? await tx.processDefinition.findFirst({
+              where: { id: dto.definitionId, companyId },
+            })
+          : await tx.processDefinition.findFirst({
+              where: { companyId, code: dto.definitionCode },
+            });
+
+        if (!found) throw new NotFoundException('Process definition not found');
+
+        const already = await tx.processInstance.findFirst({
+          where: { companyId, businessKey: dto.businessKey },
+          include: { currentStep: true },
         });
 
-    if (!definition) throw new NotFoundException('Process definition not found');
+        const ver = found.currentVersionId
+          ? await tx.processVersion.findFirst({
+              where: { id: found.currentVersionId, companyId },
+              include: { steps: { orderBy: { stepNumber: 'asc' } } },
+            })
+          : await tx.processVersion.findFirst({
+              where: { companyId, definitionId: found.id, status: 'PILOT' as any },
+              orderBy: { versionNumber: 'desc' },
+              include: { steps: { orderBy: { stepNumber: 'asc' } } },
+            });
 
-    const existing = await this.prisma.processInstance.findFirst({
-      where: { companyId, businessKey: dto.businessKey },
-      include: { currentStep: true },
-    });
+        return { definition: found, existing: already, version: ver };
+      },
+    );
+
     if (existing) return existing;
-
-    const version = definition.currentVersionId
-      ? await this.prisma.processVersion.findFirst({
-          where: { id: definition.currentVersionId, companyId },
-          include: { steps: { orderBy: { stepNumber: 'asc' } } },
-        })
-      : await this.prisma.processVersion.findFirst({
-          where: { companyId, definitionId: definition.id, status: 'PILOT' as any },
-          orderBy: { versionNumber: 'desc' },
-          include: { steps: { orderBy: { stepNumber: 'asc' } } },
-        });
 
     if (!version) {
       throw new ConflictException(
@@ -522,7 +621,11 @@ export class ProcessControlService {
 
     let instanceId: string;
     try {
-      instanceId = await this.prisma.$transaction(async (tx) => {
+      // withTenant, not a bare $transaction: this creates the instance and its
+      // first step, and both carry companyId — under RLS a plain transaction
+      // has no app.company_id set, so the inserts would be judged against no
+      // tenant.
+      instanceId = await this.prisma.withTenant(companyId, async (tx) => {
         const created = await tx.processInstance.create({
           data: {
             companyId,
@@ -562,10 +665,13 @@ export class ProcessControlService {
       // (companyId, businessKey) lets exactly one win. The loser must return the
       // winner's instance — an idempotent start is a promise to the caller, and
       // a duplicated webhook must not surface a constraint error to the dock.
-      const winner = await this.prisma.processInstance.findFirst({
-        where: { companyId, businessKey: dto.businessKey },
-        include: { currentStep: true },
-      });
+      // Read on a fresh connection: the failed insert aborted its transaction,
+      // and in PostgreSQL every statement after that error fails too.
+      const winner = await this.prisma.withTenant(companyId, (tx) =>
+        tx.processInstance.findFirst({
+          where: { companyId, businessKey: dto.businessKey },
+          include: { currentStep: true },
+        }));
       if (winner) return winner;
       throw err;
     }
@@ -579,10 +685,11 @@ export class ProcessControlService {
       afterState: { businessKey: dto.businessKey, firstStep: firstStep.code },
     });
 
-    return this.prisma.processInstance.findUnique({
-      where: { id: instanceId },
-      include: { currentStep: true },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.processInstance.findUnique({
+        where: { id: instanceId },
+        include: { currentStep: true },
+      }));
   }
 
   /**
@@ -601,13 +708,14 @@ export class ProcessControlService {
   ) {
     this.assertEnabled();
 
-    const instance = await this.prisma.processInstance.findFirst({
-      where: { id: instanceId, companyId },
-      include: {
-        version: { include: { steps: { orderBy: { stepNumber: 'asc' } } } },
-        currentStep: true,
-      },
-    });
+    const instance = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processInstance.findFirst({
+        where: { id: instanceId, companyId },
+        include: {
+          version: { include: { steps: { orderBy: { stepNumber: 'asc' } } } },
+          currentStep: true,
+        },
+      }));
     if (!instance) throw new NotFoundException('Process instance not found');
     if (instance.status === 'COMPLETED' || instance.status === 'ABANDONED' || instance.status === 'FAILED') {
       throw new ConflictException(`Instance is ${instance.status} and cannot execute further steps`);
@@ -616,9 +724,10 @@ export class ProcessControlService {
       throw new ConflictException('Instance has no current step to complete');
     }
 
-    const openBlocking = await this.prisma.processIncident.count({
-      where: { instanceId, companyId, isBlocking: true, status: { in: ['OPEN', 'INVESTIGATING', 'ESCALATED'] as any } },
-    });
+    const openBlocking = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processIncident.count({
+        where: { instanceId, companyId, isBlocking: true, status: { in: ['OPEN', 'INVESTIGATING', 'ESCALATED'] as any } },
+      }));
     if (openBlocking > 0) {
       throw new ConflictException(
         'A blocking incident is open on this instance — resolve it before continuing',
@@ -799,10 +908,11 @@ export class ProcessControlService {
       metadata: { hasEvidence: !!dto.evidence, notes: dto.notes ?? null },
     });
 
-    return this.prisma.processInstance.findFirst({
-      where: { id: instanceId, companyId },
-      include: { currentStep: true, stepInstances: { orderBy: [{ stepNumber: 'asc' }, { attempt: 'asc' }] } },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.processInstance.findFirst({
+        where: { id: instanceId, companyId },
+        include: { currentStep: true, stepInstances: { orderBy: [{ stepNumber: 'asc' }, { attempt: 'asc' }] } },
+      }));
   }
 
   // ── Incidents, solutions ──────────────────────────────────────────────────
@@ -810,48 +920,62 @@ export class ProcessControlService {
   async raiseIncident(companyId: string, actor: ActorContext, instanceId: string, dto: any) {
     this.assertEnabled();
 
-    const instance = await this.prisma.processInstance.findFirst({
-      where: { id: instanceId, companyId },
-    });
-    if (!instance) throw new NotFoundException('Process instance not found');
-
     const severity = (dto.severity ?? 'MINOR') as IncidentSeverity;
     const isBlocking = dto.isBlocking ?? severityBlocksProcess(severity);
 
-    const incident = await this.prisma.processIncident.create({
-      data: {
-        companyId,
-        instanceId,
-        stepInstanceId: dto.stepInstanceId ?? null,
-        code: dto.code,
-        name: dto.name,
-        description: dto.description ?? null,
-        severity: severity as any,
-        isBlocking,
-        evidence: dto.evidence ?? undefined,
-        detectedBy: actor.userId ?? 'AUTOMATION',
-        status: 'OPEN',
-      },
-    });
+    // The incident and the block it causes are one fact. Written separately, a
+    // failure between them leaves a BLOCKING incident recorded against an
+    // instance that is still running — the operator sees a red flag on the
+    // Process Book while the floor carries on, which is worse than no flag at
+    // all. The CAS on the block also has to see the same instance row the
+    // transition check below was made against, so the read moves inside too.
+    const { instance, incident } = await this.prisma.withTenant(
+      companyId,
+      async (tx): Promise<{ instance: any; incident: any }> => {
+        const found = await tx.processInstance.findFirst({
+          where: { id: instanceId, companyId },
+        });
+        if (!found) throw new NotFoundException('Process instance not found');
 
-    if (isBlocking) {
-      if (!canTransitionInstance(instance.status as ProcessInstanceStatus, 'BLOCKED')) {
-        throw new ConflictException(`Cannot block an instance that is ${instance.status}`);
-      }
-      // Compare-and-set on the status the transition check was made against.
-      // Previously a plain update on the id alone, so an instance that had
-      // moved on (unblocked, completed, abandoned) between the check and the
-      // write was forced back to BLOCKED.
-      const { count } = await this.prisma.processInstance.updateMany({
-        where: { id: instanceId, companyId, status: instance.status as any },
-        data: { status: 'BLOCKED', blockedAt: new Date() },
-      });
-      if (count === 0) {
-        throw new ConflictException(
-          'The instance changed while the incident was being raised — no block was applied',
-        );
-      }
-    }
+        if (isBlocking && !canTransitionInstance(found.status as ProcessInstanceStatus, 'BLOCKED')) {
+          throw new ConflictException(`Cannot block an instance that is ${found.status}`);
+        }
+
+        const created = await tx.processIncident.create({
+          data: {
+            companyId,
+            instanceId,
+            stepInstanceId: dto.stepInstanceId ?? null,
+            code: dto.code,
+            name: dto.name,
+            description: dto.description ?? null,
+            severity: severity as any,
+            isBlocking,
+            evidence: dto.evidence ?? undefined,
+            detectedBy: actor.userId ?? 'AUTOMATION',
+            status: 'OPEN',
+          },
+        });
+
+        if (isBlocking) {
+          // Compare-and-set on the status the transition check was made
+          // against. Previously a plain update on the id alone, so an instance
+          // that had moved on (unblocked, completed, abandoned) between the
+          // check and the write was forced back to BLOCKED.
+          const { count } = await tx.processInstance.updateMany({
+            where: { id: instanceId, companyId, status: found.status as any },
+            data: { status: 'BLOCKED', blockedAt: new Date() },
+          });
+          if (count === 0) {
+            throw new ConflictException(
+              'The instance changed while the incident was being raised — no block was applied',
+            );
+          }
+        }
+
+        return { instance: found, incident: created };
+      },
+    );
 
     await this.audit(companyId, actor, {
       instanceId,
@@ -868,59 +992,74 @@ export class ProcessControlService {
   async resolveIncident(companyId: string, actor: ActorContext, incidentId: string, dto: any) {
     this.assertEnabled();
 
-    const incident = await this.prisma.processIncident.findFirst({
-      where: { id: incidentId, companyId },
-      include: { instance: true },
-    });
-    if (!incident) throw new NotFoundException('Incident not found');
-    if (incident.status === 'RESOLVED') {
-      return incident;
-    }
-
     const targetStatus = dto.status ?? 'RESOLVED';
     const now = new Date();
 
-    // Compare-and-set on the status this call observed, so two operators
-    // resolving the same incident cannot both stamp a resolution — the second
-    // one reports a resolution it never wrote.
-    const { count } = await this.prisma.processIncident.updateMany({
-      where: { id: incidentId, companyId, status: incident.status as any },
-      data: {
-        status: targetStatus,
-        resolution: dto.resolution,
-        resolvedById: actor.userId ?? null,
-        resolvedByName: actor.name ?? null,
-        resolvedAt: targetStatus === 'RESOLVED' ? now : null,
-      },
-    });
-    if (count === 0) {
-      throw new ConflictException(
-        'This incident was already resolved by another operator.',
-      );
-    }
-    const updated = await this.prisma.processIncident.findFirst({
-      where: { id: incidentId, companyId },
-    });
-
-    // Unblock the instance only when no blocking incident remains open.
-    if (incident.isBlocking && targetStatus === 'RESOLVED') {
-      const stillBlocking = await this.prisma.processIncident.count({
-        where: {
-          // companyId was absent here: an instance stayed blocked because a
-          // *different* company happened to have open blocking incidents.
-          companyId,
-          instanceId: incident.instanceId,
-          isBlocking: true,
-          status: { in: ['OPEN', 'INVESTIGATING', 'ESCALATED'] as any },
-        },
-      });
-      if (stillBlocking === 0 && incident.instance.status === 'BLOCKED') {
-        await this.prisma.processInstance.updateMany({
-          where: { id: incident.instanceId, companyId, status: 'BLOCKED' },
-          data: { status: 'IN_PROGRESS', blockedAt: null },
+    // Resolving an incident is a claim, a recount and a possible unblock, and
+    // they have to agree. Across separate connections a failure after the claim
+    // leaves the incident resolved while the instance stays BLOCKED — the
+    // process is stuck behind an incident nobody can see. Worse, the recount
+    // and the unblock are only meaningful if no other incident is raised
+    // between them, which is what holding one transaction guarantees.
+    const { incident, updated } = await this.prisma.withTenant(
+      companyId,
+      async (tx): Promise<{ incident: any; updated: any }> => {
+        const found = await tx.processIncident.findFirst({
+          where: { id: incidentId, companyId },
+          include: { instance: true },
         });
-      }
-    }
+        if (!found) throw new NotFoundException('Incident not found');
+        if (found.status === 'RESOLVED') return { incident: found, updated: found };
+
+        // Compare-and-set on the status this call observed, so two operators
+        // resolving the same incident cannot both stamp a resolution — the
+        // second one reports a resolution it never wrote.
+        const { count } = await tx.processIncident.updateMany({
+          where: { id: incidentId, companyId, status: found.status as any },
+          data: {
+            status: targetStatus,
+            resolution: dto.resolution,
+            resolvedById: actor.userId ?? null,
+            resolvedByName: actor.name ?? null,
+            resolvedAt: targetStatus === 'RESOLVED' ? now : null,
+          },
+        });
+        if (count === 0) {
+          throw new ConflictException(
+            'This incident was already resolved by another operator.',
+          );
+        }
+        const refreshed = await tx.processIncident.findFirst({
+          where: { id: incidentId, companyId },
+        });
+
+        // Unblock the instance only when no blocking incident remains open.
+        if (found.isBlocking && targetStatus === 'RESOLVED') {
+          const stillBlocking = await tx.processIncident.count({
+            where: {
+              // companyId was absent here: an instance stayed blocked because a
+              // *different* company happened to have open blocking incidents.
+              companyId,
+              instanceId: found.instanceId,
+              isBlocking: true,
+              status: { in: ['OPEN', 'INVESTIGATING', 'ESCALATED'] as any },
+            },
+          });
+          if (stillBlocking === 0 && found.instance.status === 'BLOCKED') {
+            await tx.processInstance.updateMany({
+              where: { id: found.instanceId, companyId, status: 'BLOCKED' },
+              data: { status: 'IN_PROGRESS', blockedAt: null },
+            });
+          }
+        }
+
+        return { incident: found, updated: refreshed };
+      },
+    );
+
+    // Already resolved before this call — nothing to audit, nothing to report
+    // as a fresh resolution.
+    if (incident.status === 'RESOLVED') return incident;
 
     await this.audit(companyId, actor, {
       instanceId: incident.instanceId,
@@ -938,23 +1077,32 @@ export class ProcessControlService {
   async proposeSolution(companyId: string, actor: ActorContext, incidentId: string, dto: any) {
     this.assertEnabled();
 
-    const incident = await this.prisma.processIncident.findFirst({
-      where: { id: incidentId, companyId },
-    });
-    if (!incident) throw new NotFoundException('Incident not found');
+    // The incident must exist and belong to this tenant, and the solution
+    // hangs off it — so both are written under one tenant context rather than
+    // the check running on one connection and the insert on another.
+    const { incident, solution } = await this.prisma.withTenant(
+      companyId,
+      async (tx): Promise<{ incident: any; solution: any }> => {
+        const found = await tx.processIncident.findFirst({
+          where: { id: incidentId, companyId },
+        });
+        if (!found) throw new NotFoundException('Incident not found');
 
-    const solution = await this.prisma.processSolution.create({
-      data: {
-        companyId,
-        incidentId,
-        code: dto.code,
-        name: dto.name,
-        description: dto.description,
-        proposedById: actor.userId ?? null,
-        proposedByName: actor.name ?? null,
-        status: 'PROPOSED',
+        const created = await tx.processSolution.create({
+          data: {
+            companyId,
+            incidentId,
+            code: dto.code,
+            name: dto.name,
+            description: dto.description,
+            proposedById: actor.userId ?? null,
+            proposedByName: actor.name ?? null,
+            status: 'PROPOSED',
+          },
+        });
+        return { incident: found, solution: created };
       },
-    });
+    );
 
     await this.audit(companyId, actor, {
       instanceId: incident.instanceId,
@@ -968,12 +1116,6 @@ export class ProcessControlService {
   async resolveSolution(companyId: string, actor: ActorContext, solutionId: string, dto: any) {
     this.assertEnabled();
 
-    const solution = await this.prisma.processSolution.findFirst({
-      where: { id: solutionId, companyId },
-      include: { incident: true },
-    });
-    if (!solution) throw new NotFoundException('Solution not found');
-
     const now = new Date();
     const data: any = { status: dto.status };
     if (dto.status === 'APPROVED') {
@@ -986,7 +1128,35 @@ export class ProcessControlService {
       data.evidence = dto.evidence ?? undefined;
     }
 
-    const updated = await this.prisma.processSolution.update({ where: { id: solutionId }, data });
+    // Read and write together, so the row this call validated is the row it
+    // updates. The write is a compare-and-set on the status that was read: two
+    // reviewers approving at once would otherwise both succeed and the second
+    // would silently overwrite the first's approval stamp.
+    const { solution, updated } = await this.prisma.withTenant(
+      companyId,
+      async (tx): Promise<{ solution: any; updated: any }> => {
+        const found = await tx.processSolution.findFirst({
+          where: { id: solutionId, companyId },
+          include: { incident: true },
+        });
+        if (!found) throw new NotFoundException('Solution not found');
+
+        const { count } = await tx.processSolution.updateMany({
+          where: { id: solutionId, companyId, status: found.status as any },
+          data,
+        });
+        if (count === 0) {
+          throw new ConflictException(
+            'This solution was already updated by another reviewer — no change was applied',
+          );
+        }
+
+        return {
+          solution: found,
+          updated: await tx.processSolution.findUnique({ where: { id: solutionId } }),
+        };
+      },
+    );
 
     await this.audit(companyId, actor, {
       instanceId: solution.incident.instanceId,
@@ -1006,17 +1176,27 @@ export class ProcessControlService {
   async recordOutcome(companyId: string, actor: ActorContext, instanceId: string, dto: any) {
     this.assertEnabled();
 
-    const instance = await this.prisma.processInstance.findFirst({
-      where: { id: instanceId, companyId },
-      include: { version: { include: { steps: true } }, stepInstances: true, incidents: true },
-    });
-    if (!instance) throw new NotFoundException('Process instance not found');
+    // Both reads share one tenant context, so the instance this call evaluates
+    // is the same one the claim inside the transaction below will be made
+    // against — and the idempotency check cannot be satisfied by another
+    // company's outcome row.
+    const { instance, existing } = await this.prisma.withTenant(
+      companyId,
+      async (tx): Promise<{ instance: any; existing: any }> => {
+        const found = await tx.processInstance.findFirst({
+          where: { id: instanceId, companyId },
+          include: { version: { include: { steps: true } }, stepInstances: true, incidents: true },
+        });
+        if (!found) throw new NotFoundException('Process instance not found');
 
-    // Scoped to the caller: an unscoped lookup here let one company's outcome
-    // silently satisfy another company's record call.
-    const existing = await this.prisma.processOutcome.findFirst({
-      where: { instanceId, companyId },
-    });
+        // Scoped to the caller: an unscoped lookup here let one company's
+        // outcome silently satisfy another company's record call.
+        const prior = await tx.processOutcome.findFirst({
+          where: { instanceId, companyId },
+        });
+        return { instance: found, existing: prior };
+      },
+    );
     if (existing) return existing;
 
     const completedStepIds = new Set(
@@ -1110,25 +1290,31 @@ export class ProcessControlService {
   async proposeChange(companyId: string, actor: ActorContext, definitionId: string, dto: any) {
     this.assertEnabled();
 
-    const definition = await this.prisma.processDefinition.findFirst({
-      where: { id: definitionId, companyId },
-    });
-    if (!definition) throw new NotFoundException('Process definition not found');
+    const { definition, proposal } = await this.prisma.withTenant(
+      companyId,
+      async (tx): Promise<{ definition: any; proposal: any }> => {
+        const found = await tx.processDefinition.findFirst({
+          where: { id: definitionId, companyId },
+        });
+        if (!found) throw new NotFoundException('Process definition not found');
 
-    const proposal = await this.prisma.processChangeProposal.create({
-      data: {
-        companyId,
-        definitionId,
-        outcomeId: dto.outcomeId ?? null,
-        incidentId: dto.incidentId ?? null,
-        title: dto.title,
-        description: dto.description,
-        proposedChanges: dto.proposedChanges,
-        proposedById: actor.userId ?? null,
-        proposedByName: actor.name ?? null,
-        status: 'DRAFT',
+        const created = await tx.processChangeProposal.create({
+          data: {
+            companyId,
+            definitionId,
+            outcomeId: dto.outcomeId ?? null,
+            incidentId: dto.incidentId ?? null,
+            title: dto.title,
+            description: dto.description,
+            proposedChanges: dto.proposedChanges,
+            proposedById: actor.userId ?? null,
+            proposedByName: actor.name ?? null,
+            status: 'DRAFT',
+          },
+        });
+        return { definition: found, proposal: created };
       },
-    });
+    );
 
     await this.audit(companyId, actor, {
       definitionId,
@@ -1141,18 +1327,6 @@ export class ProcessControlService {
 
   async reviewChange(companyId: string, actor: ActorContext, proposalId: string, dto: any) {
     this.assertEnabled();
-
-    const proposal = await this.prisma.processChangeProposal.findFirst({
-      where: { id: proposalId, companyId },
-      include: { definition: true },
-    });
-    if (!proposal) throw new NotFoundException('Change proposal not found');
-
-    if (dto.status === 'APPROVED' || dto.status === 'REJECTED') {
-      if (!canApprove(actor)) {
-        throw new ForbiddenException('Reviewing a change to a standard requires a manager or admin role');
-      }
-    }
 
     const now = new Date();
     const data: any = {
@@ -1167,10 +1341,40 @@ export class ProcessControlService {
       data.implementedAt = now;
     }
 
-    const updated = await this.prisma.processChangeProposal.update({
-      where: { id: proposalId },
-      data,
-    });
+    const { proposal, updated } = await this.prisma.withTenant(
+      companyId,
+      async (tx): Promise<{ proposal: any; updated: any }> => {
+        const found = await tx.processChangeProposal.findFirst({
+          where: { id: proposalId, companyId },
+          include: { definition: true },
+        });
+        if (!found) throw new NotFoundException('Change proposal not found');
+
+        if (dto.status === 'APPROVED' || dto.status === 'REJECTED') {
+          if (!canApprove(actor)) {
+            throw new ForbiddenException('Reviewing a change to a standard requires a manager or admin role');
+          }
+        }
+
+        // Compare-and-set on the status that was read: two reviewers deciding
+        // at once would otherwise both succeed, and the later one's decision
+        // would replace the earlier one with no trace of the first.
+        const { count } = await tx.processChangeProposal.updateMany({
+          where: { id: proposalId, companyId, status: found.status as any },
+          data,
+        });
+        if (count === 0) {
+          throw new ConflictException(
+            'This change proposal was already reviewed by someone else — no change was applied',
+          );
+        }
+
+        return {
+          proposal: found,
+          updated: await tx.processChangeProposal.findUnique({ where: { id: proposalId } }),
+        };
+      },
+    );
 
     await this.audit(companyId, actor, {
       definitionId: proposal.definitionId,
@@ -1190,17 +1394,28 @@ export class ProcessControlService {
 
   async listAuditEvents(companyId: string, filters?: { instanceId?: string; definitionId?: string }) {
     this.assertEnabled();
-    return this.prisma.processAuditEvent.findMany({
-      where: {
-        companyId,
-        instanceId: filters?.instanceId,
-        definitionId: filters?.definitionId,
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.processAuditEvent.findMany({
+        where: {
+          companyId,
+          instanceId: filters?.instanceId,
+          definitionId: filters?.definitionId,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+      }));
   }
 
+  /**
+   * `db` is optional so a caller inside a transaction can have the audit row
+   * join it instead of opening a second connection — `scoped` reuses the
+   * client it is given. Every current caller writes its audit AFTER the
+   * operation has committed, which is deliberate: this swallows failures, and
+   * a swallowed error inside a transaction leaves that transaction aborted, so
+   * every later statement in it fails with a confusing error far from here.
+   * Pass a `db` only if you are willing to let a failed audit abort the work
+   * around it.
+   */
   private async audit(
     companyId: string,
     actor: ActorContext,
@@ -1214,23 +1429,25 @@ export class ProcessControlService {
       afterState?: Json;
       metadata?: Json;
     },
+    db?: Prisma.TransactionClient,
   ) {
     try {
-      await this.prisma.processAuditEvent.create({
-        data: {
-          companyId,
-          definitionId: event.definitionId ?? null,
-          versionId: event.versionId ?? null,
-          instanceId: event.instanceId ?? null,
-          eventType: event.eventType,
-          actorId: actor.userId ?? 'SYSTEM',
-          actorName: actor.name ?? null,
-          beforeState: event.beforeState as any,
-          afterState: event.afterState as any,
-          description: event.description,
-          metadata: event.metadata as any,
-        },
-      });
+      await this.prisma.scoped(companyId, db, (client) =>
+        client.processAuditEvent.create({
+          data: {
+            companyId,
+            definitionId: event.definitionId ?? null,
+            versionId: event.versionId ?? null,
+            instanceId: event.instanceId ?? null,
+            eventType: event.eventType,
+            actorId: actor.userId ?? 'SYSTEM',
+            actorName: actor.name ?? null,
+            beforeState: event.beforeState as any,
+            afterState: event.afterState as any,
+            description: event.description,
+            metadata: event.metadata as any,
+          },
+        }));
     } catch (err) {
       // The audit trail must never take the operation down with it, but the
       // failure must be loud enough to be caught in review.

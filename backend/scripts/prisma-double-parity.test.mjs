@@ -1,6 +1,6 @@
 /**
- * The integration harness must expose every tenant-isolation primitive that
- * `PrismaService` adds on top of `PrismaClient`.
+ * Every Prisma double in the repo must expose the tenant-isolation primitives
+ * that `PrismaService` adds on top of `PrismaClient`.
  *
  * WHY THIS EXISTS
  *
@@ -24,26 +24,44 @@
  *
  * The pressure this creates is the real damage, and it is the reason this is
  * worth a test rather than a note. A service can only use the primitives the
- * harness supports, so a lagging harness argues — quietly, through red CI —
- * for leaving services unwrapped. That is the harness campaigning against the
+ * doubles support, so a lagging double argues — quietly, through red CI — for
+ * leaving services unwrapped. That is the test suite campaigning against the
  * very isolation it exists to verify.
  *
  * WHAT IT HOLDS
  *
- * Every public method `PrismaService` declares (excluding Nest lifecycle hooks
- * and its constructor) must be implemented by the integration harness. Adding
- * a primitive to the service without adding it to the harness fails here, in
- * seconds, with no database required.
+ *   1. Every public method `PrismaService` declares (excluding Nest lifecycle
+ *      hooks and its constructor) must be implemented by the integration
+ *      harness. Adding a primitive to the service without adding it to the
+ *      harness fails here, in seconds, with no database required.
+ *
+ *   2. Every test double that defines `withTenant` must also define `scoped`.
+ *      This is a RATCHET: the doubles that predate `scoped` are recorded in
+ *      scripts/prisma-double-baseline.json and the list may shrink but never
+ *      grow. A new double missing `scoped` fails immediately, with a message
+ *      that says what to add — instead of the service failing later with
+ *      "scoped is not a function", or, where the call sits inside a try/catch,
+ *      not failing at all and merely not working.
+ *
+ * Fixing all thirty-odd historical doubles at once was considered and not
+ * done: their `withTenant` implementations differ enough (tenant-tracking
+ * arrays, empty-tenant guards, release callbacks) that a scripted edit could
+ * not be trusted, and a wrong `scoped` is worse than a missing one because it
+ * silently changes what the test proves. They are being fixed module by
+ * module, as each conversion actually needs them, verified by that module's
+ * suite.
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const backend = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SERVICE = join(backend, 'src', 'prisma', 'prisma.service.ts');
 const HARNESS = join(backend, 'test', 'integration', 'support', 'prisma-client.ts');
+const BASELINE = join(backend, 'scripts', 'prisma-double-baseline.json');
 
 /** Nest calls these; they are not part of what a service reaches for. */
 const LIFECYCLE = new Set([
@@ -123,4 +141,71 @@ test('each harness primitive is implemented, not just declared', () => {
       `${name} is typed in the harness but has no implementation assigned to it`,
     );
   }
+});
+
+// ── Every test double that defines withTenant must also define scoped ───────
+
+/** Files under src/ and test/ that declare a `withTenant:` property. */
+function filesDefiningWithTenant() {
+  const out = execFileSync(
+    'grep',
+    ['-rl', '--include=*.ts', 'withTenant\\s*:', 'src', 'test'],
+    { cwd: backend, encoding: 'utf8' },
+  );
+  return out
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((f) => f.split(sep).join('/'))
+    .sort();
+}
+
+const baseline = JSON.parse(readFileSync(BASELINE, 'utf8'));
+const knownMissing = new Set(baseline.missingScoped ?? []);
+const defining = filesDefiningWithTenant();
+
+test('the double-parity baseline itself is not stale', () => {
+  // A baseline entry for a file that no longer defines withTenant, or that has
+  // since gained scoped, is dead weight hiding progress — the same headroom
+  // problem the other baselines in this repo guard against.
+  const stale = [...knownMissing].filter(
+    (f) => !defining.includes(f) || readFileSync(join(backend, f), 'utf8').includes('scoped:'),
+  );
+  assert.equal(
+    stale.length,
+    0,
+    `baseline entries that no longer need to be there — remove them:\\n  ${stale.join('\\n  ')}`,
+  );
+});
+
+test('no NEW test double defines withTenant without also defining scoped', () => {
+  const missing = defining.filter(
+    (f) => !readFileSync(join(backend, f), 'utf8').includes('scoped:'),
+  );
+  const unexpected = missing.filter((f) => !knownMissing.has(f));
+
+  assert.equal(
+    unexpected.length,
+    0,
+    `these doubles define withTenant but not scoped:\\n  ${unexpected.join('\\n  ')}\\n\\n` +
+      'A service that calls scoped against one of them throws "scoped is not a\\n' +
+      'function" — and where the call sits inside a try/catch (the process-control\\n' +
+      'audit trail, for one) it does not even throw: the effect simply never\\n' +
+      'happens and the test reports a domain bug instead of a missing stub.\\n\\n' +
+      'Add it next to withTenant: reuse the tx when one is given, otherwise\\n' +
+      'delegate to the double\'s own withTenant. See src/testing/fake-prisma.ts.\\n' +
+      'If you are fixing one of the known gaps, remove it from\\n' +
+      'scripts/prisma-double-baseline.json — the list must shrink.',
+  );
+});
+
+test('the known gaps are shrinking, never growing', () => {
+  const missing = defining.filter(
+    (f) => !readFileSync(join(backend, f), 'utf8').includes('scoped:'),
+  );
+  assert.ok(
+    missing.length <= knownMissing.size,
+    `doubles missing scoped rose from ${knownMissing.size} to ${missing.length}. ` +
+      'Re-record scripts/prisma-double-baseline.json only if this genuinely grew.',
+  );
 });

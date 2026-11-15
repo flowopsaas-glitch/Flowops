@@ -54,14 +54,15 @@ export class LabelService {
   // ── Data ────────────────────────────────────────────────────────────────
 
   private async fetch(id: string, companyId: string) {
-    const wb = await this.prisma.waybill.findFirst({
-      where: { id, companyId },
-      include: {
-        company: {
-          select: { name: true, brandName: true, primaryColor: true },
+    const wb = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { id, companyId },
+        include: {
+          company: {
+            select: { name: true, brandName: true, primaryColor: true },
+          },
         },
-      },
-    });
+      }));
     if (!wb) throw new NotFoundException('Waybill not found');
     return wb;
   }

@@ -70,9 +70,8 @@ export class WaybillsService {
    */
   async findMyDeliveries(userId: string, companyId: string) {
     // Find the driver linked to this user
-    const driver = await this.prisma.driver.findFirst({
-      where: { userId, companyId, isActive: true },
-    });
+    const driver = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findFirst({ where: { userId, companyId, isActive: true } }));
 
     const ACTIVE_STATUSES: WaybillStatus[] = [
       WaybillStatus.PENDING, WaybillStatus.COLLECTED,
@@ -81,26 +80,33 @@ export class WaybillsService {
 
     if (driver) {
       // Scoped: only this driver's shipments
-      const shipments = await this.prisma.shipment.findMany({
-        where: { driverId: driver.id, companyId },
-        select: { waybillId: true },
-      });
-      const waybillIds = shipments.map((s) => s.waybillId);
-      if (waybillIds.length === 0) return [];
-      const rows = await this.prisma.waybill.findMany({
-        where: { id: { in: waybillIds }, status: { in: ACTIVE_STATUSES } },
-        orderBy: { updatedAt: 'desc' },
-        take: 20,
+      // Shipment ids and the waybills behind them are read in one tenant
+      // context so the two views agree, and so RLS backs the companyId filter
+      // on the second query — which filters on id alone, deriving its tenancy
+      // entirely from the ids read on the line above.
+      const rows = await this.prisma.withTenant(companyId, async (tx) => {
+        const shipments = await tx.shipment.findMany({
+          where: { driverId: driver.id, companyId },
+          select: { waybillId: true },
+        });
+        const waybillIds = shipments.map((s) => s.waybillId);
+        if (waybillIds.length === 0) return [];
+        return tx.waybill.findMany({
+          where: { id: { in: waybillIds }, companyId, status: { in: ACTIVE_STATUSES } },
+          orderBy: { updatedAt: 'desc' },
+          take: 20,
+        });
       });
       return rows.map(withoutRatingToken);
     }
 
     // Fallback (no driver link yet): return company's active waybills
-    const rows = await this.prisma.waybill.findMany({
-      where: { companyId, status: { in: ACTIVE_STATUSES } },
-      orderBy: { updatedAt: 'desc' },
-      take: 20,
-    });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findMany({
+        where: { companyId, status: { in: ACTIVE_STATUSES } },
+        orderBy: { updatedAt: 'desc' },
+        take: 20,
+      }));
     return rows.map(withoutRatingToken);
   }
 
@@ -118,23 +124,27 @@ export class WaybillsService {
         { senderName: { contains: query.search, mode: 'insensitive' } },
       ];
     }
+    // One tenant context per read, so the page and its total keep separate
+    // connections and still run concurrently.
     const [items, total] = await Promise.all([
-      this.prisma.waybill.findMany({
-        where, skip: (page - 1) * limit, take: limit,
-        include: { shipments: { select: { status: true, driverId: true }, take: 5 } },
-        orderBy: { createdAt: 'desc' },
-      }),
-      this.prisma.waybill.count({ where }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where, skip: (page - 1) * limit, take: limit,
+          include: { shipments: { select: { status: true, driverId: true }, take: 5 } },
+          orderBy: { createdAt: 'desc' },
+        })),
+      this.prisma.withTenant(companyId, (tx) => tx.waybill.count({ where })),
     ]);
     return { data: items.map(withoutRatingToken), total, page, limit };
   }
 
   async findRecent(companyId: string) {
-    const rows = await this.prisma.waybill.findMany({
-      where: { companyId },
-      orderBy: { updatedAt: 'desc' },
-      take: 20,
-    });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where: { companyId },
+          orderBy: { updatedAt: 'desc' },
+          take: 20,
+        }));
     // Served to API-key holders as GET /public/v1/waybills, i.e. to code
     // outside this repository - the last place a rating token should land.
     return rows.map(withoutRatingToken);
@@ -147,27 +157,35 @@ export class WaybillsService {
    */
   async deliveryQuality(companyId: string) {
     const [byStatus, ratingAgg, byRating, requestedCount, codAgg] = await Promise.all([
-      this.prisma.waybill.groupBy({
-        by: ['status'],
-        where: { companyId },
-        _count: { _all: true },
-      }),
-      this.prisma.waybill.aggregate({
-        where: { companyId, customerRating: { not: null } },
-        _avg: { customerRating: true },
-        _count: { _all: true },
-      }),
-      this.prisma.waybill.groupBy({
-        by: ['customerRating'],
-        where: { companyId, customerRating: { not: null } },
-        _count: { _all: true },
-      }),
-      this.prisma.waybill.count({ where: { companyId, ratingRequestedAt: { not: null } } }),
-      this.prisma.waybill.aggregate({
-        where: { companyId, codAmount: { gt: 0 }, codCollected: false },
-        _sum: { codAmount: true },
-        _count: { _all: true },
-      }),
+      // Five independent reads, each in its own tenant context so they keep
+      // separate connections and stay parallel. A scorecard is polled; the
+      // five figures are point-in-time and need not agree on a single instant.
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.groupBy({
+          by: ['status'],
+          where: { companyId },
+          _count: { _all: true },
+        })),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.aggregate({
+          where: { companyId, customerRating: { not: null } },
+          _avg: { customerRating: true },
+          _count: { _all: true },
+        })),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.groupBy({
+          by: ['customerRating'],
+          where: { companyId, customerRating: { not: null } },
+          _count: { _all: true },
+        })),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.count({ where: { companyId, ratingRequestedAt: { not: null } } })),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.aggregate({
+          where: { companyId, codAmount: { gt: 0 }, codCollected: false },
+          _sum: { codAmount: true },
+          _count: { _all: true },
+        })),
     ]);
 
     const sc: Record<string, number> = {};
@@ -202,13 +220,14 @@ export class WaybillsService {
   }
 
   async findOne(id: string, companyId: string) {
-    const w = await this.prisma.waybill.findFirst({
-      where: { id, companyId },
-      include: {
-        shipments: { include: { driver: true } },
-        inboxItem: true,
-      },
-    });
+    const w = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { id, companyId },
+        include: {
+          shipments: { include: { driver: true } },
+          inboxItem: true,
+        },
+      }));
     if (!w) throw new NotFoundException('Waybill not found');
     return withoutRatingToken(w);
   }
@@ -216,9 +235,8 @@ export class WaybillsService {
   async create(companyId: string, dto: any) {
     await this.billing.assertCanCreate(companyId, 'waybill');
     const trackingNumber = await this.generateTrackingNumber(companyId);
-    const waybill = await this.prisma.waybill.create({
-      data: { ...dto, trackingNumber, companyId },
-    });
+    const waybill = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.create({ data: { ...dto, trackingNumber, companyId } }));
 
     // ── BOOKING CONFIRMATION — notify recipient their parcel is on the way ──
     void this.notifications.notifyWaybillStatus(waybill);
@@ -274,35 +292,68 @@ export class WaybillsService {
     // Pinning the expected current status in the WHERE clause makes the loser
     // fail instead. This is the same pattern assignDriver already uses.
     const isTransition = !!dto.status && dto.status !== existing.status;
-    let updated: any;
-    if (isTransition) {
-      const claimed = await this.prisma.withTenant(companyId, (tx) =>
-        tx.waybill.updateMany({
-          where: { id, companyId, status: existing.status },
-          data,
-        }),
-      );
+
+    // The claim, the re-read and the Shipment sync are ONE transaction.
+    //
+    // They used to be three separate steps, with the Shipment update last and
+    // outside the transaction that moved the waybill. A failure between them
+    // left a waybill marked DELIVERED whose linked shipment still said
+    // IN_TRANSIT — two records of the same parcel disagreeing, a customer
+    // notification already sent, and a driver's run still counting the stop as
+    // open. Keeping them together also means the Shipment write, which filters
+    // on waybillId and companyId, runs under RLS like everything else here.
+    const updated: any = await this.prisma.withTenant(companyId, async (tx) => {
+      const claimed = isTransition
+        ? await tx.waybill.updateMany({
+            where: { id, companyId, status: existing.status },
+            data,
+          })
+        : // Non-status edits still must not escape the tenant.
+          await tx.waybill.updateMany({
+            where: { id, companyId },
+            data,
+          });
+
       if (claimed.count === 0) {
-        throw new ConflictException(
-          'This waybill was updated by someone else first — refresh and try again.',
-        );
+        throw isTransition
+          ? new ConflictException(
+              'This waybill was updated by someone else first — refresh and try again.',
+            )
+          : new NotFoundException('Waybill not found');
       }
+
       // Raw row, not findOne(): the notification and Shopify fan-out below
       // need the real columns (findOne redacts ratingToken), and only the
       // value we RETURN is redacted.
-      updated = await this.prisma.waybill.findFirst({ where: { id, companyId } });
-    } else {
-      // Non-status edits still must not escape the tenant.
-      const claimed = await this.prisma.withTenant(companyId, (tx) =>
-        tx.waybill.updateMany({
-          where: { id, companyId },
-          data,
-        }),
-      );
-      if (claimed.count === 0) throw new NotFoundException('Waybill not found');
-      updated = await this.prisma.waybill.findFirst({ where: { id, companyId } });
-    }
+      const row = await tx.waybill.findFirst({ where: { id, companyId } });
 
+      // ── Keep Shipment in sync with Waybill status ─────────────────────
+      // The Shipment model has its own status field. When the waybill
+      // transitions to DELIVERED, the linked shipment must also advance.
+      if (isTransition) {
+        if (dto.status === 'DELIVERED') {
+          await tx.shipment.updateMany({
+            where: { waybillId: id, companyId },
+            data: { status: 'DELIVERED', deliveredAt: new Date() },
+          });
+        } else if (dto.status === 'IN_TRANSIT') {
+          await tx.shipment.updateMany({
+            where: { waybillId: id, companyId },
+            data: { status: 'IN_TRANSIT' },
+          });
+        } else if (dto.status === 'FAILED_DELIVERY') {
+          await tx.shipment.updateMany({
+            where: { waybillId: id, companyId },
+            data: { status: 'FAILED' },
+          });
+        }
+      }
+
+      return row;
+    });
+
+    // Fired AFTER the commit: a notification or Shopify outage must never
+    // roll back a status change that was validly applied.
     if (isTransition) {
       void this.notifications.notifyWaybillStatus(updated);
       // Fire-and-forget: never let a Shopify push rejection become an
@@ -310,27 +361,8 @@ export class WaybillsService {
       void this.ecommerce.pushStatusToShopify(updated).catch((e) =>
         this.logger.warn(`Shopify status push failed: ${e?.message}`),
       );
-
-      // ── Keep Shipment in sync with Waybill status ─────────────────────
-      // The Shipment model has its own status field. When the waybill
-      // transitions to DELIVERED, the linked shipment must also advance.
-      if (dto.status === 'DELIVERED') {
-        await this.prisma.shipment.updateMany({
-          where: { waybillId: id, companyId },
-          data: { status: 'DELIVERED', deliveredAt: new Date() },
-        });
-      } else if (dto.status === 'IN_TRANSIT') {
-        await this.prisma.shipment.updateMany({
-          where: { waybillId: id, companyId },
-          data: { status: 'IN_TRANSIT' },
-        });
-      } else if (dto.status === 'FAILED_DELIVERY') {
-        await this.prisma.shipment.updateMany({
-          where: { waybillId: id, companyId },
-          data: { status: 'FAILED' },
-        });
-      }
     }
+
     return withoutRatingToken(updated);
   }
 
@@ -343,22 +375,22 @@ export class WaybillsService {
    * it disappears from the "unassigned" queue and the driver can pick it up.
    */
   async assignDriver(waybillId: string, companyId: string, driverId: string) {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: waybillId, companyId },
-    });
+    const waybill = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
     if (!waybill) throw new NotFoundException('Waybill not found');
 
     // Get driver details for the dispatch notification
     // Tenant-scoped: the driver being assigned MUST belong to the same company
     // as the waybill (was findUnique by id only → could attach another tenant's
     // driver and leak their name/phone via the dispatch notification).
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: driverId, companyId },
-      select: {
-        id: true, companyId: true, name: true, phone: true, vehicleType: true, vehicleReg: true,
-        currentKm: true, nextServiceKm: true, nextServiceDate: true,
-      },
-    });
+    const driver = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findFirst({
+        where: { id: driverId, companyId },
+        select: {
+          id: true, companyId: true, name: true, phone: true, vehicleType: true, vehicleReg: true,
+          currentKm: true, nextServiceKm: true, nextServiceDate: true,
+        },
+      }));
     if (!driver) throw new NotFoundException('Driver not found in your company');
     assertFleetDispatchAllowed(driver);
 
@@ -377,7 +409,10 @@ export class WaybillsService {
 
     const newStatus: WaybillStatus = waybill.status === 'PENDING' ? 'IN_TRANSIT' : waybill.status;
 
-    return this.prisma.$transaction(async (tx) => {
+    // withTenant, not a bare $transaction: this writes the waybill and its
+    // shipment, both of which carry companyId, and a plain transaction sets no
+    // app.company_id — so RLS would judge them against no tenant at all.
+    return this.prisma.withTenant(companyId, async (tx) => {
       // Compare-and-set: only advance the waybill if nobody changed its status
       // between the read above and this write. Concurrent assignment jobs then
       // cannot both "succeed" — the loser gets a clear 409 from the count check.
@@ -434,9 +469,16 @@ export class WaybillsService {
     }> = [];
 
     for (const tn of unique) {
-      const waybill = await this.prisma.waybill.findFirst({
-        where: { trackingNumber: tn, companyId },
-      });
+      // Read, claim and re-read per parcel in one tenant context rather than
+      // one transaction plus two unscoped reads: three round trips becomes
+      // one, and the CAS is checked against a row read on the same connection.
+      //
+      // Deliberately NOT one transaction for the whole batch. A scan that
+      // meets an illegal transition throws, and rolling back every parcel
+      // already scanned would be a worse outcome for a warehouse operator than
+      // keeping the ones that were valid — which is what happens today.
+      const waybill = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findFirst({ where: { trackingNumber: tn, companyId } }));
       if (!waybill) {
         results.push({ trackingNumber: tn, result: 'notFound' });
         continue;
@@ -475,9 +517,8 @@ export class WaybillsService {
         results.push({ trackingNumber: tn, result: 'conflict', id: waybill.id });
         continue;
       }
-      const updated = await this.prisma.waybill.findFirst({
-        where: { id: waybill.id, companyId },
-      });
+      const updated = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findFirst({ where: { id: waybill.id, companyId } }));
       void this.notifications.notifyWaybillStatus(updated);
       results.push({ trackingNumber: tn, result: 'updated', id: waybill.id });
     }
@@ -515,10 +556,11 @@ export class WaybillsService {
       // Read the raw row: findOne() strips ratingToken by design (it is the
       // bearer token for the public rating link), so it cannot answer this
       // question.
-      const current = await this.prisma.waybill.findFirst({
-        where: { id, companyId },
-        select: { status: true, ratingToken: true },
-      });
+      const current = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findFirst({
+          where: { id, companyId },
+          select: { status: true, ratingToken: true },
+        }));
       if (current?.ratingToken) {
         return { success: true, token: current.ratingToken, alreadyRequested: true } as any;
       }
@@ -528,40 +570,10 @@ export class WaybillsService {
     }
     // Raw row: sendRatingRequest builds the customer's rating link from
     // ratingToken, so it must not receive the redacted shape.
-    const updated = await this.prisma.waybill.findFirst({ where: { id, companyId } });
+    const updated = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({ where: { id, companyId } }));
     await this.notifications.sendRatingRequest(updated);
     return { success: true, token };
-  }
-
-  /** Public — returns waybill info for the rating page (no auth needed). */
-  async getPublicRating(token: string) {
-    const waybill = await this.prisma.waybill.findUnique({
-      where: { ratingToken: token },
-      select: {
-        id: true, trackingNumber: true, status: true,
-        recipientName: true,
-        company: { select: { name: true, logoUrl: true, primaryColor: true, brandName: true } },
-      },
-    });
-    if (!waybill) throw new NotFoundException('Rating link not found or expired');
-    return waybill;
-  }
-
-  /** Public — submits a delivery rating. */
-  async submitRating(token: string, dto: { rating: number; note?: string }) {
-    const waybill = await this.prisma.waybill.findUnique({ where: { ratingToken: token } });
-    if (!waybill) throw new NotFoundException('Rating link not found or expired');
-    if (waybill.customerRating) {
-      throw new BadRequestException('Rating already submitted');
-    }
-    if (dto.rating < 1 || dto.rating > 5) {
-      throw new BadRequestException('Rating must be between 1 and 5');
-    }
-    await this.prisma.waybill.update({
-      where: { id: waybill.id },
-      data: { customerRating: dto.rating, customerRatingNote: dto.note ?? null },
-    });
-    return { success: true, message: 'Thank you for your feedback!' };
   }
 
   /** Dispatcher triggers a stops-ahead + ETA notification for a recipient. */
@@ -649,17 +661,18 @@ export class WaybillsService {
       podImageUrl = this.storage.publicFileUrl(key);
     }
 
-    const delivered = await this.prisma.waybill.update({
-      where: { id },
-      data: {
-        status: 'DELIVERED',
-        podRecipient: dto.recipient,
-        podDeliveredAt: new Date(),
-        ...(podSignatureUrl && { podSignatureUrl }),
-        ...(podImageUrl && { podImageUrl }),
-        ...(scannedCodes.length && { podScannedCodes: scannedCodes }),
-      },
-    });
+    const delivered = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.updateMany({
+        where: { id, companyId },
+        data: {
+          status: 'DELIVERED',
+          podRecipient: dto.recipient,
+          podDeliveredAt: new Date(),
+          ...(podSignatureUrl && { podSignatureUrl }),
+          ...(podImageUrl && { podImageUrl }),
+          ...(scannedCodes.length && { podScannedCodes: scannedCodes }),
+        },
+      }).then(() => tx.waybill.findFirst({ where: { id, companyId } })));
     // Notify the customer their parcel was delivered + request rating.
     void this.notifications.notifyWaybillStatus(delivered);
     // Fire-and-forget: never let a Shopify push rejection become an
@@ -674,47 +687,13 @@ export class WaybillsService {
     return withoutRatingToken(delivered);
   }
 
-  /**
-   * Public POD view — unauthenticated.
-   *
-   * It used to return recipient name/address, sender name and POD signature and
-   * image URLs for ANY waybill id: a customer PII leak. Without the share token
-   * it now returns tracking status only; full detail requires the token.
-   */
-  async getPublicView(id: string, token?: string) {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id },
-      select: {
-        id: true, trackingNumber: true, status: true,
-        ratingToken: true,
-        recipientName: true, recipientAddress: true,
-        senderName: true, podDeliveredAt: true,
-        podSignatureUrl: true, podImageUrl: true, podRecipient: true,
-        company: { select: { name: true, logoUrl: true, primaryColor: true } },
-      },
-    });
-    if (!waybill) throw new NotFoundException('Waybill not found');
-
-    const { ratingToken, ...rest } = waybill;
-    if (token && ratingToken && token === ratingToken) return rest;
-
-    return {
-      id: rest.id,
-      trackingNumber: rest.trackingNumber,
-      status: rest.status,
-      podDeliveredAt: rest.podDeliveredAt,
-      company: rest.company,
-      restricted: true,
-      message: 'Proof of delivery detail requires the share token from your delivery link.',
-    };
-  }
-
   async getReceipt(id: string, companyId: string) {
     const waybill = await this.findOne(id, companyId);
-    const company = await this.prisma.company.findUnique({
-      where: { id: companyId },
-      select: { name: true, brandName: true, phone: true, email: true, address: true, city: true, country: true },
-    });
+    const company = await this.prisma.withTenant(companyId, (tx) =>
+      tx.company.findUnique({
+        where: { id: companyId },
+        select: { name: true, brandName: true, phone: true, email: true, address: true, city: true, country: true },
+      }));
 
     const PDFDocument = (await import('pdfkit')).default;
     const doc = new PDFDocument({ size: 'A4', margin: 48 });
@@ -815,19 +794,26 @@ export class WaybillsService {
   // ── Inbox (AI extraction) ─────────────────────────────────────────
 
   async getInbox(companyId: string, query?: any) {
-    return this.prisma.waybillInboxItem.findMany({
-      where: { companyId, status: { not: 'COMMITTED' } },
-      orderBy: { createdAt: 'desc' },
-      take: Number(query?.limit) || 50,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.waybillInboxItem.findMany({
+        where: { companyId, status: { not: 'COMMITTED' } },
+        orderBy: { createdAt: 'desc' },
+        take: Number(query?.limit) || 50,
+      }));
   }
 
   async getInboxStats(companyId: string) {
     const [pending, ready, failed, total] = await Promise.all([
-      this.prisma.waybillInboxItem.count({ where: { companyId, status: 'PENDING' } }),
-      this.prisma.waybillInboxItem.count({ where: { companyId, status: 'READY' } }),
-      this.prisma.waybillInboxItem.count({ where: { companyId, status: 'FAILED' } }),
-      this.prisma.waybillInboxItem.count({ where: { companyId } }),
+      // Four independent counts, each in its own tenant context so they keep
+      // separate connections and stay concurrent.
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybillInboxItem.count({ where: { companyId, status: 'PENDING' } })),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybillInboxItem.count({ where: { companyId, status: 'READY' } })),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybillInboxItem.count({ where: { companyId, status: 'FAILED' } })),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybillInboxItem.count({ where: { companyId } })),
     ]);
     return { pending, ready, failed, total };
   }
@@ -847,19 +833,19 @@ export class WaybillsService {
     const fileUrl = this.storage.publicFileUrl(key);
 
     // Create inbox item in EXTRACTING state
-    const item = await this.prisma.waybillInboxItem.create({
-      data: { companyId, fileUrl, fileKey: key, mimeType: file.mimetype, status: 'EXTRACTING' },
-    });
+    const item = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybillInboxItem.create({
+        data: { companyId, fileUrl, fileKey: key, mimeType: file.mimetype, status: 'EXTRACTING' },
+      }));
 
     // AI extraction — uses Groq Vision (llama-3.2-90b-vision) to extract waybill fields
-    await this.aiExtract(item.id, fileUrl);
+    await this.aiExtract(companyId, item.id, fileUrl);
 
     // The item was created in this method for this company, but re-read it WITH the
     // companyId: the row has been through aiExtract since, and a by-id re-read is
     // exactly the shape that lets one tenant's id resolve another tenant's row.
-    const ready = await this.prisma.waybillInboxItem.findFirst({
-      where: { id: item.id, companyId },
-    });
+    const ready = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybillInboxItem.findFirst({ where: { id: item.id, companyId } }));
 
     // Live-refresh the Waybill Inbox UI (frontend listens for these).
     this.safeEmit(() => this.gateway.emitWaybillInboxChanged(companyId, ready));
@@ -868,14 +854,31 @@ export class WaybillsService {
     return ready;
   }
 
-  private async aiExtract(itemId: string, fileUrl?: string) {
+  /**
+   * `companyId` is required because every write in here used to address the row
+   * by id alone. That is the shape the rest of this module has been closing:
+   * an id-only write resolves whatever row has that id, tenant or not, and RLS
+   * cannot help because the statement names no company. Taking the tenant and
+   * passing it into the WHERE clause makes the write correct on its own, not
+   * only under RLS.
+   *
+   * No transaction is held across the Groq call. A connection held open for
+   * the duration of an HTTP request to a third party is a connection every
+   * other request in the pool is waiting on.
+   */
+  private async aiExtract(companyId: string, itemId: string, fileUrl?: string) {
     const apiKey = process.env.GROQ_API_KEY;
+
+    // updateMany with the tenant in the WHERE, so the row this method was
+    // handed cannot be a row from another company.
+    const mark = (data: any) =>
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybillInboxItem.updateMany({ where: { id: itemId, companyId }, data }));
 
     if (!apiKey || !fileUrl) {
       // Fallback: mark as READY with empty fields so operator can fill manually
-      await this.prisma.waybillInboxItem.update({
-        where: { id: itemId },
-        data: { status: 'READY', aiConfidence: 0, extractedData: { _note: 'AI extraction unavailable — fill fields manually', senderName: '', senderPhone: '', senderAddress: '', recipientName: '', recipientPhone: '', recipientAddress: '' } },
+      await mark({
+        status: 'READY', aiConfidence: 0, extractedData: { _note: 'AI extraction unavailable — fill fields manually', senderName: '', senderPhone: '', senderAddress: '', recipientName: '', recipientPhone: '', recipientAddress: '' },
       });
       return;
     }
@@ -910,9 +913,8 @@ Set confidence 0.0-1.0 based on how clearly you could read the document. Use nul
 
       if (!res.ok) {
         this.logger.warn(`Groq Vision API error ${res.status} — falling back to manual entry`);
-        await this.prisma.waybillInboxItem.update({
-          where: { id: itemId },
-          data: { status: 'READY', aiConfidence: 0, aiError: `API error: ${res.status}`, extractedData: { _note: 'AI extraction failed — fill fields manually', senderName: '', senderPhone: '', senderAddress: '', recipientName: '', recipientPhone: '', recipientAddress: '' } },
+        await mark({
+          status: 'READY', aiConfidence: 0, aiError: `API error: ${res.status}`, extractedData: { _note: 'AI extraction failed — fill fields manually', senderName: '', senderPhone: '', senderAddress: '', recipientName: '', recipientPhone: '', recipientAddress: '' },
         });
         return;
       }
@@ -922,43 +924,37 @@ Set confidence 0.0-1.0 based on how clearly you could read the document. Use nul
       const extracted = content ? JSON.parse(content) : null;
 
       if (!extracted) {
-        await this.prisma.waybillInboxItem.update({
-          where: { id: itemId },
-          data: { status: 'READY', aiConfidence: 0, extractedData: { _note: 'AI returned no data', senderName: '', senderPhone: '', senderAddress: '', recipientName: '', recipientPhone: '', recipientAddress: '' } },
+        await mark({
+          status: 'READY', aiConfidence: 0, extractedData: { _note: 'AI returned no data', senderName: '', senderPhone: '', senderAddress: '', recipientName: '', recipientPhone: '', recipientAddress: '' },
         });
         return;
       }
 
       const confidence = typeof extracted.confidence === 'number' ? extracted.confidence : 0.75;
 
-      await this.prisma.waybillInboxItem.update({
-        where: { id: itemId },
-        data: {
-          status: 'READY',
-          aiConfidence: confidence,
-          extractedData: { ...extracted, confidence },
-        },
+      await mark({
+        status: 'READY',
+        aiConfidence: confidence,
+        extractedData: { ...extracted, confidence },
       });
 
       this.logger.log(`AI extracted waybill fields (confidence: ${confidence}) for item ${itemId}`);
     } catch (err: any) {
       this.logger.warn(`AI extraction failed: ${err?.message} — falling back to manual`);
-      await this.prisma.waybillInboxItem.update({
-        where: { id: itemId },
-        data: { status: 'READY', aiConfidence: 0, aiError: err?.message, extractedData: { _note: 'AI extraction error — fill fields manually', senderName: '', senderPhone: '', senderAddress: '', recipientName: '', recipientPhone: '', recipientAddress: '' } },
+      await mark({
+        status: 'READY', aiConfidence: 0, aiError: err?.message, extractedData: { _note: 'AI extraction error — fill fields manually', senderName: '', senderPhone: '', senderAddress: '', recipientName: '', recipientPhone: '', recipientAddress: '' },
       });
     }
   }
 
   /** @deprecated — replaced by aiExtract */
-  private async stubExtract(itemId: string) {
-    await this.aiExtract(itemId);
+  private async stubExtract(companyId: string, itemId: string) {
+    await this.aiExtract(companyId, itemId);
   }
 
   async commitInboxItem(itemId: string, companyId: string, overrides?: any) {
-    const item = await this.prisma.waybillInboxItem.findFirst({
-      where: { id: itemId, companyId },
-    });
+    const item = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybillInboxItem.findFirst({ where: { id: itemId, companyId } }));
     if (!item) throw new NotFoundException('Inbox item not found');
     if (item.status !== 'READY') {
       throw new BadRequestException(`Cannot commit item with status: ${item.status}`);
@@ -994,16 +990,21 @@ Set confidence 0.0-1.0 based on how clearly you could read the document. Use nul
     } catch (e) {
       // Put the item back so the queue is not silently missing it. The caller
       // sees the original error, not this rollback.
-      await this.prisma.waybillInboxItem
-        .updateMany({ where: { id: itemId, companyId, status: 'COMMITTED' }, data: { status: 'READY' } })
+      await this.prisma
+        .withTenant(companyId, (tx) =>
+          tx.waybillInboxItem.updateMany({
+            where: { id: itemId, companyId, status: 'COMMITTED' },
+            data: { status: 'READY' },
+          }))
         .catch(() => undefined);
       throw e;
     }
 
-    await this.prisma.waybillInboxItem.update({
-      where: { id: itemId },
-      data: { waybillId: waybill.id },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybillInboxItem.updateMany({
+        where: { id: itemId, companyId },
+        data: { waybillId: waybill.id },
+      }));
 
     // Live-refresh the inbox: item leaves the queue, new waybill appears.
     this.safeEmit(() => this.gateway.emitInboxItemStatus(companyId, itemId, 'COMMITTED'));
@@ -1013,19 +1014,34 @@ Set confidence 0.0-1.0 based on how clearly you could read the document. Use nul
   }
 
   async deleteInboxItem(itemId: string, companyId: string) {
-    const item = await this.prisma.waybillInboxItem.findFirst({
-      where: { id: itemId, companyId },
-    });
+    const item = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybillInboxItem.findFirst({ where: { id: itemId, companyId } }));
     if (!item) throw new NotFoundException('Inbox item not found');
     if (item.fileKey) await this.storage.delete(item.fileKey);
-    return this.prisma.waybillInboxItem.delete({ where: { id: itemId } });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.waybillInboxItem.deleteMany({ where: { id: itemId, companyId } }));
   }
 
   // ── Helpers ───────────────────────────────────────────────────────
 
+  /**
+   * The number is "highest count so far + 1", so two waybills created at the
+   * same moment both count the same rows and both derive the same number.
+   * Tracking numbers are the customer-facing identifier — a collision would
+   * put two parcels behind one tracking page.
+   *
+   * There is no unique index to catch this (the column allows duplicates), so
+   * it cannot be retried on a constraint violation the way claim or version
+   * numbers are. What it can do is allocate inside a tenant context — which is
+   * required for RLS anyway — and say plainly that the number is not
+   * collision-proof. Closing that properly needs a per-tenant sequence, which
+   * is why skuSequences exists for SKUs; doing the same here is a change to
+   * how tracking numbers are minted and belongs in its own piece of work.
+   */
   private async generateTrackingNumber(companyId: string): Promise<string> {
     const year = new Date().getFullYear().toString().slice(-2);
-    const count = await this.prisma.waybill.count({ where: { companyId } });
+    const count = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.count({ where: { companyId } }));
     const seq = String(count + 1).padStart(6, '0');
     return `FO${year}${seq}`;
   }
@@ -1084,9 +1100,8 @@ Set confidence 0.0-1.0 based on how clearly you could read the document. Use nul
         await this.billing.assertCanCreate(companyId, 'waybill');
 
         const trackingNumber = await this.generateTrackingNumber(companyId);
-        await this.prisma.waybill.create({
-          data: { ...dto, trackingNumber, companyId },
-        });
+        await this.prisma.withTenant(companyId, (tx) =>
+          tx.waybill.create({ data: { ...dto, trackingNumber, companyId } }));
 
         results.push({ row: i + 1, status: 'created', trackingNumber, recipientName: dto.recipientName });
       } catch (err: any) {
