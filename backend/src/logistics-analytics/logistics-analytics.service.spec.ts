@@ -14,7 +14,7 @@ import { LogisticsAnalyticsService } from './logistics-analytics.service';
 
 const COMPANY = 'co-1';
 
-function makePrisma(over: { revenueSum?: number; codSum?: number } = {}) {
+function makePrisma(over: { revenueSum?: number; codSum?: number; driverCount?: number } = {}) {
   const stored: any[] = [];
   const tenants: string[] = [];
   const revenueSum = over.revenueSum ?? 0;
@@ -41,26 +41,82 @@ function makePrisma(over: { revenueSum?: number; codSum?: number } = {}) {
     }),
   };
 
-  const model = (sum: number) => ({
-    count: jest.fn(async () => 0),
+  // driverCount defaults to 0, which short-circuits computeDriverUtilization.
+  // A test that leaves it there never reaches that query, so a mutation in it
+  // passes unnoticed — set it when the fleet KPI path is the one under test.
+  const model = (sum: number, count = 0) => ({
+    count: jest.fn(async () => count),
     aggregate: jest.fn(async () => ({ _sum: { total: sum, codAmount: codSum }, _avg: { customerRating: null } })),
     findMany: jest.fn(async () => []),
     groupBy: jest.fn(async () => []),
   });
 
-  const prisma: any = {
+  const models = {
     logisticsAnalytics,
     waybill: model(revenueSum),
     invoice: model(revenueSum),
-    driver: model(revenueSum),
+    driver: model(revenueSum, over.driverCount ?? 0),
     shipment: model(revenueSum),
     collection: model(revenueSum),
+  };
+
+  // Two views of the same implementations: `client` is the plain PrismaService,
+  // `tx` is the handle withTenant passes in. Both delegate to identical code,
+  // so an assertion about arguments holds either way, but they are recorded
+  // separately — and the separation is the point.
+  //
+  // A statement that calls `this.prisma.<model>` from inside a withTenant
+  // closure is NOT in the transaction: the plain client runs on its own
+  // connection. It is invisible to a single shared double, because the call
+  // happens while a context is open and so looks scoped. `leaked` is what
+  // catches that. `unscoped` catches the plainer mistake — no context at all.
+  // Counting withTenant calls catches neither.
+  //
+  // `current` is saved and restored rather than raised and lowered: a flag
+  // that is never lowered reports every later statement as scoped.
+  const finished: string[][] = [];
+  const unscoped: string[] = [];
+  const leaked: string[] = [];
+  let current: string[] | null = null;
+
+  const view = (kind: 'client' | 'tx') => {
+    const out: any = {};
+    for (const [model, ops] of Object.entries(models)) {
+      out[model] = {};
+      for (const op of Object.keys(ops)) {
+        const impl = ops[op];
+        out[model][op] = jest.fn(async (...args: any[]) => {
+          if (kind === 'tx') (current ?? unscoped).push(`${model}.${op}`);
+          else if (current !== null) leaked.push(`${model}.${op}`);
+          return impl(...args);
+        });
+      }
+    }
+    return out;
+  };
+
+  const tx = view('tx');
+
+  const prisma: any = {
+    ...view('client'),
     withTenant: jest.fn(async (companyId: string, fn: any) => {
       tenants.push(companyId);
-      return fn(prisma);
+      const previous = current;
+      const opened: string[] = [];
+      current = opened;
+      try {
+        return await fn(tx);
+      } finally {
+        current = previous;
+        finished.push(opened);
+      }
     }),
     __stored: stored,
     __tenants: tenants,
+    __finished: finished,
+    __unscoped: unscoped,
+    __leaked: leaked,
+    __contextOpen: () => current !== null,
   };
   return prisma;
 }
@@ -175,5 +231,67 @@ describe('LogisticsAnalyticsService — tenant scoping', () => {
 
     expect(out.totalDeliveries).toEqual(7);
     expect(prisma.logisticsAnalytics.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe('LogisticsAnalyticsService — every statement is scoped', () => {
+  const payload = { summary: 'ok', trends: [], recommendations: [] };
+  const withGroq = (prisma?: any) => {
+    (global as any).fetch = jest.fn(async () => {
+      if (prisma) (prisma as any).__duringFetch.push(prisma.__contextOpen());
+      return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(payload) } }] }) };
+    });
+  };
+
+  it('leaves no statement outside a tenant context', async () => {
+    withGroq();
+    // driverCount > 0 so the fleet-utilisation query is actually reached.
+    const prisma = makePrisma({ driverCount: 3 });
+    const svc = build(prisma, 'key');
+
+    await svc.getAnalytics(COMPANY, '2026-10');
+    await svc.getTrends(COMPANY);
+    await svc.refreshAnalytics(COMPANY);
+
+    // One assertion over every entry point: a statement reverted to a bare
+    // `this.prisma.<model>` is named here rather than left for a reader to
+    // notice.
+    expect(prisma.__unscoped).toEqual([]);
+    expect(prisma.__leaked).toEqual([]);
+  });
+
+  it('takes every KPI for a snapshot at one moment', async () => {
+    withGroq();
+    const prisma = makePrisma({ driverCount: 3 });
+    await build(prisma, 'key').refreshAnalytics(COMPANY);
+
+    // Two contexts: every KPI read, then the derived figures together with
+    // the write that stores them. The reads are not independent —
+    // onTimePercentage divides one count by another, and costPerDelivery
+    // divides revenue by totalDeliveries — so counts taken a moment apart can
+    // put a ratio above 100%.
+    const contexts = prisma.__finished as string[][];
+    expect(contexts.length).toBe(2);
+    const kpis = contexts[0];
+    expect(kpis).toContain('waybill.count');
+    expect(kpis).toContain('collection.count');
+    expect(kpis).toContain('waybill.aggregate');
+    expect(kpis).toContain('invoice.aggregate');
+    expect(kpis).toContain('driver.count');
+    expect(contexts[1]).toContain('logisticsAnalytics.upsert');
+    expect(contexts[1]).toContain('shipment.groupBy');
+  });
+
+  it('does not hold a tenant context open across the Groq call', async () => {
+    const prisma: any = makePrisma();
+    prisma.__duringFetch = [];
+    withGroq(prisma);
+
+    await build(prisma, 'key').refreshAnalytics(COMPANY);
+
+    // The AI round trip is why there are two contexts and not one: a
+    // transaction held open across a network call pins a connection for as
+    // long as the model takes to answer.
+    expect(prisma.__duringFetch).toEqual([false]);
   });
 });
