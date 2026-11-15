@@ -23,30 +23,51 @@ export class DashboardService {
     const [
       collections, activeDrivers, transit, stock, delivered, risks, waybillsToday, locatedDrivers,
     ] = await Promise.all([
-      this.prisma.collection.count({ where: { companyId, status: { notIn: ['CANCELLED', 'COLLECTED'] } } }),
-      this.prisma.driver.count({ where: { companyId, status: { in: ['AVAILABLE', 'ON_ROUTE'] } } }),
-      this.prisma.shipment.count({ where: { companyId, status: 'IN_TRANSIT' } }),
-      this.prisma.waybill.count({ where: { companyId, status: 'PENDING' } }),
-      this.prisma.waybill.count({ where: { companyId, status: 'DELIVERED' } }),
-      this.prisma.waybill.count({ where: { companyId, riskLevel: { in: ['HIGH', 'CRITICAL'] } } }),
-      this.prisma.waybill.count({
-        where: {
-          companyId,
-          createdAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) },
-        },
-      }),
+      // One withTenant per count, not one around all eight. A transaction is
+      // pinned to a single connection, so sharing one would queue these behind
+      // each other on it — and this is the dashboard's landing payload. Each
+      // transaction sets app.company_id for its own query, so nothing is lost
+      // by splitting them.
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.collection.count({ where: { companyId, status: { notIn: ['CANCELLED', 'COLLECTED'] } } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.count({ where: { companyId, status: { in: ['AVAILABLE', 'ON_ROUTE'] } } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.shipment.count({ where: { companyId, status: 'IN_TRANSIT' } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.count({ where: { companyId, status: 'PENDING' } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.count({ where: { companyId, status: 'DELIVERED' } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.count({ where: { companyId, riskLevel: { in: ['HIGH', 'CRITICAL'] } } }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.count({
+          where: {
+            companyId,
+            createdAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) },
+          },
+        }),
+      ),
       // Drivers with a known last GPS position — feeds the live dashboard map
       // so it renders markers on first load (not only after a socket event).
-      this.prisma.driver.findMany({
-        where: {
-          companyId,
-          isActive: true,
-          lastLat: { not: null },
-          lastLng: { not: null },
-        },
-        select: { id: true, name: true, vehicleReg: true, lastLat: true, lastLng: true },
-        take: 500,
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.findMany({
+          where: {
+            companyId,
+            isActive: true,
+            lastLat: { not: null },
+            lastLng: { not: null },
+          },
+          select: { id: true, name: true, vehicleReg: true, lastLat: true, lastLng: true },
+          take: 500,
+        }),
+      ),
     ]);
 
     const drivers = locatedDrivers.map((d) => ({
@@ -75,10 +96,12 @@ export class DashboardService {
     const [current, previous, overdue] = await Promise.all([
       this.windowMetrics(companyId, d30, now),
       this.windowMetrics(companyId, d60, d30),
-      this.prisma.invoice.aggregate({
-        _sum: { total: true },
-        where: { companyId, status: 'OVERDUE' },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.invoice.aggregate({
+          _sum: { total: true },
+          where: { companyId, status: 'OVERDUE' },
+        }),
+      ),
     ]);
 
     const round = (n: number) => Math.round(n * 10) / 10;
@@ -178,23 +201,31 @@ export class DashboardService {
       buckets.set(dayKey(d), { date: dayKey(d), created: 0, delivered: 0, exceptions: 0, revenue: 0 });
     }
 
+    // One withTenant per read so the three stay parallel on separate
+    // connections while every one of them carries app.company_id.
     const [created, statusChanged, invoices] = await Promise.all([
-      this.prisma.waybill.findMany({
-        where: { companyId, createdAt: { gte: start } },
-        select: { createdAt: true },
-      }),
-      this.prisma.waybill.findMany({
-        where: {
-          companyId,
-          updatedAt: { gte: start },
-          status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] },
-        },
-        select: { status: true, updatedAt: true },
-      }),
-      this.prisma.invoice.findMany({
-        where: { companyId, createdAt: { gte: start } },
-        select: { total: true, createdAt: true },
-      }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where: { companyId, createdAt: { gte: start } },
+          select: { createdAt: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where: {
+            companyId,
+            updatedAt: { gte: start },
+            status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] },
+          },
+          select: { status: true, updatedAt: true },
+        }),
+      ),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.invoice.findMany({
+          where: { companyId, createdAt: { gte: start } },
+          select: { total: true, createdAt: true },
+        }),
+      ),
     ]);
 
     for (const w of created) {
@@ -261,33 +292,49 @@ export class DashboardService {
   private async windowMetrics(companyId: string, start: Date, end: Date) {
     const [shipments, delivered, failed, returned, invoiceAgg, waybillCount] =
       await Promise.all([
-        this.prisma.shipment.findMany({
-          // Only completed deliveries inside the window: a shipment whose
-          // deliveredAt is set but which was never actually completed (status
-          // not DELIVERED) is partial data and must not count as an outcome.
-          where: {
-            companyId,
-            status: 'DELIVERED',
-            deliveredAt: { gte: start, lt: end },
-          },
-          select: { createdAt: true, deliveredAt: true, estimatedDelivery: true },
-        }),
-        this.prisma.waybill.count({
-          where: { companyId, status: 'DELIVERED', updatedAt: { gte: start, lt: end } },
-        }),
-        this.prisma.waybill.count({
-          where: { companyId, status: 'FAILED_DELIVERY', updatedAt: { gte: start, lt: end } },
-        }),
-        this.prisma.waybill.count({
-          where: { companyId, status: 'RETURNED', updatedAt: { gte: start, lt: end } },
-        }),
-        this.prisma.invoice.aggregate({
-          _sum: { total: true },
-          where: { companyId, createdAt: { gte: start, lt: end } },
-        }),
-        this.prisma.waybill.count({
-          where: { companyId, createdAt: { gte: start, lt: end } },
-        }),
+        // One withTenant per read: six counts inside a single transaction
+        // would queue on one connection, and getKpis calls this twice in
+        // parallel — so that would be twelve queries on two connections.
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.shipment.findMany({
+            // Only completed deliveries inside the window: a shipment whose
+            // deliveredAt is set but which was never actually completed
+            // (status not DELIVERED) is partial data and must not count as an
+            // outcome.
+            where: {
+              companyId,
+              status: 'DELIVERED',
+              deliveredAt: { gte: start, lt: end },
+            },
+            select: { createdAt: true, deliveredAt: true, estimatedDelivery: true },
+          }),
+        ),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.waybill.count({
+            where: { companyId, status: 'DELIVERED', updatedAt: { gte: start, lt: end } },
+          }),
+        ),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.waybill.count({
+            where: { companyId, status: 'FAILED_DELIVERY', updatedAt: { gte: start, lt: end } },
+          }),
+        ),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.waybill.count({
+            where: { companyId, status: 'RETURNED', updatedAt: { gte: start, lt: end } },
+          }),
+        ),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.invoice.aggregate({
+            _sum: { total: true },
+            where: { companyId, createdAt: { gte: start, lt: end } },
+          }),
+        ),
+        this.prisma.withTenant(companyId, (tx) =>
+          tx.waybill.count({
+            where: { companyId, createdAt: { gte: start, lt: end } },
+          }),
+        ),
       ]);
 
     let onTimeNum = 0;

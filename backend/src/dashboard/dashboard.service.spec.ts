@@ -51,6 +51,12 @@ function makeHarness() {
     __invoices: invoices,
   };
 
+  // Reads now run inside withTenant so RLS sees the tenant; the harness has no
+  // real transaction, so hand the callback the double itself. `scoped` mirrors
+  // PrismaService.scoped: reuse a threaded-in tx, else open one.
+  prisma.withTenant = jest.fn((_companyId: string, fn: (tx: any) => any) => fn(prisma));
+  prisma.scoped = jest.fn((_companyId: string, tx: any, fn: (db: any) => any) => fn(tx ?? prisma));
+
   // getTrends reads only prisma; kpiMath backs getMetrics (covered by the KPI
   // consistency suite) and is never touched on this path, so a bare stub is
   // honest here rather than a silent dependency.

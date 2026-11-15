@@ -116,7 +116,20 @@ if (!branch) {
   gitState.remoteRef = `${remote}/${branch}`;
 
   if (sh('git', ['fetch', '--quiet', remote, branch]) === null) {
-    warnings.push(`Could not fetch ${gitState.remoteRef} (offline?) — drift check is against stale data.`);
+    // Distinguish "never pushed" from "could not reach": a fresh working branch
+    // legitimately has no remote ref yet, and reporting that as a connectivity
+    // problem is a false alarm that teaches you to ignore this tool.
+    const onRemote = sh('git', ['ls-remote', '--heads', remote, branch]);
+    if (onRemote === null) {
+      warnings.push(`Could not reach ${remote} — drift check is against stale data.`);
+    } else if (onRemote === '') {
+      problems.push(
+        `'${branch}' does not exist on ${remote} yet. Nothing is backed up: a ` +
+          'sandbox reset right now would lose every commit on this branch.',
+      );
+    } else {
+      warnings.push(`Could not fetch ${gitState.remoteRef} — drift check is against stale data.`);
+    }
   }
 
   gitState.remoteSha = sh('git', ['rev-parse', '--short', gitState.remoteRef]);
