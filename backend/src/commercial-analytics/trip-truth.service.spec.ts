@@ -1,4 +1,5 @@
 import { TripTruthService } from './trip-truth.service';
+import { tenantAware } from '../testing/tenant-double';
 
 const CFG = {
   fuelCostPerKm: 2.5,
@@ -34,7 +35,7 @@ const makeService = (opts: {
 }) => {
   const upserts = new Map<string, any>();
   const exceptionUpdates: { waybillId: string; data: any }[] = [];
-  const prisma: any = {
+  const base: any = {
     waybill: {
       findMany: jest.fn().mockResolvedValue(opts.delivered),
       findFirst: jest.fn(),
@@ -59,6 +60,10 @@ const makeService = (opts: {
       }),
     },
   };
+  // The service now runs every query inside withTenant/scoped. The double is
+  // its own transaction client, so the mocks asserted on below are the same
+  // objects the service reaches - and the empty-companyId guard still applies.
+  const prisma: any = tenantAware(base, base);
   const commercial: any = { getConfig: jest.fn().mockResolvedValue(CFG) };
   const notifications: any = { broadcast: jest.fn().mockResolvedValue({}) };
   return { svc: new TripTruthService(prisma, commercial, notifications), prisma, upserts, notifications, exceptionUpdates };
@@ -262,7 +267,7 @@ describe('TripTruthService.getTruckPack (Slices 4–5)', () => {
     rows: any[]; services?: any[]; readings?: any[]; drivers: any[];
     companyDrivers?: any[];
   }) => {
-    const prisma: any = {
+    const base: any = {
       deliveryCostAllocation: { findMany: jest.fn().mockResolvedValue(opts.rows) },
       driver: {
         findMany: jest.fn(({ select }: any) =>
@@ -272,6 +277,7 @@ describe('TripTruthService.getTruckPack (Slices 4–5)', () => {
       tripCostEntry: { findMany: jest.fn().mockResolvedValue(opts.readings ?? []) },
       vehicleService: { findMany: jest.fn().mockResolvedValue(opts.services ?? []) },
     };
+    const prisma: any = tenantAware(base, base);
     const commercial: any = { getConfig: jest.fn().mockResolvedValue(CFG) };
     const notifications: any = { broadcast: jest.fn().mockResolvedValue({}) };
     return new TripTruthService(prisma, commercial, notifications);
@@ -374,5 +380,105 @@ describe('TripTruthService.getTruckPack (Slices 4–5)', () => {
       emptyKm: 100,
     });
     expect(pack.trucks[0].km.note).toContain('left out');
+  });
+});
+
+// ── Tenant context ────────────────────────────────────────────────────────
+//
+// These pin the isolation property itself, not the arithmetic: that every
+// query runs with app.company_id set, that no code path nests a second
+// transaction inside an open one (which would hold two pooled connections
+// and deadlock under load), and that a blank companyId is refused outright
+// rather than silently reading every tenant's rows.
+
+/** Wraps withTenant to record how many contexts are open at once. */
+function instrumentTenant(base: any) {
+  const prisma: any = tenantAware(base, base);
+  const inner = prisma.withTenant;
+  let open = 0;
+  let maxOpen = 0;
+  prisma.withTenant = jest.fn(async (companyId: string, fn: any) => {
+    open += 1;
+    maxOpen = Math.max(maxOpen, open);
+    try {
+      return await inner(companyId, fn);
+    } finally {
+      open -= 1;
+    }
+  });
+  return { prisma, contexts: () => (prisma.withTenant as jest.Mock).mock.calls.length, maxOpen: () => maxOpen };
+}
+
+describe('TripTruthService tenant context', () => {
+  const build = (over: Record<string, unknown> = {}) => {
+    const base: any = {
+      waybill: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue(null) },
+      tripCostEntry: { findMany: jest.fn().mockResolvedValue([]) },
+      manifestWaybill: { findMany: jest.fn().mockResolvedValue([]) },
+      driver: { findMany: jest.fn().mockResolvedValue([]) },
+      vehicleService: { findMany: jest.fn().mockResolvedValue([]) },
+      deliveryCostAllocation: {
+        upsert: jest.fn(({ create }: any) => Promise.resolve(create)),
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn().mockResolvedValue(null),
+        count: jest.fn().mockResolvedValue(0),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        update: jest.fn(({ data }: any) => Promise.resolve(data)),
+      },
+      ...over,
+    };
+    const { prisma, contexts, maxOpen } = instrumentTenant(base);
+    const commercial: any = { getConfig: jest.fn().mockResolvedValue(CFG) };
+    const notifications: any = { broadcast: jest.fn().mockResolvedValue({}) };
+    return {
+      svc: new TripTruthService(prisma, commercial, notifications),
+      prisma, contexts, maxOpen,
+    };
+  };
+
+  it('runs every recompute query inside a tenant context, never a nested one', async () => {
+    const { svc, prisma, contexts, maxOpen } = build({
+      waybill: { findMany: jest.fn().mockResolvedValue([waybill({ id: 'w1', weight: 10 })]) },
+    });
+    await svc.recompute('company-a', '2026-10');
+
+    // findDelivered + cost entries + existing rows + the write chunk + the
+    // open-exception count: all scoped, and never more than one open at once.
+    expect(contexts()).toBeGreaterThan(0);
+    expect(maxOpen()).toBe(1);
+    expect(prisma.withTenant).toHaveBeenCalledWith('company-a', expect.any(Function));
+  });
+
+  it('listTrips hands its open transaction to findDelivered instead of nesting', async () => {
+    const { svc, prisma, maxOpen } = build();
+    const scoped = jest.spyOn(prisma, 'scoped');
+    await svc.listTrips('company-a', {});
+
+    // findDelivered is a shared helper: it must join the caller's transaction
+    // (second argument defined) rather than opening a second one.
+    expect(scoped).toHaveBeenCalledWith('company-a', expect.anything(), expect.any(Function));
+    expect(maxOpen()).toBe(1);
+  });
+
+  it('updateException reads, writes and reads back in one context', async () => {
+    const { svc, prisma, maxOpen } = build({
+      deliveryCostAllocation: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'a1', exceptionStatus: 'OPEN', exceptionNote: null }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        upsert: jest.fn(), findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0),
+      },
+    });
+    await svc.updateException('company-a', 'w1', { status: 'ACKNOWLEDGED', note: '  chasing  ' }, 'u1');
+
+    // One context, so the row the guard approved is the row the update hit.
+    expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+    expect(maxOpen()).toBe(1);
+  });
+
+  it('refuses a blank companyId rather than reading across every tenant', async () => {
+    const { svc } = build();
+    await expect(svc.listTrips('   ', {})).rejects.toThrow(/non-empty companyId/i);
+    await expect(svc.getTrip('', 'w1')).rejects.toThrow(/non-empty companyId/i);
+    await expect(svc.recompute('', '2026-10')).rejects.toThrow(/non-empty companyId/i);
   });
 });

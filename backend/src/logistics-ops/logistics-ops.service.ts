@@ -309,7 +309,7 @@ export class LogisticsOpsService {
 
     if (normalised === 'ESCALATION_STARTED' || normalised === 'RETURN_CONFIRMED') {
       await this.prisma.withTenant(companyId, (tx) =>
-      tx.notification.create({
+        tx.notification.create({
           data: {
             companyId,
             title: normalised === 'ESCALATION_STARTED' ? 'Delivery exception escalated' : 'Return to sender confirmed',
@@ -596,7 +596,7 @@ export class LogisticsOpsService {
       const ref = String(rawRef ?? '').trim();
       if (!ref) continue;
       const wb = await this.prisma.withTenant(companyId, (tx) =>
-      tx.waybill.findFirst({
+        tx.waybill.findFirst({
           where: { companyId, OR: [{ id: ref }, { trackingNumber: ref }] },
           select: { id: true, trackingNumber: true, status: true },
         }));
