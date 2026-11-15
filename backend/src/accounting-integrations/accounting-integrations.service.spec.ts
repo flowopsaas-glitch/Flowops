@@ -33,13 +33,29 @@ const makeConfig = (jwtSecret: string, encKey: string) =>
 
 const sealer = new IntegrationCryptoService(makeConfig(SECRET, ENC_KEY));
 
+// Enough of a document to survive invoiceToDoc / creditNoteToDoc and reach the
+// CSV builder, which refuses an empty export.
+const INVOICE_ROW: any = {
+  id: 'inv-1', invoiceNumber: 'INV-1', clientName: 'Acme', clientEmail: 'a@b.co',
+  createdAt: new Date(), dueDate: new Date(), subtotal: 100, tax: 15, total: 115,
+  items: [{ description: 'Freight', quantity: 1, unitPrice: 100 }],
+};
+const CREDIT_NOTE_ROW: any = {
+  id: 'cn-1', number: 'CN-1', clientName: 'Acme', status: 'ISSUED',
+  createdAt: new Date(), subtotal: 50, tax: 7.5, total: 57.5,
+  items: [{ description: 'Reversal', quantity: 1, unitPrice: 50 }],
+};
+
 const sign = (payloadObj: any, secret: string) => {
   const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
   const sig = createHmac('sha256', secret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 };
 
-function makeHarness(opts: { jwtSecret?: string; entitled?: boolean; encKey?: string; invoice?: any } = {}) {
+function makeHarness(opts: {
+  jwtSecret?: string; entitled?: boolean; encKey?: string;
+  invoice?: any; invoices?: any[]; creditNote?: any; creditNotes?: any[];
+} = {}) {
   const jwtSecret = opts.jwtSecret ?? SECRET;
   const entitled = opts.entitled ?? true;
   const encKey = opts.encKey === undefined ? ENC_KEY : opts.encKey;
@@ -47,6 +63,25 @@ function makeHarness(opts: { jwtSecret?: string; entitled?: boolean; encKey?: st
   const conns: any[] = [];
   const logs: any[] = [];
   const received: any[] = [];
+
+  // Every model call records whether a tenant context was open when it ran.
+  // The doubles are shared between the plain client and the transaction handle
+  // `withTenant` hands back, so `toHaveBeenCalled` on a model proves nothing
+  // about scoping — this is the only thing that can tell the two apart.
+  //
+  // It is a depth count, not a boolean, because the export opens two contexts
+  // concurrently. Save-and-restore (`const previous = open; … open = previous`)
+  // looks equivalent and is not: if the second context captures `previous` as
+  // true while the first is still in flight, whichever finishes last wins, and
+  // when that is the second one it leaves the flag raised. Every statement
+  // after it then reads as scoped, including the ones that are not.
+  const calls: { op: string; tenantScoped: boolean }[] = [];
+  let tenantDepth = 0;
+  const track = (name: string, fn: any) =>
+    jest.fn(async (...args: any[]) => {
+      calls.push({ op: name, tenantScoped: tenantDepth > 0 });
+      return fn(...args);
+    });
 
   const accountingConnection = {
     upsert: jest.fn(async ({ where, create, update }: any) => {
@@ -86,20 +121,42 @@ function makeHarness(opts: { jwtSecret?: string; entitled?: boolean; encKey?: st
     }),
   };
 
+  const syncLog = {
+    create: jest.fn(async ({ data }: any) => {
+      logs.push(data);
+      return { ...data };
+    }),
+    findMany: jest.fn(async ({ where }: any) => logs.filter((l) => l.companyId === where.companyId)),
+  };
+  const invoice = {
+    findFirst: jest.fn(async () => opts.invoice ?? null),
+    findMany: jest.fn(async () => opts.invoices ?? []),
+  };
+  const creditNote = {
+    findFirst: jest.fn(async () => opts.creditNote ?? null),
+    findMany: jest.fn(async () => opts.creditNotes ?? []),
+  };
+
+  for (const [model, ops] of Object.entries({ accountingConnection, syncLog, invoice, creditNote })) {
+    for (const op of Object.keys(ops)) ops[op] = track(`${model}.${op}`, ops[op]);
+  }
+
   const prisma: any = {
     accountingConnection,
-    accountingSyncLog: {
-      create: jest.fn(async ({ data }: any) => {
-        logs.push(data);
-        return { ...data };
-      }),
-      findMany: jest.fn(async ({ where }: any) => logs.filter((l) => l.companyId === where.companyId)),
-    },
-    invoice: { findFirst: jest.fn(async () => opts.invoice ?? null), findMany: jest.fn(async () => []) },
-    creditNote: { findFirst: jest.fn(async () => null), findMany: jest.fn(async () => []) },
+    accountingSyncLog: syncLog,
+    invoice,
+    creditNote,
     // The real service scopes the re-seal write with withTenant; the fake just
-    // hands the delegate back the same client.
-    withTenant: jest.fn(async (_cid: string, fn: any) => fn(prisma)),
+    // hands the delegate back the same client, but it does raise the flag so
+    // the recorder can tell a scoped statement from an unscoped one.
+    withTenant: jest.fn(async (_cid: string, fn: any) => {
+      tenantDepth++;
+      try {
+        return await fn(prisma);
+      } finally {
+        tenantDepth--;
+      }
+    }),
     __conns: conns,
     __logs: logs,
   };
@@ -145,6 +202,7 @@ function makeHarness(opts: { jwtSecret?: string; entitled?: boolean; encKey?: st
 
   return {
     prisma,
+    calls,
     config,
     billing,
     oauthProvider,
@@ -262,6 +320,57 @@ describe('AccountingIntegrationsService — tenant scoping and secret handling',
     await h.svc.disconnect('conn-1', COMPANY);
     expect(h.prisma.__conns[0].accessToken).toBeNull();
     expect(h.prisma.__conns[0].refreshToken).toBeNull();
+  });
+});
+
+describe('AccountingIntegrationsService — every statement is scoped', () => {
+  it('leaves no statement outside a tenant context', async () => {
+    const h = makeHarness({
+      invoice: INVOICE_ROW,
+      invoices: [INVOICE_ROW],
+      creditNotes: [CREDIT_NOTE_ROW],
+    });
+    h.prisma.__conns.push({
+      id: 'conn-1', companyId: COMPANY, provider: 'XERO', status: 'CONNECTED',
+      accessToken: sealer.encrypt('at-1'), refreshToken: sealer.encrypt('rt-1'),
+      tokenExpiresAt: null,
+    });
+
+    await h.svc.listConnections(COMPANY);
+    await h.svc.connectPastel(COMPANY);
+    await h.svc.syncInvoice(COMPANY, 'inv-1');
+    await h.svc.listLogs(COMPANY);
+    await h.svc.exportPastel(COMPANY);
+    await h.svc.reconcile(COMPANY);
+    await h.svc.disconnect('conn-1', COMPANY);
+
+    // One assertion over every entry point at once: any statement reverted to
+    // a bare `this.prisma.<model>` shows up here by name, so the gap is
+    // reported rather than left to a reader to notice.
+    expect(h.calls.length).toBeGreaterThan(0);
+    expect(h.calls.filter((c) => !c.tenantScoped)).toEqual([]);
+  });
+
+  it('reads a reconciliation as one snapshot', async () => {
+    const h = makeHarness();
+    await h.svc.reconcile(COMPANY);
+
+    // The four sets are compared against each other — logs matched to the
+    // documents they cover — so they have to come from one moment. Four
+    // contexts would let the report call a live sync stale.
+    expect(h.prisma.withTenant).toHaveBeenCalledTimes(1);
+    expect(h.calls.filter((c) => c.op.startsWith('invoice') || c.op.startsWith('creditNote')).length)
+      .toBeGreaterThan(0);
+  });
+
+  it('keeps the export’s two reads parallel, in a context each', async () => {
+    const h = makeHarness({ invoices: [INVOICE_ROW], creditNotes: [CREDIT_NOTE_ROW] });
+    await h.svc.exportPastel(COMPANY);
+
+    // Deliberately two contexts, not one: the reads are independent and
+    // Promise.all exists to run them together, which a single context would
+    // undo by putting both on the same connection.
+    expect(h.prisma.withTenant).toHaveBeenCalledTimes(2);
   });
 });
 
