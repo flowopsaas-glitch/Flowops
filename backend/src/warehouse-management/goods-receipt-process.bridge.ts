@@ -164,10 +164,12 @@ export class GoodsReceiptProcessBridge {
     }
 
     try {
-      const instance = await this.prisma.processInstance.findFirst({
-        where: { companyId, goodsReceiptId: receipt.id },
-        include: { currentStep: true },
-      });
+      const instance = await this.prisma.withTenant(companyId, (tx) =>
+        tx.processInstance.findFirst({
+          where: { companyId, goodsReceiptId: receipt.id },
+          include: { currentStep: true },
+        }),
+      );
 
       if (!instance) {
         return {
@@ -247,10 +249,12 @@ export class GoodsReceiptProcessBridge {
   // ── Internals ─────────────────────────────────────────────────────────────
 
   private async ensureDefinition(companyId: string, actor: ActorContext) {
-    const existing = await this.prisma.processDefinition.findFirst({
-      where: { companyId, code: WMS_GOODS_RECEIPT_CODE },
-      include: { currentVersion: { include: { steps: true } } },
-    });
+    const existing = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processDefinition.findFirst({
+        where: { companyId, code: WMS_GOODS_RECEIPT_CODE },
+        include: { currentVersion: { include: { steps: true } } },
+      }),
+    );
 
     if (existing?.currentVersion && existing.currentVersion.steps.length > 0) {
       return existing;
@@ -291,10 +295,12 @@ export class GoodsReceiptProcessBridge {
       'Auto-provisioned by the goods-receipt bridge — awaiting human approval',
     );
 
-    return this.prisma.processDefinition.findFirst({
-      where: { id: definition.id, companyId },
-      include: { currentVersion: { include: { steps: true } } },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.processDefinition.findFirst({
+        where: { id: definition.id, companyId },
+        include: { currentVersion: { include: { steps: true } } },
+      }),
+    );
   }
 
   private async completeStepIfCurrent(
@@ -304,11 +310,16 @@ export class GoodsReceiptProcessBridge {
     actor: ActorContext,
     evidence: Record<string, unknown>,
   ) {
-    const current = await this.prisma.processStepInstance.findFirst({
-      where: { instanceId, status: 'IN_PROGRESS' as any },
-      include: { stepDefinition: true },
-      orderBy: { stepNumber: 'asc' },
-    });
+    // Scoped deliberately: this filters on instanceId alone with no companyId
+    // of its own. The instance id came from a tenant-scoped lookup, so it was
+    // only ever transitively safe — RLS now enforces it at the database.
+    const current = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processStepInstance.findFirst({
+        where: { instanceId, status: 'IN_PROGRESS' as any },
+        include: { stepDefinition: true },
+        orderBy: { stepNumber: 'asc' },
+      }),
+    );
 
     // The bridge only drives the step the instance is actually sitting on; it
     // never rewinds or skips ahead of a human.
@@ -333,9 +344,11 @@ export class GoodsReceiptProcessBridge {
     actor: ActorContext,
     incident: { code: string; name: string; severity: string; isBlocking: boolean; detail: string; sku?: string },
   ) {
-    const existing = await this.prisma.processIncident.findFirst({
-      where: { companyId, instanceId, code: incident.code, status: { in: ['OPEN', 'INVESTIGATING', 'ESCALATED'] as any } },
-    });
+    const existing = await this.prisma.withTenant(companyId, (tx) =>
+      tx.processIncident.findFirst({
+        where: { companyId, instanceId, code: incident.code, status: { in: ['OPEN', 'INVESTIGATING', 'ESCALATED'] as any } },
+      }),
+    );
     if (existing) return existing;
 
     try {
