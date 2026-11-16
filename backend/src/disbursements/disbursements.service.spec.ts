@@ -329,7 +329,10 @@ describe('DisbursementsService — tenant context on every operation', () => {
     const { service, prisma } = makeHarness();
     await service.remove(COMPANY_A, 'disb-1');
 
-    expect(prisma.__tenants).toContain(COMPANY_A);
+    // Exactly two: one for the ownership read, one for the delete. `toContain`
+    // could not tell the difference — drop either boundary and it still passed,
+    // so a delete with no tenant context at all still looked tested.
+    expect(prisma.__tenants).toEqual([COMPANY_A, COMPANY_A]);
     expect(prisma.disbursement.deleteMany).toHaveBeenCalledWith({
       where: { id: 'disb-1', companyId: COMPANY_A },
     });
@@ -360,9 +363,11 @@ describe('DisbursementsService — tenant context on every operation', () => {
     // `length` guard is not decoration: `[].every(...)` is true, so without it
     // this assertion passes against a service that opens no context at all,
     // which is precisely the state it exists to detect.
-    expect(prisma.__tenants.length).toBeGreaterThan(0);
-    expect(prisma.__tenants).toContain(COMPANY_A);
-    expect(prisma.__tenants.every((t) => t === COMPANY_A)).toBe(true);
+    // Three, not merely "at least one": the claim, the invoice ownership read
+    // and the re-read each open their own. A `length > 0` guard passed with any
+    // one of them removed, so the ownership read — the one that decides whether
+    // a disbursement may be tied to another tenant's invoice — was uncovered.
+    expect(prisma.__tenants).toEqual([COMPANY_A, COMPANY_A, COMPANY_A]);
     expect(prisma.invoice.findFirst).toHaveBeenCalledWith({
       where: { id: 'invoice-1', companyId: COMPANY_A },
       select: { id: true },
