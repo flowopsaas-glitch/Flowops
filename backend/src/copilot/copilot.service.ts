@@ -115,30 +115,38 @@ export class CopilotService {
     const where: any = { companyId };
     if (tf.gte || tf.lte) where.createdAt = { ...(tf.gte && { gte: tf.gte }), ...(tf.lte && { lte: tf.lte }) };
 
-    let label: string;
-    let n: number;
-
-    if (entity === 'collection') {
-      const status = this.collectionStatus(q);
-      if (status) where.status = status;
-      n = await this.prisma.collection.count({ where });
-      label = `${status ? cap(status) + ' ' : ''}collection${n === 1 ? '' : 's'}`;
-    } else if (entity === 'shipment') {
-      const status = this.shipmentStatus(q);
-      if (status) where.status = status;
-      n = await this.prisma.shipment.count({ where });
-      label = `${status ? cap(status) + ' ' : ''}shipment${n === 1 ? '' : 's'}`;
-    } else if (entity === 'driver') {
-      n = await this.prisma.driver.count({ where: { companyId, isActive: true } });
-      label = `active driver${n === 1 ? '' : 's'}`;
-    } else {
+    // Every branch below already filters on companyId, so scoping does not
+    // narrow what this query can see — it ENFORCES what the filter asserts.
+    // These counts answer "how many X do I have"; an application filter is one
+    // edit away from answering it for somebody else's tenant, and nothing in
+    // the database would object. With RLS active, it does.
+    const { n, label } = await this.prisma.withTenant(companyId, async (tx) => {
+      if (entity === 'collection') {
+        const status = this.collectionStatus(q);
+        if (status) where.status = status;
+        const count = await tx.collection.count({ where });
+        return { n: count, label: `${status ? cap(status) + ' ' : ''}collection${count === 1 ? '' : 's'}` };
+      }
+      if (entity === 'shipment') {
+        const status = this.shipmentStatus(q);
+        if (status) where.status = status;
+        const count = await tx.shipment.count({ where });
+        return { n: count, label: `${status ? cap(status) + ' ' : ''}shipment${count === 1 ? '' : 's'}` };
+      }
+      if (entity === 'driver') {
+        const count = await tx.driver.count({ where: { companyId, isActive: true } });
+        return { n: count, label: `active driver${count === 1 ? '' : 's'}` };
+      }
       // waybills (default)
       const status = this.waybillStatus(q);
       if (status) where.status = status;
       if (location) where.recipientAddress = { contains: location, mode: 'insensitive' };
-      n = await this.prisma.waybill.count({ where });
-      label = `${status ? cap(status) + ' ' : ''}waybill${n === 1 ? '' : 's'}${location ? ` to ${cap(location)}` : ''}`;
-    }
+      const count = await tx.waybill.count({ where });
+      return {
+        n: count,
+        label: `${status ? cap(status) + ' ' : ''}waybill${count === 1 ? '' : 's'}${location ? ` to ${cap(location)}` : ''}`,
+      };
+    });
 
     const when = tf.label ? ` ${tf.label}` : '';
     return {
@@ -152,7 +160,10 @@ export class CopilotService {
     const statuses = /\binvoiced?|billed\b/.test(q) ? ['SENT', 'PAID', 'OVERDUE'] : ['PAID'];
     const where: any = { companyId, status: { in: statuses } };
     if (tf.gte || tf.lte) where.createdAt = { ...(tf.gte && { gte: tf.gte }), ...(tf.lte && { lte: tf.lte }) };
-    const agg = await this.prisma.invoice.aggregate({ where, _sum: { total: true }, _count: { _all: true } });
+    // Scoped, not merely filtered: this sums money. A filter is a promise the
+    // caller keeps; RLS is one the database keeps.
+    const agg = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.aggregate({ where, _sum: { total: true }, _count: { _all: true } }));
     const total = round2(agg._sum.total ?? 0);
     const verb = statuses.length === 1 ? 'paid revenue' : 'invoiced';
     return {
@@ -164,7 +175,8 @@ export class CopilotService {
   private async collected(companyId: string, tf: Timeframe) {
     const where: any = { companyId, status: 'SUCCESS' };
     if (tf.gte || tf.lte) where.paidAt = { ...(tf.gte && { gte: tf.gte }), ...(tf.lte && { lte: tf.lte }) };
-    const agg = await this.prisma.payment.aggregate({ where, _sum: { amount: true }, _count: { _all: true } });
+    const agg = await this.prisma.withTenant(companyId, (tx) =>
+      tx.payment.aggregate({ where, _sum: { amount: true }, _count: { _all: true } }));
     const total = round2(agg._sum.amount ?? 0);
     return {
       answer: `You collected ${money(total)}${tf.label ? ' ' + tf.label : ''} across ${agg._count._all} payment${agg._count._all === 1 ? '' : 's'}.`,
@@ -178,7 +190,8 @@ export class CopilotService {
     if (collected) where.codCollected = true;
     else where.codCollected = false;
     if (tf.gte || tf.lte) where.createdAt = { ...(tf.gte && { gte: tf.gte }), ...(tf.lte && { lte: tf.lte }) };
-    const agg = await this.prisma.waybill.aggregate({ where, _sum: { codAmount: true }, _count: { _all: true } });
+    const agg = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.aggregate({ where, _sum: { codAmount: true }, _count: { _all: true } }));
     const total = round2(agg._sum.codAmount ?? 0);
     const word = collected ? 'COD collected' : 'COD outstanding';
     return {
@@ -188,10 +201,11 @@ export class CopilotService {
   }
 
   private async outstanding(companyId: string) {
-    const agg = await this.prisma.invoice.aggregate({
-      where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
-      _sum: { total: true }, _count: { _all: true },
-    });
+    const agg = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.aggregate({
+        where: { companyId, status: { in: ['SENT', 'OVERDUE'] } },
+        _sum: { total: true }, _count: { _all: true },
+      }));
     const total = round2(agg._sum.total ?? 0);
     return {
       answer: `Outstanding receivables: ${money(total)} across ${agg._count._all} unpaid invoice${agg._count._all === 1 ? '' : 's'}.`,
@@ -202,10 +216,15 @@ export class CopilotService {
   private async successRate(companyId: string, tf: Timeframe) {
     const where: any = { companyId };
     if (tf.gte || tf.lte) where.createdAt = { ...(tf.gte && { gte: tf.gte }), ...(tf.lte && { lte: tf.lte }) };
-    const [delivered, failed] = await Promise.all([
-      this.prisma.waybill.count({ where: { ...where, status: 'DELIVERED' } }),
-      this.prisma.waybill.count({ where: { ...where, status: 'FAILED_DELIVERY' } }),
-    ]);
+    // One context for both halves of the ratio. Not for a consistent
+    // snapshot — withTenant sets no isolation level, so each count still reads
+    // at read committed — but so the two numbers that make up one answer are
+    // taken under one tenant boundary, and one connection, rather than two.
+    const [delivered, failed] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.waybill.count({ where: { ...where, status: 'DELIVERED' } }),
+        tx.waybill.count({ where: { ...where, status: 'FAILED_DELIVERY' } }),
+      ]));
     const total = delivered + failed;
     const rate = total ? round2((delivered / total) * 100) : 0;
     return {
@@ -219,7 +238,8 @@ export class CopilotService {
 
   private async driverStatus(companyId: string, q: string) {
     if (/\b(available|online|on.?route|offline)\b/.test(q)) {
-      const grouped = await this.prisma.driver.groupBy({ by: ['status'], where: { companyId, isActive: true }, _count: { _all: true } });
+      const grouped = await this.prisma.withTenant(companyId, (tx) =>
+        tx.driver.groupBy({ by: ['status'], where: { companyId, isActive: true }, _count: { _all: true } }));
       const map: Record<string, number> = {};
       for (const g of grouped) map[g.status] = g._count._all;
       const avail = map['AVAILABLE'] ?? 0;
@@ -229,24 +249,32 @@ export class CopilotService {
         chart: { type: 'donut' as const, labels: ['Available', 'On route', 'Offline'], values: [avail, map['ON_ROUTE'] ?? 0, map['OFFLINE'] ?? 0] },
       };
     }
-    const n = await this.prisma.driver.count({ where: { companyId, isActive: true } });
+    const n = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.count({ where: { companyId, isActive: true } }));
     return { answer: `You have ${n} active driver${n === 1 ? '' : 's'}.`, value: n, unit: 'count' as const, intent: 'driver_status' };
   }
 
   private async topDriversByDeliveries(companyId: string, tf: Timeframe) {
     const where: any = { companyId, status: 'DELIVERED', driverId: { not: null } };
     if (tf.gte || tf.lte) where.deliveredAt = { ...(tf.gte && { gte: tf.gte }), ...(tf.lte && { lte: tf.lte }) };
-    const grouped = await this.prisma.shipment.groupBy({
-      by: ['driverId'], where, _count: { _all: true },
-      orderBy: { _count: { driverId: 'desc' } }, take: 5,
+    // One context for the ranking AND the name lookup that follows it. The
+    // groupBy yields driver ids; the findMany turns them into names. Read
+    // apart, the second query is only safe because of what the first happened
+    // to return — an argument about this code, not a fact about the data.
+    // Read together under one tenant boundary, the ids cannot resolve to
+    // somebody else's drivers.
+    const { grouped, drivers } = await this.prisma.withTenant(companyId, async (tx) => {
+      const grouped = await tx.shipment.groupBy({
+        by: ['driverId'], where, _count: { _all: true },
+        orderBy: { _count: { driverId: 'desc' } }, take: 5,
+      });
+      if (!grouped.length) return { grouped, drivers: [] };
+      const drivers = await tx.driver.findMany({
+        where: { id: { in: grouped.map((g) => g.driverId!) } }, select: { id: true, name: true },
+      });
+      return { grouped, drivers };
     });
     if (!grouped.length) return { answer: `No completed deliveries${tf.label ? ' ' + tf.label : ''} to rank drivers by yet.`, value: null, intent: 'top_drivers', matched: true };
-    // The ids came from a tenant-scoped groupBy, so they can only be this
-    // company's drivers — but "can only be" is an argument about the code
-    // above, not a guarantee the database enforces. Entering the tenant makes
-    // it one, and costs nothing.
-    const drivers = await this.prisma.withTenant(companyId, (tx) =>
-      tx.driver.findMany({ where: { id: { in: grouped.map((g) => g.driverId!) } }, select: { id: true, name: true } }));
     const nameOf = new Map(drivers.map((d) => [d.id, d.name]));
     const rows = grouped.map((g) => ({ driver: nameOf.get(g.driverId!) ?? 'Unknown', deliveries: g._count._all }));
     return {
@@ -260,10 +288,14 @@ export class CopilotService {
   private async topClientsByRevenue(companyId: string, tf: Timeframe) {
     const where: any = { companyId, status: 'PAID' };
     if (tf.gte || tf.lte) where.createdAt = { ...(tf.gte && { gte: tf.gte }), ...(tf.lte && { lte: tf.lte }) };
-    const grouped = await this.prisma.invoice.groupBy({
-      by: ['clientName'], where, _sum: { total: true },
-      orderBy: { _sum: { total: 'desc' } }, take: 5,
-    });
+    // Groups by client name — an unscoped groupBy here would rank OTHER
+    // tenants' customers into this tenant's answer, and the aggregation would
+    // not look wrong. It would just be somebody else's revenue.
+    const grouped = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.groupBy({
+        by: ['clientName'], where, _sum: { total: true },
+        orderBy: { _sum: { total: 'desc' } }, take: 5,
+      }));
     if (!grouped.length) return { answer: `No paid invoices${tf.label ? ' ' + tf.label : ''} to rank clients by yet.`, value: null, intent: 'top_clients', matched: true };
     const rows = grouped.map((g) => ({ client: g.clientName, revenue: round2(g._sum.total ?? 0) }));
     return {
@@ -300,17 +332,28 @@ export class CopilotService {
 
     const buckets: { label: string; value: number }[] = [];
     const days = Math.min(MAX_BUCKETS, Math.max(1, Math.ceil((lte.getTime() - windowStart.getTime()) / 86400000)));
-    for (let i = 0; i < days; i++) {
-      const start = new Date(windowStart); start.setDate(windowStart.getDate() + i); start.setHours(0, 0, 0, 0);
-      const end = new Date(start); end.setHours(23, 59, 59, 999);
-      if (isRevenue) {
-        const agg = await this.prisma.invoice.aggregate({ where: { companyId, status: 'PAID', createdAt: { gte: start, lte: end } }, _sum: { total: true } });
-        buckets.push({ label: `${start.getMonth() + 1}/${start.getDate()}`, value: round2(agg._sum.total ?? 0) });
-      } else {
-        const c = await this.prisma.waybill.count({ where: { companyId, createdAt: { gte: start, lte: end } } });
-        buckets.push({ label: `${start.getMonth() + 1}/${start.getDate()}`, value: c });
+    // One context around the whole walk, not one per bucket. Up to 31 queries
+    // run here, and a tenant boundary entered 31 separate times is 31 chances
+    // to forget one — which is how a single day of somebody else's revenue
+    // ends up inside a trend line. It is also one connection instead of 31,
+    // since these are sequential reads on the same small indexes.
+    //
+    // This deliberately does NOT promise the buckets agree with each other:
+    // withTenant sets no isolation level, so each query still reads at read
+    // committed. The guarantee is per-query tenancy, not a frozen window.
+    await this.prisma.withTenant(companyId, async (tx) => {
+      for (let i = 0; i < days; i++) {
+        const start = new Date(windowStart); start.setDate(windowStart.getDate() + i); start.setHours(0, 0, 0, 0);
+        const end = new Date(start); end.setHours(23, 59, 59, 999);
+        if (isRevenue) {
+          const agg = await tx.invoice.aggregate({ where: { companyId, status: 'PAID', createdAt: { gte: start, lte: end } }, _sum: { total: true } });
+          buckets.push({ label: `${start.getMonth() + 1}/${start.getDate()}`, value: round2(agg._sum.total ?? 0) });
+        } else {
+          const c = await tx.waybill.count({ where: { companyId, createdAt: { gte: start, lte: end } } });
+          buckets.push({ label: `${start.getMonth() + 1}/${start.getDate()}`, value: c });
+        }
       }
-    }
+    });
     const sum = round2(buckets.reduce((s, b) => s + b.value, 0));
     return {
       answer: isRevenue
