@@ -319,3 +319,53 @@ describe('CollectionsService — tenant context on every operation', () => {
     await expect(service.insights('')).rejects.toThrow();
   });
 });
+
+describe('CollectionsService — the two paths that had no test at all', () => {
+  it('updates in TWO contexts: the guard read, then the write that re-reads', async () => {
+    // `update` had no test. It opens one context for the ownership read and a
+    // second for the write; asserting "at least one" cannot tell the two apart,
+    // so the write could lose its boundary without a single assertion noticing.
+    const { service, prisma, tx } = makeHarness(CollectionStatus.PENDING);
+    await service.update('collection-1', 'company-1', { notes: 'gate code 4410' });
+
+    expect(prisma.withTenant).toHaveBeenCalledTimes(2);
+    for (const call of prisma.withTenant.mock.calls) expect(call[0]).toBe('company-1');
+
+    // The compare-and-set on the status the guard saw — not a shared snapshot —
+    // is what stops a concurrent edit from being clobbered.
+    expect(tx.collection.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'collection-1', companyId: 'company-1', status: CollectionStatus.PENDING },
+    }));
+  });
+
+  it('releases a driver inside ONE context, from the read through the re-read', async () => {
+    // releaseDriver had no test at all, so the single tenant boundary it opens
+    // was removable without anything failing.
+    const { service, prisma, tx } = makeHarness(CollectionStatus.ASSIGNED);
+    await service.releaseDriver('collection-1', 'company-1');
+
+    expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+    expect(prisma.withTenant).toHaveBeenCalledWith('company-1', expect.any(Function));
+
+    // Scoped, and pinned to the driver and status the read saw: another
+    // tenant's collection cannot be released here, and neither can one whose
+    // assignment changed underneath this call.
+    expect(tx.collection.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        id: 'collection-1',
+        companyId: 'company-1',
+        driverId: 'driver-1',
+        status: CollectionStatus.ASSIGNED,
+      },
+      data: { driverId: null, status: CollectionStatus.PENDING },
+    }));
+    // Guard read and re-read both joined this context rather than opening more.
+    expect(tx.collection.findFirst).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses to release a collection that is not assigned', async () => {
+    const { service, tx } = makeHarness(CollectionStatus.PENDING);
+    await expect(service.releaseDriver('collection-1', 'company-1')).rejects.toThrow(BadRequestException);
+    expect(tx.collection.updateMany).not.toHaveBeenCalled();
+  });
+});

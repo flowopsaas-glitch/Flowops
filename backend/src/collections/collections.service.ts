@@ -311,8 +311,19 @@ export class CollectionsService {
       // A stale cancel/release must not clear a driver assigned by a concurrent edit.
       updateWhere.driverId = current.driverId;
     }
-    // Tenant context + one atomic snapshot: the guard read and the write now agree on
-    // what the row looked like, instead of racing another request between the two.
+    // Tenant context for the write and the read that reports it.
+    //
+    // This is NOT one atomic snapshot with the guard read at the top of this
+    // method: that read runs in a context of its own, opened by findOne before
+    // this boundary exists. An earlier wording claimed the two now "agree on
+    // what the row looked like, instead of racing" — the transaction cannot
+    // deliver that, and a comment promising a guarantee the code does not make
+    // is worse than no comment.
+    //
+    // What actually stops a concurrent edit being clobbered is the
+    // compare-and-set below: updateWhere carries `status: current.status`, so a
+    // row that moved on since the guard read matches nothing and the write
+    // reports a conflict instead of applying.
     return this.prisma.withTenant(companyId, async (tx) => {
       const updated = await tx.collection.updateMany({ where: updateWhere, data });
       if (updated.count !== 1) throw new ConflictException('Collection changed; refresh and try again');
