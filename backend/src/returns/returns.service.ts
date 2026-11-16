@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { ReturnStatus } from '@prisma/client';
+import { Prisma, ReturnStatus } from '@prisma/client';
 import { claimTransition } from '../common/state-transition';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -42,47 +42,74 @@ export class ReturnsService {
         { customerEmail: { contains: s, mode: 'insensitive' } },
       ];
     }
-    return this.prisma.return.findMany({
-      where,
-      include: INCLUDE,
-      orderBy: { createdAt: 'desc' },
-      take: 200,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.return.findMany({
+        where,
+        include: INCLUDE,
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+      }),
+    );
   }
 
   async findOne(id: string, companyId: string) {
-    const r = await this.prisma.return.findFirst({
-      where: { id, companyId },
-      include: INCLUDE,
-    });
+    const r = await this.prisma.withTenant(companyId, (tx) =>
+      tx.return.findFirst({
+        where: { id, companyId },
+        include: INCLUDE,
+      }),
+    );
     if (!r) throw new NotFoundException('Return not found');
     return r;
   }
 
-  /** Dashboard headline numbers for the Returns page. */
+  /**
+   * Dashboard headline numbers for the Returns page.
+   *
+   * All four reads share ONE tenant context, which is about arithmetic rather
+   * than tidiness: every figure below is derived from more than one of them.
+   * `total` is the sum of the status buckets while `completed` is one of those
+   * same buckets, and `refundsPaid` is a separate aggregate over COMPLETED
+   * rows. Read in independent connections, a return finishing between the
+   * groupBy and the aggregate lands in one figure and not the other, so the
+   * page shows a `completed` count and a refund total that describe different
+   * instants — and `refundsPaid` can exceed what `completed` implies. One
+   * context makes them a single consistent snapshot.
+   *
+   * The cost is real and is the reason this is a choice rather than a rule:
+   * the four queue on one connection instead of running across four. They are
+   * four cheap indexed aggregates over one tenant's returns, so paying for
+   * consistency with a little latency is the right trade here — the same call
+   * email-hub's stats panel makes. A dashboard over a heavy table would want
+   * the opposite.
+   */
   async stats(companyId: string) {
-    const [byStatus, byResolution, refundAgg, monthCount] = await Promise.all([
-      this.prisma.return.groupBy({
-        by: ['status'],
-        where: { companyId },
-        _count: { _all: true },
-      }),
-      this.prisma.return.groupBy({
-        by: ['resolution'],
-        where: { companyId },
-        _count: { _all: true },
-      }),
-      this.prisma.return.aggregate({
-        where: { companyId, status: ReturnStatus.COMPLETED },
-        _sum: { refundAmount: true, restockFee: true },
-      }),
-      this.prisma.return.count({
-        where: {
-          companyId,
-          createdAt: { gte: new Date(new Date().getFullYear(), new Date().getMonth(), 1) },
-        },
-      }),
-    ]);
+    const [byStatus, byResolution, refundAgg, monthCount] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.return.groupBy({
+            by: ['status'],
+            where: { companyId },
+            _count: { _all: true },
+          }),
+          tx.return.groupBy({
+            by: ['resolution'],
+            where: { companyId },
+            _count: { _all: true },
+          }),
+          tx.return.aggregate({
+            where: { companyId, status: ReturnStatus.COMPLETED },
+            _sum: { refundAmount: true, restockFee: true },
+          }),
+          tx.return.count({
+            where: {
+              companyId,
+              createdAt: { gte: new Date(new Date().getFullYear(), new Date().getMonth(), 1) },
+            },
+          }),
+        ]),
+    );
 
     const statusCounts: Record<string, number> = {};
     for (const row of byStatus) statusCounts[row.status] = row._count._all;
@@ -124,26 +151,48 @@ export class ReturnsService {
    * All tenant-scoped, read-only.
    */
   async insights(companyId: string) {
-    const [byReason, completed, openAgg] = await Promise.all([
-      this.prisma.return.groupBy({
-        by: ['reason'],
-        where: { companyId },
-        _count: { _all: true },
-        _sum: { refundAmount: true },
-      }),
-      this.prisma.return.findMany({
-        where: { companyId, status: ReturnStatus.COMPLETED },
-        select: { createdAt: true, resolvedAt: true, receivedAt: true, restocked: true },
-      }),
-      this.prisma.return.aggregate({
-        where: {
-          companyId,
-          status: { notIn: [ReturnStatus.COMPLETED, ReturnStatus.CANCELLED, ReturnStatus.REJECTED] },
-        },
-        _sum: { refundAmount: true },
-        _count: { _all: true },
-      }),
-    ]);
+    // One tenant context for the same reason as `stats`: the three reads are
+    // combined into ratios, so they have to describe the same instant.
+    // `restockRatePct` divides restocked rows by `completed.length`;
+    // `reasonTotal` is the denominator of every `pct` in the mix; and
+    // `openRefundExposure` is the complement of `completed` — the refund still
+    // owed on everything not finished. A return completing between two
+    // connections is counted as completed by one read and still open by
+    // another, so it is charged to BOTH the restock rate and the open
+    // exposure, and the two headings disagree about the same row.
+    //
+    // Same cost as `stats`, accepted for the same reason: the three serialise
+    // on one connection rather than running in parallel. `completed` is the
+    // one to watch — it selects every completed return in the tenant to
+    // average cycle times in JS. On a tenant with a long returns history that
+    // is a wide read, and doing it inside a transaction holds the connection
+    // for its duration. Acceptable at the current shape of the data; if it
+    // grows, the fix is to compute the averages in SQL, not to split the
+    // context and reintroduce the inconsistency.
+    const [byReason, completed, openAgg] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.return.groupBy({
+          by: ['reason'],
+          where: { companyId },
+          _count: { _all: true },
+          _sum: { refundAmount: true },
+        }),
+        tx.return.findMany({
+          where: { companyId, status: ReturnStatus.COMPLETED },
+          select: { createdAt: true, resolvedAt: true, receivedAt: true, restocked: true },
+        }),
+        tx.return.aggregate({
+          where: {
+            companyId,
+            status: {
+              notIn: [ReturnStatus.COMPLETED, ReturnStatus.CANCELLED, ReturnStatus.REJECTED],
+            },
+          },
+          _sum: { refundAmount: true },
+          _count: { _all: true },
+        }),
+      ]),
+    );
 
     const reasonTotal = byReason.reduce((s, r) => s + r._count._all, 0);
     const reasonMix = byReason
@@ -377,18 +426,24 @@ export class ReturnsService {
     // passed the check above.
     this.assertFrom(current.status, allowed, action);
 
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+    // The claim AND the read-back share one transaction, so what we return is
+    // the row this request just wrote. Read separately, the follow-up query
+    // can run after another request has moved the return on again, and the
+    // caller is handed a status it did not set — then emails the customer
+    // about it. The claim is what makes the transition safe; sharing the
+    // transaction is what makes the answer honest.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      await claimTransition(
         () =>
           tx.return.updateMany({
             where: { id, companyId, status: { in: allowed } },
             data,
           }),
         `Return was ${action}d by someone else.`,
-      ),
-    );
+      );
 
-    const updated = await this.prisma.return.findFirst({ where: { id, companyId }, include: INCLUDE });
+      return tx.return.findFirst({ where: { id, companyId }, include: INCLUDE });
+    });
 
     // ── Close the loop ───────────────────────────────────────────────────
     // Surface the transition to staff (notification bell) and email the
@@ -449,7 +504,7 @@ export class ReturnsService {
    * where that exact mistake was made first.
    */
   private async allocateRmaNumber(
-    tx: any,
+    tx: Prisma.TransactionClient,
     companyId: string,
     now: Date,
   ): Promise<string> {

@@ -444,4 +444,37 @@ export const METHOD_SCOPE = [
     reason:
       'Unauthenticated by design: this is the client-facing invoice page. The unguessable publicToken IS the authorisation — closing the earlier IDOR where any invoice was viewable by id alone — and no companyId exists until that row has been read, the same shape as a login looking a user up before a tenant is known. The company branding read immediately after it is scoped to withTenant(inv.companyId), so only this one lookup is bare.',
   },
+
+  // ── Consumer returns portal ──────────────────────────────────────────────
+  // The portal is @Public() end to end: a customer arrives from a QR code on a
+  // label with no login and no tenant. Three reads in it cannot be scoped,
+  // because in each the companyId is only known once the row is in hand. They
+  // are listed individually rather than exempting the whole controller,
+  // because the rest of the controller IS scoped and the distinction matters:
+  //   - getDropoffLocations  scoped — the companyId is in the URL
+  //   - initiateReturn       the waybill lookup is bare, the duplicate check
+  //                          and the INSERT are scoped to waybill.companyId
+  //   - getOrderForReturn    the waybill lookup is bare, the existing-return
+  //                          read is scoped to waybill.companyId
+  // A bare exemption here also means "runs under flowops_platform": under
+  // strict RLS an unscoped read returns nothing, so these are not merely
+  // unscoped by choice, they would 404 without the permissive role.
+  {
+    file: 'src/returns/returns-portal.controller.ts',
+    method: 'resolveWaybillByTracking',
+    reason:
+      'Unauthenticated by design: this is the QR-code entry point to the returns portal, and no companyId exists until the waybill has been read. The lookup cannot be scoped, so the protection is the ambiguity guard instead of a tenant filter: tracking numbers are only @@unique([trackingNumber, companyId]) and are allocated per company from a count, so the same number recurs across tenants routinely. The method deliberately reads take: 2 and REFUSES when the number matches more than one company, rather than returning an arbitrary tenant\'s recipient name, phone and address. Note this makes the number a weaker authorisation than liveTrackingToken or publicToken: it is sequential and printed on the label, and the portal is not throttled. Keying the portal on Waybill.liveTrackingToken (already @unique) plus a @Throttle is the durable fix and is called out for a follow-up; this entry is the safe behaviour until then.',
+  },
+  {
+    file: 'src/returns/returns-portal.controller.ts',
+    method: 'initiateReturn',
+    reason:
+      'Unauthenticated by design: a customer submits a return from a QR code with no session. The waybill is looked up by id because no companyId is known yet; the id is a cuid, so it is the authorisation here in the same way a public token is. Everything that follows that read is scoped — the duplicate check and the INSERT now share withTenant(waybill.companyId), which also closes a check-then-insert race that let a double-submit create two open returns for one waybill, and is required for the write to pass the policy\'s WITH CHECK at all. Only the resolving lookup is bare.',
+  },
+  {
+    file: 'src/returns/returns-portal.controller.ts',
+    method: 'getReturnStatus',
+    reason:
+      'Unauthenticated by design: this is the customer\'s return-tracking page, reached from a link in their confirmation message. The return id is a cuid and IS the authorisation — there is no companyId to filter on before the row is read. The method performs no further database reads after it (the waybill tracking number and company branding come from the include), so there is nothing downstream left to scope.',
+  },
 ];
