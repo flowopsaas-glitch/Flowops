@@ -49,6 +49,15 @@ function makeService(rows: any[] = [], drivers: any[] = []) {
       findMany: jest.fn(async () => changes),
     },
   };
+  // Mirrors PrismaService: it refuses to run at all rather than set no tenant.
+  // A double that accepted '' would silently match every operator, so a read
+  // path could test green while establishing no boundary at all.
+  prisma.withTenant = jest.fn(async (companyId: string, fn: any) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('withTenant requires a non-empty companyId');
+    }
+    return fn(prisma);
+  });
   const audit: any = { record: jest.fn(async () => 'audit-1') };
   return { svc: new RailTruckAppointmentsService(prisma, audit), prisma, store, changes, audit };
 }
@@ -478,5 +487,105 @@ describe('the share link audit trail — who handed out a credential', () => {
     expect(link.path).toBe(`/gate/${link.token}`);
 
     await expect(svc.revokeShareLink('c1', 'a1', ACTOR)).resolves.toEqual({ revoked: true });
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('tenant context on every operation (RLS phase-2 ready)', () => {
+  // The suite above pins the behaviour. What it could not pin, because
+  // withTenant was absent from the double, is that any of these paths establish
+  // a boundary at all. With RLS on, a read outside a context is answered by the
+  // application filter alone — and this service holds the terminal's gate book
+  // and the bearer tokens that open it.
+  const contexts = (prisma: any) => prisma.withTenant.mock.calls.map((c: any[]) => c[0]);
+
+  it('books an appointment in ONE context: driver, conflicts, insert', async () => {
+    // The driver link is what makes "notify the assigned driver" a real
+    // recipient rather than a guess at a typed name, so it has to be resolved
+    // against THIS operator and written under the same boundary.
+    const { svc, prisma } = makeService([], [{ id: 'd1', companyId: 'c1', name: 'Thabo', isActive: true }]);
+
+    await svc.book('c1', { ...dto, driverId: 'd1' } as any, { id: 'u1' });
+
+    const opened = contexts(prisma);
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.every((t: string) => t === 'c1')).toBe(true);
+  });
+
+  it('reads a list and its pending window changes in ONE context', async () => {
+    // The second read is keyed by ids the first returned; the tenant filter is
+    // the only thing saying those rows belong to the appointments on screen.
+    const { svc, prisma } = makeService([{ id: 'a1', companyId: 'c1', status: 'BOOKED', windowStart: new Date(), windowEnd: new Date() }]);
+    prisma.withTenant.mockClear();
+
+    await svc.list('c1', {});
+
+    expect(contexts(prisma)).toEqual(['c1']);
+  });
+
+  it('computes the summary from this operator’s own trucks', async () => {
+    // An average wait that included another operator's trucks is not a
+    // measurement, it is a number.
+    const { svc, prisma } = makeService();
+    prisma.withTenant.mockClear();
+
+    await svc.summary('c1');
+
+    expect(contexts(prisma).every((t: string) => t === 'c1')).toBe(true);
+    expect(contexts(prisma).length).toBeGreaterThan(0);
+  });
+
+  it('issues and revokes a share link inside the tenant', async () => {
+    // The token is a bearer credential for a gate window, so the ownership
+    // read that precedes it and the write that hands it out are one context.
+    const { svc, prisma } = makeService([{ id: 'a1', companyId: 'c1', status: 'BOOKED', shareToken: null, windowStart: new Date(), windowEnd: new Date() }]);
+    prisma.withTenant.mockClear();
+
+    await svc.createShareLink('c1', 'a1', ACTOR);
+    await svc.revokeShareLink('c1', 'a1', ACTOR);
+
+    expect(contexts(prisma).every((t: string) => t === 'c1')).toBe(true);
+    expect(contexts(prisma).length).toBeGreaterThan(0);
+  });
+
+  it('transitions an appointment in ONE context: status read, flow check, write', async () => {
+    // The write stamps arrival/loading times conditioned on a status read
+    // (`if (!appt.arrivedAt)`). Read outside the boundary, two callers both
+    // pass the check and both stamp.
+    const { svc, prisma } = makeService([{ id: 'a1', companyId: 'c1', status: 'BOOKED', arrivedAt: null, loadingAt: null, completedAt: null }]);
+    prisma.withTenant.mockClear();
+
+    await svc.transition('c1', 'a1', 'ARRIVED');
+
+    expect(contexts(prisma)).toEqual(['c1']);
+  });
+
+  it('reads the shared view in the tenant the token resolved to', async () => {
+    // The token lookup itself sets no tenant — it is the caller's only
+    // credential and there is no companyId until it returns one. Everything
+    // after it belongs to the company it resolved to.
+    const { svc, prisma } = makeService([{ id: 'a1', companyId: 'c1', shareToken: 'tok-valid-00000000', shareTokenExpiresAt: new Date(Date.now() + 86_400_000) }]);
+    prisma.withTenant.mockClear();
+
+    await svc.getShared('tok-valid-00000000');
+
+    const opened = contexts(prisma);
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.every((t: string) => t === 'c1')).toBe(true);
+  });
+
+  it('refuses an empty tenant instead of reading every operator’s gate book', async () => {
+    // '' means "no tenant set", and with no tenant set the query matches every
+    // operator on the platform — here, every terminal's bookings.
+    const { svc, prisma } = makeService();
+    prisma.withTenant.mockClear();
+
+    await expect(svc.list('', {})).rejects.toThrow();
+    await expect(svc.summary('')).rejects.toThrow();
+    await expect(svc.findConflicts('', 'T', new Date(), new Date())).rejects.toThrow();
+    // A recording mock logs the call it refused, so the point is that no
+    // context was ESTABLISHED and no query reached the tables.
+    for (const tenant of contexts(prisma)) expect(tenant).not.toBe('c1');
+    expect(prisma.terminalTruckAppointment.findMany).not.toHaveBeenCalled();
   });
 });

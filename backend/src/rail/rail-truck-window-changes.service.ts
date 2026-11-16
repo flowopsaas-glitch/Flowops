@@ -1077,7 +1077,8 @@ export class RailTruckWindowChangesService {
           now,
         });
         changes.push({ appointmentId: r.id, version: view.version, changeId: view.id });
-        const conflicts = await findGateConflicts(this.prisma, companyId, r.terminalName, windowStart, windowEnd, r.id);
+        const conflicts = await this.prisma.withTenant(companyId, (tx) =>
+          findGateConflicts(tx, companyId, r.terminalName, windowStart, windowEnd, r.id));
         if (conflicts.length) withConflicts += 1;
       } catch (err: any) {
         // A refusal on one row (window already closed, state moved on) must not

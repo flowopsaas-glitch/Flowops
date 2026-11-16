@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -64,16 +65,26 @@ export class RailTruckAppointmentsService {
    * exists, when it expires and whether it is a legacy one.
    */
   /** The row as stored. Private: nothing outside this service sees a raw token. */
-  private async findOwned(companyId: string, id: string) {
-    const appt = await this.prisma.terminalTruckAppointment.findFirst({
-      where: { id, companyId },
-    });
+  /**
+   * `tx` lets a caller hand in the client it already holds, so this read joins
+   * the caller's tenant context instead of opening a second one. Called
+   * standalone it opens its own. It does not share the caller's snapshot —
+   * withTenant sets no isolation level, so this reads at read committed
+   * either way; the contract is tenancy, not consistency.
+   */
+  private async findOwned(companyId: string, id: string, tx?: Prisma.TransactionClient) {
+    const run = (db: Prisma.TransactionClient) =>
+      db.terminalTruckAppointment.findFirst({
+        where: { id, companyId },
+      });
+    const appt = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
     if (!appt) throw new NotFoundException('Truck appointment not found');
     return appt;
   }
 
-  private async getOwned(companyId: string, id: string) {
-    return withoutShareToken(await this.findOwned(companyId, id));
+  /** Takes an optional client for the same reason as `findOwned`. */
+  private async getOwned(companyId: string, id: string, tx?: Prisma.TransactionClient) {
+    return withoutShareToken(await this.findOwned(companyId, id, tx));
   }
 
   /** Tenant-scoped read for callers that must branch on the current status. */
@@ -87,7 +98,12 @@ export class RailTruckAppointmentsService {
 
   /** Active appointments at the same terminal overlapping [start, end). */
   async findConflicts(companyId: string, terminalName: string, start: Date, end: Date, excludeId?: string) {
-    return findGateConflicts(this.prisma, companyId, terminalName, start, end, excludeId);
+    // The shared helper takes whatever client it is handed, so the boundary is
+    // established here — at the only place that knows which operator is asking.
+    // A conflict list drawn from every operator's gate would tell this terminal
+    // another operator's bookings.
+    return this.prisma.withTenant(companyId, (tx) =>
+      findGateConflicts(tx, companyId, terminalName, start, end, excludeId));
   }
 
   async book(companyId: string, dto: BookTruckAppointmentDto, user?: any) {
@@ -97,34 +113,44 @@ export class RailTruckAppointmentsService {
     // recipient rather than a guess at the free-text driverName. A driver from
     // another tenant is refused outright — resolving the id against the calling
     // tenant is the only thing that makes it trustworthy.
-    let driver: { id: string; name: string } | null = null;
-    if (dto.driverId) {
-      driver = await this.prisma.driver.findFirst({
-        where: { id: dto.driverId, companyId, isActive: true },
-        select: { id: true, name: true },
-      });
-      if (!driver) throw new BadRequestException('That driver is not an active driver in your company');
-    }
+    // ONE context for the driver resolution, the conflict check and the insert.
+    // The driver link is what makes "notify the assigned driver" a real
+    // recipient rather than a guess at the free-text driverName, so it must be
+    // resolved against THIS operator — and the row that carries it is written
+    // under the same boundary.
+    const { appt, conflicts } = await this.prisma.withTenant(companyId, async (tx) => {
+      let driver: { id: string; name: string } | null = null;
+      if (dto.driverId) {
+        driver = await tx.driver.findFirst({
+          where: { id: dto.driverId, companyId, isActive: true },
+          select: { id: true, name: true },
+        });
+        if (!driver) throw new BadRequestException('That driver is not an active driver in your company');
+      }
 
-    const conflicts = await this.findConflicts(companyId, dto.terminalName, start, end);
-    const appt = await this.prisma.terminalTruckAppointment.create({
-      data: {
-        companyId,
-        terminalName: dto.terminalName,
-        haulierName: dto.haulierName,
-        vehicleReg: dto.vehicleReg,
-        // The resolved driver's name wins over a typed label: a name the system
-        // looked up is a fact, a name somebody typed is a claim.
-        driverName: driver?.name ?? dto.driverName,
-        driverId: driver?.id ?? null,
-        purpose: dto.purpose ?? 'DELIVERY',
-        windowStart: start,
-        windowEnd: end,
-        consignmentId: dto.consignmentId,
-        legId: dto.legId,
-        note: dto.note,
-        bookedBy: user?.id ?? user?.email ?? undefined,
-      },
+      const conflicts = await findGateConflicts(tx, companyId, dto.terminalName, start, end);
+      return {
+        conflicts,
+        appt: await tx.terminalTruckAppointment.create({
+          data: {
+            companyId,
+            terminalName: dto.terminalName,
+            haulierName: dto.haulierName,
+            vehicleReg: dto.vehicleReg,
+            // The resolved driver's name wins over a typed label: a name the
+            // system looked up is a fact, a name somebody typed is a claim.
+            driverName: driver?.name ?? dto.driverName,
+            driverId: driver?.id ?? null,
+            purpose: dto.purpose ?? 'DELIVERY',
+            windowStart: start,
+            windowEnd: end,
+            consignmentId: dto.consignmentId,
+            legId: dto.legId,
+            note: dto.note,
+            bookedBy: user?.id ?? user?.email ?? undefined,
+          },
+        }),
+      };
     });
     return { ...withoutShareToken(appt), conflicts, waitMinutes: null, lateArrival: null };
   }
@@ -135,15 +161,21 @@ export class RailTruckAppointmentsService {
    * window — and because assigning one changes who the closed loop notifies.
    */
   async assignDriver(companyId: string, id: string, driverId: string) {
-    const appt = await this.getOwned(companyId, id);
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: driverId, companyId, isActive: true },
-      select: { id: true, name: true },
-    });
-    if (!driver) throw new BadRequestException('That driver is not an active driver in your company');
-    const updated = await this.prisma.terminalTruckAppointment.update({
-      where: { id: appt.id },
-      data: { driverId: driver.id, driverName: driver.name },
+    // ONE context: the ownership read, the driver resolution it gates and the
+    // write that records the assignment. An assignment written from a driver
+    // resolved outside the boundary would point at a driver the operator does
+    // not employ.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const appt = await this.getOwned(companyId, id, tx);
+      const driver = await tx.driver.findFirst({
+        where: { id: driverId, companyId, isActive: true },
+        select: { id: true, name: true },
+      });
+      if (!driver) throw new BadRequestException('That driver is not an active driver in your company');
+      return tx.terminalTruckAppointment.update({
+        where: { id: appt.id },
+        data: { driverId: driver.id, driverName: driver.name },
+      });
     });
     return { ...withoutShareToken(updated), ...this.metrics(updated) };
   }
@@ -158,12 +190,18 @@ export class RailTruckAppointmentsService {
         ...(filters.to ? { lte: new Date(filters.to) } : {}),
       };
     }
-    const rows = await this.prisma.terminalTruckAppointment.findMany({
-      where,
-      orderBy: { windowStart: 'asc' },
-      take: 200,
+    // ONE context for the appointments and the pending window changes hung off
+    // them: the second read is keyed by ids the first returned, so its only
+    // claim to be this operator's rows is the boundary the first was read
+    // under.
+    const { rows, versions } = await this.prisma.withTenant(companyId, async (tx) => {
+      const rows = await tx.terminalTruckAppointment.findMany({
+        where,
+        orderBy: { windowStart: 'asc' },
+        take: 200,
+      });
+      return { rows, versions: await this.activeWindowVersions(companyId, rows.map((r) => r.id), tx) };
     });
-    const versions = await this.activeWindowVersions(companyId, rows.map((r) => r.id));
     return rows.map((r) => ({
       // No raw share token in a list served to every rail READ role: the token
       // is a bearer credential (see `withoutShareToken`). `shareLink` below is
@@ -184,12 +222,18 @@ export class RailTruckAppointmentsService {
    * Returns nothing for appointments with no change, which the caller renders
    * as no banner rather than as a zero.
    */
-  private async activeWindowVersions(companyId: string, appointmentIds: string[]) {
+  private async activeWindowVersions(
+    companyId: string,
+    appointmentIds: string[],
+    tx?: Prisma.TransactionClient,
+  ) {
     if (!appointmentIds.length) return new Map<string, { id: string; version: number; unacked: number }>();
-    const rows = await this.prisma.terminalTruckWindowChange.findMany({
-      where: { companyId, appointmentId: { in: appointmentIds }, status: 'ACTIVE' },
-      select: { id: true, version: true, appointmentId: true, changeKind: true, changedAt: true, recipients: { select: { ackState: true, deliveryState: true } } },
-    });
+    const run = (db: Prisma.TransactionClient) =>
+      db.terminalTruckWindowChange.findMany({
+        where: { companyId, appointmentId: { in: appointmentIds }, status: 'ACTIVE' },
+        select: { id: true, version: true, appointmentId: true, changeKind: true, changedAt: true, recipients: { select: { ackState: true, deliveryState: true } } },
+      });
+    const rows = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
     const map = new Map<string, { id: string; version: number; unacked: number }>();
     for (const r of rows) {
       map.set(r.appointmentId, {
@@ -215,11 +259,15 @@ export class RailTruckAppointmentsService {
   }
 
   async summary(companyId: string) {
-    const rows = await this.prisma.terminalTruckAppointment.findMany({
-      where: { companyId },
-      select: { status: true, windowStart: true, arrivedAt: true, loadingAt: true },
-      take: 1000,
-    });
+    // Every figure below is computed from this one set, so it is read in this
+    // operator's context: an average wait that included another operator's
+    // trucks is not a measurement, it is a number.
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.terminalTruckAppointment.findMany({
+        where: { companyId },
+        select: { status: true, windowStart: true, arrivedAt: true, loadingAt: true },
+        take: 1000,
+      }));
     const waits = rows
       .map((r) => this.metrics(r).waitMinutes)
       .filter((w): w is number => w != null);
@@ -258,17 +306,28 @@ export class RailTruckAppointmentsService {
    * AuditLog is readable by tenant diagnostics endpoints.
    */
   async createShareLink(companyId: string, id: string, actor: RailActor) {
-    const appt = await this.findOwned(companyId, id);
-    // Rotating replaces a live credential and kills the link a haulier may
-    // already be holding, so the audit row records that somebody chose to do it.
-    const rotated = Boolean(appt.shareToken);
-    const token = randomBytes(24).toString('base64url');
-    const issuedAt = new Date();
-    const expiresAt = shareTokenExpiryFrom(issuedAt);
-    await this.prisma.terminalTruckAppointment.update({
-      where: { id },
-      data: { shareToken: token, shareTokenIssuedAt: issuedAt, shareTokenExpiresAt: expiresAt },
-    });
+    // ONE context: the ownership read and the write that hands out the
+    // credential. A bearer token written onto a row whose ownership was proven
+    // outside the boundary is a credential for an appointment the caller may
+    // not own.
+    const { appt, token, issuedAt, expiresAt } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        const appt = await this.findOwned(companyId, id, tx);
+        // Rotating replaces a live credential and kills the link a haulier may
+        // already be holding, so the audit row records that somebody chose to
+        // do it.
+        const rotated = Boolean(appt.shareToken);
+        const token = randomBytes(24).toString('base64url');
+        const issuedAt = new Date();
+        const expiresAt = shareTokenExpiryFrom(issuedAt);
+        await tx.terminalTruckAppointment.update({
+          where: { id },
+          data: { shareToken: token, shareTokenIssuedAt: issuedAt, shareTokenExpiresAt: expiresAt },
+        });
+        return { appt: { ...appt, rotated }, token, issuedAt, expiresAt };
+      });
+    const rotated = appt.rotated;
     await recordRailAudit(
       this.audit,
       this.logger,
@@ -299,11 +358,16 @@ export class RailTruckAppointmentsService {
    * that is what makes "who ended the immortal link, and when" answerable.
    */
   async revokeShareLink(companyId: string, id: string, actor: RailActor) {
-    const appt = await this.findOwned(companyId, id);
-    const previous = shareLinkState(appt);
-    await this.prisma.terminalTruckAppointment.update({
-      where: { id },
-      data: { shareToken: null, shareTokenIssuedAt: null, shareTokenExpiresAt: null },
+    // ONE context, for the same reason as createShareLink: revocation is
+    // claimed against the same row the credential was issued on.
+    const { appt, previous } = await this.prisma.withTenant(companyId, async (tx) => {
+      const appt = await this.findOwned(companyId, id, tx);
+      const previous = shareLinkState(appt);
+      await tx.terminalTruckAppointment.update({
+        where: { id },
+        data: { shareToken: null, shareTokenIssuedAt: null, shareTokenExpiresAt: null },
+      });
+      return { appt, previous };
     });
     await recordRailAudit(
       this.audit,
@@ -351,11 +415,15 @@ export class RailTruckAppointmentsService {
       throw new NotFoundException('This share link has expired. Ask the operator to re-issue it.');
     }
 
-    const active = await this.prisma.terminalTruckWindowChange.findFirst({
-      where: { companyId: appt.companyId, appointmentId: appt.id, status: 'ACTIVE' },
-      include: { recipients: true },
-      orderBy: { version: 'desc' },
-    });
+    // The token lookup above is UNSCOPED BY DESIGN — it is the caller's only
+    // credential, and there is no companyId until it returns one. Everything
+    // after it belongs to the tenant it resolved to.
+    const active = await this.prisma.withTenant(appt.companyId, (tx) =>
+      tx.terminalTruckWindowChange.findFirst({
+        where: { companyId: appt.companyId, appointmentId: appt.id, status: 'ACTIVE' },
+        include: { recipients: true },
+        orderBy: { version: 'desc' },
+      }));
     const haulier = active?.recipients.find((r: any) => r.recipientType === 'HAULIER') ?? null;
 
     return {
@@ -404,17 +472,23 @@ export class RailTruckAppointmentsService {
   }
 
   async transition(companyId: string, id: string, to: string, dto?: TruckAppointmentTransitionDto) {
-    const appt = await this.getOwned(companyId, id);
-    if (!(FLOW[appt.status] ?? []).includes(to)) {
-      throw new BadRequestException(`Cannot move a ${appt.status} appointment to ${to}`);
-    }
-    const now = new Date();
-    const data: any = { status: to };
-    if (dto?.note) data.note = dto.note;
-    if (to === 'ARRIVED' && !appt.arrivedAt) data.arrivedAt = now;
-    if (to === 'LOADING' && !appt.loadingAt) data.loadingAt = now;
-    if (to === 'COMPLETED' && !appt.completedAt) data.completedAt = now;
-    const updated = await this.prisma.terminalTruckAppointment.update({ where: { id }, data });
+    // ONE context: the flow check is made against a status read, and the write
+    // it authorises stamps timestamps from that same read (`if
+    // (!appt.arrivedAt)`). Read outside the boundary, two callers both pass the
+    // check and both stamp.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const appt = await this.getOwned(companyId, id, tx);
+      if (!(FLOW[appt.status] ?? []).includes(to)) {
+        throw new BadRequestException(`Cannot move a ${appt.status} appointment to ${to}`);
+      }
+      const now = new Date();
+      const data: any = { status: to };
+      if (dto?.note) data.note = dto.note;
+      if (to === 'ARRIVED' && !appt.arrivedAt) data.arrivedAt = now;
+      if (to === 'LOADING' && !appt.loadingAt) data.loadingAt = now;
+      if (to === 'COMPLETED' && !appt.completedAt) data.completedAt = now;
+      return tx.terminalTruckAppointment.update({ where: { id }, data });
+    });
     return { ...withoutShareToken(updated), ...this.metrics(updated) };
   }
 }
