@@ -29,11 +29,26 @@ const COMPANY = 'co-1';
  */
 function makePrisma() {
   const orders: any[] = [];
+  const drivers: any[] = [];
+  let driverModel: any;
   const tenants: string[] = [];
   const txLog: string[][] = []; // operations recorded per transaction
 
   // key -> tail of the promise chain waiting on it
   const lockChains = new Map<string, Promise<void>>();
+
+  /**
+   * Top-level equality plus `{ in: [...] }` — the only two shapes the
+   * service's filters use. Enough that a filter dropped on the floor is
+   * visible rather than invisible.
+   */
+  const matches = (row: any, where: any) =>
+    Object.entries(where ?? {}).every(([k, v]) => {
+      if (v && typeof v === 'object' && !Array.isArray(v) && 'in' in (v as any)) {
+        return (v as any).in.includes((row as any)[k]);
+      }
+      return (row as any)[k] === v;
+    });
 
   const model = {
     count: jest.fn(async ({ where }: any) => {
@@ -46,12 +61,11 @@ function makePrisma() {
       orders.push(row);
       return { ...row };
     }),
-    findMany: jest.fn(async () => orders.map((o) => ({ ...o }))),
+    findMany: jest.fn(async ({ where }: any = {}) =>
+      orders.filter((o) => matches(o, where)).map((o) => ({ ...o }))),
     findFirst: jest.fn(async ({ where }: any) => {
-      const hit = orders.find((o) =>
-        Object.entries(where ?? {}).every(([k, v]) => (o as any)[k] === v),
-      );
-      return hit ?? null;
+      const hit = orders.find((o) => matches(o, where));
+      return hit ? { ...hit } : null;
     }),
     update: jest.fn(async ({ where, data }: any) => {
       const row = orders.find((o) => o.id === where.id);
@@ -59,11 +73,35 @@ function makePrisma() {
       Object.assign(row, data);
       return { ...row };
     }),
+    updateMany: jest.fn(async ({ where, data }: any) => {
+      const hits = orders.filter((o) => matches(o, where));
+      hits.forEach((o) => Object.assign(o, data));
+      return { count: hits.length };
+    }),
+    groupBy: jest.fn(async ({ by, where }: any) => {
+      const hits = orders.filter((o) => matches(o, where ?? {}));
+      const groups = new Map<string, number>();
+      for (const o of hits) {
+        const key = by.map((f: string) => String(o[f])).join('\u0000');
+        groups.set(key, (groups.get(key) ?? 0) + 1);
+      }
+      return [...groups].map(([key, total]) => {
+        const parts = key.split('\u0000');
+        const row: any = { _count: { _all: total } };
+        by.forEach((f: string, i: number) => {
+          row[f] = parts[i];
+        });
+        return row;
+      });
+    }),
   };
 
   const prisma: any = {
     courierOrder: model,
-    driver: { findMany: jest.fn(async () => []) },
+    driver: (driverModel = {
+      findMany: jest.fn(async ({ where }: any = {}) =>
+        drivers.filter((d) => matches(d, where)).map((d) => ({ ...d }))),
+    }),
     withTenant: jest.fn(async (companyId: string, fn: any) => {
       tenants.push(companyId);
       const ops: string[] = [];
@@ -79,6 +117,32 @@ function makePrisma() {
           create: jest.fn(async (args: any) => {
             ops.push('create');
             return model.create(args);
+          }),
+          findMany: jest.fn(async (args: any) => {
+            ops.push('findMany');
+            return model.findMany(args);
+          }),
+          findFirst: jest.fn(async (args: any) => {
+            ops.push('findFirst');
+            return model.findFirst(args);
+          }),
+          update: jest.fn(async (args: any) => {
+            ops.push('update');
+            return model.update(args);
+          }),
+          updateMany: jest.fn(async (args: any) => {
+            ops.push('updateMany');
+            return model.updateMany(args);
+          }),
+          groupBy: jest.fn(async (args: any) => {
+            ops.push('groupBy');
+            return model.groupBy(args);
+          }),
+        },
+        driver: {
+          findMany: jest.fn(async (args: any) => {
+            ops.push('driver.findMany');
+            return driverModel.findMany(args);
           }),
         },
         $executeRaw: jest.fn(async (strings: any, ...values: any[]) => {
@@ -239,5 +303,88 @@ describe('CourierManagementService — a reference that is already taken', () =>
     await expect(build(prisma).createOrder('co-1', ORDER as any)).rejects.toThrow(
       'connection terminated',
     );
+  });
+});
+
+/**
+ * Every remaining read and write on this service — the ones `createOrder` did
+ * not already cover.
+ *
+ * The point is not "withTenant was called". It is *which statements share a
+ * transaction*, because that is where the correctness argument lives: a proof
+ * read in one transaction and the write it authorises in another is the same
+ * code shape as no proof at all. So these assert the per-transaction op log,
+ * not just the tenant list.
+ */
+describe('CourierManagementService — tenant context on the remaining paths', () => {
+  const seed = (prisma: any, extra: any = {}) => {
+    prisma.__orders.push({
+      id: 'ord-seeded', companyId: COMPANY, reference: 'ORD-1', status: 'NEW',
+      createdAt: new Date(), assignedDriverId: null, ...extra,
+    });
+    return prisma.__orders[prisma.__orders.length - 1];
+  };
+
+  it.each([
+    ['listOrders', (svc: CourierManagementService) => svc.listOrders(COMPANY)],
+    ['stats', (svc: CourierManagementService) => svc.stats(COMPANY)],
+    ['orchestrate', (svc: CourierManagementService) => svc.orchestrate(COMPANY)],
+    ['applyPlan', (svc: CourierManagementService) =>
+      svc.applyPlan(COMPANY, { assignments: [{ driverId: 'drv-1', orderIds: ['ord-seeded'] }] } as any)],
+    ['updateOrder', (svc: CourierManagementService) => svc.updateOrder(COMPANY, 'ord-seeded', { notes: 'x' })],
+  ])('runs %s inside withTenant', async (_name, act) => {
+    const prisma = makePrisma();
+    seed(prisma);
+    await act(build(prisma));
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('proves and writes an order update in the SAME transaction', async () => {
+    // Split across two transactions, the ownership check would be a snapshot
+    // from before the write — an order reassigned or cancelled in between still
+    // takes the update, because permission had already been granted.
+    const prisma = makePrisma();
+    seed(prisma);
+    await build(prisma).updateOrder(COMPANY, 'ord-seeded', { notes: 'x' });
+
+    expect(prisma.__txLog).toEqual([['findFirst', 'update']]);
+  });
+
+  it('reads the orders and the drivers for a plan from one snapshot', async () => {
+    // Two transactions would let a driver go offline between them, leaving the
+    // plan dispatching work to someone no longer available.
+    const prisma = makePrisma();
+    seed(prisma);
+    await build(prisma).orchestrate(COMPANY);
+
+    expect(prisma.__txLog).toEqual([['findMany', 'driver.findMany']]);
+  });
+
+  it('applies a whole plan in one transaction, not one per order', async () => {
+    // A plan is one decision. Applied per order, a failure two-thirds through
+    // leaves the fleet partly dispatched with no record of where it stopped.
+    const prisma = makePrisma();
+    seed(prisma, { id: 'ord-a' });
+    seed(prisma, { id: 'ord-b' });
+    seed(prisma, { id: 'ord-c' });
+
+    const res = await build(prisma).applyPlan(COMPANY, {
+      assignments: [{ driverId: 'drv-1', orderIds: ['ord-a', 'ord-b', 'ord-c'] }],
+    } as any);
+
+    expect(res).toEqual({ applied: 3 });
+    expect(prisma.__txLog).toEqual([['updateMany', 'updateMany', 'updateMany']]);
+  });
+
+  it('looks up driver names for a list inside the tenant context', async () => {
+    // attachDriverNames runs after the orders are read, so it is easy to leave
+    // behind: it resolves ids gathered from tenant-scoped rows, which reads as
+    // safe until the id list is ever built from somewhere else.
+    const prisma = makePrisma();
+    seed(prisma, { assignedDriverId: 'drv-1' });
+    await build(prisma).listOrders(COMPANY);
+
+    expect(prisma.__txLog).toEqual([['findMany'], ['driver.findMany']]);
   });
 });

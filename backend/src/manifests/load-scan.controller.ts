@@ -24,16 +24,18 @@ export class LoadScanController {
   // GET /manifests/:id/load-scan — get manifest with expected waybills + scanned status
   @Get(':id/load-scan')
   async getLoadScan(@Param('id') id: string, @CurrentUser() u: any) {
-    const manifest = await this.prisma.manifest.findFirst({
-      where: { id, companyId: u.companyId },
-      include: {
-        waybills: {
-          include: { waybill: { select: { id: true, trackingNumber: true, recipientName: true, recipientAddress: true, weight: true, status: true } } },
+    const manifest = await this.prisma.withTenant(u.companyId, async (tx) =>
+      tx.manifest.findFirst({
+        where: { id, companyId: u.companyId },
+        include: {
+          waybills: {
+            include: { waybill: { select: { id: true, trackingNumber: true, recipientName: true, recipientAddress: true, weight: true, status: true } } },
+          },
+          driver: { select: { id: true, name: true, vehicleReg: true } },
+          branch: { select: { id: true, name: true } },
         },
-        driver: { select: { id: true, name: true, vehicleReg: true } },
-        branch: { select: { id: true, name: true } },
-      },
-    });
+      }),
+    );
     if (!manifest) throw new Error('Manifest not found');
     return manifest;
   }

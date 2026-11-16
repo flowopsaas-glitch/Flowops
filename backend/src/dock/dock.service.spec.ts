@@ -392,9 +392,21 @@ describe('DockService', () => {
         const a = await d.createAppointment(COMPANY, { dockSlotId: 'slot-1', type: 'INBOUND', scheduledStart: ISO(8), scheduledEnd: ISO(9) });
         return d.reschedule(COMPANY, a.id, ISO(12), ISO(13));
       }],
+      ['listAppointments', (d: DockService) => d.listAppointments(COMPANY, {})],
+      // Seeded straight into the double rather than created through the
+      // service: createAppointment is itself wrapped, so a case that built its
+      // fixture with it would already have called withTenant and could never
+      // fail. The point is to isolate the one read under test.
+      ['getAppointment', (d: DockService, p: any) => {
+        p._state.appointments.push({ id: 'a-seeded', companyId: COMPANY });
+        return d.getAppointment(COMPANY, 'a-seeded');
+      }],
+      ['availability', (d: DockService) => d.availability(COMPANY, 'slot-1', '2026-11-20')],
+      ['the deactivation block read', (d: DockService) => d.updateSlot(COMPANY, 'slot-1', { isActive: false })],
+      ['the warehouse ownership proof', (d: DockService) => d.createSlot(COMPANY, { warehouseId: 'wh-1', name: 'Dock 2', type: 'BOTH' })],
     ])('runs %s inside withTenant', async (_name, act) => {
       const { prisma, docks } = svc();
-      await act(docks);
+      await act(docks, prisma);
       expect(prisma.withTenant).toHaveBeenCalledWith(COMPANY, expect.any(Function));
     });
   });

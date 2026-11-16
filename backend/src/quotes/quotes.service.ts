@@ -6,7 +6,9 @@ export class QuotesService {
   constructor(private prisma: PrismaService) {}
 
   async findAll(companyId: string) {
-    return this.prisma.quote.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' }, take: 100 });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.quote.findMany({ where: { companyId }, orderBy: { createdAt: 'desc' }, take: 100 }),
+    );
   }
 
   async create(companyId: string, dto: { fromAddress: string; toAddress: string; weight: number; clientName?: string }) {
@@ -38,28 +40,37 @@ export class QuotesService {
     const expiresAt = new Date();
     expiresAt.setHours(expiresAt.getHours() + 48);
 
-    return this.prisma.quote.create({
-      data: {
-        fromAddress: dto.fromAddress,
-        toAddress:   dto.toAddress,
-        weight,
-        clientName:  dto.clientName ?? null,
-        price,
-        expiresAt,
-        companyId,
-        breakdown: { base: basePrice, perKg, total: price },
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.quote.create({
+        data: {
+          fromAddress: dto.fromAddress,
+          toAddress:   dto.toAddress,
+          weight,
+          clientName:  dto.clientName ?? null,
+          price,
+          expiresAt,
+          companyId,
+          breakdown: { base: basePrice, perKg, total: price },
+        },
+      }),
+    );
   }
 
   async accept(id: string, companyId: string) {
     // Tenant-scoped: only accept a quote belonging to the caller's company.
-    const res = await this.prisma.quote.updateMany({
-      where: { id, companyId },
-      data: { accepted: true },
+    //
+    // The claim and the read-back share ONE transaction, so what the caller
+    // gets back is the row this request wrote. Read on a second connection it
+    // can run after another request has moved the quote again and return a
+    // state this request did not set.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const res = await tx.quote.updateMany({
+        where: { id, companyId },
+        data: { accepted: true },
+      });
+      if (res.count === 0) throw new NotFoundException('Quote not found');
+      return tx.quote.findFirst({ where: { id, companyId } });
     });
-    if (res.count === 0) throw new NotFoundException('Quote not found');
-    return this.prisma.quote.findFirst({ where: { id, companyId } });
   }
 
   /**
@@ -70,10 +81,16 @@ export class QuotesService {
    */
   async metrics(companyId: string) {
     const now = new Date();
-    const quotes = await this.prisma.quote.findMany({
-      where: { companyId },
-      select: { price: true, accepted: true, expiresAt: true },
-    });
+    // ONE context: every figure below is derived from this single set, and
+    // win rate is one count over another from the same rows. Sampled across
+    // connections a quote expiring mid-read is counted in `total` and in
+    // neither `accepted` nor `expired`, so the pipeline stops summing.
+    const quotes = await this.prisma.withTenant(companyId, (tx) =>
+      tx.quote.findMany({
+        where: { companyId },
+        select: { price: true, accepted: true, expiresAt: true },
+      }),
+    );
 
     let accepted = 0, pending = 0, expired = 0;
     let wonValue = 0, pipelineValue = 0, lostValue = 0, totalValue = 0;

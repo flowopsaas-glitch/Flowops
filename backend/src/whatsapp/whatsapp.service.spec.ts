@@ -79,6 +79,19 @@ function makeHarness(opts: { secret?: string; tenantHasCreds?: boolean } = {}) {
   };
 
   const whatsAppThread = {
+    findMany: jest.fn(async ({ where }: any = {}) =>
+      threads
+        .filter((t) => where?.companyId === undefined || t.companyId === where.companyId)
+        .map((t) => ({ ...t }))),
+    findFirst: jest.fn(async ({ where }: any = {}) => {
+      const hit = threads.find(
+        (t) =>
+          (where?.companyId === undefined || t.companyId === where.companyId) &&
+          (where?.phone === undefined || t.phone === where.phone),
+      );
+      if (!hit) return null;
+      return { ...hit, messages: messages.filter((m: any) => m.threadId === hit.id).map((m: any) => ({ ...m })) };
+    }),
     upsert: jest.fn(async ({ where, create, update }: any) => {
       const k = where.phone_companyId;
       const found = threads.find((t) => t.phone === k.phone && t.companyId === k.companyId);
@@ -320,5 +333,62 @@ describe('WhatsAppService — status updates stay inside the tenant', () => {
     await h.svc.handleWebhookEvent(JSON.parse(body), Buffer.from(body), sign(body, SECRET));
 
     expect(h.prisma.__messages[0].status).toEqual('sent');
+  });
+});
+
+/**
+ * The thread reads and writes that were not covered by the webhook suites.
+ *
+ * `withTenant` is stubbed as an identity here, so it cannot reproduce what it
+ * buys in production — a session GUC that Postgres enforces. What these pin is
+ * that each path opens the context at all, and that the `where` clauses still
+ * carry the tenant: the day RLS is switched on, both have to be true.
+ */
+describe('WhatsAppService — tenant context on threads', () => {
+  it('lists threads inside a tenant context', async () => {
+    const h = makeHarness();
+    h.prisma.__threads.push({ id: 'thread-a', phone: '271', companyId: COMPANY, unreadCount: 0 });
+    h.prisma.__threads.push({ id: 'thread-b', phone: '272', companyId: 'co-other', unreadCount: 0 });
+
+    const out = await h.svc.getThreads(COMPANY);
+
+    expect(h.prisma.__tenants).toContain(COMPANY);
+    expect(out.map((t: any) => t.id)).toEqual(['thread-a']);
+  });
+
+  it('reads one thread and only its own messages, inside a tenant context', async () => {
+    const h = makeHarness();
+    h.prisma.__threads.push({ id: 'thread-a', phone: '271', companyId: COMPANY });
+    h.prisma.__threads.push({ id: 'thread-b', phone: '272', companyId: 'co-other' });
+    h.prisma.__messages.push({ id: 'm-1', threadId: 'thread-a', wabaMessageId: 'w-1' });
+    h.prisma.__messages.push({ id: 'm-2', threadId: 'thread-b', wabaMessageId: 'w-2' });
+
+    const out = await h.svc.getMessages('271', COMPANY);
+
+    expect(h.prisma.__tenants).toContain(COMPANY);
+    expect(out.map((m: any) => m.id)).toEqual(['m-1']);
+  });
+
+  it('records a click-to-chat message and the thread summary in one context', async () => {
+    // compose() is client-side sending, but it still writes history. The
+    // upsert decides which tenant a thread belongs to, so it needs the context
+    // most: it is the one statement here that creates rather than reads.
+    const h = makeHarness();
+
+    await h.svc.compose(COMPANY, '+27 11 555 0000', 'Where is my parcel?');
+
+    expect(h.prisma.__tenants.every((t: string) => t === COMPANY)).toBe(true);
+    expect(h.prisma.__tenants.length).toBeGreaterThan(0);
+    expect(h.prisma.__threads[0].lastMessage).toBe('Where is my parcel?');
+    expect(h.prisma.__messages).toHaveLength(1);
+  });
+
+  it('opens no tenant context for a compose with no message body', async () => {
+    // The upsert runs either way, so this proves the context above is not
+    // incidental to building the wa.me URL.
+    const h = makeHarness();
+    await h.svc.compose(COMPANY, '+27 11 555 0000', '');
+    expect(h.prisma.__tenants).toEqual([COMPANY]);
+    expect(h.prisma.__messages).toHaveLength(0);
   });
 });

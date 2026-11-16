@@ -65,7 +65,24 @@ function makeHarness() {
           findFirst: (args: any) =>
             waybill.findFirst({ ...args, where: { ...args.where, companyId: cid } }),
         },
+        // deliveryNote joined the transaction client when its queries were
+        // scoped. It gets the same companyId injection as waybill, so a note
+        // lookup that forgot to scope cannot pass by accident here either.
+        deliveryNote: {
+          findFirst: (args: any) =>
+            deliveryNote.findFirst({ ...args, where: { ...args.where, companyId: cid } }),
+          findMany: (args: any) =>
+            deliveryNote.findMany({ ...args, where: { ...args.where, companyId: cid } }),
+          create: (args: any) => deliveryNote.create(args),
+          update: (args: any) => deliveryNote.update(args),
+          delete: (args: any) => deliveryNote.delete(args),
+        },
       }),
+    ),
+    // scoped is the form a helper uses when it may or may not have been handed
+    // a transaction: reuse the caller's if there is one, else open one.
+    scoped: jest.fn(async (cid: string, tx: any, fn: any) =>
+      tx ? fn(tx) : (prisma as any).withTenant(cid, fn),
     ),
     __notes: notes,
     __waybills: waybills,

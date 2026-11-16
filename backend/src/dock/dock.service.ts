@@ -80,16 +80,18 @@ export class DockService {
     // nothing downstream would flag. Refuse it while the dock still owes time,
     // and say how to clear the block.
     if (data.isActive === false) {
-      const future = await this.prisma.dockAppointment.findMany({
-        where: {
-          dockSlotId: slot.id,
-          companyId,
-          status: { notIn: ['CANCELLED', 'NO_SHOW', 'COMPLETED'] },
-          scheduledEnd: { gt: new Date() },
-        },
-        select: { id: true, scheduledStart: true, reference: true },
-        orderBy: { scheduledStart: 'asc' },
-      });
+      const future = await this.prisma.withTenant(companyId, (tx) =>
+        tx.dockAppointment.findMany({
+          where: {
+            dockSlotId: slot.id,
+            companyId,
+            status: { notIn: ['CANCELLED', 'NO_SHOW', 'COMPLETED'] },
+            scheduledEnd: { gt: new Date() },
+          },
+          select: { id: true, scheduledStart: true, reference: true },
+          orderBy: { scheduledStart: 'asc' },
+        }),
+      );
       if (future.length) {
         const first = future[0];
         throw new ConflictException(
@@ -128,32 +130,36 @@ export class DockService {
     // reads as "no bookings", which a dispatcher would act on.
     if (q.dockSlotId) await this.assertSlot(companyId, q.dockSlotId);
 
-    return this.prisma.dockAppointment.findMany({
-      where: {
-        companyId,
-        ...(q.dockSlotId ? { dockSlotId: q.dockSlotId } : {}),
-        ...(q.status ? { status: q.status } : {}),
-        ...(q.from || q.to
-          ? {
-              scheduledStart: {
-                ...(q.from ? { gte: new Date(q.from) } : {}),
-                ...(q.to ? { lt: new Date(q.to) } : {}),
-              },
-            }
-          : {}),
-      },
-      include: { dockSlot: { select: { id: true, name: true, type: true } } },
-      orderBy: { scheduledStart: 'asc' },
-      take: Math.min(q.take ?? 100, 500),
-      skip: q.skip ?? 0,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.dockAppointment.findMany({
+        where: {
+          companyId,
+          ...(q.dockSlotId ? { dockSlotId: q.dockSlotId } : {}),
+          ...(q.status ? { status: q.status } : {}),
+          ...(q.from || q.to
+            ? {
+                scheduledStart: {
+                  ...(q.from ? { gte: new Date(q.from) } : {}),
+                  ...(q.to ? { lt: new Date(q.to) } : {}),
+                },
+              }
+            : {}),
+        },
+        include: { dockSlot: { select: { id: true, name: true, type: true } } },
+        orderBy: { scheduledStart: 'asc' },
+        take: Math.min(q.take ?? 100, 500),
+        skip: q.skip ?? 0,
+      }),
+    );
   }
 
   async getAppointment(companyId: string, id: string) {
-    const appt = await this.prisma.dockAppointment.findFirst({
-      where: { id, companyId },
-      include: { dockSlot: { select: { id: true, name: true, type: true, warehouseId: true } } },
-    });
+    const appt = await this.prisma.withTenant(companyId, (tx) =>
+      tx.dockAppointment.findFirst({
+        where: { id, companyId },
+        include: { dockSlot: { select: { id: true, name: true, type: true, warehouseId: true } } },
+      }),
+    );
     if (!appt) throw new NotFoundException('Appointment not found');
     return appt;
   }
@@ -374,16 +380,31 @@ export class DockService {
       throw new BadRequestException('day must be YYYY-MM-DD');
     }
 
-    const booked = await this.prisma.dockAppointment.findMany({
-      where: {
-        dockSlotId: slot.id,
-        status: { notIn: ['CANCELLED', 'NO_SHOW'] },
-        scheduledStart: { lt: dayEnd },
-        scheduledEnd: { gt: dayStart },
-      },
-      select: { id: true, scheduledStart: true, scheduledEnd: true, reference: true },
-      orderBy: { scheduledStart: 'asc' },
-    });
+    // Note this filter has no `companyId` of its own.
+    //
+    // That is defensible today only because `slot` came from assertSlot, which
+    // proved the slot belongs to this tenant via warehouse.companyId — so any
+    // booking on that slot is this tenant's by construction. Defensible, and
+    // one refactor away from being wrong: any path that reaches here with a
+    // slot it did not verify would silently return another tenant's bookings
+    // and compute free windows from them.
+    //
+    // Scoping the read is what removes that fragility. The row's own companyId
+    // is now enforced by the database rather than inferred from where we
+    // happened to get the slot, so the proof and the read can no longer drift
+    // apart.
+    const booked = await this.prisma.withTenant(companyId, (tx) =>
+      tx.dockAppointment.findMany({
+        where: {
+          dockSlotId: slot.id,
+          status: { notIn: ['CANCELLED', 'NO_SHOW'] },
+          scheduledStart: { lt: dayEnd },
+          scheduledEnd: { gt: dayStart },
+        },
+        select: { id: true, scheduledStart: true, scheduledEnd: true, reference: true },
+        orderBy: { scheduledStart: 'asc' },
+      }),
+    );
 
     const gaps: { start: string; end: string }[] = [];
     let cursor = dayStart;
@@ -434,10 +455,12 @@ export class DockService {
 
   /** Warehouse must belong to the caller's tenant. */
   private async assertWarehouse(companyId: string, warehouseId: string) {
-    const wh = await this.prisma.warehouse.findFirst({
-      where: { id: warehouseId, companyId },
-      select: { id: true },
-    });
+    const wh = await this.prisma.withTenant(companyId, (tx) =>
+      tx.warehouse.findFirst({
+        where: { id: warehouseId, companyId },
+        select: { id: true },
+      }),
+    );
     if (!wh) throw new NotFoundException('Warehouse not found in this company');
     return wh;
   }

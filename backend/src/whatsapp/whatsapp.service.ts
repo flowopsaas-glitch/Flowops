@@ -104,20 +104,24 @@ export class WhatsAppService {
   // ── Threads & messages ───────────────────────────────────────────────
 
   async getThreads(companyId: string) {
-    return this.prisma.whatsAppThread.findMany({
-      where: { companyId },
-      orderBy: { lastMessageAt: 'desc' },
-      take: 100,
-    });
+    return this.prisma.withTenant(companyId, async (tx) =>
+      tx.whatsAppThread.findMany({
+        where: { companyId },
+        orderBy: { lastMessageAt: 'desc' },
+        take: 100,
+      }),
+    );
   }
 
   async getMessages(phone: string, companyId: string) {
-    const thread = await this.prisma.whatsAppThread.findFirst({
-      where: { phone, companyId },
-      include: {
-        messages: { orderBy: { sentAt: 'asc' }, take: 100 },
-      },
-    });
+    const thread = await this.prisma.withTenant(companyId, async (tx) =>
+      tx.whatsAppThread.findFirst({
+        where: { phone, companyId },
+        include: {
+          messages: { orderBy: { sentAt: 'asc' }, take: 100 },
+        },
+      }),
+    );
     return thread?.messages ?? [];
   }
 
@@ -170,17 +174,19 @@ export class WhatsAppService {
     // Preserve conversation history even though sending happens client-side.
     const thread = await this.upsertThread(companyId, phone);
     if (message) {
-      await this.prisma.whatsAppMessage.create({
-        data: {
-          content: message,
-          direction: 'OUTBOUND',
-          status: 'click_to_chat',
-          threadId: thread.id,
-        },
-      });
-      await this.prisma.whatsAppThread.update({
-        where: { id: thread.id },
-        data: { lastMessage: message, lastMessageAt: new Date() },
+      await this.prisma.withTenant(companyId, async (tx) => {
+        await tx.whatsAppMessage.create({
+          data: {
+            content: message,
+            direction: 'OUTBOUND',
+            status: 'click_to_chat',
+            threadId: thread.id,
+          },
+        });
+        await tx.whatsAppThread.update({
+          where: { id: thread.id },
+          data: { lastMessage: message, lastMessageAt: new Date() },
+        });
       });
     }
 
@@ -255,10 +261,17 @@ export class WhatsAppService {
       },
     });
 
-    // Update thread last message
-    await this.prisma.whatsAppThread.update({
-      where: { id: thread.id },
-      data: { lastMessage: message, lastMessageAt: new Date() },
+    // The message and the thread summary are one fact recorded in two rows,
+    // so they are written in one transaction. Written apart, a failure between
+    // them leaves the message stored while the inbox still shows the previous
+    // line — the conversation reads as not sent by the person who just sent
+    // it. Note the create above stays outside: it must be committed before
+    // the delivery callback can reference it.
+    await this.prisma.withTenant(companyId, async (tx) => {
+      await tx.whatsAppThread.update({
+        where: { id: thread.id },
+        data: { lastMessage: message, lastMessageAt: new Date() },
+      });
     });
 
     return msg;
@@ -374,12 +387,15 @@ export class WhatsAppService {
       }
       const summary = `[Template: ${name}]${variables.length ? ` ${variables.join(' · ')}` : ''}`;
       const thread = await this.upsertThread(companyId, phone);
-      const msg = await this.prisma.whatsAppMessage.create({
-        data: { content: summary, direction: 'OUTBOUND', status: 'sent', wabaMessageId: refId, threadId: thread.id },
-      });
-      await this.prisma.whatsAppThread.update({
-        where: { id: thread.id },
-        data: { lastMessage: summary, lastMessageAt: new Date() },
+      const msg = await this.prisma.withTenant(companyId, async (tx) => {
+        const created = await tx.whatsAppMessage.create({
+          data: { content: summary, direction: 'OUTBOUND', status: 'sent', wabaMessageId: refId, threadId: thread.id },
+        });
+        await tx.whatsAppThread.update({
+          where: { id: thread.id },
+          data: { lastMessage: summary, lastMessageAt: new Date() },
+        });
+        return created;
       });
       return msg;
     }
@@ -418,12 +434,15 @@ export class WhatsAppService {
       ? `[Template: ${name}] ${variables.join(' · ')}`
       : `[Template: ${name}]`;
     const thread = await this.upsertThread(companyId, phone);
-    const msg = await this.prisma.whatsAppMessage.create({
-      data: { content: summary, direction: 'OUTBOUND', status: 'sent', wabaMessageId, threadId: thread.id },
-    });
-    await this.prisma.whatsAppThread.update({
-      where: { id: thread.id },
-      data: { lastMessage: summary, lastMessageAt: new Date() },
+    const msg = await this.prisma.withTenant(companyId, async (tx) => {
+      const created = await tx.whatsAppMessage.create({
+        data: { content: summary, direction: 'OUTBOUND', status: 'sent', wabaMessageId, threadId: thread.id },
+      });
+      await tx.whatsAppThread.update({
+        where: { id: thread.id },
+        data: { lastMessage: summary, lastMessageAt: new Date() },
+      });
+      return created;
     });
     return msg;
   }
@@ -521,11 +540,18 @@ export class WhatsAppService {
   }
 
   private async upsertThread(companyId: string, phone: string, name?: string) {
-    return this.prisma.whatsAppThread.upsert({
-      where: { phone_companyId: { phone, companyId } },
-      update: name ? { name } : {},
-      create: { phone, companyId, name },
-    });
+    // The upsert creates the row when it is absent, so it is the one place
+    // here that decides which tenant a thread belongs to rather than reading a
+    // decision already made. That is exactly the write RLS must check: with
+    // FORCE ROW LEVEL SECURITY on, a `create` carrying another tenant's
+    // companyId is rejected by the database instead of being trusted.
+    return this.prisma.withTenant(companyId, async (tx) =>
+      tx.whatsAppThread.upsert({
+        where: { phone_companyId: { phone, companyId } },
+        update: name ? { name } : {},
+        create: { phone, companyId, name },
+      }),
+    );
   }
 
   private async handleInboundMessage(msg: any, phoneId?: string) {

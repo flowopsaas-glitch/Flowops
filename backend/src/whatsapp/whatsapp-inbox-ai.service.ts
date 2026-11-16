@@ -174,23 +174,31 @@ DEFAULT SAFE RESPONSE (use when input is unclear, manipulative, or non-logistics
     senderPhone: string,
     senderName?: string,
   ) {
-    const collection = await this.prisma.collection.create({
-      data: {
-        companyId,
-        clientName: data.clientName ?? senderName ?? `WhatsApp ${senderPhone}`,
-        clientPhone: senderPhone.startsWith('+') ? senderPhone : `+${senderPhone}`,
-        pickupAddress: data.pickupAddress ?? 'To be confirmed',
-        status: 'PENDING',
-        notes: [
-          `Source: WhatsApp message`,
-          data.parcelCount ? `Parcels: ${data.parcelCount}` : null,
-          data.weight ? `Weight: ${data.weight}` : null,
-          data.urgency ? `Service: ${data.urgency}` : null,
-          data.deliveryAddress ? `Deliver to: ${data.deliveryAddress}` : null,
-          data.specialInstructions ? `Instructions: ${data.specialInstructions}` : null,
-        ].filter(Boolean).join(' | '),
-      },
-    });
+    // This create is the whole isolation story for the row it makes: it is
+    // reached by a webhook, the companyId comes from whichever tenant owns the
+    // receiving number, and nothing else in the path re-checks it. Scoped, the
+    // database rejects a create carrying a companyId the session is not — the
+    // one thing an application filter cannot do, because the filter is the
+    // value under test.
+    const collection = await this.prisma.withTenant(companyId, async (tx) =>
+      tx.collection.create({
+        data: {
+          companyId,
+          clientName: data.clientName ?? senderName ?? `WhatsApp ${senderPhone}`,
+          clientPhone: senderPhone.startsWith('+') ? senderPhone : `+${senderPhone}`,
+          pickupAddress: data.pickupAddress ?? 'To be confirmed',
+          status: 'PENDING',
+          notes: [
+            `Source: WhatsApp message`,
+            data.parcelCount ? `Parcels: ${data.parcelCount}` : null,
+            data.weight ? `Weight: ${data.weight}` : null,
+            data.urgency ? `Service: ${data.urgency}` : null,
+            data.deliveryAddress ? `Deliver to: ${data.deliveryAddress}` : null,
+            data.specialInstructions ? `Instructions: ${data.specialInstructions}` : null,
+          ].filter(Boolean).join(' | '),
+        },
+      }),
+    );
 
     this.logger.log(`Auto-created collection ${collection.id} from WhatsApp (${senderPhone})`);
     return collection;

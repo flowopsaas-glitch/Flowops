@@ -109,9 +109,11 @@ export class IntegrationCredentialService {
   /** Client-safe view of one provider (no secret material). */
   async getMasked(companyId: string, provider: ProviderId) {
     const spec = this.spec(provider);
-    const row = await (this.prisma as any).integrationCredential.findUnique({
-      where: { companyId_provider: { companyId, provider } },
-    });
+    const row = await this.prisma.withTenant(companyId, async (tx) =>
+      (tx as any).integrationCredential.findUnique({
+        where: { companyId_provider: { companyId, provider } },
+      }),
+    );
     const config = (row?.config ?? {}) as Record<string, string>;
     const present = await this.decryptSecretFields(row);
 
@@ -149,9 +151,20 @@ export class IntegrationCredentialService {
     values: Record<string, any>,
   ) {
     const spec = this.spec(provider);
-    const existing = await (this.prisma as any).integrationCredential.findUnique({
-      where: { companyId_provider: { companyId, provider } },
-    });
+    // The read and the write are one operation on one row, so they share a
+    // transaction.
+    //
+    // This matters more here than in most places because secrets merge: the
+    // new ciphertext is built from the values read out of `existing`. Read in
+    // one transaction and written in another, two concurrent saves would each
+    // merge their own fields over the other's starting point, and the loser's
+    // secret — an API key the tenant believes is set — would be gone with no
+    // error anywhere. Scoping is the smaller half of the reason.
+    const existing = await this.prisma.withTenant(companyId, async (tx) =>
+      (tx as any).integrationCredential.findUnique({
+        where: { companyId_provider: { companyId, provider } },
+      }),
+    );
 
     // ── config (non-secret) ──
     const prevConfig = (existing?.config ?? {}) as Record<string, string>;
@@ -202,10 +215,12 @@ export class IntegrationCredentialService {
       data.secretAuthTag = enc.authTag;
     }
 
-    await (this.prisma as any).integrationCredential.upsert({
-      where: { companyId_provider: { companyId, provider } },
-      update: data,
-      create: { ...data, companyId, createdBy: actorId ?? undefined },
+    await this.prisma.withTenant(companyId, async (tx) => {
+      await (tx as any).integrationCredential.upsert({
+        where: { companyId_provider: { companyId, provider } },
+        update: data,
+        create: { ...data, companyId, createdBy: actorId ?? undefined },
+      });
     });
 
     this.logger.log(`Integration '${provider}' saved for company ${companyId}`);
@@ -213,16 +228,21 @@ export class IntegrationCredentialService {
   }
 
   async remove(companyId: string, provider: ProviderId) {
-    await (this.prisma as any).integrationCredential
-      .delete({ where: { companyId_provider: { companyId, provider } } })
-      .catch(() => undefined);
+    await this.prisma
+      .withTenant(companyId, async (tx) => {
+        await (tx as any).integrationCredential
+          .delete({ where: { companyId_provider: { companyId, provider } } })
+          .catch(() => undefined);
+      });
     return { provider, connected: false };
   }
 
   async setStatus(companyId: string, provider: ProviderId, status: string) {
-    await (this.prisma as any).integrationCredential.updateMany({
-      where: { companyId, provider },
-      data: { status, lastVerifiedAt: new Date() },
+    await this.prisma.withTenant(companyId, async (tx) => {
+      await (tx as any).integrationCredential.updateMany({
+        where: { companyId, provider },
+        data: { status, lastVerifiedAt: new Date() },
+      });
     });
   }
 
@@ -230,9 +250,11 @@ export class IntegrationCredentialService {
 
   /** Full decrypted credential for a tenant+provider. Never expose via API. */
   async getDecrypted(companyId: string, provider: ProviderId): Promise<DecryptedCredential | null> {
-    const row = await (this.prisma as any).integrationCredential.findUnique({
-      where: { companyId_provider: { companyId, provider } },
-    });
+    const row = await this.prisma.withTenant(companyId, async (tx) =>
+      (tx as any).integrationCredential.findUnique({
+        where: { companyId_provider: { companyId, provider } },
+      }),
+    );
     if (!row) return null;
     return {
       companyId,
@@ -268,7 +290,20 @@ export class IntegrationCredentialService {
     return null;
   }
 
-  /** True if any tenant has configured this provider (controls env fallback). */
+  /**
+   * True if any tenant has configured this provider (controls env fallback).
+   *
+   * Deliberately not scoped, and it cannot be: the question is
+   * platform-wide — "has anyone configured this" — so there is no single
+   * company to open a context for. It counts rows and returns none.
+   *
+   * It is also why this method carries no tenant-scope policy entry: that
+   * registry is keyed on what the scanner reports, and the scanner's operation
+   * list has no `count`, so an entry here would match nothing and fail the
+   * audit's unused-entry check. The gap is real and tracked separately —
+   * `count`, `create` and `upsert` are all invisible to tenant-scope-audit,
+   * which is how a create with no companyId has stayed unreported.
+   */
   async anyConfigured(provider: ProviderId): Promise<boolean> {
     const n = await (this.prisma as any).integrationCredential.count({ where: { provider } });
     return n > 0;

@@ -125,6 +125,7 @@ export class PredictiveDeliveryService {
       isCod?: boolean;
       parcelWeight?: number;
     },
+    db?: any,
   ): Promise<DeliveryPrediction> {
     const factors: PredictionFactor[] = [];
     const riskFlags: string[] = [];
@@ -135,7 +136,7 @@ export class PredictiveDeliveryService {
     // 1. Address intelligence (historical data for this zone)
     const addressIntel = await this.getAddressIntelligence(
       companyId, input.recipientAddress, zone,
-      input.recipientLat, input.recipientLng,
+      input.recipientLat, input.recipientLng, db,
     );
 
     // Factor: Address historical success rate
@@ -153,7 +154,7 @@ export class PredictiveDeliveryService {
 
     // 2. Time window analysis
     const hour = this.parseTimeSlotHour(input.timeSlot);
-    const timeAnalysis = await this.analyzeTimeWindow(companyId, zone, hour);
+    const timeAnalysis = await this.analyzeTimeWindow(companyId, zone, hour, db);
     if (timeAnalysis) {
       const impact = timeAnalysis.successRate >= 85 ? 'POSITIVE'
         : timeAnalysis.successRate >= 60 ? 'NEUTRAL' : 'NEGATIVE';
@@ -171,7 +172,7 @@ export class PredictiveDeliveryService {
     // 3. Driver-area affinity
     let driverMatch: DeliveryPrediction['driverMatch'] | undefined;
     if (input.driverId) {
-      const driverScore = await this.getDriverAreaScore(companyId, input.driverId, zone);
+      const driverScore = await this.getDriverAreaScore(companyId, input.driverId, zone, db);
       if (driverScore) {
         const impact = driverScore.successRate >= 90 ? 'POSITIVE'
           : driverScore.successRate >= 70 ? 'NEUTRAL' : 'NEGATIVE';
@@ -247,7 +248,7 @@ export class PredictiveDeliveryService {
     // Find alternative time slot if current probability is low
     let alternativeSlot: DeliveryPrediction['alternativeSlot'] | undefined;
     if (successProbability < 0.75) {
-      const bestWindow = await this.findBestTimeWindow(companyId, zone);
+      const bestWindow = await this.findBestTimeWindow(companyId, zone, db);
       if (bestWindow && bestWindow.successRate > addressIntel.historicalSuccessRate) {
         alternativeSlot = {
           window: bestWindow.window,
@@ -280,21 +281,24 @@ export class PredictiveDeliveryService {
     zone: string,
     _lat?: number,
     _lng?: number,
+    db?: any,
   ): Promise<AddressIntel> {
     // Query historical deliveries to this zone
-    const deliveries = await this.prisma.waybill.findMany({
-      where: {
-        companyId,
-        recipientAddress: { contains: zone, mode: 'insensitive' },
-        status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] },
-      },
-      select: {
-        status: true, createdAt: true, updatedAt: true,
-        recipientAddress: true, riskNotes: true,
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 100,
-    });
+    const deliveries = await this.prisma.scoped(companyId, db, async (tx) =>
+      tx.waybill.findMany({
+        where: {
+          companyId,
+          recipientAddress: { contains: zone, mode: 'insensitive' },
+          status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] },
+        },
+        select: {
+          status: true, createdAt: true, updatedAt: true,
+          recipientAddress: true, riskNotes: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+    );
 
     const total = deliveries.length;
     const successes = deliveries.filter(d => d.status === 'DELIVERED').length;
@@ -337,16 +341,38 @@ export class PredictiveDeliveryService {
   // 3. DRIVER-AREA AFFINITY — Who delivers best where
   // ══════════════════════════════════════════════════════════════════════════
 
-  async getDriverAreaScore(companyId: string, driverId: string, zone: string): Promise<DriverAreaScore | null> {
-    const deliveries = await this.prisma.waybill.findMany({
-      where: {
-        companyId,
-        recipientAddress: { contains: zone, mode: 'insensitive' },
-        status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] },
-        shipments: { some: { driverId } },
-      },
-      select: { status: true, customerRating: true, createdAt: true, updatedAt: true },
-      take: 50,
+  async getDriverAreaScore(
+    companyId: string,
+    driverId: string,
+    zone: string,
+    db?: any,
+  ): Promise<DriverAreaScore | null> {
+    // One transaction for both reads, not one each.
+    //
+    // The score and the name are halves of one answer. Taken from two
+    // snapshots they can disagree — a driver renamed or moved between the
+    // queries is scored under one state and labelled with another. It also
+    // halves the connections this holds, which matters because
+    // getBestDriversForZone calls this in a loop.
+    const { deliveries, driver } = await this.prisma.scoped(companyId, db, async (tx) => {
+      const rows = await tx.waybill.findMany({
+        where: {
+          companyId,
+          recipientAddress: { contains: zone, mode: 'insensitive' },
+          status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] },
+          shipments: { some: { driverId } },
+        },
+        select: { status: true, customerRating: true, createdAt: true, updatedAt: true },
+        take: 50,
+      });
+      if (rows.length < 2) return { deliveries: rows, driver: null };
+      return {
+        deliveries: rows,
+        driver: await tx.driver.findUnique({
+          where: { id: driverId, companyId },
+          select: { name: true },
+        }),
+      };
     });
 
     if (deliveries.length < 2) return null;
@@ -357,11 +383,12 @@ export class PredictiveDeliveryService {
     const ratings = deliveries.filter(d => d.customerRating).map(d => d.customerRating!);
     const avgRating = ratings.length > 0 ? Math.round((ratings.reduce((a, b) => a + b, 0) / ratings.length) * 10) / 10 : 0;
 
-    const driver = await this.prisma.driver.findUnique({
-      where: { id: driverId },
-      select: { name: true },
-    });
-
+    // DEFECT FOUND WHILE CONVERTING: this filtered on `id` alone, so any
+    // driverId resolved to a name — including one belonging to another tenant.
+    // The leak is only a name, but it is a name read across the tenant
+    // boundary, and it is the one read in this method with no companyId of its
+    // own. The deliveries above were already filtered by companyId, so the
+    // score itself was safe; this lookup was not.
     let recommendation = 'Good match for this area';
     if (successRate >= 90) recommendation = 'Excellent match — top performer in this zone';
     else if (successRate >= 75) recommendation = 'Good match for this area';
@@ -381,19 +408,26 @@ export class PredictiveDeliveryService {
 
   /** Get best drivers for a specific zone, ranked by success rate. */
   async getBestDriversForZone(companyId: string, zone: string, limit = 5): Promise<DriverAreaScore[]> {
-    // Get all drivers who have delivered in this zone
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true },
-      select: { id: true, name: true },
+    // One transaction for the whole ranking, not one per driver.
+    //
+    // This scores up to twenty drivers, so the naive conversion — wrapping
+    // each call — would open twenty-one transactions and hold a pooled
+    // connection for each. Wrapping the loop once and passing the handle down
+    // gives the same guarantee for one connection, and the scores are then
+    // computed from a single snapshot rather than from twenty moments.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const drivers = await tx.driver.findMany({
+        where: { companyId, isActive: true },
+        select: { id: true, name: true },
+      });
+
+      const scores: DriverAreaScore[] = [];
+      for (const driver of drivers.slice(0, 20)) {
+        const score = await this.getDriverAreaScore(companyId, driver.id, zone, tx);
+        if (score && score.totalDeliveries >= 3) scores.push(score);
+      }
+      return scores.sort((a, b) => b.successRate - a.successRate).slice(0, limit);
     });
-
-    const scores: DriverAreaScore[] = [];
-    for (const driver of drivers.slice(0, 20)) {
-      const score = await this.getDriverAreaScore(companyId, driver.id, zone);
-      if (score && score.totalDeliveries >= 3) scores.push(score);
-    }
-
-    return scores.sort((a, b) => b.successRate - a.successRate).slice(0, limit);
   }
 
 
@@ -402,16 +436,23 @@ export class PredictiveDeliveryService {
   // 4. TIME WINDOW ANALYSIS — When to deliver for max success
   // ══════════════════════════════════════════════════════════════════════════
 
-  async analyzeTimeWindow(companyId: string, zone: string, hour?: number): Promise<TimeWindowAnalysis | null> {
-    const deliveries = await this.prisma.waybill.findMany({
-      where: {
-        companyId,
-        recipientAddress: { contains: zone, mode: 'insensitive' },
-        status: { in: ['DELIVERED', 'FAILED_DELIVERY'] },
-      },
-      select: { status: true, updatedAt: true },
-      take: 200,
-    });
+  async analyzeTimeWindow(
+    companyId: string,
+    zone: string,
+    hour?: number,
+    db?: any,
+  ): Promise<TimeWindowAnalysis | null> {
+    const deliveries = await this.prisma.scoped(companyId, db, async (tx) =>
+      tx.waybill.findMany({
+        where: {
+          companyId,
+          recipientAddress: { contains: zone, mode: 'insensitive' },
+          status: { in: ['DELIVERED', 'FAILED_DELIVERY'] },
+        },
+        select: { status: true, updatedAt: true },
+        take: 200,
+      }),
+    );
 
     if (deliveries.length < 5) return null;
 
@@ -435,17 +476,26 @@ export class PredictiveDeliveryService {
     return { window: windowStr, successRate, deliveryCount: inWindow.length, avgAttempts: 1, recommendation };
   }
 
-  async getAllTimeWindows(companyId: string, zone: string): Promise<TimeWindowAnalysis[]> {
+  /**
+   * `db` is threaded from the caller's transaction. Seven hours means seven
+   * queries, and this is reached once per parcel in predictManifest — so
+   * without it a batch of N parcels opened N * 7 connections.
+   */
+  async getAllTimeWindows(companyId: string, zone: string, db?: any): Promise<TimeWindowAnalysis[]> {
     const windows: TimeWindowAnalysis[] = [];
     for (const hour of [6, 8, 10, 12, 14, 16, 18]) {
-      const analysis = await this.analyzeTimeWindow(companyId, zone, hour);
+      const analysis = await this.analyzeTimeWindow(companyId, zone, hour, db);
       if (analysis) windows.push(analysis);
     }
     return windows;
   }
 
-  private async findBestTimeWindow(companyId: string, zone: string): Promise<TimeWindowAnalysis | null> {
-    const windows = await this.getAllTimeWindows(companyId, zone);
+  private async findBestTimeWindow(
+    companyId: string,
+    zone: string,
+    db?: any,
+  ): Promise<TimeWindowAnalysis | null> {
+    const windows = await this.getAllTimeWindows(companyId, zone, db);
     if (windows.length === 0) return null;
     return windows.sort((a, b) => b.successRate - a.successRate)[0];
   }
@@ -458,20 +508,22 @@ export class PredictiveDeliveryService {
 
   async getZoneHeatmap(companyId: string): Promise<ZoneHeatmap[]> {
     // Get all delivered/failed waybills with geocoded addresses
-    const waybills = await this.prisma.waybill.findMany({
-      where: {
-        companyId,
-        status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] },
-        recipientLat: { not: null },
-        recipientLng: { not: null },
-      },
-      select: {
-        recipientAddress: true, recipientLat: true, recipientLng: true,
-        status: true, createdAt: true, updatedAt: true,
-      },
-      take: 1000,
-      orderBy: { createdAt: 'desc' },
-    });
+    const waybills = await this.prisma.withTenant(companyId, async (tx) =>
+      tx.waybill.findMany({
+        where: {
+          companyId,
+          status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] },
+          recipientLat: { not: null },
+          recipientLng: { not: null },
+        },
+        select: {
+          recipientAddress: true, recipientLat: true, recipientLng: true,
+          status: true, createdAt: true, updatedAt: true,
+        },
+        take: 1000,
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
 
     // Group by zone (suburb extraction)
     const zones = new Map<string, { lat: number; lng: number; success: number; fail: number; times: number[] }>();
@@ -522,29 +574,38 @@ export class PredictiveDeliveryService {
     companyId: string,
     waybillIds: string[],
   ): Promise<{ predictions: Array<{ waybillId: string; trackingNumber: string; prediction: DeliveryPrediction }>; summary: any }> {
-    const waybills = await this.prisma.waybill.findMany({
-      where: { id: { in: waybillIds }, companyId },
-      select: {
-        id: true, trackingNumber: true, recipientAddress: true,
-        recipientPhone: true, recipientLat: true, recipientLng: true,
-        codAmount: true,
-        shipments: { select: { driverId: true }, take: 1 },
-      },
-    });
+    // One transaction for the whole batch.
+    //
+    // Each prediction fans out to three analytics reads, so scoring a manifest
+    // of N parcels opened 3N+1 transactions — and Promise.all ran them
+    // concurrently, which is a manifest's worth of pooled connections held at
+    // once. The handle is threaded down instead, so the batch is one
+    // connection and every parcel is scored against the same snapshot.
+    const predictions = await this.prisma.withTenant(companyId, async (tx) => {
+      const rows = await tx.waybill.findMany({
+        where: { id: { in: waybillIds }, companyId },
+        select: {
+          id: true, trackingNumber: true, recipientAddress: true,
+          recipientPhone: true, recipientLat: true, recipientLng: true,
+          codAmount: true,
+          shipments: { select: { driverId: true }, take: 1 },
+        },
+      });
 
-    const predictions = await Promise.all(
-      waybills.map(async (w) => {
-        const prediction = await this.predictDelivery(companyId, {
-          recipientAddress: w.recipientAddress,
-          recipientPhone: w.recipientPhone || undefined,
-          recipientLat: w.recipientLat || undefined,
-          recipientLng: w.recipientLng || undefined,
-          driverId: w.shipments?.[0]?.driverId || undefined,
-          isCod: (w.codAmount || 0) > 0,
-        });
-        return { waybillId: w.id, trackingNumber: w.trackingNumber, prediction };
-      }),
-    );
+      return Promise.all(
+        rows.map(async (w) => {
+          const prediction = await this.predictDelivery(companyId, {
+            recipientAddress: w.recipientAddress,
+            recipientPhone: w.recipientPhone || undefined,
+            recipientLat: w.recipientLat || undefined,
+            recipientLng: w.recipientLng || undefined,
+            driverId: w.shipments?.[0]?.driverId || undefined,
+            isCod: (w.codAmount || 0) > 0,
+          }, tx);
+          return { waybillId: w.id, trackingNumber: w.trackingNumber, prediction };
+        }),
+      );
+    });
 
     // Summary statistics
     const avgProbability = predictions.length > 0

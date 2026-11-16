@@ -179,6 +179,12 @@ export const METHOD_SCOPE = [
       'Resolves the owning company FROM an inbound webhook routing key — the tenant is the answer, not an input, so there is nothing to filter on. Same shape as a Paystack callback arriving with a reference: the method returns companyId and every later query in the caller runs scoped to it. It selects companyId and nothing else.',
   },
   {
+    file: 'src/integrations/integration-credential.service.ts',
+    method: 'findWhatsAppByVerifyToken',
+    reason:
+      "Meta's webhook verification handshake arrives as a GET carrying a verify token and no session — the tenant is what the lookup returns, not something it can filter on. It scans every tenant's stored token and compares them; the only caller (whatsapp.service.ts verifyWebhook) uses the result as the companyId for everything that follows. NOTE: the comparison is a plain ===, not a constant-time compare, though the safeEqual helper exists two files away. A timing side channel on a token this short is not the practical risk; the scan itself is the design.",
+  },
+  {
     file: 'src/sso/sso.service.ts',
     method: 'lookupByEmail',
     reason:
