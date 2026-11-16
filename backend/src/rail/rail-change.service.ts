@@ -207,12 +207,21 @@ export class RailChangeService {
     const where: Prisma.RailSlotChangeRequestWhereInput = { companyId };
     if (filters.status) where.status = filters.status as RailChangeStatus;
     if (filters.consignmentId) where.consignmentId = filters.consignmentId;
-    const rows = await this.prisma.railSlotChangeRequest.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railSlotChangeRequest.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 }),
+    );
     return rows.map((r) => this.withClock(r, now));
   }
 
-  private async getOrThrow(companyId: string, id: string) {
-    const row = await this.prisma.railSlotChangeRequest.findFirst({ where: { id, companyId } });
+  /**
+   * `db` lets a caller that already holds a client read through it, so the
+   * request it then writes is the request it inspected. Falls back to opening
+   * a context when called without one.
+   */
+  private async getOrThrow(companyId: string, id: string, db?: Prisma.TransactionClient) {
+    const run = (client: Prisma.TransactionClient) =>
+      client.railSlotChangeRequest.findFirst({ where: { id, companyId } });
+    const row = db ? await run(db) : await this.prisma.withTenant(companyId, run);
     if (!row) throw new NotFoundException('Change request not found');
     return row;
   }
@@ -222,9 +231,15 @@ export class RailChangeService {
     return this.withClock(await this.getOrThrow(companyId, id));
   }
 
-  private async nextNumber(companyId: string): Promise<string> {
+  /**
+   * The client is REQUIRED rather than optional. `create` is the only caller
+   * and always holds one, so an optional parameter would leave a second
+   * branch no test can reach and no caller can exercise — which is exactly
+   * where an unscoped read survives review.
+   */
+  private async nextNumber(companyId: string, db: Prisma.TransactionClient): Promise<string> {
     const year = new Date().getFullYear();
-    const count = await this.prisma.railSlotChangeRequest.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } });
+    const count = await db.railSlotChangeRequest.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } });
     return `CR-${year}-${String(count + 1).padStart(5, '0')}`;
   }
 
@@ -232,35 +247,44 @@ export class RailChangeService {
     await this.assertEntitled(companyId);
     const d = await this.derive(dto, now, companyId);
 
-    // Everything the request points at must belong to THIS tenant.
-    if (dto.consignmentId && !(await this.prisma.railConsignment.findFirst({ where: { id: dto.consignmentId, companyId }, select: { id: true } }))) {
-      throw new BadRequestException('consignmentId does not belong to this tenant.');
-    }
-    if (dto.slotApplicationId && !(await this.prisma.railSlotApplication.findFirst({ where: { id: dto.slotApplicationId, companyId }, select: { id: true } }))) {
-      throw new BadRequestException('slotApplicationId does not belong to this tenant.');
-    }
-    if (dto.handshakeReportId) {
-      const report = await this.prisma.railHandshakeReport.findFirst({ where: { id: dto.handshakeReportId, companyId }, select: { id: true, status: true } });
-      if (!report) throw new BadRequestException('handshakeReportId does not belong to this tenant.');
-      if (report.status !== 'DRAFT' && report.status !== 'PENDING_TOC') throw new BadRequestException(`A deviation cannot be logged while the handshake report is ${report.status}.`);
-    }
-
+    // Everything the request points at must belong to THIS tenant, and those
+    // checks are what authorise the insert — so they run in the same context
+    // as it. Checked first and a consignment transferred in between still
+    // gets a change request referencing it.
+    //
+    // The P2002 retry is OUTSIDE that context deliberately: PostgreSQL aborts
+    // a transaction at the first error, so after a collision on
+    // `requestNumber` the transaction is unusable and the next attempt has to
+    // be a new one, not another statement in the old.
     let created: Awaited<ReturnType<typeof this.prisma.railSlotChangeRequest.create>> | null = null;
     for (let attempt = 0; attempt < 3 && !created; attempt += 1) {
-      const requestNumber = await this.nextNumber(companyId);
       try {
-        created = await this.prisma.railSlotChangeRequest.create({
-          data: {
-            companyId, requestNumber, kind: dto.kind, status: 'SUBMITTED', initiatedBy: dto.initiatedBy,
-            cancellationCode: d.code.code, cancellationReason: d.code.reason, codeResponsibleParty: d.code.responsibleParty,
-            attribution: d.attribution, isForceMajeure: d.attribution === 'FORCE_MAJEURE', isPlannedOccupation: !!dto.isPlannedOccupation,
-            trainSlotRef: dto.trainSlotRef, slotApplicationId: dto.slotApplicationId ?? null, consignmentId: dto.consignmentId ?? null,
-            originalDeparture: d.originalDeparture, proposedDeparture: d.proposedDeparture, eventOccurredAt: d.eventOccurredAt, requestedAt: now,
-            noticeLateMinutes: d.late, hoursBeforeDeparture: d.notice.hoursBeforeDeparture, noticeBand: d.notice.noticeBand, commercialWindow: d.notice.commercialWindow,
-            consequence: d.consequence.consequence, penaltyApplicable: d.consequence.penaltyApplicable, penaltyAgainst: d.consequence.penaltyAgainst,
-            penaltyBasis: d.consequence.basis, requiresStaging: !!dto.requiresStaging, note: dto.note ?? null,
-            createdById: actor.id, createdByEmail: actor.email,
-          },
+        created = await this.prisma.withTenant(companyId, async (tx) => {
+          if (dto.consignmentId && !(await tx.railConsignment.findFirst({ where: { id: dto.consignmentId, companyId }, select: { id: true } }))) {
+            throw new BadRequestException('consignmentId does not belong to this tenant.');
+          }
+          if (dto.slotApplicationId && !(await tx.railSlotApplication.findFirst({ where: { id: dto.slotApplicationId, companyId }, select: { id: true } }))) {
+            throw new BadRequestException('slotApplicationId does not belong to this tenant.');
+          }
+          if (dto.handshakeReportId) {
+            const report = await tx.railHandshakeReport.findFirst({ where: { id: dto.handshakeReportId, companyId }, select: { id: true, status: true } });
+            if (!report) throw new BadRequestException('handshakeReportId does not belong to this tenant.');
+            if (report.status !== 'DRAFT' && report.status !== 'PENDING_TOC') throw new BadRequestException(`A deviation cannot be logged while the handshake report is ${report.status}.`);
+          }
+          const requestNumber = await this.nextNumber(companyId, tx);
+          return tx.railSlotChangeRequest.create({
+            data: {
+              companyId, requestNumber, kind: dto.kind, status: 'SUBMITTED', initiatedBy: dto.initiatedBy,
+              cancellationCode: d.code.code, cancellationReason: d.code.reason, codeResponsibleParty: d.code.responsibleParty,
+              attribution: d.attribution, isForceMajeure: d.attribution === 'FORCE_MAJEURE', isPlannedOccupation: !!dto.isPlannedOccupation,
+              trainSlotRef: dto.trainSlotRef, slotApplicationId: dto.slotApplicationId ?? null, consignmentId: dto.consignmentId ?? null,
+              originalDeparture: d.originalDeparture, proposedDeparture: d.proposedDeparture, eventOccurredAt: d.eventOccurredAt, requestedAt: now,
+              noticeLateMinutes: d.late, hoursBeforeDeparture: d.notice.hoursBeforeDeparture, noticeBand: d.notice.noticeBand, commercialWindow: d.notice.commercialWindow,
+              consequence: d.consequence.consequence, penaltyApplicable: d.consequence.penaltyApplicable, penaltyAgainst: d.consequence.penaltyAgainst,
+              penaltyBasis: d.consequence.basis, requiresStaging: !!dto.requiresStaging, note: dto.note ?? null,
+              createdById: actor.id, createdByEmail: actor.email,
+            },
+          });
         });
       } catch (err: any) {
         if (err?.code !== 'P2002' || attempt === 2) throw err;
@@ -281,7 +305,12 @@ export class RailChangeService {
         responsibleParty: responsiblePartyFor(d.attribution),
         slotImpact: dto.kind === 'CANCEL' ? 'CANCELLED' : 'RESCHEDULED',
       } as never, actor);
-      req = await this.prisma.railSlotChangeRequest.update({ where: { id: req.id }, data: { handshakeReportId: dto.handshakeReportId, handshakeDeviationId: deviation.id } });
+      req = await this.prisma.withTenant(companyId, (tx) =>
+        tx.railSlotChangeRequest.update({
+          where: { id: req.id, companyId },
+          data: { handshakeReportId: dto.handshakeReportId, handshakeDeviationId: deviation.id },
+        }),
+      );
     }
 
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.CHANGE_CREATED, { type: RAIL_AUDIT_TARGET.CHANGE_REQUEST, id: req.id, name: req.requestNumber }, {
@@ -368,26 +397,41 @@ export class RailChangeService {
   async allocateParty(companyId: string, id: string, dto: AllocatePartyDto, actor: RailActor, now = new Date()) {
     await this.assertEntitled(companyId);
     assertSignatoryRole(actor, 'Allocating a responsible party');
-    const req = await this.getOrThrow(companyId, id);
-    if (req.codeResponsibleParty !== 'ALLOCATION_REQUIRED') {
-      throw new BadRequestException(`Annexure 20b already allocates "${req.cancellationReason}" — only a "could be …" reason is allocated at the Clearinghouse.`);
-    }
-    if (req.status === 'CLOSED') throw new BadRequestException('A closed change request cannot be re-allocated.');
+    // The allocation is decided from the request as it stands and written to
+    // that same request, so the read and the update are one context: a
+    // request closed after the check must not still be re-allocated.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const r = await this.getOrThrow(companyId, id, tx);
+      if (r.codeResponsibleParty !== 'ALLOCATION_REQUIRED') {
+        throw new BadRequestException(`Annexure 20b already allocates "${r.cancellationReason}" — only a "could be …" reason is allocated at the Clearinghouse.`);
+      }
+      if (r.status === 'CLOSED') throw new BadRequestException('A closed change request cannot be re-allocated.');
+      return r;
+    });
+    const req = result;
     const code = (await this.codes(companyId)).find((c) => c.code === req.cancellationCode);
     const allowed = allowedAllocations(code?.possibleParties ?? []);
     if (!allowed.includes(dto.attribution)) {
       throw new BadRequestException(`Annexure 20b allows ${allowed.join(' / ') || 'no party'} for "${req.cancellationReason}", not ${dto.attribution}.`);
     }
-    const next = { ...req, attribution: dto.attribution as RailAttribution };
-    const c = this.reevaluate(next, req.replacementAccepted);
-    const updated = await this.prisma.railSlotChangeRequest.update({
-      where: { id },
-      data: {
-        attribution: dto.attribution, isForceMajeure: dto.attribution === 'FORCE_MAJEURE', consequence: c.consequence,
-        penaltyApplicable: c.penaltyApplicable, penaltyAgainst: c.penaltyAgainst, penaltyBasis: c.basis,
-        note: `${req.note ? `${req.note}\n` : ''}Clearinghouse allocation: ${dto.attribution} — ${dto.note.trim()}`,
-      },
+    // The guard read above and this write are one authorisation, so they are
+    // ONE context: the allocation is written to the request that was checked,
+    // not to whatever it has become since. `companyId` is in the where clause
+    // as well, so the update addresses this tenant's row by construction.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const current = await this.getOrThrow(companyId, id, tx);
+      const next = { ...current, attribution: dto.attribution as RailAttribution };
+      const calc = this.reevaluate(next, current.replacementAccepted);
+      return tx.railSlotChangeRequest.update({
+        where: { id, companyId },
+        data: {
+          attribution: dto.attribution, isForceMajeure: dto.attribution === 'FORCE_MAJEURE', consequence: calc.consequence,
+          penaltyApplicable: calc.penaltyApplicable, penaltyAgainst: calc.penaltyAgainst, penaltyBasis: calc.basis,
+          note: `${current.note ? `${current.note}\n` : ''}Clearinghouse allocation: ${dto.attribution} — ${dto.note.trim()}`,
+        },
+      });
     });
+    const c = this.reevaluate({ ...req, attribution: dto.attribution as RailAttribution }, req.replacementAccepted);
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.CHANGE_PARTY_ALLOCATED, { type: RAIL_AUDIT_TARGET.CHANGE_REQUEST, id, name: req.requestNumber },
       { from: req.attribution, to: dto.attribution, consequence: c.consequence, note: dto.note.trim().slice(0, 500) });
     return this.withClock(updated, now);

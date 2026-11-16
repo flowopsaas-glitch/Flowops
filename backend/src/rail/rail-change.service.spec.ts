@@ -6,6 +6,7 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { FakeTable, snapshot } from '../../test/support/in-memory-db';
+import { guardTables } from '../../test/support/tenant-guard';
 import { RailChangeService } from './rail-change.service';
 import { RailNetworkService } from './rail-network.service';
 import { RailActor, RAIL_AUDIT_ACTION } from './rail-audit';
@@ -39,15 +40,30 @@ function make(opts: { entitled?: boolean } = {}) {
   const consignments = new FakeTable('con');
   const slotApps = new FakeTable('sa');
   const reports = new FakeTable('hr');
+  // ── Simulated RLS ────────────────────────────────────────────────────────
+  // Postgres denies every row to a connection with no app.company_id set.
+  // Modelling that is what makes a tenant boundary OBSERVABLE here at all:
+  // without it the `companyId` in each where clause does all the work, and
+  // these tests pass just as happily against a service that opens no context
+  // — which is the exact state they exist to catch.
+  //
+  // `railCancellationCode` is NOT guarded: the Transnet annexure catalogue is
+  // platform reference data with no companyId, read outside a context by
+  // design. Guarding it would break the code being proven correct.
+  const g = guardTables({
+    railSlotChangeRequest: requests, railConsignment: consignments,
+    railSlotApplication: slotApps, railHandshakeReport: reports,
+  });
   const prisma = {
     // A change request carries a consequence and a penalty computed from the
-    // state it moved FROM, so the transition has to be one unit of work. This
-    // runs the callback against the same client — the tables are shared, so
-    // the write is visible to the assertions below.
-    withTenant: async (_companyId: string, fn: any, _opts?: any) => fn(prisma),
+    // state it moved FROM, so the transition has to be one unit of work. The
+    // tables are shared, so the write is visible to the assertions below.
+    withTenant: g.withTenant,
     $transaction: async (fn: any) => fn(prisma),
-    railSlotChangeRequest: requests, railCancellationCode: codes, railConsignment: consignments,
-    railSlotApplication: slotApps, railHandshakeReport: reports,
+    railSlotChangeRequest: g.guarded.railSlotChangeRequest, railCancellationCode: codes,
+    railConsignment: g.guarded.railConsignment,
+    railSlotApplication: g.guarded.railSlotApplication,
+    railHandshakeReport: g.guarded.railHandshakeReport,
   };
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
@@ -94,7 +110,7 @@ function make(opts: { entitled?: boolean } = {}) {
     });
   const actions = () => audit.record.mock.calls.map(([e]) => e.action);
   const entries = () => audit.record.mock.calls.map(([e]) => e);
-  return { svc, prisma, billing, audit, handshake, networks, seedNetwork, requests, codes, consignments, slotApps, reports, seedRequest, seedTrim, seedUndetermined, actions, entries };
+  return { svc, prisma, billing, audit, handshake, networks, seedNetwork, requests, codes, consignments, slotApps, reports, seedRequest, seedTrim, seedUndetermined, actions, entries, ops: g.ops, tenants: g.tenants };
 }
 type H = ReturnType<typeof make>;
 
@@ -774,5 +790,58 @@ describe('the cancellation codes a tenant is offered belong to their network', (
     await expect(
       h.svc.create('A', dto({ cancellationCode: 'CNX-001' }) as any, MANAGER, NOW),
     ).rejects.toThrow(/Unknown cancellation code/);
+  });
+});
+
+describe('RailChangeService tenant isolation', () => {
+  /**
+   * The aggregate. One query can be scoped by accident; the whole service
+   * cannot — and with RLS simulated in the double, a query made with no
+   * app.company_id set returns nothing, so a missing boundary shows up as
+   * wrong answers rather than as a missing assertion.
+   */
+  it('leaves no tenant-table query outside a context, across every method', async () => {
+    const h = make();
+    const r = h.seedRequest();
+
+    await h.svc.list('A');
+    await h.svc.get('A', r.id);
+    await h.svc.acknowledge('A', r.id, MANAGER, NOW);
+    await h.svc.proposeAlternative('A', r.id, { proposedDeparture: inHours(48) } as any, MANAGER, NOW);
+    await h.svc.allocateParty('A', h.seedUndetermined().id, { attribution: 'TOC', note: 'CH-1' }, MANAGER, NOW);
+
+    const ops = h.ops as { table: string; op: string; inTenant: boolean }[];
+    expect(ops.length).toBeGreaterThan(0);
+    // railCancellationCode is the Transnet annexure catalogue: platform
+    // reference data with no companyId, read outside a context by design.
+    // Everything else here carries one.
+    expect(ops.filter((o) => !o.inTenant)).toEqual([]);
+    expect(h.tenants.length).toBeGreaterThan(0);
+    expect(h.tenants.every((t) => t === 'A')).toBe(true);
+  });
+
+  it('refuses an empty tenant rather than matching every company', async () => {
+    // A boundary that cannot establish a tenant must fail, never quietly
+    // proceed with isolation switched off.
+    const h = make();
+    await expect(h.svc.list('')).rejects.toThrow(/non-empty companyId/);
+    await expect(h.svc.get('', 'cr-1')).rejects.toThrow(/non-empty companyId/);
+    expect(h.tenants).toEqual([]);
+  });
+
+  it('will not read another tenant\'s change request through a scoped method', async () => {
+    // Behaviour, not argument-matching: tenant B's request really is
+    // invisible to tenant A's calls, because the context denies it at the row
+    // level rather than the filter happening to exclude it.
+    const h = make();
+    const theirs = h.requests.seed({
+      companyId: 'B', requestNumber: 'CR-B-1', kind: 'CANCEL', status: 'SUBMITTED',
+      initiatedBy: 'TOC', cancellationCode: TOC_CODE, cancellationReason: 'x',
+      codeResponsibleParty: 'RAIL_OPERATIONS', attribution: 'TOC', note: null,
+    });
+
+    await expect(h.svc.get('A', theirs.id)).rejects.toThrow(NotFoundException);
+    await expect(h.svc.allocateParty('A', theirs.id, { attribution: 'TOC', note: 'CH' }, MANAGER, NOW))
+      .rejects.toThrow(NotFoundException);
   });
 });
