@@ -16,84 +16,121 @@ export class OrderFlowService {
   ) {}
 
   async createIntegration(companyId: string, dto: CreateIntegrationDto) {
-    return this.prisma.orderFlowIntegration.create({
-      data: {
-        companyId,
-        name: dto.name,
-        type: dto.type,
-        status: 'CONFIGURING',
-        config: dto.config as any,
-        credentials: dto.credentials as any,
-        autoDispatch: dto.autoDispatch ?? false,
-        dispatchRules: dto.dispatchRules as any,
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.orderFlowIntegration.create({
+        data: {
+          companyId,
+          name: dto.name,
+          type: dto.type,
+          status: 'CONFIGURING',
+          config: dto.config as any,
+          credentials: dto.credentials as any,
+          autoDispatch: dto.autoDispatch ?? false,
+          dispatchRules: dto.dispatchRules as any,
+        },
+      }),
+    );
   }
 
   async listIntegrations(companyId: string) {
-    return this.prisma.orderFlowIntegration.findMany({
-      where: { companyId },
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        name: true,
-        type: true,
-        status: true,
-        autoDispatch: true,
-        lastSyncAt: true,
-        totalOrders: true,
-        failedOrders: true,
-        createdAt: true,
-        updatedAt: true,
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.orderFlowIntegration.findMany({
+        where: { companyId },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          name: true,
+          type: true,
+          status: true,
+          autoDispatch: true,
+          lastSyncAt: true,
+          totalOrders: true,
+          failedOrders: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+      }),
+    );
   }
 
   async getIntegration(id: string, companyId: string) {
-    const integration = await this.prisma.orderFlowIntegration.findFirst({
-      where: { id, companyId },
-      include: { syncLogs: { take: 50, orderBy: { createdAt: 'desc' } } },
-    });
+    const integration = await this.prisma.withTenant(companyId, (tx) =>
+      tx.orderFlowIntegration.findFirst({
+        where: { id, companyId },
+        include: { syncLogs: { take: 50, orderBy: { createdAt: 'desc' } } },
+      }),
+    );
     if (!integration) throw new NotFoundException('Integration not found');
     return integration;
   }
 
   async updateIntegration(id: string, companyId: string, dto: UpdateIntegrationDto) {
-    await this.getIntegration(id, companyId);
-    return this.prisma.orderFlowIntegration.update({
-      where: { id },
-      data: {
-        name: dto.name,
-        config: dto.config as any,
-        autoDispatch: dto.autoDispatch,
-        dispatchRules: dto.dispatchRules as any,
-        status: dto.status as any,
-      },
+    // Ownership proof and write in ONE transaction. getIntegration used to open
+    // and close one, then this opened a second for the write; scoping the write
+    // is what makes the database enforce ownership rather than trusting the
+    // read that preceded it.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.orderFlowIntegration.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Integration not found');
+      return tx.orderFlowIntegration.update({
+        where: { id },
+        data: {
+          name: dto.name,
+          config: dto.config as any,
+          autoDispatch: dto.autoDispatch,
+          dispatchRules: dto.dispatchRules as any,
+          status: dto.status as any,
+        },
+      });
     });
   }
 
   async activateIntegration(id: string, companyId: string) {
-    const integration = await this.getIntegration(id, companyId);
-    if (integration.status === 'ACTIVE') {
-      throw new BadRequestException('Integration is already active');
-    }
-    return this.prisma.orderFlowIntegration.update({
-      where: { id },
-      data: { status: 'ACTIVE' },
+    // One transaction: the status this branches on is read from the same row
+    // the write changes, so two concurrent activates cannot both read a
+    // non-ACTIVE status and both set ACTIVE.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const integration = await tx.orderFlowIntegration.findFirst({
+        where: { id, companyId },
+        select: { id: true, status: true },
+      });
+      if (!integration) throw new NotFoundException('Integration not found');
+      if (integration.status === 'ACTIVE') {
+        throw new BadRequestException('Integration is already active');
+      }
+      return tx.orderFlowIntegration.update({
+        where: { id },
+        data: { status: 'ACTIVE' },
+      });
     });
   }
 
   async deactivateIntegration(id: string, companyId: string) {
-    await this.getIntegration(id, companyId);
-    return this.prisma.orderFlowIntegration.update({
-      where: { id },
-      data: { status: 'INACTIVE' },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.orderFlowIntegration.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Integration not found');
+      return tx.orderFlowIntegration.update({
+        where: { id },
+        data: { status: 'INACTIVE' },
+      });
     });
   }
 
   async deleteIntegration(id: string, companyId: string) {
-    await this.getIntegration(id, companyId);
-    return this.prisma.orderFlowIntegration.delete({ where: { id } });
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.orderFlowIntegration.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Integration not found');
+      return tx.orderFlowIntegration.delete({ where: { id } });
+    });
   }
 
   /**
@@ -140,15 +177,32 @@ export class OrderFlowService {
 
     // A repeat delivery must be recognised BEFORE any write, and the check has to
     // be scoped to the integration: two stores can both own order 1001.
-    const already = await this.prisma.orderSyncLog.findFirst({
-      where: {
-        integrationId: dto.integrationId,
-        companyId,
-        externalOrderId: dto.externalOrderId,
-        status: 'SUCCESS',
-      },
-      select: { waybillId: true },
-    });
+    // Scoping this does NOT make the dedupe safe, and the comment above the
+    // method should be read with that in mind. This is a check-then-insert:
+    // it reads outside the transaction that writes the sync log, so two
+    // retries arriving together both find nothing and both create a waybill —
+    // the duplicate shipment the idempotency check exists to prevent. Moving
+    // the read inside would not fix it either: at READ COMMITTED neither
+    // transaction can see the other's uncommitted insert.
+    //
+    // The only thing that closes it is a partial unique index on
+    // (integration_id, external_order_id) WHERE status = 'SUCCESS' AND
+    // external_order_id IS NOT NULL, plus catching the resulting unique
+    // violation here. `externalOrderId` is nullable, so a plain unique index
+    // would not do — Postgres allows many NULLs in one. That is a migration,
+    // tracked alongside the same-shaped gap on journey stages; this change
+    // only stops the read being unscoped.
+    const already = await this.prisma.withTenant(companyId, (tx) =>
+      tx.orderSyncLog.findFirst({
+        where: {
+          integrationId: dto.integrationId,
+          companyId,
+          externalOrderId: dto.externalOrderId,
+          status: 'SUCCESS',
+        },
+        select: { waybillId: true },
+      }),
+    );
     if (already?.waybillId) {
       this.logger.log(
         `Order ${dto.externalOrderId} already ingested as waybill ${already.waybillId}; ignoring retry`,
@@ -254,11 +308,17 @@ export class OrderFlowService {
   }
 
   async getSyncLogs(integrationId: string, companyId: string) {
-    await this.getIntegration(integrationId, companyId);
-    return this.prisma.orderSyncLog.findMany({
-      where: { integrationId, companyId },
-      orderBy: { createdAt: 'desc' },
-      take: 100,
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.orderFlowIntegration.findFirst({
+        where: { id: integrationId, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Integration not found');
+      return tx.orderSyncLog.findMany({
+        where: { integrationId, companyId },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      });
     });
   }
 

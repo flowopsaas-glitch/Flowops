@@ -412,7 +412,7 @@ export class WaybillsService {
     // withTenant, not a bare $transaction: this writes the waybill and its
     // shipment, both of which carry companyId, and a plain transaction sets no
     // app.company_id — so RLS would judge them against no tenant at all.
-    return this.prisma.withTenant(companyId, async (tx) => {
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
       // Compare-and-set: only advance the waybill if nobody changed its status
       // between the read above and this write. Concurrent assignment jobs then
       // cannot both "succeed" — the loser gets a clear 409 from the count check.
@@ -440,13 +440,23 @@ export class WaybillsService {
             data: { waybillId, companyId, driverId, status: 'IN_TRANSIT' },
           });
 
-      // ── DISPATCH NOTIFICATION — notify recipient a driver is on the way ──
-      // Fired after the commit (fire-and-forget) so a notification outage can
-      // never roll back a valid assignment.
-      void this.notifications.notifyDriverDispatched(waybill, driver);
-
       return { success: true, shipmentId: shipment.id };
     });
+
+    // ── DISPATCH NOTIFICATION — notify recipient a driver is on the way ──
+    // Fired after the COMMIT, which is what this comment always claimed and is
+    // only now true. The call used to sit inside the withTenant block, so it
+    // ran while the transaction was still open: a notification could go out
+    // for an assignment that then rolled back, which is the exact coupling to
+    // a notification outage the comment was written to rule out.
+    //
+    // It also has to move now that the notification writes are themselves
+    // scoped. Calling one here would nest an interactive transaction inside
+    // another, and Prisma pins each interactive transaction to its own pooled
+    // connection — under pool saturation the inner waits for a connection the
+    // outer is still holding, and the request deadlocks.
+    void this.notifications.notifyDriverDispatched(waybill, driver);
+    return result;
   }
 
   /**

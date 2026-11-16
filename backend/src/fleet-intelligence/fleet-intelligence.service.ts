@@ -81,16 +81,22 @@ export class FleetIntelligenceService {
     const d60 = new Date(now.getTime() - 60 * 86_400_000);
 
     // Get all waybills from last 30 days with addresses
-    const recent = await this.prisma.waybill.findMany({
-      where: { companyId, createdAt: { gte: d30 } },
-      select: { recipientAddress: true, senderAddress: true, createdAt: true, status: true },
-    });
-
-    // Get previous 30 days for trend comparison
-    const previous = await this.prisma.waybill.findMany({
-      where: { companyId, createdAt: { gte: d60, lt: d30 } },
-      select: { recipientAddress: true, senderAddress: true },
-    });
+    // ONE context for the two windows: they are compared against each other to
+    // produce the trend, so they have to be read at the same instant. Across two
+    // connections a waybill created between the two reads is counted in neither
+    // window, and the trend is computed from numbers that never coexisted.
+    const [recent, previous] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.waybill.findMany({
+          where: { companyId, createdAt: { gte: d30 } },
+          select: { recipientAddress: true, senderAddress: true, createdAt: true, status: true },
+        }),
+        tx.waybill.findMany({
+          where: { companyId, createdAt: { gte: d60, lt: d30 } },
+          select: { recipientAddress: true, senderAddress: true },
+        }),
+      ]),
+    );
 
     // Extract city/zone from addresses
     const zoneMap = new Map<string, { pickups: number; deliveries: number; total: number }>();
@@ -172,20 +178,27 @@ export class FleetIntelligenceService {
     const d7 = new Date(now.getTime() - 7 * 86_400_000);
     const d30 = new Date(now.getTime() - 30 * 86_400_000);
 
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true },
-      select: { id: true, name: true, phone: true, vehicleType: true, status: true },
-    });
-
-    const shipments7d = await this.prisma.shipment.findMany({
-      where: { companyId, createdAt: { gte: d7 } },
-      select: { driverId: true, status: true, createdAt: true, deliveredAt: true },
-    });
-
-    const shipments30d = await this.prisma.shipment.findMany({
-      where: { companyId, createdAt: { gte: d30 } },
-      select: { driverId: true, status: true },
-    });
+    // ONE context: driverStats joins this driver list against both shipment
+    // windows, so a driver added or a shipment completed between the three
+    // reads produces a utilisation figure for a fleet that never existed.
+    const [drivers, shipments7d, shipments30d] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.driver.findMany({
+            where: { companyId, isActive: true },
+            select: { id: true, name: true, phone: true, vehicleType: true, status: true },
+          }),
+          tx.shipment.findMany({
+            where: { companyId, createdAt: { gte: d7 } },
+            select: { driverId: true, status: true, createdAt: true, deliveredAt: true },
+          }),
+          tx.shipment.findMany({
+            where: { companyId, createdAt: { gte: d30 } },
+            select: { driverId: true, status: true },
+          }),
+        ]),
+    );
 
     const driverStats = drivers.map(driver => {
       const week = shipments7d.filter(s => s.driverId === driver.id);
@@ -248,15 +261,20 @@ export class FleetIntelligenceService {
     const d3 = new Date(now.getTime() - 3 * 86_400_000);
     const d7 = new Date(now.getTime() - 7 * 86_400_000);
 
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true },
-      select: { id: true, name: true, phone: true, vehicleType: true },
-    });
-
-    const recentShipments = await this.prisma.shipment.findMany({
-      where: { companyId, createdAt: { gte: d7 } },
-      select: { driverId: true, createdAt: true },
-    });
+    // ONE context: idle means "in this driver list with no shipments in this
+    // window", so the two reads have to agree on one instant.
+    const [drivers, recentShipments] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.driver.findMany({
+          where: { companyId, isActive: true },
+          select: { id: true, name: true, phone: true, vehicleType: true },
+        }),
+        tx.shipment.findMany({
+          where: { companyId, createdAt: { gte: d7 } },
+          select: { driverId: true, createdAt: true },
+        }),
+      ]),
+    );
 
     const idle: Array<{ id: string; name: string; phone: string | null; vehicleType: string | null; lastDeliveryDaysAgo: number; severity: string }> = [];
 
@@ -308,17 +326,27 @@ export class FleetIntelligenceService {
     const months: Array<{ month: string; count: number }> = [];
 
     // Get last 6 months of waybill counts
-    for (let i = 5; i >= 0; i--) {
-      const start = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const end = new Date(now.getFullYear(), now.getMonth() - i + 1, 1);
-      const count = await this.prisma.waybill.count({
-        where: { companyId, createdAt: { gte: start, lt: end } },
-      });
-      months.push({
-        month: start.toLocaleDateString('en-ZA', { year: 'numeric', month: 'short' }),
-        count,
-      });
-    }
+    // The loop runs inside ONE transaction rather than opening six.
+    //
+    // Scoping each count individually would mean six BEGIN/set_config/COMMIT
+    // cycles — two extra round trips each, twelve in total, for six COUNT(*)
+    // queries that are all part of one answer. One context also makes the six
+    // months a single consistent read, which matters because they feed a
+    // regression: months sampled at different instants can show a trend that
+    // never existed.
+    await this.prisma.withTenant(companyId, async (tx) => {
+      for (let i = 5; i >= 0; i--) {
+        const start = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        const end = new Date(now.getFullYear(), now.getMonth() - i + 1, 1);
+        const count = await tx.waybill.count({
+          where: { companyId, createdAt: { gte: start, lt: end } },
+        });
+        months.push({
+          month: start.toLocaleDateString('en-ZA', { year: 'numeric', month: 'short' }),
+          count,
+        });
+      }
+    });
 
     // Calculate growth rate (simple linear regression)
     const counts = months.map(m => m.count);
@@ -332,7 +360,9 @@ export class FleetIntelligenceService {
     const monthlyGrowthRate = avgMonthly > 0 ? slope / avgMonthly : 0;
 
     // Current capacity
-    const activeDrivers = await this.prisma.driver.count({ where: { companyId, isActive: true } });
+    const activeDrivers = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.count({ where: { companyId, isActive: true } }),
+    );
     const TARGET_PER_DRIVER_PER_MONTH = 160; // 8/day × 20 working days
     const currentCapacity = activeDrivers * TARGET_PER_DRIVER_PER_MONTH;
     const currentLoad = counts[counts.length - 1] ?? 0;
@@ -387,10 +417,12 @@ export class FleetIntelligenceService {
     const now = new Date();
     const d30 = new Date(now.getTime() - 30 * 86_400_000);
 
-    const branches = await this.prisma.branch.findMany({
-      where: { companyId },
-      select: { id: true, name: true, city: true },
-    });
+    const branches = await this.prisma.withTenant(companyId, (tx) =>
+      tx.branch.findMany({
+        where: { companyId },
+        select: { id: true, name: true, city: true },
+      }),
+    );
 
     if (branches.length === 0) {
       return {
@@ -401,10 +433,12 @@ export class FleetIntelligenceService {
       };
     }
 
-    const waybills = await this.prisma.waybill.findMany({
-      where: { companyId, createdAt: { gte: d30 } },
-      select: { originBranchId: true, status: true },
-    });
+    const waybills = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findMany({
+        where: { companyId, createdAt: { gte: d30 } },
+        select: { originBranchId: true, status: true },
+      }),
+    );
 
     const branchStats = branches.map(branch => {
       const branchWaybills = waybills.filter(w => w.originBranchId === branch.id);

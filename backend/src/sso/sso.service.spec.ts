@@ -63,6 +63,17 @@ function makeHarness() {
     },
     company: { findUnique: jest.fn().mockResolvedValue({ isActive: true }) },
   };
+  // The service reaches through withTenant for these rows now. This fake is one
+  // in-memory object with no tenant of its own, so the honest stub is the
+  // identity: the transaction client IS the fake — which also keeps the
+  // assertions below (on prisma.ssoConnection.upsert, and so on) pointing at
+  // the same spies the service writes through. What withTenant buys in
+  // production — a session GUC that makes Postgres enforce the boundary —
+  // cannot be reproduced in-process, so the tests that prove scoping are the
+  // ones asserting the `where` each call receives, not this stub.
+  (prisma as any).withTenant = (_c: string, fn: (tx: any) => unknown) => fn(prisma);
+  (prisma as any).scoped = (_c: string, tx: any, fn: (cl: any) => unknown) =>
+    tx ? fn(tx) : (prisma as any).withTenant(_c, fn);
   const config = {
     get: jest.fn((key: string, fallback?: unknown) => {
       if (key === 'SSO_SECRET_ENCRYPTION_KEY') return ENCRYPTION_KEY;

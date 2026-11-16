@@ -59,6 +59,26 @@ export function withTenantMock<T extends Record<string, any>>(
   }
   const log: TenantContextLog = { companies: [], calls: 0 };
 
+  // `scoped` is installed alongside `withTenant`, always.
+  //
+  // WHY: the double-parity guard requires that any test double defining
+  // withTenant also define scoped, because `scoped` is the primitive a helper
+  // uses when it may or may not have been handed a transaction — a service
+  // that adopts it otherwise dies with "scoped is not a function" against
+  // every double in the repo. Adding it by hand in each spec is 31 files of
+  // copy-paste (that is the length of the baseline of doubles that still lack
+  // it), and every one of them has to be remembered again for the ~40 modules
+  // whose conversions are still pending.
+  //
+  // It mirrors PrismaService.scoped exactly: reuse the caller's transaction
+  // when one is supplied, otherwise open one. Reusing is the point — nesting
+  // scoped inside withTenant must not queue a second transaction, which would
+  // serialise against itself and deadlock where the real client does not.
+  (prisma as any).scoped = jest.fn(
+    async (companyId: string, tx: any, callback: (client: any) => unknown) =>
+      tx ? callback(tx) : (prisma as any).withTenant(companyId, callback),
+  );
+
   (prisma as any).withTenant = jest.fn(
     async (
       companyId: string,

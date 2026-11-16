@@ -65,25 +65,30 @@ export class ClientsService {
   constructor(private readonly prisma: PrismaService) {}
 
   findAll(companyId: string, billingType?: string) {
-    return this.prisma.client.findMany({
-      where: {
-        companyId,
-        isActive: true,
-        ...(billingType ? { billingType: billingType as any } : {}),
-      },
-      orderBy: { name: 'asc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.client.findMany({
+        where: {
+          companyId,
+          isActive: true,
+          ...(billingType ? { billingType: billingType as any } : {}),
+        },
+        orderBy: { name: 'asc' },
+      }),
+    );
   }
 
   async findOne(id: string, companyId: string) {
-    const c = await this.prisma.client.findFirst({ where: { id, companyId } });
+    const c = await this.prisma.withTenant(companyId, (tx) =>
+      tx.client.findFirst({ where: { id, companyId } }),
+    );
     if (!c) throw new NotFoundException('Client not found');
     return c;
   }
 
   create(companyId: string, dto: CreateClientDto) {
-    return this.prisma.client.create({
-      data: {
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.client.create({
+        data: {
         companyId,
         name: dto.name,
         tradingName: dto.tradingName,
@@ -96,14 +101,14 @@ export class ClientsService {
         vatNumber: dto.vatNumber,
         accountCode: dto.accountCode,
         contractStart: dto.contractStart ? new Date(dto.contractStart) : undefined,
-        contractEnd: dto.contractEnd ? new Date(dto.contractEnd) : undefined,
-        notes: dto.notes,
-      },
-    });
+          contractEnd: dto.contractEnd ? new Date(dto.contractEnd) : undefined,
+          notes: dto.notes,
+        },
+      }),
+    );
   }
 
   async update(id: string, companyId: string, dto: UpdateClientDto) {
-    await this.findOne(id, companyId);
     // Whitelist what a client may write. The DTO was an interface, so the
     // ValidationPipe never saw it and `...dto` carried the raw body into
     // Prisma — including `companyId`, which nothing overwrote afterwards, so a
@@ -111,13 +116,37 @@ export class ClientsService {
     const data: any = pickAllowed(dto, CLIENT_FIELDS);
     if (typeof dto.contractStart === 'string') data.contractStart = new Date(dto.contractStart);
     if (typeof dto.contractEnd === 'string') data.contractEnd = new Date(dto.contractEnd);
-    return this.prisma.client.update({ where: { id }, data });
+    // The ownership proof and the write are ONE transaction.
+    //
+    // This used to call findOne, let it open and close a transaction, and then
+    // open a second one for the write. Nothing in the codebase can move a
+    // client between companies today, so the gap between the two was
+    // theoretical — but it is the same shape api-keys.revoke had, where the
+    // read and the write genuinely could disagree, and closing it here costs
+    // nothing. Scoping the write is the part that matters: under Phase 2 a
+    // contextless write is rejected by WITH CHECK, so the database enforces
+    // ownership rather than trusting the read above it.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.client.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Client not found');
+      return tx.client.update({ where: { id }, data });
+    });
   }
 
   async remove(id: string, companyId: string) {
-    await this.findOne(id, companyId);
-    // Soft delete — preserves waybill history
-    return this.prisma.client.update({ where: { id }, data: { isActive: false } });
+    // Soft delete — preserves waybill history. Ownership proof and write in one
+    // transaction, for the reason given in update above.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.client.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Client not found');
+      return tx.client.update({ where: { id }, data: { isActive: false } });
+    });
   }
 
   /**
@@ -132,13 +161,15 @@ export class ClientsService {
     const in60 = new Date(now.getTime() + 60 * 86_400_000);
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
-    const clients = await this.prisma.client.findMany({
-      where: { companyId, isActive: true },
-      select: {
-        id: true, name: true, billingType: true, creditLimit: true,
-        paymentTerms: true, contractEnd: true, createdAt: true,
-      },
-    });
+    const clients = await this.prisma.withTenant(companyId, (tx) =>
+      tx.client.findMany({
+        where: { companyId, isActive: true },
+        select: {
+          id: true, name: true, billingType: true, creditLimit: true,
+          paymentTerms: true, contractEnd: true, createdAt: true,
+        },
+      }),
+    );
 
     const byBillingType = { COD: 0, PREPAID: 0, CONTRACT: 0, CASH: 0 };
     let totalCreditExtended = 0;

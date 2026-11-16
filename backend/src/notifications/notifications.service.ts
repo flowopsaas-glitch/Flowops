@@ -39,11 +39,13 @@ export class NotificationsService {
     const where: any = this.visibleTo(companyId, userId);
     if (query?.unread === 'true') where.read = false;
 
-    const notifications = await this.prisma.notification.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      take,
-    });
+    const notifications = await this.prisma.withTenant(companyId, (tx) =>
+      tx.notification.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take,
+      }),
+    );
     return notifications;
   }
 
@@ -51,10 +53,12 @@ export class NotificationsService {
     // Tenant-scoped, and limited to what this user can see: their own
     // notifications and the company broadcasts. Without the second half, any
     // user in the company could clear a notification addressed to another.
-    const res = await this.prisma.notification.updateMany({
-      where: { id, ...this.visibleTo(companyId, userId) },
-      data: { read: true, readAt: new Date() },
-    });
+    const res = await this.prisma.withTenant(companyId, (tx) =>
+      tx.notification.updateMany({
+        where: { id, ...this.visibleTo(companyId, userId) },
+        data: { read: true, readAt: new Date() },
+      }),
+    );
     if (res.count === 0) throw new NotFoundException('Notification not found');
     return { read: true };
   }
@@ -64,17 +68,19 @@ export class NotificationsService {
     // meant one person clicking "mark all read" cleared every unread
     // notification in the company, including ones addressed to colleagues —
     // their unread state is not the caller's to destroy.
-    await this.prisma.notification.updateMany({
-      where: { ...this.visibleTo(companyId, userId), read: false },
-      data: { read: true, readAt: new Date() },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.notification.updateMany({
+        where: { ...this.visibleTo(companyId, userId), read: false },
+        data: { read: true, readAt: new Date() },
+      }),
+    );
     return { message: 'All notifications marked as read' };
   }
 
   async create(companyId: string, dto: any) {
-    return this.prisma.notification.create({
-      data: { ...dto, companyId },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.notification.create({ data: { ...dto, companyId } }),
+    );
   }
 
   // ── Notification Preferences ────────────────────────────────────────
@@ -124,9 +130,11 @@ export class NotificationsService {
   // ── Internal: broadcast a notification to a whole company ────────────
 
   async broadcast(companyId: string, title: string, body: string, type = 'info', link?: string) {
-    return this.prisma.notification.create({
-      data: { title, body, type, companyId, link: link ?? null },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.notification.create({
+        data: { title, body, type, companyId, link: link ?? null },
+      }),
+    );
   }
 
   // ── Event-driven customer status notifications ───────────────────────
@@ -196,16 +204,18 @@ export class NotificationsService {
 
     // 1) Internal tenant notification (includes WA link when available).
     try {
-      await this.prisma.notification.create({
-        data: {
-          companyId: waybill.companyId,
-          title: `${copy.emoji} ${copy.title} · ${waybill.trackingNumber}`,
-          body: waLink
-            ? `${waybill.trackingNumber} ${copy.line}. [WhatsApp: ${waLink}]`
-            : `Parcel ${waybill.trackingNumber} ${copy.line}.`,
-          type: 'STATUS_UPDATE',
-        },
-      });
+      await this.prisma.withTenant(waybill.companyId, (tx) =>
+        tx.notification.create({
+          data: {
+            companyId: waybill.companyId,
+            title: `${copy.emoji} ${copy.title} · ${waybill.trackingNumber}`,
+            body: waLink
+              ? `${waybill.trackingNumber} ${copy.line}. [WhatsApp: ${waLink}]`
+              : `Parcel ${waybill.trackingNumber} ${copy.line}.`,
+            type: 'STATUS_UPDATE',
+          },
+        }),
+      );
     } catch (err: any) {
       this.logger.warn(`Failed to log status notification: ${err?.message ?? err}`);
     }
@@ -356,14 +366,16 @@ export class NotificationsService {
 
     // Internal notification
     try {
-      await this.prisma.notification.create({
-        data: {
-          companyId: waybill.companyId,
-          title: `🚚 ETA alert sent · ${waybill.trackingNumber}`,
-          body: `${stopsText} — ETA${etaText}. Customer notified via WhatsApp + email.`,
-          type: 'ETA_ALERT',
-        },
-      });
+      await this.prisma.withTenant(waybill.companyId, (tx) =>
+        tx.notification.create({
+          data: {
+            companyId: waybill.companyId,
+            title: `🚚 ETA alert sent · ${waybill.trackingNumber}`,
+            body: `${stopsText} — ETA${etaText}. Customer notified via WhatsApp + email.`,
+            type: 'ETA_ALERT',
+          },
+        }),
+      );
     } catch (e) { this.logger.warn(`notification side-effect failed: ${(e as Error)?.message}`); }
 
     // Customer email
@@ -492,14 +504,16 @@ export class NotificationsService {
 
     // Log internal notification
     try {
-      await this.prisma.notification.create({
-        data: {
-          companyId: waybill.companyId,
-          title: `⭐ Rating request sent · ${waybill.trackingNumber}`,
-          body: `Customer ${name} notified via ${waybill.recipientEmail ? 'email' : ''}${waybill.recipientEmail && waybill.recipientPhone ? ' + ' : ''}${waybill.recipientPhone ? 'WhatsApp' : ''}.`,
-          type: 'RATING_REQUEST',
-        },
-      });
+      await this.prisma.withTenant(waybill.companyId, (tx) =>
+        tx.notification.create({
+          data: {
+            companyId: waybill.companyId,
+            title: `⭐ Rating request sent · ${waybill.trackingNumber}`,
+            body: `Customer ${name} notified via ${waybill.recipientEmail ? 'email' : ''}${waybill.recipientEmail && waybill.recipientPhone ? ' + ' : ''}${waybill.recipientPhone ? 'WhatsApp' : ''}.`,
+            type: 'RATING_REQUEST',
+          },
+        }),
+      );
     } catch (e) { this.logger.warn(`notification side-effect failed: ${(e as Error)?.message}`); }
   }
 
@@ -525,14 +539,16 @@ export class NotificationsService {
 
     // Internal notification
     try {
-      await this.prisma.notification.create({
-        data: {
-          companyId: waybill.companyId,
-          title: `🚗 Driver dispatched · ${waybill.trackingNumber}`,
-          body: `${driverName} assigned to ${waybill.trackingNumber}. Customer notified.`,
-          type: 'DISPATCH',
-        },
-      });
+      await this.prisma.withTenant(waybill.companyId, (tx) =>
+        tx.notification.create({
+          data: {
+            companyId: waybill.companyId,
+            title: `🚗 Driver dispatched · ${waybill.trackingNumber}`,
+            body: `${driverName} assigned to ${waybill.trackingNumber}. Customer notified.`,
+            type: 'DISPATCH',
+          },
+        }),
+      );
     } catch (e) { this.logger.warn(`notification side-effect failed: ${(e as Error)?.message}`); }
 
     // WhatsApp auto-send to recipient
@@ -679,14 +695,16 @@ export class NotificationsService {
 
     // Internal notification
     try {
-      await this.prisma.notification.create({
-        data: {
-          companyId,
-          title: `📋 Collection scheduled · ${name}`,
-          body: `${collection.pickupAddress || 'Address'} — ${scheduledDate}. Customer notified via WhatsApp + email.`,
-          type: 'COLLECTION_SCHEDULED',
-        },
-      });
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.notification.create({
+          data: {
+            companyId,
+            title: `📋 Collection scheduled · ${name}`,
+            body: `${collection.pickupAddress || 'Address'} — ${scheduledDate}. Customer notified via WhatsApp + email.`,
+            type: 'COLLECTION_SCHEDULED',
+          },
+        }),
+      );
     } catch (e) { this.logger.warn(`notification side-effect failed: ${(e as Error)?.message}`); }
   }
 
@@ -743,14 +761,16 @@ export class NotificationsService {
 
     // 1) Internal tenant notification (staff bell).
     try {
-      await this.prisma.notification.create({
-        data: {
-          companyId: ret.companyId,
-          title: `${copy.title} · ${ref}`,
-          body: `Return ${ref} ${copy.line}.${refundLine}`,
-          type: 'RETURN_UPDATE',
-        },
-      });
+      await this.prisma.withTenant(ret.companyId, (tx) =>
+        tx.notification.create({
+          data: {
+            companyId: ret.companyId,
+            title: `${copy.title} · ${ref}`,
+            body: `Return ${ref} ${copy.line}.${refundLine}`,
+            type: 'RETURN_UPDATE',
+          },
+        }),
+      );
     } catch (err: any) {
       this.logger.warn(`Failed to log return notification: ${err?.message ?? err}`);
     }

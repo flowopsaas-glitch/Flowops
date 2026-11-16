@@ -51,76 +51,96 @@ export class LiveTrackingService {
   }
 
   async updateLocation(sessionId: string, companyId: string, dto: UpdateLocationDto) {
-    const session = await this.prisma.liveTrackingSession.findFirst({
-      where: { id: sessionId, companyId, isActive: true },
-    });
-    if (!session) throw new NotFoundException('Active tracking session not found');
+    // The read and the write share ONE transaction, and here that is load
+    // bearing rather than tidiness: `distanceCovered` is an increment computed
+    // FROM the row this reads. Read on one connection and written on another,
+    // two pings arriving together both measure from the same old position and
+    // one of the two increments is silently lost. One transaction also means
+    // Postgres holds the row lock across the calculation, which is what makes
+    // the read-modify-write safe rather than merely optimistic.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const session = await tx.liveTrackingSession.findFirst({
+        where: { id: sessionId, companyId, isActive: true },
+      });
+      if (!session) throw new NotFoundException('Active tracking session not found');
 
-    // Calculate distance increment
-    let distanceIncrement = 0;
-    if (session.currentLat && session.currentLng) {
-      distanceIncrement = this.haversine(session.currentLat, session.currentLng, dto.lat, dto.lng);
-    }
+      let distanceIncrement = 0;
+      if (session.currentLat && session.currentLng) {
+        distanceIncrement = this.haversine(session.currentLat, session.currentLng, dto.lat, dto.lng);
+      }
 
-    return this.prisma.liveTrackingSession.update({
-      where: { id: sessionId },
-      data: {
-        currentLat: dto.lat,
-        currentLng: dto.lng,
-        speed: dto.speed,
-        heading: dto.heading,
-        lastPingAt: new Date(),
-        distanceCovered: { increment: distanceIncrement },
-      },
+      return tx.liveTrackingSession.update({
+        where: { id: sessionId },
+        data: {
+          currentLat: dto.lat,
+          currentLng: dto.lng,
+          speed: dto.speed,
+          heading: dto.heading,
+          lastPingAt: new Date(),
+          distanceCovered: { increment: distanceIncrement },
+        },
+      });
     });
   }
 
   async stopCompleted(sessionId: string, companyId: string, dto: StopCompletedDto) {
-    const session = await this.prisma.liveTrackingSession.findFirst({
-      where: { id: sessionId, companyId, isActive: true },
-    });
-    if (!session) throw new NotFoundException('Active tracking session not found');
+    // One transaction: the fallback `?? session.distanceCovered` means the
+    // written value depends on the row read, so the two must agree.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const session = await tx.liveTrackingSession.findFirst({
+        where: { id: sessionId, companyId, isActive: true },
+      });
+      if (!session) throw new NotFoundException('Active tracking session not found');
 
-    return this.prisma.liveTrackingSession.update({
-      where: { id: sessionId },
-      data: {
-        stopsCompleted: { increment: 1 },
-        distanceCovered: dto.distanceCovered ?? session.distanceCovered,
-      },
+      return tx.liveTrackingSession.update({
+        where: { id: sessionId },
+        data: {
+          stopsCompleted: { increment: 1 },
+          distanceCovered: dto.distanceCovered ?? session.distanceCovered,
+        },
+      });
     });
   }
 
   async endSession(sessionId: string, companyId: string) {
-    const session = await this.prisma.liveTrackingSession.findFirst({
-      where: { id: sessionId, companyId, isActive: true },
-    });
-    if (!session) throw new NotFoundException('Active tracking session not found');
+    // One transaction, so two concurrent end-session calls cannot both read
+    // isActive: true and both write the same terminal state.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const session = await tx.liveTrackingSession.findFirst({
+        where: { id: sessionId, companyId, isActive: true },
+      });
+      if (!session) throw new NotFoundException('Active tracking session not found');
 
-    return this.prisma.liveTrackingSession.update({
-      where: { id: sessionId },
-      data: { isActive: false, endedAt: new Date() },
+      return tx.liveTrackingSession.update({
+        where: { id: sessionId },
+        data: { isActive: false, endedAt: new Date() },
+      });
     });
   }
 
   async getActiveSessions(companyId: string) {
-    return this.prisma.liveTrackingSession.findMany({
-      where: { companyId, isActive: true },
-      orderBy: { lastPingAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.liveTrackingSession.findMany({
+        where: { companyId, isActive: true },
+        orderBy: { lastPingAt: 'desc' },
+      }),
+    );
   }
 
   async getSession(sessionId: string, companyId: string) {
-    const session = await this.prisma.liveTrackingSession.findFirst({
-      where: { id: sessionId, companyId },
-    });
+    const session = await this.prisma.withTenant(companyId, (tx) =>
+      tx.liveTrackingSession.findFirst({ where: { id: sessionId, companyId } }),
+    );
     if (!session) throw new NotFoundException('Tracking session not found');
     return session;
   }
 
   async getDriverSession(driverId: string, companyId: string) {
-    return this.prisma.liveTrackingSession.findFirst({
-      where: { driverId, companyId, isActive: true },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.liveTrackingSession.findFirst({
+        where: { driverId, companyId, isActive: true },
+      }),
+    );
   }
 
   async getSessionHistory(companyId: string, query?: { driverId?: string; from?: string; to?: string }) {
@@ -132,11 +152,13 @@ export class LiveTrackingService {
       if (query.to) where.startedAt.lte = new Date(query.to);
     }
 
-    return this.prisma.liveTrackingSession.findMany({
-      where,
-      orderBy: { startedAt: 'desc' },
-      take: 50,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.liveTrackingSession.findMany({
+        where,
+        orderBy: { startedAt: 'desc' },
+        take: 50,
+      }),
+    );
   }
 
   private haversine(lat1: number, lon1: number, lat2: number, lon2: number): number {

@@ -98,9 +98,17 @@ function makePrisma() {
         return integrations.splice(idx, 1)[0];
       }),
     },
+    // The callback gets `prisma`, not `txClient`.
+    //
+    // `prisma` is txClient spread plus the richer orderFlowIntegration stubs
+    // (findFirst/findMany/create/delete), so it is a superset. Handing the
+    // callback the bare txClient meant any newly-scoped read inside a
+    // withTenant threw "…is not a function" — which is exactly what happened
+    // when getIntegration was scoped. The real client has no such split: the
+    // transaction client exposes every model.
     withTenant: jest.fn(async (companyId: string, fn: any) => {
       tenants.push(companyId);
-      return fn(txClient);
+      return fn(prisma);
     }),
     // Modelled so the OLD auto-dispatch body (driver.findFirst -> waybill.update
     // to COLLECTED) still executes when this suite is run against a reverted
@@ -313,7 +321,16 @@ describe('OrderFlowService — atomicity', () => {
     await build(prisma).ingestOrder(COMPANY, { integrationId: 'int-1', ...ORDER });
 
     expect(prisma.withTenant).toHaveBeenCalledWith(COMPANY, expect.any(Function));
-    expect(prisma.__tenants).toEqual([COMPANY]);
+    // Every context opened belongs to this tenant.
+    //
+    // This asserted `toEqual([COMPANY])` — exactly one call — back when
+    // ingestOrder opened exactly one. Scoping the integration lookup and the
+    // idempotency check adds two more, so the COUNT is no longer the point and
+    // pinning it would only pin an implementation detail. What still matters,
+    // and what this now asserts, is that no context was opened for a different
+    // tenant and none was opened with no tenant at all: either of those is the
+    // failure this suite exists to catch.
+    expect(new Set(prisma.__tenants)).toEqual(new Set([COMPANY]));
   });
 });
 
