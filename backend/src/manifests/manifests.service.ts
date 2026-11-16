@@ -11,27 +11,35 @@ export class ManifestsService {
   constructor(private prisma: PrismaService) {}
 
   async findAll(companyId: string) {
-    return this.prisma.manifest.findMany({
-      where: { companyId },
-      include: {
-        driver: { select: { name: true, phone: true } },
-        branch: { select: { name: true } },
-        _count: { select: { waybills: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 100,
-    });
+    return this.prisma.withTenant(companyId, async (tx) =>
+      tx.manifest.findMany({
+        where: { companyId },
+        include: {
+          driver: { select: { name: true, phone: true } },
+          branch: { select: { name: true } },
+          _count: { select: { waybills: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+    );
   }
 
-  async findOne(id: string, companyId: string) {
-    const m = await this.prisma.manifest.findFirst({
-      where: { id, companyId },
-      include: {
-        waybills: { include: { waybill: true } },
-        driver: true,
-        branch: true,
-      },
-    });
+  /**
+   * `db` lets a caller already holding a transaction hand it in, so this read
+   * joins that transaction instead of opening a second one. See `scoped`.
+   */
+  async findOne(id: string, companyId: string, db?: any) {
+    const m = await this.prisma.scoped(companyId, db, (tx) =>
+      tx.manifest.findFirst({
+        where: { id, companyId },
+        include: {
+          waybills: { include: { waybill: true } },
+          driver: true,
+          branch: true,
+        },
+      }),
+    );
     if (!m) throw new NotFoundException('Manifest not found');
     return m;
   }
@@ -43,14 +51,16 @@ export class ManifestsService {
    * truck. Can be disabled per-deployment via MANIFEST_REQUIRE_HUB_RECEIVE=false
    * (e.g. a pure direct-courier tenant that doesn't run depots).
    */
-  private async assertLoadable(companyId: string, waybillIds: string[], db: any = this.prisma) {
+  private async assertLoadable(companyId: string, waybillIds: string[], db?: any) {
     const requireHub = (process.env.MANIFEST_REQUIRE_HUB_RECEIVE ?? 'true') !== 'false';
     if (!requireHub || waybillIds.length === 0) return;
 
-    const wbs = await db.waybill.findMany({
-      where: { id: { in: waybillIds }, companyId },
-      select: { id: true, trackingNumber: true, status: true },
-    });
+    const wbs = await this.prisma.scoped(companyId, db, (tx) =>
+      tx.waybill.findMany({
+        where: { id: { in: waybillIds }, companyId },
+        select: { id: true, trackingNumber: true, status: true },
+      }),
+    );
 
     // Any missing id, or any waybill not yet received at the origin hub, blocks the load.
     const foundIds = new Set(wbs.map((w) => w.id));
@@ -130,7 +140,7 @@ export class ManifestsService {
     });
   }
 
-  async update(id: string, companyId: string, dto: any) {
+  async update(id: string, companyId: string, dto: any, db?: any) {
     // Tenant-scoped: only mutate a manifest belonging to the caller's company.
     // companyId is re-asserted last, not just filtered in the WHERE clause.
     // `dto` is an untyped body, so a caller could otherwise put `companyId`
@@ -139,26 +149,43 @@ export class ManifestsService {
     // re-home it. Setting it explicitly makes the tenant of record the
     // authenticated one, never the requested one.
     const { companyId: _ignored, ...rest } = dto ?? {};
-    const res = await this.prisma.manifest.updateMany({
-      where: { id, companyId },
-      data: { ...rest, companyId },
+    // The existence check and the read-back are part of the write, not
+    // neighbours of it. Across separate transactions the read-back could
+    // return a row someone else had just changed — so the caller's own write
+    // would appear to have not taken effect, and the usual response to that is
+    // to retry, which writes twice.
+    return this.prisma.scoped(companyId, db, async (tx) => {
+      const res = await tx.manifest.updateMany({
+        where: { id, companyId },
+        data: { ...rest, companyId },
+      });
+      if (res.count === 0) throw new NotFoundException('Manifest not found');
+      return tx.manifest.findFirst({ where: { id, companyId } });
     });
-    if (res.count === 0) throw new NotFoundException('Manifest not found');
-    return this.prisma.manifest.findFirst({ where: { id, companyId } });
   }
 
   async receiveManifest(manifestId: string, companyId: string) {
-    const manifest = await this.findOne(manifestId, companyId);
+    // One transaction for the whole arrival.
+    //
+    // Arriving is one event recorded across two tables: the parcels move to
+    // AT_DESTINATION_HUB and the manifest is marked dispatched. Done in
+    // separate transactions, a failure between them leaves parcels at the
+    // destination depot while the linehaul still reads as in transit — so the
+    // depot sees cargo that has landed on a truck that has not, and the
+    // natural next move, receiving it again, re-stamps every parcel.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const manifest = await this.findOne(manifestId, companyId, tx);
     // A linehaul arriving at the destination depot means its parcels are now
     // AT_DESTINATION_HUB (ready for last-mile dispatch) — NOT COLLECTED. The old
     // code set COLLECTED, which moved the parcel backwards in the lifecycle and
     // disagreed with the driver-portal linehaul-delivery path. Both now agree.
-    const waybillIds = manifest.waybills.map((mw: any) => mw.waybillId);
-    await this.prisma.waybill.updateMany({
-      where: { id: { in: waybillIds }, companyId },
-      data: { status: 'AT_DESTINATION_HUB' },
+      const waybillIds = manifest.waybills.map((mw: any) => mw.waybillId);
+      await tx.waybill.updateMany({
+        where: { id: { in: waybillIds }, companyId },
+        data: { status: 'AT_DESTINATION_HUB' },
+      });
+      return this.update(manifestId, companyId, { dispatched: true, dispatchedAt: new Date() }, tx);
     });
-    return this.update(manifestId, companyId, { dispatched: true, dispatchedAt: new Date() });
   }
 
   async createLinehaul(companyId: string, dto: { waybillIds: string[]; destinationBranchId: string }) {
@@ -184,15 +211,17 @@ export class ManifestsService {
     const where: any = { companyId, dispatched: false };
     if (branchId) where.branchId = branchId;
 
-    const manifests = await this.prisma.manifest.findMany({
-      where,
-      include: {
-        driver: { select: { name: true, phone: true, lastLat: true, lastLng: true, lastSeen: true, vehicleReg: true } },
-        branch: { select: { name: true, address: true } },
-        waybills: { include: { waybill: { select: { trackingNumber: true, recipientName: true, recipientAddress: true } } } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    const manifests = await this.prisma.withTenant(companyId, async (tx) =>
+      tx.manifest.findMany({
+        where,
+        include: {
+          driver: { select: { name: true, phone: true, lastLat: true, lastLng: true, lastSeen: true, vehicleReg: true } },
+          branch: { select: { name: true, address: true } },
+          waybills: { include: { waybill: { select: { trackingNumber: true, recipientName: true, recipientAddress: true } } } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
 
     return manifests.map(m => ({
       id: m.id,

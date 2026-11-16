@@ -21,17 +21,19 @@ export class DeliveryNotesService {
       if (!waybill) throw new BadRequestException('waybillId does not belong to this company');
     }
 
-    return this.prisma.deliveryNote.create({
-      data: {
-        companyId,
-        content: dto.content,
-        waybillId: dto.waybillId,
-        priority: dto.priority || 'NORMAL',
-        category: dto.category || 'GENERAL',
-        createdBy: userId,
-        createdByName: userName,
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.deliveryNote.create({
+        data: {
+          companyId,
+          content: dto.content,
+          waybillId: dto.waybillId,
+          priority: dto.priority || 'NORMAL',
+          category: dto.category || 'GENERAL',
+          createdBy: userId,
+          createdByName: userName,
+        },
+      }),
+    );
   }
 
   async findAll(companyId: string, query?: { waybillId?: string; priority?: string; isResolved?: string }) {
@@ -40,47 +42,74 @@ export class DeliveryNotesService {
     if (query?.priority) where.priority = query.priority;
     if (query?.isResolved !== undefined) where.isResolved = query.isResolved === 'true';
 
-    return this.prisma.deliveryNote.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.deliveryNote.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
   }
 
   async findOne(id: string, companyId: string) {
-    const note = await this.prisma.deliveryNote.findFirst({ where: { id, companyId } });
+    const note = await this.prisma.withTenant(companyId, (tx) =>
+      tx.deliveryNote.findFirst({ where: { id, companyId } }),
+    );
     if (!note) throw new NotFoundException('Delivery note not found');
     return note;
   }
 
   async update(id: string, companyId: string, dto: UpdateDeliveryNoteDto) {
-    await this.findOne(id, companyId);
+    // Ownership proof and write in ONE transaction. findOne used to open and
+    // close one, then this opened a second for the write.
+    //
     // The global ValidationPipe already strips undeclared properties, so over
-    // HTTP `dto` cannot carry companyId. This makes the service safe on its own
-    // terms too — the same pickAllowed whitelist Shipments uses — rather than
+    // HTTP `dto` cannot carry companyId. pickAllowed makes the service safe on
+    // its own terms too — the same whitelist Shipments uses — rather than
     // relying on whoever calls it having gone through the pipe.
-    return this.prisma.deliveryNote.update({
-      where: { id },
-      data: pickAllowed(dto, DELIVERY_NOTE_FIELDS) as any,
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.deliveryNote.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Delivery note not found');
+      return tx.deliveryNote.update({
+        where: { id },
+        data: pickAllowed(dto, DELIVERY_NOTE_FIELDS) as any,
+      });
     });
   }
 
   async remove(id: string, companyId: string) {
-    await this.findOne(id, companyId);
-    return this.prisma.deliveryNote.delete({ where: { id } });
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.deliveryNote.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Delivery note not found');
+      return tx.deliveryNote.delete({ where: { id } });
+    });
   }
 
   async resolve(id: string, companyId: string) {
-    await this.findOne(id, companyId);
-    return this.prisma.deliveryNote.update({
-      where: { id },
-      data: { isResolved: true },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.deliveryNote.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Delivery note not found');
+      return tx.deliveryNote.update({
+        where: { id },
+        data: { isResolved: true },
+      });
     });
   }
 
   async getByWaybill(waybillId: string, companyId: string) {
-    return this.prisma.deliveryNote.findMany({
-      where: { waybillId, companyId },
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.deliveryNote.findMany({
+        where: { waybillId, companyId },
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
   }
 }

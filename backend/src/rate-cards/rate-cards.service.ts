@@ -13,29 +13,39 @@ export class RateCardsService {
   constructor(private prisma: PrismaService) {}
 
   async findAll(companyId: string) {
-    return this.prisma.rateCard.findMany({ where: { companyId }, orderBy: { name: 'asc' } });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.rateCard.findMany({ where: { companyId }, orderBy: { name: 'asc' } }),
+    );
   }
 
   async create(companyId: string, dto: any) {
     // Allowlist client input — never let a client set id/companyId/timestamps.
-    return this.prisma.rateCard.create({
-      data: { ...pickAllowed(dto, RATE_CARD_FIELDS), companyId } as any,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.rateCard.create({
+        data: { ...pickAllowed(dto, RATE_CARD_FIELDS), companyId } as any,
+      }),
+    );
   }
 
   async update(id: string, companyId: string, dto: any) {
     // Tenant-scoped + allowlisted: only the owning company may edit, and only
     // whitelisted fields (no id/companyId/timestamp tampering).
-    const res = await this.prisma.rateCard.updateMany({
-      where: { id, companyId },
-      data: pickAllowed(dto, RATE_CARD_FIELDS),
+    // The claim and the read-back share ONE transaction, so the row handed
+    // back is the one this request wrote.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const res = await tx.rateCard.updateMany({
+        where: { id, companyId },
+        data: pickAllowed(dto, RATE_CARD_FIELDS),
+      });
+      if (res.count === 0) throw new NotFoundException('Rate card not found');
+      return tx.rateCard.findFirst({ where: { id, companyId } });
     });
-    if (res.count === 0) throw new NotFoundException('Rate card not found');
-    return this.prisma.rateCard.findFirst({ where: { id, companyId } });
   }
 
   async remove(id: string, companyId: string) {
-    const res = await this.prisma.rateCard.deleteMany({ where: { id, companyId } });
+    const res = await this.prisma.withTenant(companyId, (tx) =>
+      tx.rateCard.deleteMany({ where: { id, companyId } }),
+    );
     if (res.count === 0) throw new NotFoundException('Rate card not found');
     return { deleted: true };
   }
@@ -51,20 +61,25 @@ export class RateCardsService {
       throw new BadRequestException('weight must be a non-negative number');
     }
 
-    const cards = await this.prisma.rateCard.findMany({
-      where: {
-        companyId,
-        isActive: true,
-        ...(dto.fromZone && { fromZone: dto.fromZone }),
-        ...(dto.toZone && { toZone: dto.toZone }),
-        AND: [
-          { OR: [{ minWeight: null }, { minWeight: { lte: weight } }] },
-          // The upper bound was missing entirely. A 500 kg consignment matched a
-          // 0-5 kg parcel card, because only `minWeight <= weight` was checked.
-          { OR: [{ maxWeight: null }, { maxWeight: { gte: weight } }] },
-        ],
-      },
-    });
+    // One context: the ranking below picks a single winner from this set, so
+    // the set has to be one consistent read of the rate card table.
+    const cards = await this.prisma.withTenant(companyId, (tx) =>
+      tx.rateCard.findMany({
+        where: {
+          companyId,
+          isActive: true,
+          ...(dto.fromZone && { fromZone: dto.fromZone }),
+          ...(dto.toZone && { toZone: dto.toZone }),
+          AND: [
+            { OR: [{ minWeight: null }, { minWeight: { lte: weight } }] },
+            // The upper bound was missing entirely. A 500 kg consignment matched
+            // a 0-5 kg parcel card, because only `minWeight <= weight` was
+            // checked.
+            { OR: [{ maxWeight: null }, { maxWeight: { gte: weight } }] },
+          ],
+        },
+      }),
+    );
 
     if (!cards.length) return { price: 0, rateCardId: null, message: 'No matching rate card' };
 

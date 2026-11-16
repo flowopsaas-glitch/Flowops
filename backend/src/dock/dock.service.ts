@@ -80,16 +80,18 @@ export class DockService {
     // nothing downstream would flag. Refuse it while the dock still owes time,
     // and say how to clear the block.
     if (data.isActive === false) {
-      const future = await this.prisma.dockAppointment.findMany({
-        where: {
-          dockSlotId: slot.id,
-          companyId,
-          status: { notIn: ['CANCELLED', 'NO_SHOW', 'COMPLETED'] },
-          scheduledEnd: { gt: new Date() },
-        },
-        select: { id: true, scheduledStart: true, reference: true },
-        orderBy: { scheduledStart: 'asc' },
-      });
+      const future = await this.prisma.withTenant(companyId, (tx) =>
+        tx.dockAppointment.findMany({
+          where: {
+            dockSlotId: slot.id,
+            companyId,
+            status: { notIn: ['CANCELLED', 'NO_SHOW', 'COMPLETED'] },
+            scheduledEnd: { gt: new Date() },
+          },
+          select: { id: true, scheduledStart: true, reference: true },
+          orderBy: { scheduledStart: 'asc' },
+        }),
+      );
       if (future.length) {
         const first = future[0];
         throw new ConflictException(
@@ -128,32 +130,36 @@ export class DockService {
     // reads as "no bookings", which a dispatcher would act on.
     if (q.dockSlotId) await this.assertSlot(companyId, q.dockSlotId);
 
-    return this.prisma.dockAppointment.findMany({
-      where: {
-        companyId,
-        ...(q.dockSlotId ? { dockSlotId: q.dockSlotId } : {}),
-        ...(q.status ? { status: q.status } : {}),
-        ...(q.from || q.to
-          ? {
-              scheduledStart: {
-                ...(q.from ? { gte: new Date(q.from) } : {}),
-                ...(q.to ? { lt: new Date(q.to) } : {}),
-              },
-            }
-          : {}),
-      },
-      include: { dockSlot: { select: { id: true, name: true, type: true } } },
-      orderBy: { scheduledStart: 'asc' },
-      take: Math.min(q.take ?? 100, 500),
-      skip: q.skip ?? 0,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.dockAppointment.findMany({
+        where: {
+          companyId,
+          ...(q.dockSlotId ? { dockSlotId: q.dockSlotId } : {}),
+          ...(q.status ? { status: q.status } : {}),
+          ...(q.from || q.to
+            ? {
+                scheduledStart: {
+                  ...(q.from ? { gte: new Date(q.from) } : {}),
+                  ...(q.to ? { lt: new Date(q.to) } : {}),
+                },
+              }
+            : {}),
+        },
+        include: { dockSlot: { select: { id: true, name: true, type: true } } },
+        orderBy: { scheduledStart: 'asc' },
+        take: Math.min(q.take ?? 100, 500),
+        skip: q.skip ?? 0,
+      }),
+    );
   }
 
-  async getAppointment(companyId: string, id: string) {
-    const appt = await this.prisma.dockAppointment.findFirst({
-      where: { id, companyId },
-      include: { dockSlot: { select: { id: true, name: true, type: true, warehouseId: true } } },
-    });
+  async getAppointment(companyId: string, id: string, db?: any) {
+    const appt = await this.prisma.scoped(companyId, db, (tx) =>
+      tx.dockAppointment.findFirst({
+        where: { id, companyId },
+        include: { dockSlot: { select: { id: true, name: true, type: true, warehouseId: true } } },
+      }),
+    );
     if (!appt) throw new NotFoundException('Appointment not found');
     return appt;
   }
@@ -251,14 +257,18 @@ export class DockService {
     const end = new Date(endRaw);
     this.assertWindow(start, end);
 
-    const existing = await this.getAppointment(companyId, id);
-    if (existing.status !== 'SCHEDULED') {
-      throw new ConflictException(
-        `An appointment that is ${existing.status} cannot be rescheduled; only SCHEDULED ones can.`,
-      );
-    }
-
     return this.prisma.withTenant(companyId, async (tx) => {
+      // The status check belongs in here, with the write it authorises. It was
+      // a separate read in its own transaction, so it proved "this was
+      // SCHEDULED when I looked" — and an appointment cancelled a moment later
+      // still took the move.
+      const existing = await this.getAppointment(companyId, id, tx);
+      if (existing.status !== 'SCHEDULED') {
+        throw new ConflictException(
+          `An appointment that is ${existing.status} cannot be rescheduled; only SCHEDULED ones can.`,
+        );
+      }
+
       const clash = await tx.dockAppointment.findMany({
         where: {
           dockSlotId: existing.dockSlotId,
@@ -276,9 +286,22 @@ export class DockService {
           `That window is taken (${clash[0].scheduledStart.toISOString()}–${clash[0].scheduledEnd.toISOString()}).`,
         );
       }
-      return tx.dockAppointment.update({
-        where: { id },
+      // Pin SCHEDULED on the write. The check above is a read; it says
+      // nothing about the status now. This is the same compare-and-swap
+      // `transition` uses, for the same reason: two operators can act on one
+      // appointment at once, and both pass a check that only re-reads history.
+      const moved = await tx.dockAppointment.updateMany({
+        where: { id, companyId, status: 'SCHEDULED' },
         data: { scheduledStart: start, scheduledEnd: end },
+      });
+      if (moved.count === 0) {
+        throw new ConflictException(
+          'Appointment moved while this change was in flight. Reload it and try again.',
+        );
+      }
+
+      return tx.dockAppointment.findFirstOrThrow({
+        where: { id, companyId },
         include: { dockSlot: { select: { id: true, name: true, type: true } } },
       });
     });
@@ -297,29 +320,32 @@ export class DockService {
     next: AppointmentStatus,
     notes?: string | null,
   ) {
-    const appt = await this.getAppointment(companyId, id);
-    const from = appt.status as AppointmentStatus;
-
-    if (from === next) return appt; // idempotent: a double-scan is not an error
-
-    const allowed = ALLOWED_TRANSITIONS[from] ?? [];
-    if (!allowed.includes(next)) {
-      throw new ConflictException(
-        `Cannot move an appointment from ${from} to ${next}. ` +
-          `Allowed: ${allowed.length ? allowed.join(', ') : 'none — this state is terminal'}.`,
-      );
-    }
-
-    const now = new Date();
-    const stamps: Record<string, Date | null> = {};
-    if (next === 'ARRIVED' || next === 'IN_PROGRESS') {
-      stamps.actualArrival = appt.actualArrival ?? now;
-    }
-    if (next === 'COMPLETED') {
-      stamps.actualDepart = appt.actualDepart ?? now;
-    }
-
     return this.prisma.withTenant(companyId, async (tx) => {
+      const appt = await this.getAppointment(companyId, id, tx);
+      const from = appt.status as AppointmentStatus;
+
+      // Idempotent: a double-scan is not an error. Returned from inside the
+      // transaction rather than before it, so the read that decides this is
+      // the same read the write is pinned to.
+      if (from === next) return appt;
+
+      const allowed = ALLOWED_TRANSITIONS[from] ?? [];
+      if (!allowed.includes(next)) {
+        throw new ConflictException(
+          `Cannot move an appointment from ${from} to ${next}. ` +
+            `Allowed: ${allowed.length ? allowed.join(', ') : 'none — this state is terminal'}.`,
+        );
+      }
+
+      const now = new Date();
+      const stamps: Record<string, Date | null> = {};
+      if (next === 'ARRIVED' || next === 'IN_PROGRESS') {
+        stamps.actualArrival = appt.actualArrival ?? now;
+      }
+      if (next === 'COMPLETED') {
+        stamps.actualDepart = appt.actualDepart ?? now;
+      }
+
       // Pin the status the transition was validated against.
       //
       // ALLOWED_TRANSITIONS above proved `from → next` is legal FROM THE STATUS
@@ -374,16 +400,31 @@ export class DockService {
       throw new BadRequestException('day must be YYYY-MM-DD');
     }
 
-    const booked = await this.prisma.dockAppointment.findMany({
-      where: {
-        dockSlotId: slot.id,
-        status: { notIn: ['CANCELLED', 'NO_SHOW'] },
-        scheduledStart: { lt: dayEnd },
-        scheduledEnd: { gt: dayStart },
-      },
-      select: { id: true, scheduledStart: true, scheduledEnd: true, reference: true },
-      orderBy: { scheduledStart: 'asc' },
-    });
+    // Note this filter has no `companyId` of its own.
+    //
+    // That is defensible today only because `slot` came from assertSlot, which
+    // proved the slot belongs to this tenant via warehouse.companyId — so any
+    // booking on that slot is this tenant's by construction. Defensible, and
+    // one refactor away from being wrong: any path that reaches here with a
+    // slot it did not verify would silently return another tenant's bookings
+    // and compute free windows from them.
+    //
+    // Scoping the read is what removes that fragility. The row's own companyId
+    // is now enforced by the database rather than inferred from where we
+    // happened to get the slot, so the proof and the read can no longer drift
+    // apart.
+    const booked = await this.prisma.withTenant(companyId, (tx) =>
+      tx.dockAppointment.findMany({
+        where: {
+          dockSlotId: slot.id,
+          status: { notIn: ['CANCELLED', 'NO_SHOW'] },
+          scheduledStart: { lt: dayEnd },
+          scheduledEnd: { gt: dayStart },
+        },
+        select: { id: true, scheduledStart: true, scheduledEnd: true, reference: true },
+        orderBy: { scheduledStart: 'asc' },
+      }),
+    );
 
     const gaps: { start: string; end: string }[] = [];
     let cursor = dayStart;
@@ -434,10 +475,12 @@ export class DockService {
 
   /** Warehouse must belong to the caller's tenant. */
   private async assertWarehouse(companyId: string, warehouseId: string) {
-    const wh = await this.prisma.warehouse.findFirst({
-      where: { id: warehouseId, companyId },
-      select: { id: true },
-    });
+    const wh = await this.prisma.withTenant(companyId, (tx) =>
+      tx.warehouse.findFirst({
+        where: { id: warehouseId, companyId },
+        select: { id: true },
+      }),
+    );
     if (!wh) throw new NotFoundException('Warehouse not found in this company');
     return wh;
   }

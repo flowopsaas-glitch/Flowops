@@ -35,7 +35,23 @@ function makePrisma(opts: { waybills?: any[] } = {}) {
       manifests.push(row);
       return { ...row, waybills: [] };
     }),
-    findFirst: jest.fn(async ({ where }: any) => manifests.find((m) => m.id === where.id) ?? null),
+    findFirst: jest.fn(async ({ where }: any) => {
+      ops.push('findFirst');
+      return (
+        manifests.find(
+          (m) =>
+            m.id === where.id &&
+            (where.companyId === undefined || m.companyId === where.companyId),
+        ) ?? null
+      );
+    }),
+    findMany: jest.fn(async ({ where }: any = {}) => {
+      ops.push('findMany');
+      return manifests
+        .filter((m) => where?.companyId === undefined || m.companyId === where.companyId)
+        .filter((m) => where?.dispatched === undefined || Boolean(m.dispatched) === Boolean(where.dispatched))
+        .map((m) => ({ ...m }));
+    }),
     updateMany: jest.fn(async ({ where, data }: any) => {
       ops.push('updateMany');
       let n = 0;
@@ -92,6 +108,24 @@ function makePrisma(opts: { waybills?: any[] } = {}) {
     manifest: manifestModel,
     waybill: waybillModel,
     withTenant: jest.fn(async (companyId: string, fn: any) => {
+      tenants.push(companyId);
+      try {
+        return await fn(tx);
+      } finally {
+        released.splice(0).forEach((r) => r());
+      }
+    }),
+    /**
+     * Mirrors the real `scoped`: hand a transaction in and the query joins it;
+     * omit it and one is opened.
+     *
+     * Note it records a tenant ONLY in the second case. `tenants` therefore
+     * counts transactions *opened*, which is what makes the nesting
+     * assertions below mean anything — a helper that opened a second
+     * transaction inside a caller's would show up as an extra entry.
+     */
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
+      if (txArg) return fn(txArg);
       tenants.push(companyId);
       try {
         return await fn(tx);
@@ -242,5 +276,93 @@ describe('ManifestsService — a code that is already taken', () => {
     await expect(build(prisma).create(COMPANY, { waybillIds: ['wb-1'] })).rejects.toThrow(
       'connection terminated',
     );
+  });
+});
+
+/**
+ * Tenant context on the paths `create` did not already cover.
+ *
+ * The assertions that matter here are about *how many* transactions get
+ * opened, not merely that one does. These helpers are called from inside other
+ * wrapped methods, and the naive conversion — `withTenant` everywhere — makes
+ * each of those calls nest: a second transaction, a second pooled connection,
+ * and a deadlock once the pool is saturated. So `findOne`, `update` and
+ * `assertLoadable` take a handle and join one when they are given one.
+ *
+ * `tenants` counts transactions OPENED, so a helper that started nesting again
+ * shows up here as an extra entry rather than passing silently.
+ */
+describe('ManifestsService — tenant context on the remaining paths', () => {
+  it.each([
+    ['findAll', (svc: ManifestsService) => svc.findAll(COMPANY)],
+    ['findOne', (svc: ManifestsService) => svc.findOne('man-1', COMPANY).catch(() => undefined)],
+    ['getInboundManifests', (svc: ManifestsService) => svc.getInboundManifests(COMPANY)],
+    ['update', (svc: ManifestsService) => svc.update('man-1', COMPANY, {}).catch(() => undefined)],
+  ])('runs %s inside a tenant context', async (_name, act) => {
+    const prisma = makePrisma();
+    prisma.__manifests.push({
+      id: 'man-1', companyId: COMPANY, code: 'MAN-00001', waybills: [], createdAt: new Date(),
+    });
+
+    await act(build(prisma));
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('receiveManifest opens ONE transaction for the whole arrival', async () => {
+    // findOne + waybill.updateMany + update are three statements that used to
+    // be three transactions. Nested the naive way they would open three
+    // connections; done in one, the arrival is atomic.
+    const prisma = makePrisma({ waybills: readyWaybills(['wb-1']) });
+    prisma.__manifests.push({
+      id: 'man-1', companyId: COMPANY, code: 'MAN-00001', waybills: [{ waybillId: 'wb-1' }],
+    });
+
+    await build(prisma).receiveManifest('man-1', COMPANY);
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('does the update and its read-back in one transaction', async () => {
+    // Read back in a second transaction, the row could be one someone else had
+    // just changed — the caller's own write would look like it had not landed.
+    const prisma = makePrisma();
+    prisma.__manifests.push({ id: 'man-1', companyId: COMPANY, code: 'MAN-00001' });
+
+    const before = [...prisma.__ops];
+    await build(prisma).update('man-1', COMPANY, { destination: 'Joburg' });
+    const during = prisma.__ops.slice(before.length);
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(during).toContain('updateMany');
+    expect(during).toContain('findFirst');
+  });
+
+  it('joins a caller transaction instead of opening a second one', async () => {
+    // The `db` handle is what keeps conversion order-independent: a shared
+    // helper must not force its callers to be unwrapped.
+    const prisma = makePrisma();
+    prisma.__manifests.push({ id: 'man-1', companyId: COMPANY, code: 'MAN-00001' });
+
+    const outer = await prisma.withTenant(COMPANY, async (tx: any) => {
+      const before = prisma.__tenants.length;
+      const m = await build(prisma).findOne('man-1', COMPANY, tx);
+      return { m, opened: prisma.__tenants.length - before };
+    });
+
+    expect(outer.opened).toBe(0);
+    expect(outer.m.id).toBe('man-1');
+  });
+
+  it('still protects the loadability check when no transaction is handed in', async () => {
+    // assertLoadable's `db` used to default to the service's own Prisma
+    // handle. Left that way, `scoped` would read it as "a caller already gave
+    // me one" and run with no context at all — the trap this default avoids.
+    const prisma = makePrisma({ waybills: readyWaybills(['wb-1']) });
+    const svc = build(prisma);
+
+    await (svc as any).assertLoadable(COMPANY, ['wb-1']);
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
   });
 });

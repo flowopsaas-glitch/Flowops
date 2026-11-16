@@ -96,33 +96,56 @@ export class CourierManagementService {
     await this.assertEntitled(companyId);
     const where: any = { companyId };
     if (status) where.status = status;
-    const orders = await (this.prisma as any).courierOrder.findMany({
-      where, orderBy: [{ status: 'asc' }, { createdAt: 'desc' }], take: 300,
-    });
+    const orders = await this.prisma.withTenant(companyId, async (tx) =>
+      (tx as any).courierOrder.findMany({
+        where, orderBy: [{ status: 'asc' }, { createdAt: 'desc' }], take: 300,
+      }),
+    );
     return this.attachDriverNames(companyId, orders);
   }
 
   async updateOrder(companyId: string, id: string, dto: UpdateCourierOrderDto) {
     await this.assertEntitled(companyId);
-    const existing = await (this.prisma as any).courierOrder.findFirst({ where: { id, companyId }, select: { id: true } });
-    if (!existing) throw new NotFoundException('Order not found');
-    return (this.prisma as any).courierOrder.update({
-      where: { id },
-      data: {
-        ...(dto.status ? { status: dto.status } : {}),
-        ...(dto.assignedDriverId !== undefined ? { assignedDriverId: dto.assignedDriverId || null } : {}),
-        ...(dto.sequence !== undefined ? { sequence: dto.sequence } : {}),
-        ...(dto.priority ? { priority: dto.priority } : {}),
-        ...(dto.notes !== undefined ? { notes: dto.notes } : {}),
-      },
+    // The ownership proof and the write share one transaction, and the write
+    // carries companyId itself.
+    //
+    // The earlier shape checked ownership on one connection and wrote on
+    // another with `where: { id }` alone — so the permission came from a row
+    // read earlier, and nothing in the write re-asserted it. Putting both in
+    // one transaction is not what closes that: withTenant sets no isolation
+    // level, so these run at read committed and a concurrent change can still
+    // land between two statements of one transaction.
+    //
+    // What closes it is pinning companyId on the write, below — same
+    // compare-and-swap shape the dock lifecycle and manifests.update use.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await (tx as any).courierOrder.findFirst({ where: { id, companyId }, select: { id: true } });
+      if (!existing) throw new NotFoundException('Order not found');
+
+      const res = await (tx as any).courierOrder.updateMany({
+        where: { id, companyId },
+        data: {
+          ...(dto.status ? { status: dto.status } : {}),
+          ...(dto.assignedDriverId !== undefined ? { assignedDriverId: dto.assignedDriverId || null } : {}),
+          ...(dto.sequence !== undefined ? { sequence: dto.sequence } : {}),
+          ...(dto.priority ? { priority: dto.priority } : {}),
+          ...(dto.notes !== undefined ? { notes: dto.notes } : {}),
+        },
+      });
+      // Zero rows means it was re-homed or deleted between the two statements.
+      if (res.count === 0) throw new NotFoundException('Order not found');
+
+      return (tx as any).courierOrder.findFirst({ where: { id, companyId } });
     });
   }
 
   async stats(companyId: string) {
     await this.assertEntitled(companyId);
-    const grouped = await (this.prisma as any).courierOrder.groupBy({
-      by: ['status'], where: { companyId }, _count: { _all: true },
-    });
+    const grouped = await this.prisma.withTenant(companyId, async (tx) =>
+      (tx as any).courierOrder.groupBy({
+        by: ['status'], where: { companyId }, _count: { _all: true },
+      }),
+    );
     const map: Record<string, number> = {};
     for (const g of grouped) map[g.status] = g._count._all;
     return {
@@ -138,14 +161,25 @@ export class CourierManagementService {
   async orchestrate(companyId: string) {
     await this.assertEntitled(companyId);
 
-    const orders = await (this.prisma as any).courierOrder.findMany({
-      where: { companyId, status: 'NEW' },
-      orderBy: { createdAt: 'asc' }, take: 60,
-    });
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true },
-      select: { id: true, name: true, status: true },
-    });
+    // One transaction for both reads: one pooled connection instead of two,
+    // and both scoped.
+    //
+    // It does NOT freeze the two against each other. withTenant sets no
+    // isolation level, so these run at read committed and each statement still
+    // sees whatever committed last — a driver going offline between them can
+    // still end up in the candidate list. Closing that would take REPEATABLE
+    // READ or a lock, and it is not worth one here: the plan is a suggestion
+    // a dispatcher reviews, not a committed dispatch.
+    const { orders, drivers } = await this.prisma.withTenant(companyId, async (tx) => ({
+      orders: await (tx as any).courierOrder.findMany({
+        where: { companyId, status: 'NEW' },
+        orderBy: { createdAt: 'asc' }, take: 60,
+      }),
+      drivers: await tx.driver.findMany({
+        where: { companyId, isActive: true },
+        select: { id: true, name: true, status: true },
+      }),
+    }));
 
     if (!orders.length) return { assignments: [], unassigned: [], summary: 'No pending orders to orchestrate.', model: 'none' };
     if (!drivers.length) return { assignments: [], unassigned: orders.map((o: any) => o.id), summary: 'No active drivers available.', model: 'none' };
@@ -160,18 +194,29 @@ export class CourierManagementService {
 
   async applyPlan(companyId: string, dto: ApplyPlanDto) {
     await this.assertEntitled(companyId);
-    let updated = 0;
-    for (const a of dto.assignments || []) {
-      let seq = 1;
-      for (const orderId of a.orderIds || []) {
-        const res = await (this.prisma as any).courierOrder.updateMany({
-          where: { id: orderId, companyId, status: { in: ['NEW', 'ASSIGNED'] } },
-          data: { assignedDriverId: a.driverId, sequence: seq, status: 'ASSIGNED' },
-        });
-        updated += res.count;
-        seq += 1;
+    // One transaction for the whole plan, not one per order.
+    //
+    // A plan is a single decision about a fleet. Applied as independent
+    // statements, a failure two-thirds of the way through left that two-thirds
+    // dispatched and the rest untouched, with no record of where it stopped —
+    // a dispatcher sees a partly-executed plan and cannot tell it from a plan
+    // that was meant to look that way. Atomic application means the outcome is
+    // the whole plan or no plan.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      let applied = 0;
+      for (const a of dto.assignments || []) {
+        let seq = 1;
+        for (const orderId of a.orderIds || []) {
+          const res = await (tx as any).courierOrder.updateMany({
+            where: { id: orderId, companyId, status: { in: ['NEW', 'ASSIGNED'] } },
+            data: { assignedDriverId: a.driverId, sequence: seq, status: 'ASSIGNED' },
+          });
+          applied += res.count;
+          seq += 1;
+        }
       }
-    }
+      return applied;
+    });
     this.logger.log(`🧭 Applied orchestration plan: ${updated} order(s) assigned for company ${companyId}`);
     return { applied: updated };
   }
@@ -208,7 +253,9 @@ export class CourierManagementService {
   private async attachDriverNames(companyId: string, orders: any[]) {
     const ids = [...new Set(orders.map((o) => o.assignedDriverId).filter(Boolean))];
     if (!ids.length) return orders;
-    const drivers = await this.prisma.driver.findMany({ where: { id: { in: ids as string[] }, companyId }, select: { id: true, name: true } });
+    const drivers = await this.prisma.withTenant(companyId, async (tx) =>
+      tx.driver.findMany({ where: { id: { in: ids as string[] }, companyId }, select: { id: true, name: true } }),
+    );
     const nameOf = new Map(drivers.map((d) => [d.id, d.name]));
     return orders.map((o) => ({ ...o, assignedDriverName: o.assignedDriverId ? nameOf.get(o.assignedDriverId) ?? null : null }));
   }
