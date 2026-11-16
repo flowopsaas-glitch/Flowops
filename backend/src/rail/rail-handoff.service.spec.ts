@@ -10,6 +10,7 @@ import { AddHandoffEvidenceDto, CreateHandoffReadinessDto } from './dto/handoff.
 import { PrismaService } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { AuditService } from '../audit/audit.service';
+import { guardTables } from '../../test/support/tenant-guard';
 
 function setup(overrides: Record<string, unknown> = {}) {
   const readiness = {
@@ -23,9 +24,17 @@ function setup(overrides: Record<string, unknown> = {}) {
     warehouse: null,
     ...overrides,
   };
-  const prisma = {
-    withTenant: jest.fn(async (_companyId: string, fn: any) => fn(prisma)),
-    $transaction: jest.fn(async (fn: any) => fn(prisma)),
+  // ── Simulated RLS ────────────────────────────────────────────────────────
+  // Postgres denies every row to a connection with no app.company_id set.
+  // Modelling that is what makes a tenant boundary OBSERVABLE here at all:
+  // without it the `companyId` in each where clause does all the work, and
+  // these tests pass just as happily against a service that opens no context —
+  // which is the exact state they exist to catch.
+  //
+  // `intermodalLeg` is deliberately NOT guarded: it carries no companyId and
+  // is read outside a context by design, its `consignmentId` filter being the
+  // tenant proof. Guarding it would break the code being proven correct.
+  const models = {
     railConsignment: { findFirst: jest.fn().mockResolvedValue({ id: 'consignment-1' }) },
     intermodalLeg: { findFirst: jest.fn().mockResolvedValue({ id: 'leg-1' }) },
     warehouse: { findFirst: jest.fn().mockResolvedValue({ id: 'warehouse-1' }) },
@@ -59,10 +68,16 @@ function setup(overrides: Record<string, unknown> = {}) {
         return { count: ok ? 1 : 0 };
       }),
     },
-  } as unknown as PrismaService;
+  };
+  const g = guardTables(models);
+  const prisma = { ...g.prisma, $transaction: jest.fn(async (fn: any) => fn(g.prisma)) } as unknown as PrismaService;
   const billing = { hasFeature: jest.fn().mockResolvedValue(true) } as unknown as BillingService;
   const audit = { record: jest.fn().mockResolvedValue(undefined) } as unknown as AuditService;
-  return { service: new RailHandoffService(prisma, billing, audit), prisma, billing, audit, readiness };
+  return {
+    service: new RailHandoffService(prisma, billing, audit),
+    prisma, billing, audit, readiness,
+    tenants: g.tenants, ops: g.ops,
+  };
 }
 
 describe('RailHandoffService', () => {
@@ -183,6 +198,33 @@ describe('RailHandoffService', () => {
     }));
   });
 
+  it('reads a readiness record inside a tenant context, not as the raw role', async () => {
+    // `get` is the one caller that hands `getReadiness` no client, so it is
+    // the only thing exercising the fallback branch. Without RLS simulated
+    // in the double, that branch being scoped or not is unobservable.
+    const { service, ops, tenants } = setup();
+    const record = await service.get('tenant-1', 'readiness-1');
+    expect(record.id).toBe('readiness-1');
+    expect(ops.every((o) => o.inTenant)).toBe(true);
+    expect(tenants).toEqual(['tenant-1']);
+  });
+
+  it('reads the handoff list inside a tenant context', async () => {
+    const { service, ops, tenants } = setup();
+    await service.list('tenant-1');
+    expect(ops.every((o) => o.inTenant)).toBe(true);
+    expect(tenants).toEqual(['tenant-1']);
+  });
+
+  it('refuses an empty tenant rather than matching every company', async () => {
+    // A boundary that cannot establish a tenant must fail, never quietly
+    // proceed with isolation switched off.
+    const { service, prisma, tenants } = setup();
+    await expect(service.get('', 'readiness-1')).rejects.toThrow(/non-empty companyId/);
+    expect(prisma.railHandoffReadiness.findFirst).not.toHaveBeenCalled();
+    expect(tenants).toEqual([]);
+  });
+
   it('requires readiness before completing a handoff and audits a successful transition', async () => {
     const { service, prisma, audit, readiness } = setup();
     await expect(service.complete('tenant-1', 'readiness-1', 'user-1'))
@@ -207,5 +249,38 @@ describe('RailHandoffService', () => {
       targetId: 'readiness-1',
       metadata: expect.objectContaining({ companyId: 'tenant-1', handedOverBy: 'user-1' }),
     }));
+  });
+});
+
+describe('RailHandoffService tenant isolation', () => {
+  it('leaves no tenant-table query outside a context, across every method', async () => {
+    // The aggregate. One query can be scoped by accident; the whole service
+    // cannot — and with RLS simulated in the double, a query made with no
+    // app.company_id set returns nothing, so a missing boundary shows up as
+    // wrong answers rather than as a missing assertion.
+    const { service, ops, tenants, prisma } = setup();
+    (prisma.railHandoffReadiness.findFirst as jest.Mock).mockResolvedValue({
+      id: 'readiness-1', companyId: 'tenant-1', consignmentId: 'consignment-1',
+      status: HandoffReadinessStatus.DRAFT, evidence: [],
+      consignment: { id: 'consignment-1', status: 'OFFLOADED', waybills: [] },
+      leg: null, warehouse: null,
+    });
+
+    await service.create('tenant-1', 'consignment-1', new CreateHandoffReadinessDto());
+    await service.list('tenant-1');
+    await service.get('tenant-1', 'readiness-1');
+    await service.addEvidence('tenant-1', 'readiness-1', Object.assign(
+      new AddHandoffEvidenceDto(), { type: HandoffEvidenceType.RAIL_RELEASE },
+    ));
+    await service.verifyEvidence('tenant-1', 'readiness-1', 'evidence-1');
+    await service.evaluate('tenant-1', 'readiness-1');
+
+    expect(ops.length).toBeGreaterThan(0);
+    // intermodalLeg is platform reference data with no companyId, read outside
+    // a context by design — everything else here carries one.
+    const escaped = ops.filter((o) => !o.inTenant);
+    expect(escaped).toEqual([]);
+    expect(tenants.length).toBeGreaterThan(0);
+    expect(tenants.every((t) => t === 'tenant-1')).toBe(true);
   });
 });
