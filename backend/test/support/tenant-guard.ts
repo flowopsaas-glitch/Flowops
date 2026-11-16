@@ -54,6 +54,18 @@ const EMPTY_FOR: Record<string, unknown> = {
   delete: { count: 0 },
 };
 
+/**
+ * Only these are Prisma operations. An allowlist rather than "every function
+ * on the object", because a `FakeTable` also carries `seed`, `rows` and
+ * `fns` — test plumbing that must keep working with no tenant open, or the
+ * suite cannot be arranged at all.
+ */
+const PRISMA_OPS = [
+  'findFirst', 'findUnique', 'findFirstOrThrow', 'findUniqueOrThrow', 'findMany',
+  'create', 'createMany', 'update', 'updateMany', 'upsert', 'delete', 'deleteMany',
+  'count', 'aggregate', 'groupBy',
+];
+
 export function guardTables(
   models: Record<string, Record<string, any>>,
   only?: string[],
@@ -61,27 +73,45 @@ export function guardTables(
   const ops: GuardedOp[] = [];
   const tenants: string[] = [];
   let activeTenant: string | null = null;
+  // Counted rather than boolean: a privileged lookup that itself opens a
+  // context must not have that context's own guard switched off.
+  let bypassDepth = 0;
 
   const guarded: Record<string, Record<string, any>> = { ...models };
   for (const label of only ?? Object.keys(models)) {
     const model = models[label];
     if (!model) continue;
-    const wrapped: Record<string, any> = { ...model };
-    for (const [op, fn] of Object.entries(model)) {
-      if (typeof fn !== 'function') continue;
-      wrapped[op] = jest.fn(async (...args: any[]) => {
-        const open = activeTenant !== null;
-        ops.push({ table: label, op, inTenant: open, tenant: activeTenant });
-        if (!open) {
-          if (op in EMPTY_FOR) return EMPTY_FOR[op];
-          throw new Error(
-            `RLS: ${label}.${op} with no tenant context — app.company_id is unset, ` +
-              `so the policy matches nothing. This is a missing withTenant boundary.`,
-          );
-        }
-        return (fn as (...a: any[]) => unknown)(...args);
-      });
-    }
+    // Spread loses the prototype, so carry the original along and delegate to
+    // it: `seed` and `rows` have to keep resolving to the real table.
+    // The spy is created ONCE per operation and cached. A proxy that built a
+    // fresh jest.fn on every property read would hand the service a different
+    // mock than the test configured, so `mockResolvedValueOnce` set in the
+    // test would never be seen by the code under test.
+    const spies = new Map<string, any>();
+    const wrapped: Record<string, any> = new Proxy(model, {
+      get: (target, prop: string) => {
+        const value = (target as any)[prop];
+        if (typeof value !== 'function') return value;
+        if (!PRISMA_OPS.includes(prop)) return value.bind(target);
+        const cached = spies.get(prop);
+        if (cached) return cached;
+        const fn = value as (...a: any[]) => unknown;
+        const spy = jest.fn(async (...args: any[]) => {
+          const open = bypassDepth > 0 || activeTenant !== null;
+          ops.push({ table: label, op: prop, inTenant: open, tenant: activeTenant });
+          if (!open) {
+            if (prop in EMPTY_FOR) return EMPTY_FOR[prop];
+            throw new Error(
+              `RLS: ${label}.${prop} with no tenant context — app.company_id is unset, ` +
+                `so the policy matches nothing. This is a missing withTenant boundary.`,
+            );
+          }
+          return fn.apply(target, args);
+        });
+        spies.set(prop, spy);
+        return spy;
+      },
+    });
     guarded[label] = wrapped;
   }
 
@@ -101,5 +131,25 @@ export function guardTables(
 
   const withTenant = jest.fn(openTenant);
 
-  return { prisma: { ...guarded, withTenant }, guarded, withTenant, tenants, ops, openTenant };
+  /**
+   * Run `fn` with the guard lifted, for the one class of read that genuinely
+   * has no tenant yet: a device or portal client presenting a secret and
+   * being looked up BY it, where `companyId` is a column on the row returned.
+   *
+   * In production that read runs on a connection with RLS bypassed — there is
+   * no companyId to set until it returns one. `bypass` models that explicitly
+   * rather than by leaving the table unguarded, so the exemption is visible
+   * at the call site and recorded in `ops` as an intentional escape.
+   */
+  const bypass = async (label: string, op: string, fn: () => unknown) => {
+    ops.push({ table: label, op: `${op} (privileged, pre-tenant lookup)`, inTenant: true, tenant: null });
+    bypassDepth++;
+    try {
+      return await fn();
+    } finally {
+      bypassDepth--;
+    }
+  };
+
+  return { prisma: { ...guarded, withTenant }, guarded, withTenant, tenants, ops, openTenant, bypass };
 }
