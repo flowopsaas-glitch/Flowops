@@ -119,16 +119,18 @@ export class CompaniesService {
     const bcrypt = await import('bcrypt');
     const passwordHash = await bcrypt.hash(dto.password || uuid(), 12);
     try {
-      return await this.prisma.user.create({
-        data: {
-          email: dto.email.toLowerCase(),
-          passwordHash,
-          name: dto.name,
-          phone: dto.phone,
-          role: 'ADMIN',
-          companyId,
-        },
-      });
+      return await this.prisma.withTenant(companyId, (tx) =>
+        tx.user.create({
+          data: {
+            email: dto.email.toLowerCase(),
+            passwordHash,
+            name: dto.name,
+            phone: dto.phone,
+            role: 'ADMIN',
+            companyId,
+          },
+        }),
+      );
     } catch (e: any) {
       if (e?.code === 'P2002') {
         throw new ConflictException('A user with this email already exists in this company.');
@@ -168,12 +170,22 @@ export class CompaniesService {
   // ── Collections-state-sync (used by frontend collections panel) ───
 
   async getCollectionsSync(companyId: string) {
-    const [total, pending, inProgress, collected] = await Promise.all([
-      this.prisma.collection.count({ where: { companyId } }),
-      this.prisma.collection.count({ where: { companyId, status: 'PENDING' } }),
-      this.prisma.collection.count({ where: { companyId, status: 'IN_PROGRESS' } }),
-      this.prisma.collection.count({ where: { companyId, status: 'COLLECTED' } }),
-    ]);
+    // ONE context, and here the arithmetic really does depend on it: `total`
+    // is the unfiltered count while the other three are filtered subsets of
+    // the same table. Read across four connections a collection advancing
+    // between the first and the third is counted in `total` and in none of the
+    // states, so the four numbers stop summing — and a sync endpoint whose
+    // numbers do not add up is worse than one that is a second stale.
+    const [total, pending, inProgress, collected] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.collection.count({ where: { companyId } }),
+          tx.collection.count({ where: { companyId, status: 'PENDING' } }),
+          tx.collection.count({ where: { companyId, status: 'IN_PROGRESS' } }),
+          tx.collection.count({ where: { companyId, status: 'COLLECTED' } }),
+        ]),
+    );
     return { total, pending, inProgress, collected, syncedAt: new Date() };
   }
 
@@ -195,19 +207,37 @@ export class CompaniesService {
    * as they naturally use the platform.
    */
   async getOnboardingStatus(companyId: string) {
-    const [company, driversCount, waybillsCount] = await Promise.all([
-      this.prisma.company.findUnique({
-        where: { id: companyId },
-        select: {
-          name: true, email: true, phone: true, address: true,
-          logoUrl: true, brandName: true, primaryColor: true,
-          whatsappNumber: true, trialEndsAt: true, plan: true,
-        },
-      }),
-      this.prisma.driver.count({ where: { companyId, isActive: true } }),
-      this.prisma.waybill.count({ where: { companyId } }),
-      this.prisma.collection.count({ where: { companyId } }),
-    ]);
+    // ONE context for the three reads, but the reason is weaker than it is for
+    // `getCollectionsSync` and worth saying plainly: these are independent
+    // yes/no flags, not figures derived from each other, so splitting them
+    // would not produce arithmetic that fails to add up. What one context buys
+    // is a checklist that describes a single moment — without it a tenant who
+    // has just created their first waybill can be shown "first waybill: done"
+    // and "first driver: pending" from two different instants, and the
+    // wizard's ordering stops meaning anything.
+    //
+    // A fourth read used to sit here: `collection.count`. It was never
+    // destructured and no step or field below consumed it, so it was a
+    // COUNT(*) paid on every onboarding poll for a number thrown away. Dropped
+    // rather than carried into the new context.
+    const [company, driversCount, waybillsCount] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          // `company` is the tenant itself, not a row inside one — RLS does
+          // not apply to it. It is in the context for the snapshot.
+          tx.company.findUnique({
+            where: { id: companyId },
+            select: {
+              name: true, email: true, phone: true, address: true,
+              logoUrl: true, brandName: true, primaryColor: true,
+              whatsappNumber: true, trialEndsAt: true, plan: true,
+            },
+          }),
+          tx.driver.count({ where: { companyId, isActive: true } }),
+          tx.waybill.count({ where: { companyId } }),
+        ]),
+    );
 
     // Compute each step's completion status
     const steps = {

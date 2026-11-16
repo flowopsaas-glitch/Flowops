@@ -39,7 +39,20 @@ function makeHarness(opts: { overLimit?: boolean } = {}) {
     }),
   };
 
+  // The service reaches through withTenant for these rows. This fake is one
+  // in-memory store with no tenant of its own, so the honest stub is the
+  // identity: the transaction client IS the fake. What withTenant buys in
+  // production — a session GUC that makes Postgres enforce the boundary —
+  // cannot be reproduced in-process, so the tests that prove scoping here
+  // are the ones asserting the `where` each call receives, not this stub.
   const prisma: any = { branch, __branches: branches };
+  prisma.withTenant = async (_c: string, cb: (tx: any) => unknown) => cb(prisma);
+  // scoped is the form a helper uses when it may or may not have been handed a
+  // transaction: reuse the caller's if there is one, else open one. Reusing is
+  // the point — a queued second transaction would serialise against the first
+  // and deadlock where the real client does not.
+  prisma.scoped = async (_c: string, tx: any, cb: (cl: any) => unknown) =>
+    tx ? cb(tx) : prisma.withTenant(_c, cb);
   const billing: any = {
     assertCanCreate: jest.fn(async () => {
       if (opts.overLimit) throw new Error('Plan limit reached');

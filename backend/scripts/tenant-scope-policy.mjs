@@ -472,6 +472,12 @@ export const METHOD_SCOPE = [
       'Unauthenticated by design: a customer submits a return from a QR code with no session. The waybill is looked up by id because no companyId is known yet; the id is a cuid, so it is the authorisation here in the same way a public token is. Everything that follows that read is scoped — the duplicate check and the INSERT now share withTenant(waybill.companyId), which also closes a check-then-insert race that let a double-submit create two open returns for one waybill, and is required for the write to pass the policy\'s WITH CHECK at all. Only the resolving lookup is bare.',
   },
   {
+    file: 'src/api/api-key.guard.ts',
+    method: 'canActivate',
+    reason:
+      'Unauthenticated by design: this is the credential check for the public API. The presented key is hashed and matched, and no companyId exists until that row is read — the same shape as auth.service.ts resolving a user at login, and unscopeable for the same reason. The write that follows IS scoped: the last-used stamp runs in withTenant(key.companyId), so only the resolving lookup is bare. Worth knowing the tenant-context scanner cannot see that write at all (a chained `.update(` on its own line is invisible to it), which is why this file has a test asserting the scope rather than relying on the scan.',
+  },
+  {
     file: 'src/returns/returns-portal.controller.ts',
     method: 'getReturnStatus',
     reason:

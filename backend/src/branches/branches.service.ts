@@ -10,23 +10,27 @@ export class BranchesService {
   ) {}
 
   async findAll(companyId: string) {
-    return this.prisma.branch.findMany({ where: { companyId }, include: { _count: { select: { drivers: true } } } });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.branch.findMany({ where: { companyId }, include: { _count: { select: { drivers: true } } } }),
+    );
   }
 
   async snapshot(companyId: string) {
     // Used by NetworkMap component — branch locations + driver counts
-    return this.prisma.branch.findMany({
-      where: { companyId },
-      include: {
-        drivers: { where: { status: 'ON_ROUTE' }, select: { id: true, status: true } },
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.branch.findMany({
+        where: { companyId },
+        include: {
+          drivers: { where: { status: 'ON_ROUTE' }, select: { id: true, status: true } },
+        },
+      }),
+    );
   }
 
   async create(companyId: string, dto: any) {
     // Enforce the plan's branch limit (Starter = 1; Pro/Enterprise unlimited).
     await this.billing.assertCanCreate(companyId, 'branch');
-    return this.prisma.branch.create({ data: { ...dto, companyId } });
+    return this.prisma.withTenant(companyId, (tx) => tx.branch.create({ data: { ...dto, companyId } }));
   }
 
   async update(id: string, companyId: string, dto: any) {
@@ -38,11 +42,17 @@ export class BranchesService {
     // re-home it. Setting it explicitly makes the tenant of record the
     // authenticated one, never the requested one.
     const { companyId: _ignored, ...rest } = dto ?? {};
-    const res = await this.prisma.branch.updateMany({
-      where: { id, companyId },
-      data: { ...rest, companyId },
+    // The claim and the read-back share ONE transaction, so what the caller
+    // gets back is the row this request wrote. Read separately, the follow-up
+    // can run after another request has moved the branch again and return a
+    // state we did not set.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const res = await tx.branch.updateMany({
+        where: { id, companyId },
+        data: { ...rest, companyId },
+      });
+      if (res.count === 0) throw new NotFoundException('Branch not found');
+      return tx.branch.findFirst({ where: { id, companyId } });
     });
-    if (res.count === 0) throw new NotFoundException('Branch not found');
-    return this.prisma.branch.findFirst({ where: { id, companyId } });
   }
 }
