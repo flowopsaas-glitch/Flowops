@@ -84,6 +84,26 @@ export interface ChannelOutcome {
   detail?: Record<string, unknown>;
 }
 
+/**
+ * Read `deliveryDetail` — a Json column — as a channel history.
+ *
+ * Prisma hands a Json column back as `JsonValue`, and `Array.isArray` narrows
+ * that only as far as `JsonArray`, whose elements are still `JsonValue` rather
+ * than `ChannelOutcome`. Casting `JsonArray` straight to `ChannelOutcome[]` is
+ * therefore refused as insufficiently overlapping, which is correct: nothing
+ * in the type says the stored JSON has this shape. The row could have been
+ * written by an older writer, or the column could hold an object.
+ *
+ * Taking the value as `unknown` first is the honest escape hatch, and it is
+ * taken once, here, rather than at each of the call sites that reads the
+ * column. Anything that is not an array is an empty history, not a throw: a
+ * recipient whose stored detail is unreadable still gets told about the
+ * change, which is the part that matters.
+ */
+export function channelHistory(deliveryDetail: unknown): ChannelOutcome[] {
+  return Array.isArray(deliveryDetail) ? (deliveryDetail as ChannelOutcome[]) : [];
+}
+
 export interface RecipientView {
   id: string;
   recipientType: TruckWindowRecipientType;
@@ -759,7 +779,7 @@ export class RailTruckWindowChangesService {
       // A confirmation already given is a fact; so is a row already closed.
       if (r.ackState === 'ACKNOWLEDGED') continue;
       if (r.deliveryState === TruckWindowDeliveryState.UNAVAILABLE && r.deliveryReason === reason) continue;
-      const history = Array.isArray(r.deliveryDetail) ? (r.deliveryDetail as ChannelOutcome[]) : [];
+      const history = channelHistory(r.deliveryDetail);
       await db.terminalTruckWindowRecipient.updateMany({
         where: { id: r.id, companyId },
         data: {
@@ -2068,7 +2088,7 @@ export class RailTruckWindowChangesService {
       const ackDueMinutes = typeof r.ackDueMinutes === 'number' ? r.ackDueMinutes : 30;
       const reachable = r.deliveryState !== TruckWindowDeliveryState.UNAVAILABLE;
       const stillOwed = isActive && r.ackState !== 'ACKNOWLEDGED' && reachable;
-      const detail = Array.isArray(r.deliveryDetail) ? (r.deliveryDetail as ChannelOutcome[]) : [];
+      const detail = channelHistory(r.deliveryDetail);
       return {
         id: r.id,
         recipientType: r.recipientType,
