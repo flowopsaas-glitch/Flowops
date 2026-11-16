@@ -13,8 +13,8 @@
  * tenant boundary unobservable. The `companyId` sitting in each `where` clause
  * does all the filtering on its own, so a service that opens no context at all
  * — reading and writing as the postgres role, seeing every tenant's rows —
- * passes the suite exactly as happily as a correctly scoped one. That is not a
- hypothetical: removing all eight scoping boundaries in `rail-tariff` once
+ * passes the suite exactly as happily as a correctly scoped one. That is not
+ * hypothetical: removing all eight scoping boundaries in `rail-tariff` once
  * failed nothing at all.
  *
  * `guardTables` closes that hole. Wrapped models answer empty outside a
@@ -152,14 +152,18 @@ export function guardTables(
   );
 
   /**
-   * Run `fn` with the guard lifted, for the one class of read that genuinely
-   * has no tenant yet: a device or portal client presenting a secret and
-   * being looked up BY it, where `companyId` is a column on the row returned.
+   * Run `fn` with the guard lifted for ONE named (table, op): the class of
+   * read that genuinely has no tenant yet, where a device or portal client
+   * presents a secret and is looked up BY it, and `companyId` is a column on
+   * the row returned.
    *
    * In production that read runs on a connection with RLS bypassed — there is
    * no companyId to set until it returns one. `bypass` models that explicitly
    * rather than by leaving the table unguarded, so the exemption is visible
    * at the call site and recorded in `ops` as an intentional escape.
+   *
+   * It is narrowed to the single operation named so it cannot quietly exempt
+   * anything else that happens to run inside the same window.
    */
   const bypass = async (label: string, op: string, fn: () => unknown) => {
     ops.push({ table: label, op: `${op} (privileged, pre-tenant lookup)`, inTenant: true, tenant: null });
