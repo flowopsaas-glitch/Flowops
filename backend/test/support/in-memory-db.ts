@@ -108,6 +108,25 @@ export class FakeTable {
     return this.seed(clean(data));
   });
 
+  /**
+   * Bulk insert. Real Prisma writes the batch as one statement and returns a
+   * count, not the rows — hence `{ count }` rather than an array. The
+   * uniqueness check is per row, so a batch containing one conflicting row
+   * fails the whole batch, which is also what Postgres does.
+   */
+  createMany = jest.fn(async ({ data }: { data: Row | Row[] }) => {
+    const rows = Array.isArray(data) ? data : [data];
+    for (const row of rows) {
+      for (const cols of this.opts.unique ?? []) {
+        if (this.rows.some((r) => cols.every((c) => r[c] === row[c]))) {
+          throw Object.assign(new Error(`Unique constraint failed on (${cols.join(', ')})`), { code: 'P2002' });
+        }
+      }
+    }
+    for (const row of rows) this.seed(clean(row));
+    return { count: rows.length };
+  });
+
   findFirst = jest.fn(async ({ where, orderBy }: { where?: Row; orderBy?: Row | Row[] } = {}) => {
     const found = this.sorted(this.rows.filter((r) => matches(r, where)), orderBy)[0];
     return found ? { ...found } : null;
@@ -132,6 +151,27 @@ export class FakeTable {
   });
 
   count = jest.fn(async ({ where }: { where?: Row } = {}) => this.rows.filter((r) => matches(r, where)).length);
+
+  /**
+   * Group-by with a count, which is all the rail services use it for. Real
+   * Prisma returns one row per distinct key tuple holding the grouped columns
+   * and a nested `_count`; matching that shape is what lets a service build a
+   * lookup from the result without the double having to special-case it.
+   */
+  groupBy = jest.fn(async ({
+    by, where,
+  }: { by: string[]; where?: Row; _count?: Row }) => {
+    const groups = new Map<string, { key: Row; rows: Row[] }>();
+    for (const row of this.rows.filter((r) => matches(r, where))) {
+      const key: Row = {};
+      for (const col of by) key[col] = row[col];
+      const id = JSON.stringify(by.map((c) => key[c]));
+      const group = groups.get(id) ?? { key, rows: [] };
+      group.rows.push(row);
+      groups.set(id, group);
+    }
+    return [...groups.values()].map(({ key, rows }) => ({ ...key, _count: { _all: rows.length } }));
+  });
 
   /**
    * Find by `where`, then update or create. Mirrors Prisma closely enough for

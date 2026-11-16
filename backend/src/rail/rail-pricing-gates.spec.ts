@@ -9,6 +9,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { FakeTable } from '../../test/support/in-memory-db';
+import { guardTables } from '../../test/support/tenant-guard';
 import { RailTariffService } from './rail-tariff.service';
 import { RailActor } from './rail-audit';
 import {
@@ -43,9 +44,22 @@ function make(opts: { schedules?: Record<string, any>[] } = {}) {
   const corridors = new FakeTable('cor');
   const drafts = new FakeTable('draft', { unique: [['id']] });
   for (const s of opts.schedules ?? []) schedules.seed(s);
+  // ── Simulated RLS ────────────────────────────────────────────────────────
+  // Postgres denies every row to a connection with no app.company_id set.
+  // Modelling that is what makes a tenant boundary observable here at all.
+  // Only TENANT tables are guarded — railTariffSchedule, railCorridorNode and
+  // railAncillaryServiceCatalog carry no companyId and are platform reference
+  // data, read outside a context by design.
+  const g = guardTables({
+    railConsignment: consignments, railWeighbridgeReading: readings,
+    railTariffCalculation: calcs, invoiceDraft: drafts,
+  });
   const prisma = {
-    railConsignment: consignments, railWeighbridgeReading: readings, railTariffSchedule: schedules, railTariffCalculation: calcs,
-    railAncillaryServiceCatalog: ancillary, railCorridorNode: corridors, invoiceDraft: drafts,
+    withTenant: g.withTenant,
+    scoped: g.scoped,
+    railConsignment: g.guarded.railConsignment, railWeighbridgeReading: g.guarded.railWeighbridgeReading,
+    railTariffSchedule: schedules, railTariffCalculation: g.guarded.railTariffCalculation,
+    railAncillaryServiceCatalog: ancillary, railCorridorNode: corridors, invoiceDraft: g.guarded.invoiceDraft,
   };
   const billing = { hasFeature: jest.fn().mockResolvedValue(true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };

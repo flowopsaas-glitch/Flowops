@@ -97,9 +97,13 @@ export class RailTelemetryService {
 
   async updateDevice(companyId: string, id: string, dto: UpdateTelemetryDeviceDto, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const device = await this.deviceOrThrow(companyId, id);
-    const before = device.status;
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+    // The device read belongs INSIDE the context: `before` is the status the
+    // compare-and-set below is made against, so it has to be the status at
+    // the instant of the write. Read first and a status change in between
+    // makes the guard stale — the write then lands on a state nobody checked.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const device = await this.deviceOrThrow(companyId, id, tx);
+      const before = device.status;
       const data = {
         status: dto.status ?? undefined,
         label: dto.label ?? undefined,
@@ -135,32 +139,47 @@ export class RailTelemetryService {
           deviceId: u.id, deviceCode: u.deviceCode, from: before, to: dto.status,
         });
       }
-      return u;
+      // deviceCode leaves the context because the audit line below names what
+      // was updated and cannot read it from inside.
+      return { updated: u, deviceCode: device.deviceCode };
     });
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.TELEMETRY_DEVICE_UPDATED,
-      { type: RAIL_AUDIT_TARGET.TELEMETRY_DEVICE, id, name: device.deviceCode }, { fields: Object.keys(dto), status: updated.status });
-    return updated;
+      { type: RAIL_AUDIT_TARGET.TELEMETRY_DEVICE, id, name: result.deviceCode }, { fields: Object.keys(dto), status: result.updated.status });
+    return result.updated;
   }
 
   async rotateToken(companyId: string, id: string, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const device = await this.deviceOrThrow(companyId, id);
     const cred = this.issueToken();
-    const updated = await this.prisma.railDevice.update({
-      where: { id }, data: { tokenHash: cred.hash, tokenPrefix: cred.prefix },
+    // Token rotation replaces the only credential the device holds, so the
+    // read that names it in the audit line and the write that replaces it are
+    // one context: the device cannot be renamed or revoked in between.
+    const { updated, deviceCode } = await this.prisma.withTenant(companyId, async (tx) => {
+      const device = await this.deviceOrThrow(companyId, id, tx);
+      const rotated = await tx.railDevice.update({
+        where: { id }, data: { tokenHash: cred.hash, tokenPrefix: cred.prefix },
+      });
+      // deviceCode leaves the context because the audit line below needs the
+      // name of what was rotated, not its new credential.
+      return { updated: rotated, deviceCode: device.deviceCode };
     });
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.TELEMETRY_DEVICE_TOKEN_ROTATED,
-      { type: RAIL_AUDIT_TARGET.TELEMETRY_DEVICE, id, name: device.deviceCode }, {});
+      { type: RAIL_AUDIT_TARGET.TELEMETRY_DEVICE, id, name: deviceCode }, {});
     return { device: updated, ingestToken: cred.token };
   }
 
   async listDevices(companyId: string) {
-    const [devices, openAlerts] = await Promise.all([
-      this.prisma.railDevice.findMany({ where: { companyId }, orderBy: { deviceCode: 'asc' } }),
-      this.prisma.railTelemetryAlert.groupBy({
-        by: ['deviceId'], where: { companyId, status: 'OPEN' }, _count: { _all: true },
-      }),
-    ]);
+    // Both halves are counts of the same tenant's data, and the list is only
+    // coherent if the device rows and the alert counts describe the same
+    // instant. One context is also simply the correct scope for both.
+    const [devices, openAlerts] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.railDevice.findMany({ where: { companyId }, orderBy: { deviceCode: 'asc' } }),
+        tx.railTelemetryAlert.groupBy({
+          by: ['deviceId'], where: { companyId, status: 'OPEN' }, _count: { _all: true },
+        }),
+      ]),
+    );
     const alertCount = new Map(openAlerts.map((a) => [a.deviceId, a._count._all]));
     const now = new Date();
     return devices.map((d) => ({
@@ -170,10 +189,33 @@ export class RailTelemetryService {
     }));
   }
 
-  async deviceOrThrow(companyId: string, id: string) {
-    const device = await this.prisma.railDevice.findFirst({ where: { id, companyId } });
+  /**
+   * `db` lets a caller that already holds a client read through it, so the
+   * device it then writes is the device it inspected. Falls back to opening a
+   * context when called without one.
+   */
+  async deviceOrThrow(companyId: string, id: string, db?: Prisma.TransactionClient) {
+    const run = (client: Prisma.TransactionClient) =>
+      client.railDevice.findFirst({ where: { id, companyId } });
+    const device = db ? await run(db) : await this.prisma.withTenant(companyId, run);
     if (!device) throw new NotFoundException('Telemetry device not found');
     return device;
+  }
+
+  /**
+   * The one read with no tenant, and the reason it is isolated in a method.
+   *
+   * A device presents its ingest token and is looked up BY it: `companyId` is
+   * a column on the row this returns, so there is nothing to open a context
+   * to until it does. Possession of the hash is the entitlement. Everything
+   * after this — the points, the last-known position, the alerts, the outbox
+   * — runs scoped to the companyId this produced, via `ingestPoints`.
+   *
+   * Kept as its own method so the exemption is one auditable line rather than
+   * an inline query indistinguishable from a scoping mistake.
+   */
+  private async lookupByTokenHash(hash: string) {
+    return this.prisma.railDevice.findUnique({ where: { tokenHash: hash } });
   }
 
   // ── Ingest ───────────────────────────────────────────────────────────────
@@ -182,7 +224,7 @@ export class RailTelemetryService {
   async ingestByToken(token: string, points: TelemetryPointDto[]): Promise<IngestResult> {
     if (!token) throw new UnauthorizedException('Missing X-Device-Token.');
     const hash = hashToken(token);
-    const device = await this.prisma.railDevice.findUnique({ where: { tokenHash: hash } });
+    const device = await this.lookupByTokenHash(hash);
     if (!device) throw new UnauthorizedException('Unknown device token.');
     if (device.status !== 'ACTIVE') throw new ForbiddenException(`Device ${device.deviceCode} is ${device.status}; ingest refused.`);
     return this.ingestPoints(device.companyId, [{ device, points }]);
@@ -200,7 +242,9 @@ export class RailTelemetryService {
   async ingestBulk(companyId: string, rows: Array<TelemetryPointDto & { deviceCode: string }>, _actor: RailActor): Promise<IngestResult> {
     await this.assertEntitled(companyId);
     const codes = [...new Set(rows.map((r) => r.deviceCode))];
-    const devices = await this.prisma.railDevice.findMany({ where: { companyId, deviceCode: { in: codes } } });
+    const devices = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railDevice.findMany({ where: { companyId, deviceCode: { in: codes } } }),
+    );
     const byCode = new Map(devices.map((d) => [d.deviceCode, d]));
     const missing = codes.filter((c) => !byCode.has(c));
     if (missing.length) throw new BadRequestException(`Unknown device codes: ${missing.join(', ')}`);
@@ -305,25 +349,35 @@ export class RailTelemetryService {
   // ── Queries ──────────────────────────────────────────────────────────────
 
   async points(companyId: string, deviceId: string, opts: { from?: Date; to?: Date; limit?: number }) {
-    await this.deviceOrThrow(companyId, deviceId);
-    return this.prisma.railTelemetryPoint.findMany({
-      where: {
-        companyId, deviceId,
-        ...(opts.from || opts.to ? { recordedAt: { ...(opts.from ? { gte: opts.from } : {}), ...(opts.to ? { lte: opts.to } : {}) } } : {}),
-      },
-      orderBy: { recordedAt: 'desc' },
-      take: Math.min(opts.limit ?? 200, 2000),
+    // The device check authorises the read, so both are one context: a device
+    // revoked after the check must not still serve a page of its trail.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.deviceOrThrow(companyId, deviceId, tx);
+      return tx.railTelemetryPoint.findMany({
+        where: {
+          companyId, deviceId,
+          ...(opts.from || opts.to ? { recordedAt: { ...(opts.from ? { gte: opts.from } : {}), ...(opts.to ? { lte: opts.to } : {}) } } : {}),
+        },
+        orderBy: { recordedAt: 'desc' },
+        take: Math.min(opts.limit ?? 200, 2000),
+      });
     });
   }
 
   /** Movement summary over a window: distance (haversine over the trail), speeds, freshness. */
   async summary(companyId: string, deviceId: string, sinceHours = 24) {
-    const device = await this.deviceOrThrow(companyId, deviceId);
     const since = new Date(Date.now() - Math.min(Math.max(sinceHours, 1), 24 * 30) * 3_600_000);
-    const rows = await this.prisma.railTelemetryPoint.findMany({
-      where: { companyId, deviceId, recordedAt: { gte: since } },
-      orderBy: { recordedAt: 'asc' },
-      select: { lat: true, lng: true, speedKph: true, recordedAt: true },
+    // The summary describes one device over one window, so the device and its
+    // trail are read together — a trail read against a device that has since
+    // been reassigned would be a summary of somebody else's movement.
+    const { device, rows } = await this.prisma.withTenant(companyId, async (tx) => {
+      const d = await this.deviceOrThrow(companyId, deviceId, tx);
+      const trail = await tx.railTelemetryPoint.findMany({
+        where: { companyId, deviceId, recordedAt: { gte: since } },
+        orderBy: { recordedAt: 'asc' },
+        select: { lat: true, lng: true, speedKph: true, recordedAt: true },
+      });
+      return { device: d, rows: trail };
     });
     const speeds = rows.map((r) => r.speedKph).filter((s): s is number => s != null);
     return {
@@ -338,16 +392,18 @@ export class RailTelemetryService {
   }
 
   listAlerts(companyId: string, filters: { status?: RailAlertStatus; deviceId?: string } = {}) {
-    return this.prisma.railTelemetryAlert.findMany({
-      where: {
-        companyId,
-        ...(filters.status ? { status: filters.status } : { status: { in: ['OPEN', 'ACKNOWLEDGED'] } }),
-        ...(filters.deviceId ? { deviceId: filters.deviceId } : {}),
-      },
-      orderBy: { raisedAt: 'desc' },
-      take: 200,
-      include: { device: { select: { deviceCode: true, label: true, wagonNumber: true } } },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.railTelemetryAlert.findMany({
+        where: {
+          companyId,
+          ...(filters.status ? { status: filters.status } : { status: { in: ['OPEN', 'ACKNOWLEDGED'] } }),
+          ...(filters.deviceId ? { deviceId: filters.deviceId } : {}),
+        },
+        orderBy: { raisedAt: 'desc' },
+        take: 200,
+        include: { device: { select: { deviceCode: true, label: true, wagonNumber: true } } },
+      }),
+    );
   }
 
   async acknowledgeAlert(companyId: string, id: string, actor: RailActor, note?: string) {
@@ -359,12 +415,16 @@ export class RailTelemetryService {
   }
 
   private async alertTransition(companyId: string, id: string, actor: RailActor, to: 'ACKNOWLEDGED' | 'RESOLVED', patch: Prisma.RailTelemetryAlertUpdateInput, note?: string) {
-    const alert = await this.prisma.railTelemetryAlert.findFirst({ where: { id, companyId } });
-    if (!alert) throw new NotFoundException('Alert not found');
-    if (alert.status === 'RESOLVED' || (to === 'ACKNOWLEDGED' && alert.status === 'ACKNOWLEDGED')) {
-      throw new BadRequestException(`A ${alert.status} alert cannot become ${to}.`);
-    }
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+    // The alert read belongs INSIDE the context: `alert.status` is the state
+    // the compare-and-set below is made against, so it has to be the state at
+    // the instant of the write. Read first and a concurrent acknowledgement
+    // makes the guard stale — the write then lands on a state nobody checked.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const alert = await tx.railTelemetryAlert.findFirst({ where: { id, companyId } });
+      if (!alert) throw new NotFoundException('Alert not found');
+      if (alert.status === 'RESOLVED' || (to === 'ACKNOWLEDGED' && alert.status === 'ACKNOWLEDGED')) {
+        throw new BadRequestException(`A ${alert.status} alert cannot become ${to}.`);
+      }
       // Compare-and-set on the status the guard above was checked against.
       // Two controllers acknowledging the same alert used to both write and
       // both publish, so the same alert went out twice with different
@@ -382,11 +442,13 @@ export class RailTelemetryService {
       await this.outbox.enqueue(tx, companyId, 'rail.telemetry.alert_updated', {
         alertId: id, kind: alert.kind, from: alert.status, to, note: note ?? null,
       });
-      return u;
+      // `kind` and the prior status leave the context because the audit line
+      // below names what moved and from where, and cannot read them inside.
+      return { updated: u, kind: alert.kind, from: alert.status };
     });
     await this.record(companyId, actor,
       to === 'RESOLVED' ? RAIL_AUDIT_ACTION.TELEMETRY_ALERT_RESOLVED : RAIL_AUDIT_ACTION.TELEMETRY_ALERT_ACKNOWLEDGED,
-      { type: RAIL_AUDIT_TARGET.TELEMETRY_ALERT, id, name: alert.kind }, { from: alert.status, to, note: note ?? null });
-    return updated;
+      { type: RAIL_AUDIT_TARGET.TELEMETRY_ALERT, id, name: result.kind }, { from: result.from, to, note: note ?? null });
+    return result.updated;
   }
 }

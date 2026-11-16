@@ -94,6 +94,15 @@ export const IDENTITY_FIELDS = [
   'phone',
   'apiKey',
   'shareToken',
+  /**
+   * A telemetry device looks ITSELF up by the hash of its ingest token
+   * (X-Device-Token) before any tenant is known: `RailDevice.companyId` is a
+   * column on the row this read returns, so there is nothing to set a context
+   * to until it does. Possession of the token is the entitlement, and every
+   * write that follows goes through `ingestPoints`, which is scoped to the
+   * companyId this read produced.
+   */
+  'tokenHash',
 ];
 
 /**
