@@ -1305,7 +1305,7 @@ describe('tenant context on every read (RLS phase-2 ready)', () => {
       corridorCode: 'COR-ORE', originYardCode: 'YARD-A', destinationYardCode: 'YARD-B',
       requestedFrom: at(30).toISOString(), requestedUntil: at(60).toISOString(),
       trainsPerWeek: 4, isDangerousGoods: false,
-    } as any, MANAGER, NOW);
+    } as any, MANAGER);
 
     expect(contexts(h).every((t: string) => t === 'A')).toBe(true);
   });

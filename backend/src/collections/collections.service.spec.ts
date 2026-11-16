@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
-import { CollectionStatus } from '@prisma/client';
+import { CollectionStatus, Prisma } from '@prisma/client';
 import { CollectionsService } from './collections.service';
 
 let lastTenantContext: string | null = null;
@@ -268,7 +268,10 @@ describe('CollectionsService — tenant context on every operation', () => {
     // Handed a client, it must join that context rather than opening a second
     // transaction inside the caller's.
     const { service, prisma, tx } = makeHarness();
-    await service.findOne('collection-1', 'company-1', tx);
+    // The harness's client is a hand-built mock; the service's parameter is
+    // Prisma's real transaction client. The double is what the production
+    // code is handed at runtime, so the cast is the test's, not the code's.
+    await service.findOne('collection-1', 'company-1', tx as unknown as Prisma.TransactionClient);
 
     expect(prisma.withTenant).not.toHaveBeenCalled();
     expect(tx.collection.findFirst).toHaveBeenCalled();
