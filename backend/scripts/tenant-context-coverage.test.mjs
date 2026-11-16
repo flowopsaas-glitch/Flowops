@@ -425,3 +425,99 @@ test('the committed baseline leaves no headroom', () => {
       'that gap is silent headroom for regressions. Re-record with --update-baseline.',
   );
 });
+
+// ── Receivers are derived from the type, not from a name list ───────────────
+//
+// This script already treated an op written through a Prisma.TransactionClient
+// parameter as scoped by contract. What it could not do was SEE one: the
+// receiver list was hardcoded to prisma/tx/trx/db, so a parameter called
+// anything else was never matched at all — not reported bare, simply absent
+// from the count. Three real operations were invisible that way.
+//
+// The fix derives the receiver names from the type annotation. These tests pin
+// that, and pin the over-matching that the first attempt at it produced: an
+// empty receiver group matches `this.cache.delete(key)`, which is a Map.
+
+test('an op through a Prisma.TransactionClient parameter is counted', () => {
+  // The helper is called from inside withTenant, so the context is established
+  // by the caller rather than by anything at the call site.
+  const result = scan(`
+export class SampleService {
+  async save(companyId: string) {
+    return this.prisma.withTenant(companyId, (tx) => this.write(tx, 'x'));
+  }
+  private async write(client: Prisma.TransactionClient, id: string) {
+    return client.waybill.findFirst({ where: { id } });
+  }
+}
+  `);
+  const ops = result.findings.filter((f) => f.model === 'waybill');
+  assert.equal(
+    ops.length,
+    1,
+    'an op written through a transaction-client parameter must be visible, ' +
+      'however the parameter is named',
+  );
+  assert.notEqual(ops[0].class, 'bare');
+});
+
+test('the parameter ALONE scopes it, with no visible caller in the file', () => {
+  // Nothing here calls write(). The only evidence the tenant is real is the
+  // type annotation, which is exactly the contract being relied on: in this
+  // codebase a Prisma.TransactionClient is only ever obtained from withTenant.
+  const result = scan(`
+export class SampleService {
+  private async write(client: Prisma.TransactionClient, id: string) {
+    return client.waybill.findFirst({ where: { id } });
+  }
+}
+  `);
+  const ops = result.findings.filter((f) => f.model === 'waybill');
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].class, 'contextualised');
+  assert.match(ops[0].detail, /TransactionClient/);
+});
+
+test('the parameter name does not have to be one the scanner recognises', () => {
+  // `conn` is not in any receiver list. Visibility must come from the declared
+  // type, so a name chosen for readability cannot make an op disappear.
+  const result = scan(`
+export class SampleService {
+  async save(companyId: string) {
+    return this.prisma.withTenant(companyId, (tx) => this.write(tx, 'x'));
+  }
+  private async write(conn: Prisma.TransactionClient, id: string) {
+    return conn.waybill.findFirst({ where: { id } });
+  }
+}
+  `);
+  assert.equal(
+    result.findings.filter((f) => f.model === 'waybill').length,
+    1,
+    'a transaction client called `conn` must be matched: the type decides, not the name',
+  );
+});
+
+test('a method on a non-Prisma object is not mistaken for a query', () => {
+  // The over-matching regression: an empty receiver group turns the pattern
+  // into `anything.anything.delete(`, so Maps, caches and storage helpers all
+  // started reporting as tenant operations.
+  const result = scan(`
+export class SampleService {
+  private readonly cache = new Map<string, number>();
+  async geocode(key: string) {
+    if (this.cache.has(key)) this.cache.delete(key);
+    return this.localRunning.delete(key);
+  }
+}
+  `);
+  const bogus = result.findings.filter(
+    (f) => f.model === 'cache' || f.model === 'localRunning',
+  );
+  assert.deepEqual(
+    bogus,
+    [],
+    'a Map or a Set is not a Prisma delegate; matching it inflates the ' +
+      'operation count and invents findings',
+  );
+});

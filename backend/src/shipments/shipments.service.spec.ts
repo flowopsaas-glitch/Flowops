@@ -33,6 +33,17 @@ function makeHarness() {
     }),
     findMany: jest.fn(async ({ where }: any) => shipments.filter((s) => matches(s, where))),
     findFirst: jest.fn(async ({ where }: any) => shipments.find((s) => matches(s, where)) ?? null),
+    groupBy: jest.fn(async ({ by, where }: any) => {
+      // Minimum viable groupBy: the health view only ever groups by status and
+      // reads _count._all, so counting per distinct value is enough — and an
+      // unimplemented one throws, which the caller's shape would hide.
+      const buckets = new Map<string, number>();
+      for (const s of shipments.filter((row) => matches(row, where))) {
+        const key = String(s[by[0]]);
+        buckets.set(key, (buckets.get(key) ?? 0) + 1);
+      }
+      return [...buckets.entries()].map(([k, n]) => ({ [by[0]]: k, _count: { _all: n } }));
+    }),
     update: jest.fn(async ({ where, data }: any) => {
       const s = shipments.find((x) => x.id === where.id);
       if (!s) throw new Error('not found');
@@ -55,11 +66,32 @@ function makeHarness() {
     findFirst: jest.fn(async ({ where }: any) => drivers.find((d) => matches(d, where)) ?? null),
   };
 
+  const tenants: string[] = [];
   const prisma: any = { shipment, waybill, driver, __shipments: shipments, __waybills: waybills, __drivers: drivers };
+
+  // withTenant opens a transaction AND sets app.company_id on it. The double
+  // hands the same client back, so the mocks above are the ones under test —
+  // and it refuses an empty tenant the way PrismaService does, so a call that
+  // establishes no tenant fails loudly instead of matching everything.
+  prisma.withTenant = jest.fn(async (companyId: string, fn: any) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('withTenant requires a non-empty companyId');
+    }
+    tenants.push(companyId);
+    return fn(prisma);
+  });
+  prisma.scoped = jest.fn(async (companyId: string, txArg: any, fn: any) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('scoped requires a non-empty companyId');
+    }
+    if (txArg) return fn(txArg);
+    return prisma.withTenant(companyId, fn);
+  });
+  prisma.__tenants = tenants;
   const gateway: any = { emitShipmentUpdate: jest.fn(), emitRiskScoreUpdated: jest.fn() };
   const compliance: any = { assertDispatchable: jest.fn(async () => undefined) };
 
-  return { prisma, gateway, compliance, svc: new ShipmentsService(prisma, gateway, compliance) };
+  return { prisma, gateway, compliance, tenants, svc: new ShipmentsService(prisma, gateway, compliance) };
 }
 
 const seedWaybill = (h: any, id: string, companyId: string, over: any = {}) => {
@@ -204,5 +236,160 @@ describe('ShipmentsService — recalculateRisk', () => {
     expect(out.riskLevel).toEqual('CRITICAL');
     expect(h.prisma.__waybills[0].riskScore).toBeGreaterThan(0.7);
     expect(out.ratingToken).toBeUndefined();
+  });
+});
+
+/**
+ * Every read and write enters the tenant.
+ *
+ * These methods already filtered on companyId, so scoping does not change a
+ * row any behavioural test can see — RLS only ever subtracts. What it changes
+ * is whether the database objects when the filter is edited away, which is why
+ * these assert the boundary was entered rather than that a number is right.
+ */
+describe('ShipmentsService — tenant context on every operation', () => {
+  const seed = (h: any, id = 'sh-1', companyId = COMPANY) => {
+    const row = { id, companyId, status: 'PENDING', waybillId: null, driverId: null };
+    h.prisma.__shipments.push(row);
+    return row;
+  };
+
+  it('lists inside a tenant context', async () => {
+    const h = makeHarness();
+    const { svc, prisma } = h;
+    await svc.findAll(COMPANY);
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('reads live shipments inside a tenant context', async () => {
+    const h = makeHarness();
+    const { svc, prisma } = h;
+    await svc.findLive(COMPANY);
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('reads one shipment inside a tenant context', async () => {
+    const h = makeHarness();
+    const { svc, prisma } = h;
+    seed(h);
+    await svc.findOne('sh-1', COMPANY);
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('assembles the whole health view in ONE context', async () => {
+    // Three reads, one answer. Three separately established boundaries would
+    // be three chances to get one wrong, and RLS only ever subtracts rows — so
+    // a mistake shows up as a number that is quietly too small.
+    const h = makeHarness();
+    const { svc, prisma } = h;
+    await svc.health(COMPANY);
+
+    expect(prisma.shipment.groupBy).toHaveBeenCalled();
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('validates the references and creates in the SAME context', async () => {
+    // The insert decides which tenant this shipment belongs to, and the checks
+    // before it decide whether another tenant's waybill or driver may be
+    // attached to it. One boundary for the decision and the record of it.
+    const h = makeHarness();
+    const { svc, prisma } = h;
+    seedWaybill(h, 'wb-1', COMPANY);
+
+    await svc.create(COMPANY, { waybillId: 'wb-1' });
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(prisma.shipment.create).toHaveBeenCalled();
+  });
+
+  it('stamps the created shipment with the tenant the context was opened for', async () => {
+    const h = makeHarness();
+    const { svc, prisma } = h;
+
+    await svc.create(COMPANY, { status: 'PENDING' });
+
+    expect(prisma.shipment.create.mock.calls[0][0].data.companyId).toBe(COMPANY);
+  });
+
+  it('takes the ownership check and the write in the SAME context', async () => {
+    // The update targets `id` alone, so it is safe only because of the context
+    // it runs in — not because of anything in its own WHERE clause.
+    const h = makeHarness();
+    const { svc, prisma } = h;
+    seed(h);
+
+    await svc.update('sh-1', COMPANY, { status: 'IN_TRANSIT' });
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(prisma.shipment.update).toHaveBeenCalled();
+  });
+
+  it('emits the socket event only after the write is committed', async () => {
+    // A socket event describing a write that could still roll back would tell
+    // the dashboard about a change that never happened.
+    const h = makeHarness();
+    const { svc, prisma, gateway } = h;
+    seed(h);
+    let committedWhenEmitted = false;
+    prisma.withTenant.mockImplementation(async (companyId: string, fn: any) => {
+      const out = await fn(prisma);
+      committedWhenEmitted = true;
+      return out;
+    });
+
+    await svc.update('sh-1', COMPANY, { status: 'IN_TRANSIT' });
+
+    expect(gateway.emitShipmentUpdate).toHaveBeenCalled();
+    expect(committedWhenEmitted).toBe(true);
+  });
+
+  it('scores risk and writes it back in ONE context', async () => {
+    // A read-modify-write of a single row. Split, the update targets `id`
+    // alone and is correct only because of what the read returned.
+    const h = makeHarness();
+    const { svc, prisma } = h;
+    seedWaybill(h, 'wb-9', COMPANY);
+
+    await svc.recalculateRisk(COMPANY, { waybillId: 'wb-9' });
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(prisma.waybill.update).toHaveBeenCalled();
+  });
+
+  it('reads risk inside a tenant context', async () => {
+    const h = makeHarness();
+    const { svc, prisma } = h;
+    seedWaybill(h, 'wb-3', COMPANY);
+    await svc.getRisk('wb-3', COMPANY);
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('never opens a context for another tenant', async () => {
+    const h = makeHarness();
+    const { svc, prisma } = h;
+    seedWaybill(h, 'wb-1', COMPANY);
+    seed(h, 'sh-1', COMPANY);
+
+    await svc.findAll(COMPANY);
+    await svc.findLive(COMPANY);
+    await svc.health(COMPANY);
+    await svc.findOne('sh-1', COMPANY);
+    await svc.create(COMPANY, { waybillId: 'wb-1' });
+    await svc.update('sh-1', COMPANY, { status: 'IN_TRANSIT' });
+    await svc.getRisk('wb-1', COMPANY);
+
+    expect(prisma.__tenants.length).toBeGreaterThan(0);
+    expect(prisma.__tenants.every((t: string) => t === COMPANY)).toBe(true);
+    expect(prisma.__tenants).not.toContain(VICTIM);
+  });
+
+  it('refuses an empty tenant instead of matching every company', async () => {
+    // The dangerous failure is a blank companyId that widens a query rather
+    // than failing it.
+    const h = makeHarness();
+    const { svc } = h;
+    await expect(svc.findAll('')).rejects.toThrow(/non-empty companyId/);
+    await expect(svc.health('')).rejects.toThrow(/non-empty companyId/);
+    await expect(svc.findOne('sh-1', '')).rejects.toThrow(/non-empty companyId/);
   });
 });

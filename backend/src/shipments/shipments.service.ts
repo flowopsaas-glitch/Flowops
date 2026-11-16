@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { Prisma } from '@prisma/client';
 import { EventsGateway } from '../gateway/events.gateway';
 import { pickAllowed } from '../common/pick-allowed.util';
 import { assertFleetDispatchAllowed } from '../fleet-maintenance/fleet-compliance';
@@ -32,16 +33,26 @@ export class ShipmentsService {
    * When a driver is being (re)assigned, the shared compliance policy applies —
    * this is a dispatch decision however it is made.
    */
-  private async assertReferences(companyId: string, data: any, assigningDriver: boolean) {
+  private async assertReferences(
+    companyId: string,
+    data: any,
+    assigningDriver: boolean,
+    // The client to read through. Deliberately required rather than defaulted
+    // to this.prisma: both callers hold a tenant context, and a default would
+    // leave a live code path that validates references OUTSIDE one — the
+    // check that decides whether another tenant's waybill or driver may be
+    // attached to this tenant's shipment.
+    client: Prisma.TransactionClient | PrismaService,
+  ) {
     if (data.waybillId) {
-      const waybill = await this.prisma.waybill.findFirst({
+      const waybill = await client.waybill.findFirst({
         where: { id: data.waybillId, companyId },
         select: { id: true },
       });
       if (!waybill) throw new BadRequestException('waybillId does not belong to this company');
     }
     if (data.driverId) {
-      const driver = await this.prisma.driver.findFirst({
+      const driver = await client.driver.findFirst({
         where: { id: data.driverId, companyId },
         select: {
           id: true, companyId: true, currentKm: true, nextServiceKm: true, nextServiceDate: true,
@@ -62,25 +73,27 @@ export class ShipmentsService {
   async findAll(companyId: string, query?: any) {
     const where: any = { companyId };
     if (query?.status) where.status = query.status;
-    return this.prisma.shipment.findMany({
-      where,
-      include: {
-        waybill: { select: { trackingNumber: true, recipientName: true, recipientAddress: true } },
-        driver: { select: { name: true, phone: true, vehicleType: true } },
-      },
-      orderBy: { updatedAt: 'desc' },
-      take: 200,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.shipment.findMany({
+        where,
+        include: {
+          waybill: { select: { trackingNumber: true, recipientName: true, recipientAddress: true } },
+          driver: { select: { name: true, phone: true, vehicleType: true } },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 200,
+      }));
   }
 
   async findLive(companyId: string) {
-    return this.prisma.shipment.findMany({
-      where: { companyId, status: 'IN_TRANSIT' },
-      include: {
-        waybill: { select: { trackingNumber: true, recipientName: true, recipientAddress: true, status: true } },
-        driver: { select: { id: true, name: true, phone: true, lastLat: true, lastLng: true } },
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.shipment.findMany({
+        where: { companyId, status: 'IN_TRANSIT' },
+        include: {
+          waybill: { select: { trackingNumber: true, recipientName: true, recipientAddress: true, status: true } },
+          driver: { select: { id: true, name: true, phone: true, lastLat: true, lastLng: true } },
+        },
+      }));
   }
 
   /**
@@ -95,27 +108,35 @@ export class ShipmentsService {
     const STALL_HOURS = 24;
     const d30 = new Date(now - 30 * 86_400_000);
 
-    const [byStatus, inTransit, deliveredRecent] = await Promise.all([
-      this.prisma.shipment.groupBy({
-        by: ['status'],
-        where: { companyId },
-        _count: { _all: true },
-      }),
-      this.prisma.shipment.findMany({
-        where: { companyId, status: 'IN_TRANSIT' },
-        select: {
-          id: true, estimatedDelivery: true, updatedAt: true, createdAt: true,
-          waybill: { select: { trackingNumber: true, recipientName: true, recipientAddress: true } },
-          driver: { select: { name: true } },
-        },
-        orderBy: { updatedAt: 'asc' },
-        take: 500,
-      }),
-      this.prisma.shipment.findMany({
-        where: { companyId, status: 'DELIVERED', deliveredAt: { gte: d30 } },
-        select: { createdAt: true, deliveredAt: true },
-      }),
-    ]);
+    // One context for the whole movement view. Three reads, one answer, one
+    // tenant boundary — three separately established boundaries would be three
+    // chances to get one wrong, and RLS only ever subtracts rows, so a mistake
+    // here shows up as a number that is quietly too small.
+    const [byStatus, inTransit, deliveredRecent] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.shipment.groupBy({
+            by: ['status'],
+            where: { companyId },
+            _count: { _all: true },
+          }),
+          tx.shipment.findMany({
+            where: { companyId, status: 'IN_TRANSIT' },
+            select: {
+              id: true, estimatedDelivery: true, updatedAt: true, createdAt: true,
+              waybill: { select: { trackingNumber: true, recipientName: true, recipientAddress: true } },
+              driver: { select: { name: true } },
+            },
+            orderBy: { updatedAt: 'asc' },
+            take: 500,
+          }),
+          tx.shipment.findMany({
+            where: { companyId, status: 'DELIVERED', deliveredAt: { gte: d30 } },
+            select: { createdAt: true, deliveredAt: true },
+          }),
+        ]),
+    );
 
     const statusCounts: Record<string, number> = { PENDING: 0, IN_TRANSIT: 0, DELIVERED: 0, FAILED: 0 };
     for (const r of byStatus) statusCounts[r.status] = r._count._all;
@@ -170,37 +191,53 @@ export class ShipmentsService {
   }
 
   async findOne(id: string, companyId: string) {
-    const s = await this.prisma.shipment.findFirst({
-      where: { id, companyId },
-      include: { waybill: true, driver: true },
-    });
+    const s = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipment.findFirst({
+        where: { id, companyId },
+        include: { waybill: true, driver: true },
+      }));
     if (!s) throw new NotFoundException('Shipment not found');
     return s;
   }
 
   async create(companyId: string, dto: any) {
     const data = pickAllowed(dto, SHIPMENT_FIELDS) as any;
-    await this.assertReferences(companyId, data, Boolean(data.driverId));
-    return this.prisma.shipment.create({ data: { ...data, companyId } as any });
+    // Validating the references and writing the row share one context. The
+    // insert decides which tenant this shipment belongs to, and the checks
+    // above decide whether another tenant's waybill or driver may be attached
+    // to it — one boundary for the decision and the record of it.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      await this.assertReferences(companyId, data, Boolean(data.driverId), tx);
+      return tx.shipment.create({ data: { ...data, companyId } as any });
+    });
   }
 
   async update(id: string, companyId: string, dto: any) {
-    // Tenant-scoped: verify the shipment belongs to the caller before mutating.
-    const owned = await this.prisma.shipment.findFirst({
-      where: { id, companyId },
-      select: { id: true, driverId: true },
-    });
-    if (!owned) throw new NotFoundException('Shipment not found');
-
     const data = pickAllowed(dto, SHIPMENT_FIELDS) as any;
-    // A driver change on this endpoint IS a dispatch: same references check and
-    // same compliance policy as auto-dispatch. Re-setting the same driver is a
-    // no-op, not a new dispatch.
-    const assigning = Boolean(data.driverId) && data.driverId !== owned.driverId;
-    await this.assertReferences(companyId, data, assigning);
-    const updated = await this.prisma.shipment.update({ where: { id }, data });
-    // Live-refresh the operations dashboard / live map (the frontend's
-    // premium socket listens for `shipment-status-changed`).
+
+    // Ownership, reference validation and the write run in ONE context. They
+    // are one decision: "may this tenant attach these references to this
+    // shipment, and record it". Split across contexts, the write at the end
+    // targets `id` alone — safe only because of what the read above returned,
+    // which is an argument about this code rather than a fact about the row.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.shipment.findFirst({
+        where: { id, companyId },
+        select: { id: true, driverId: true },
+      });
+      if (!owned) throw new NotFoundException('Shipment not found');
+
+      // A driver change on this endpoint IS a dispatch: same references check
+      // and same compliance policy as auto-dispatch. Re-setting the same
+      // driver is a no-op, not a new dispatch.
+      const assigning = Boolean(data.driverId) && data.driverId !== owned.driverId;
+      await this.assertReferences(companyId, data, assigning, tx);
+      return tx.shipment.update({ where: { id }, data });
+    });
+
+    // Emitted AFTER the transaction commits, not inside it: a socket event
+    // describing a write that could still roll back would tell the dashboard
+    // about a change that never happened.
     this.safeEmit(() => this.gateway.emitShipmentUpdate(companyId, {
       id: updated.id,
       waybillId: updated.waybillId,
@@ -211,7 +248,8 @@ export class ShipmentsService {
   }
 
   async getRisk(waybillId: string, companyId: string) {
-    const waybill = await this.prisma.waybill.findFirst({ where: { id: waybillId, companyId } });
+    const waybill = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
     if (!waybill) throw new NotFoundException('Waybill not found');
     return { riskLevel: waybill.riskLevel, riskScore: waybill.riskScore, riskNotes: waybill.riskNotes };
   }
@@ -225,43 +263,54 @@ export class ShipmentsService {
     const waybillId = typeof dto?.waybillId === 'string' ? dto.waybillId.trim() : '';
     if (!waybillId) throw new BadRequestException('waybillId is required');
 
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: waybillId, companyId },
-    });
-    if (!waybill) throw new NotFoundException('Waybill not found');
+    // The score is computed from the row and written back to it, so the read
+    // and the write share one context. Written apart, the update targets `id`
+    // alone and is correct only because of what the read above returned —
+    // which is an argument about this method, not a fact about the row.
+    //
+    // (Scoping still does not make the pair atomic: withTenant sets no
+    // isolation level, so another request can change the waybill between the
+    // read and the write. The last writer wins, as it did before. What the
+    // context adds is that neither statement can reach another tenant.)
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const waybill = await tx.waybill.findFirst({
+        where: { id: waybillId, companyId },
+      });
+      if (!waybill) throw new NotFoundException('Waybill not found');
 
-    // Rule-based risk scoring engine (replaces ML stub)
-    let score = 0;
-    const notes: string[] = [];
+      // Rule-based risk scoring engine (replaces ML stub)
+      let score = 0;
+      const notes: string[] = [];
 
-    // Factor 1: COD amount (high COD = higher risk of disputes/fraud)
-    if (waybill.codAmount && waybill.codAmount > 5000) { score += 20; notes.push('High COD amount (>R5000)'); }
-    else if (waybill.codAmount && waybill.codAmount > 2000) { score += 10; notes.push('Moderate COD amount'); }
+      // Factor 1: COD amount (high COD = higher risk of disputes/fraud)
+      if (waybill.codAmount && waybill.codAmount > 5000) { score += 20; notes.push('High COD amount (>R5000)'); }
+      else if (waybill.codAmount && waybill.codAmount > 2000) { score += 10; notes.push('Moderate COD amount'); }
 
-    // Factor 2: Delivery attempts (multiple failures = escalating risk)
-    if (waybill.attemptCount >= 3) { score += 35; notes.push('Max delivery attempts reached'); }
-    else if (waybill.attemptCount >= 2) { score += 20; notes.push('Multiple delivery attempts'); }
-    else if (waybill.attemptCount >= 1) { score += 10; notes.push('Previous failed attempt'); }
+      // Factor 2: Delivery attempts (multiple failures = escalating risk)
+      if (waybill.attemptCount >= 3) { score += 35; notes.push('Max delivery attempts reached'); }
+      else if (waybill.attemptCount >= 2) { score += 20; notes.push('Multiple delivery attempts'); }
+      else if (waybill.attemptCount >= 1) { score += 10; notes.push('Previous failed attempt'); }
 
-    // Factor 3: Address quality (missing geocoding = harder to deliver)
-    if (!waybill.recipientLat || !waybill.recipientLng) { score += 15; notes.push('Address not geocoded'); }
+      // Factor 3: Address quality (missing geocoding = harder to deliver)
+      if (!waybill.recipientLat || !waybill.recipientLng) { score += 15; notes.push('Address not geocoded'); }
 
-    // Factor 4: Age (older undelivered waybills are higher risk)
-    const ageDays = Math.floor((Date.now() - new Date(waybill.createdAt).getTime()) / 86_400_000);
-    if (ageDays > 7 && waybill.status !== 'DELIVERED') { score += 20; notes.push(`Aging ${ageDays} days without delivery`); }
-    else if (ageDays > 3 && waybill.status !== 'DELIVERED') { score += 10; notes.push(`${ageDays} days old`); }
+      // Factor 4: Age (older undelivered waybills are higher risk)
+      const ageDays = Math.floor((Date.now() - new Date(waybill.createdAt).getTime()) / 86_400_000);
+      if (ageDays > 7 && waybill.status !== 'DELIVERED') { score += 20; notes.push(`Aging ${ageDays} days without delivery`); }
+      else if (ageDays > 3 && waybill.status !== 'DELIVERED') { score += 10; notes.push(`${ageDays} days old`); }
 
-    // Factor 5: Return-to-sender flagged
-    if (waybill.returnToSender) { score += 30; notes.push('Marked for return-to-sender'); }
+      // Factor 5: Return-to-sender flagged
+      if (waybill.returnToSender) { score += 30; notes.push('Marked for return-to-sender'); }
 
-    // Normalize to 0-1 scale and assign risk level
-    const riskScore = Math.min(score / 100, 1.0);
-    const riskLevel = riskScore >= 0.7 ? 'CRITICAL' : riskScore >= 0.5 ? 'HIGH' : riskScore >= 0.25 ? 'MEDIUM' : 'LOW';
-    const riskNotes = notes.length > 0 ? notes.join('; ') : 'No risk factors detected';
+      // Normalize to 0-1 scale and assign risk level
+      const riskScore = Math.min(score / 100, 1.0);
+      const riskLevel = riskScore >= 0.7 ? 'CRITICAL' : riskScore >= 0.5 ? 'HIGH' : riskScore >= 0.25 ? 'MEDIUM' : 'LOW';
+      const riskNotes = notes.length > 0 ? notes.join('; ') : 'No risk factors detected';
 
-    const updated = await this.prisma.waybill.update({
-      where: { id: waybillId },
-      data: { riskScore, riskLevel, riskNotes },
+      return tx.waybill.update({
+        where: { id: waybillId },
+        data: { riskScore, riskLevel, riskNotes },
+      });
     });
 
     this.safeEmit(() => this.gateway.emitRiskScoreUpdated(companyId, {

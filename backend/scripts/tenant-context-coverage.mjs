@@ -85,8 +85,33 @@ const OPS = [
 // -- including every aiEvent write in competitive-intelligence, which is a
 // tenant table. A coverage figure that omits the calls it cannot see is worse
 // than no figure, because it reports a module as done when it is not.
-const CLIENT = String.raw`(?:this\.)?(?:prisma|tx|trx|db)(?:\s+as\s+any\s*\))?\.(\w+)(?:\s+as\s+any\s*\))?\.(?:${OPS.join('|')})\s*\(`;
-const CALL = new RegExp(CLIENT, 'g');
+const CLIENT = String.raw`(?:this\.)?(?:__RECEIVERS__)(?:\s+as\s+any\s*\))?\.(\w+)(?:\s+as\s+any\s*\))?\.(?:${OPS.join('|')})\s*\(`;
+const BASE_RECEIVERS = ['prisma', 'tx', 'trx', 'db'];
+
+/**
+ * The call matcher for one file.
+ *
+ * Receivers are DERIVED, not just listed. This script already treats an op
+ * written through a `Prisma.TransactionClient` parameter as scoped by
+ * contract -- but the receiver list was hardcoded, so a parameter named
+ * anything other than prisma/tx/trx/db was never matched at all and the rule
+ * could not fire. Two real call sites were invisible that way (a reference
+ * check in disbursements, two in shipments): not reported bare, simply not
+ * counted at all.
+ *
+ * Renaming a parameter to `tx` so the scanner can see it is a workaround that
+ * expires the first time somebody picks a better name. Deriving the names from
+ * the type annotation makes visibility a property of the code, not of a
+ * convention nobody wrote down.
+ */
+function callFor(extraReceivers) {
+  const names = [...BASE_RECEIVERS, ...extraReceivers]
+    .filter((n) => /^[A-Za-z_$][\w$]*$/.test(n))
+    .join('|');
+  return new RegExp(CLIENT.replace('__RECEIVERS__', names), 'g');
+}
+
+const CALL = callFor([]);
 
 // ── Tenant tables, derived from the schema ──────────────────────────────────
 // Read rather than listed, so a new tenant model shows up here automatically
@@ -278,7 +303,7 @@ for (const file of files) {
     txClientParams.add(m[1]);
   }
 
-  for (const match of scan.matchAll(CALL)) {
+  for (const match of scan.matchAll(callFor(txClientParams))) {
     const model = match[1];
     if (!tenants.has(model)) continue; // not a tenant table: RLS does not apply
     const op = match[0].match(/\.(\w+)\s*\($/)?.[1] ?? '?';
