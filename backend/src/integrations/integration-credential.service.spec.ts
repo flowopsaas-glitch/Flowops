@@ -238,6 +238,27 @@ describe('IntegrationCredentialService — tenant context', () => {
     expect(prisma.__rows[0].companyId).toBe(COMPANY);
   });
 
+  it('lists every provider in ONE transaction', async () => {
+    // The map is concurrent, so the obvious shape is three connections at once
+    // to answer one request — and it grows with every provider added.
+    const prisma = makePrisma();
+    const all = await build(prisma).list(COMPANY);
+
+    expect(all).toHaveLength(3);
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('lists only the calling tenant’s connection state', async () => {
+    const prisma = makePrisma();
+    await save(build(prisma), COMPANY);
+
+    const all: any[] = await build(prisma).list(COMPANY);
+    const whatsapp = all.find((p) => p.provider === 'whatsapp');
+
+    expect(whatsapp.connected).toBe(true);
+    expect(all.filter((p) => p.connected)).toHaveLength(1);
+  });
+
   it('removes only the row belonging to the calling tenant', async () => {
     const prisma = makePrisma();
     await save(build(prisma), COMPANY);

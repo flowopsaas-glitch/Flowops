@@ -107,9 +107,9 @@ export class IntegrationCredentialService {
   // ── Reads ────────────────────────────────────────────────────────────────
 
   /** Client-safe view of one provider (no secret material). */
-  async getMasked(companyId: string, provider: ProviderId) {
+  async getMasked(companyId: string, provider: ProviderId, db?: any) {
     const spec = this.spec(provider);
-    const row = await this.prisma.withTenant(companyId, async (tx) =>
+    const row = await this.prisma.scoped(companyId, db, async (tx) =>
       (tx as any).integrationCredential.findUnique({
         where: { companyId_provider: { companyId, provider } },
       }),
@@ -134,7 +134,12 @@ export class IntegrationCredentialService {
   /** Masked view of every provider for a tenant. */
   async list(companyId: string) {
     const providers = Object.keys(PROVIDERS) as ProviderId[];
-    return Promise.all(providers.map((p) => this.getMasked(companyId, p)));
+    // One transaction for all three. The map is concurrent, so the obvious
+    // shape — each getMasked opening its own — is three pooled connections at
+    // once to answer one request, and it grows with every provider added.
+    return this.prisma.withTenant(companyId, async (tx) =>
+      Promise.all(providers.map((p) => this.getMasked(companyId, p, tx))),
+    );
   }
 
   // ── Write ──────────────────────────────────────────────────────────────────
@@ -151,15 +156,21 @@ export class IntegrationCredentialService {
     values: Record<string, any>,
   ) {
     const spec = this.spec(provider);
-    // The read and the write are one operation on one row, so they share a
-    // transaction.
+    // Read the row before merging into it, inside a tenant context.
     //
-    // This matters more here than in most places because secrets merge: the
-    // new ciphertext is built from the values read out of `existing`. Read in
-    // one transaction and written in another, two concurrent saves would each
-    // merge their own fields over the other's starting point, and the loser's
-    // secret — an API key the tenant believes is set — would be gone with no
-    // error anywhere. Scoping is the smaller half of the reason.
+    // What this does NOT do is prevent a lost update. Secrets are merged
+    // client-side: the new ciphertext is built from the values read here, so
+    // two concurrent saves both read the same starting point and the later
+    // write silently discards the earlier one — an API key the tenant believes
+    // is set, gone with no error anywhere. Putting the read and the write in
+    // ONE transaction would not fix that either; at read committed both still
+    // see the same row and both still write.
+    //
+    // Closing it needs a row lock (SELECT ... FOR UPDATE on the credential
+    // row, which withTenant does not take) or optimistic concurrency via a
+    // version column. Flagged rather than attempted: it touches how every
+    // provider's secrets are stored, and the fix has to be one change, not
+    // nine.
     const existing = await this.prisma.withTenant(companyId, async (tx) =>
       (tx as any).integrationCredential.findUnique({
         where: { companyId_provider: { companyId, provider } },
