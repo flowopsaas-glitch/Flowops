@@ -290,10 +290,15 @@ describe('EcommerceService — webhook signature verification', () => {
  *
  * `create` was invisible to tenant-scope-audit until the scanner learned the
  * operation, which is why the insert that stamps companyId onto a waybill was
- * never examined. What matters about the fix is not only that the insert is
- * scoped but that the COUNT that allocates the number and the INSERT that
- * consumes it are in ONE transaction: split, two webhooks read the same count
- * and are handed the same tracking number.
+ * never examined.
+ *
+ * What the fix buys is that the COUNT allocating the number and the INSERT
+ * consuming it are issued in ONE tenant context, so RLS checks the companyId
+ * this method wrote. Note what it does NOT buy: withTenant sets no isolation
+ * level, so two concurrent webhooks can still read the same count and be
+ * handed the same tracking number even inside separate transactions. That
+ * collision is caught by @@unique([trackingNumber, companyId]) and the P2002
+ * retry below, not by the transaction — see the collision test.
  */
 describe('EcommerceService — tracking-number allocation', () => {
   it('counts and inserts inside a tenant context', async () => {

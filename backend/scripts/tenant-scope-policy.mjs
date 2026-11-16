@@ -127,9 +127,6 @@ export const PLATFORM_MODELS = [
   'railAncillaryServiceCatalog',
 ];
 
-/** @deprecated use {@link PLATFORM_MODELS} — kept only while callers migrate. */
-export const HOUSEKEEPING_MODELS = PLATFORM_MODELS;
-
 /**
  * Individual methods reviewed and accepted, keyed `file#method`.
  *
