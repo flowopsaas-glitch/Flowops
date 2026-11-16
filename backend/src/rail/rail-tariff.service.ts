@@ -168,58 +168,71 @@ export class RailTariffService {
 
   // ── calculation ────────────────────────────────────────────────────────────
 
-  /** Gathers the stored facts and runs the pure calculator. Writes nothing. */
-  private async build(companyId: string, dto: TariffRequestDto) {
-    // 404, not 403: another tenant's consignment is invisible.
-    const consignment = await this.prisma.railConsignment.findFirst({ where: { id: dto.consignmentId, companyId }, include: { wagons: true } });
-    if (!consignment) throw new NotFoundException('Rail consignment not found');
+  /**
+   * Gathers the stored facts and runs the pure calculator. Writes nothing.
+   *
+   * `tx` lets a caller hand in the client it already holds, so these reads
+   * join the caller's tenant context instead of opening one of their own.
+   * `calculate()` passes it, so the consignment and the weighbridge readings
+   * that decide the price are read inside the same boundary the calculation
+   * is then written under: a price must not be computed from rows read
+   * outside the context it is stored in. Called from `preview()` it opens
+   * its own, so both reads share one boundary rather than taking two.
+   */
+  private async build(companyId: string, dto: TariffRequestDto, tx?: Prisma.TransactionClient) {
+    const run = async (db: Prisma.TransactionClient) => {
+      // 404, not 403: another tenant's consignment is invisible.
+      const consignment = await db.railConsignment.findFirst({ where: { id: dto.consignmentId, companyId }, include: { wagons: true } });
+      if (!consignment) throw new NotFoundException('Rail consignment not found');
 
-    let financialYear = dto.financialYear?.trim() ?? '';
-    if (!financialYear) {
-      if (!consignment.plannedDeparture) throw new BadRequestException('financialYear is required: the consignment has no planned departure to take it from.');
-      financialYear = financialYearOf(consignment.plannedDeparture);
-    }
+      let financialYear = dto.financialYear?.trim() ?? '';
+      if (!financialYear) {
+        if (!consignment.plannedDeparture) throw new BadRequestException('financialYear is required: the consignment has no planned departure to take it from.');
+        financialYear = financialYearOf(consignment.plannedDeparture);
+      }
 
-    const corridor = resolveCorridor(await this.corridors(), consignment.corridor);
-    const readings = await this.prisma.railWeighbridgeReading.findMany({ where: { companyId, consignmentId: consignment.id }, orderBy: { createdAt: 'asc' } });
-    const latest = latestReadingPerWagon(readings as unknown as (ReadingLike & { wagonNumber: string; actualTonnes: number })[]);
-    const latestStatus = new Map(latest.map((r) => [r.wagonNumber, r.status]));
-    // A wagon that was overloaded EARLIER but whose latest reading is not: surfaced for a decision, never silently charged or dropped.
-    const corrected = new Map<string, number>();
-    for (const r of readings) {
-      if (r.status === 'OVERLOADED' && latestStatus.get(r.wagonNumber) !== 'OVERLOADED') corrected.set(r.wagonNumber, r.excessTonnes ?? 0);
-    }
+      const corridor = resolveCorridor(await this.corridors(), consignment.corridor);
+      const readings = await db.railWeighbridgeReading.findMany({ where: { companyId, consignmentId: consignment.id }, orderBy: { createdAt: 'asc' } });
+      const latest = latestReadingPerWagon(readings as unknown as (ReadingLike & { wagonNumber: string; actualTonnes: number })[]);
+      const latestStatus = new Map(latest.map((r) => [r.wagonNumber, r.status]));
+      // A wagon that was overloaded EARLIER but whose latest reading is not: surfaced for a decision, never silently charged or dropped.
+      const corrected = new Map<string, number>();
+      for (const r of readings) {
+        if (r.status === 'OVERLOADED' && latestStatus.get(r.wagonNumber) !== 'OVERLOADED') corrected.set(r.wagonNumber, r.excessTonnes ?? 0);
+      }
 
-    const schedules = corridor
-      ? await this.prisma.railTariffSchedule.findMany({ where: await this.networkScope(companyId, { corridorCode: corridor.code, isActive: true }) })
-      : [];
-    const requestedAncillary = (dto.ancillary ?? []).map((a) => ({ code: a.code, quantity: a.quantity }));
-    const ancillaryCatalog = requestedAncillary.length ? await this.ancillaryRows(companyId) : [];
+      const schedules = corridor
+        ? await this.prisma.railTariffSchedule.findMany({ where: await this.networkScope(companyId, { corridorCode: corridor.code, isActive: true }) })
+        : [];
+      const requestedAncillary = (dto.ancillary ?? []).map((a) => ({ code: a.code, quantity: a.quantity }));
+      const ancillaryCatalog = requestedAncillary.length ? await this.ancillaryRows(companyId) : [];
 
-    const request: TariffRequest = {
-      corridorCode: corridor?.code ?? null, corridorText: consignment.corridor ?? null,
-      financialYear, distanceKm: dto.distanceKm,
-      commodityCategory: dto.commodityCategory?.trim() || null,
-      includeEmptyReturn: !!dto.includeEmptyReturn, allowEscalation: !!dto.allowEscalation,
-      traction: dto.traction ? { type: dto.traction.type, litres: dto.traction.litres ?? null, kWh: dto.traction.kWh ?? null, pricePerUnitZar: dto.traction.pricePerUnitZar ?? null } : null,
-      ancillary: requestedAncillary,
+      const request: TariffRequest = {
+        corridorCode: corridor?.code ?? null, corridorText: consignment.corridor ?? null,
+        financialYear, distanceKm: dto.distanceKm,
+        commodityCategory: dto.commodityCategory?.trim() || null,
+        includeEmptyReturn: !!dto.includeEmptyReturn, allowEscalation: !!dto.allowEscalation,
+        traction: dto.traction ? { type: dto.traction.type, litres: dto.traction.litres ?? null, kWh: dto.traction.kWh ?? null, pricePerUnitZar: dto.traction.pricePerUnitZar ?? null } : null,
+        ancillary: requestedAncillary,
+      };
+      const result = calculateTariff(request, {
+        wagons: consignment.wagons.map((w) => ({ wagonNumber: w.wagonNumber, tareTonnes: w.tareTonnes, loadedTonnes: w.loadedTonnes })),
+        latestReadings: latest,
+        correctedOverloads: Array.from(corrected, ([wagonNumber, excessTonnes]) => ({ wagonNumber, excessTonnes })),
+        schedules: schedules as unknown as ScheduleLike[],
+        // The published tariff, both models at once. A corridor schedule becomes a CORRIDOR
+        // card and outranks the commodity cards, so any per-route rate already loaded keeps
+        // being used; Transnet traffic, which publishes no corridor rates, falls through to
+        // the Table 17 commodity cards rather than sitting BLOCKED on an empty catalogue.
+        rateCards: [
+          ...(schedules as unknown as Parameters<typeof scheduleToRateCard>[0][]).map(scheduleToRateCard),
+          ...TRANSNET_TABLE_17_RATE_CARDS,
+        ],
+        ancillaryCatalog,
+      });
+      return { consignment, corridor, financialYear, request, result };
     };
-    const result = calculateTariff(request, {
-      wagons: consignment.wagons.map((w) => ({ wagonNumber: w.wagonNumber, tareTonnes: w.tareTonnes, loadedTonnes: w.loadedTonnes })),
-      latestReadings: latest,
-      correctedOverloads: Array.from(corrected, ([wagonNumber, excessTonnes]) => ({ wagonNumber, excessTonnes })),
-      schedules: schedules as unknown as ScheduleLike[],
-      // The published tariff, both models at once. A corridor schedule becomes a CORRIDOR
-      // card and outranks the commodity cards, so any per-route rate already loaded keeps
-      // being used; Transnet traffic, which publishes no corridor rates, falls through to
-      // the Table 17 commodity cards rather than sitting BLOCKED on an empty catalogue.
-      rateCards: [
-        ...(schedules as unknown as Parameters<typeof scheduleToRateCard>[0][]).map(scheduleToRateCard),
-        ...TRANSNET_TABLE_17_RATE_CARDS,
-      ],
-      ancillaryCatalog,
-    });
-    return { consignment, corridor, financialYear, request, result };
+    return tx ? run(tx) : this.prisma.withTenant(companyId, run);
   }
 
   private describe(b: Awaited<ReturnType<RailTariffService['build']>>) {
@@ -237,62 +250,108 @@ export class RailTariffService {
     return this.describe(await this.build(companyId, dto));
   }
 
-  private async nextNumber(companyId: string): Promise<string> {
+  /**
+   * Numbered per operator, and counted inside that operator: the sequence is
+   * theirs, and numbering a calculation from another tenant's count would hand
+   * out a number that already exists for somebody else.
+   *
+   * The client is REQUIRED rather than optional. `calculate()` is the only
+   * caller and always has one in hand, so an optional parameter would leave a
+   * second branch that no test can reach and no caller can exercise — and a
+   * branch like that is exactly where an unscoped read survives review.
+   *
+   * It does not share the caller's snapshot: withTenant sets no isolation
+   * level, so this reads at read committed regardless. The retry in
+   * `calculate()` is what absorbs the race; the context is what keeps the
+   * count this tenant's.
+   */
+  private async nextNumber(companyId: string, db: Prisma.TransactionClient): Promise<string> {
     const year = new Date().getFullYear();
-    const count = await this.prisma.railTariffCalculation.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } });
+    const count = await db.railTariffCalculation.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } });
     return `TC-${year}-${String(count + 1).padStart(5, '0')}`;
   }
 
   /** Saves a PRICED or INCOMPLETE calculation. A BLOCKED one has no numbers worth keeping and is refused. */
   async calculate(companyId: string, dto: TariffRequestDto, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const built = await this.build(companyId, dto);
-    const { consignment, corridor, financialYear, request, result } = built;
-    if (result.status === 'BLOCKED') {
-      throw new BadRequestException(`This consignment cannot be priced: ${result.blockers.join(' ')}`);
-    }
 
-    const inputs = {
-      formulaVersion: TARIFF_FORMULA_VERSION, distanceKm: request.distanceKm, includeEmptyReturn: !!request.includeEmptyReturn, allowEscalation: !!request.allowEscalation, traction: request.traction ?? null,
-      ancillary: request.ancillary ?? [], corridorText: consignment.corridor ?? null, scheduleFinancialYear: result.scheduleFinancialYear, escalationYears: result.escalationYears,
-      weightSources: result.weightSources, constants: RAIL_TARIFF_CONSTANTS, constantsSource: TARIFF_CONSTANT_SOURCE,
-    };
+    // ONE context for the whole calculation: the reads that produce the price
+    // and the row that stores it. Split, each half is individually correct and
+    // the stored price would still describe a consignment whose only claim to
+    // be this operator's was a read made outside the boundary it is written in.
+    //
+    // The retry sits OUTSIDE the context deliberately. PostgreSQL aborts a
+    // transaction at the first error, so after a P2002 the transaction is
+    // unusable — the next attempt has to be a new one, not another statement in
+    // the old. Re-running `build` on a collision costs a few reads on a path
+    // that should not collide at all.
     let created: Awaited<ReturnType<typeof this.prisma.railTariffCalculation.create>> | null = null;
+    let built: Awaited<ReturnType<RailTariffService['build']>> | null = null;
     for (let attempt = 0; attempt < 3 && !created; attempt += 1) {
-      const calculationNumber = await this.nextNumber(companyId);
       try {
-        created = await this.prisma.railTariffCalculation.create({
-          data: {
-            companyId, calculationNumber, consignmentId: consignment.id, consignmentNumber: consignment.consignmentNumber, corridorCode: corridor!.code, financialYear,
-            scheduleId: result.scheduleId, status: result.status, inputs: inputs as unknown as Prisma.InputJsonValue, lines: result.lines as unknown as Prisma.InputJsonValue,
-            blockers: result.blockers as unknown as Prisma.InputJsonValue, warnings: result.warnings as unknown as Prisma.InputJsonValue,
-            gtkLoaded: result.gtkLoaded, gtkEmpty: result.gtkEmpty, subtotalZar: result.subtotalZar, currency: result.currency, holdTriggered: result.hold.held,
-            createdById: actor.id, createdByEmail: actor.email,
-          },
+        const out = await this.prisma.withTenant(companyId, async (tx) => {
+          const b = await this.build(companyId, dto, tx);
+          if (b.result.status === 'BLOCKED') {
+            throw new BadRequestException(`This consignment cannot be priced: ${b.result.blockers.join(' ')}`);
+          }
+          const { consignment, corridor, financialYear, request, result } = b;
+          // Narrowed by the guard above. Held in a const because a property
+          // narrowing does not survive being read through a fresh binding:
+          // `result` is destructured after the check, so its declared type is
+          // still TariffStatus, which includes BLOCKED — a status the column
+          // does not accept.
+          const status = b.result.status;
+          const inputs = {
+            formulaVersion: TARIFF_FORMULA_VERSION, distanceKm: request.distanceKm, includeEmptyReturn: !!request.includeEmptyReturn, allowEscalation: !!request.allowEscalation, traction: request.traction ?? null,
+            ancillary: request.ancillary ?? [], corridorText: consignment.corridor ?? null, scheduleFinancialYear: result.scheduleFinancialYear, escalationYears: result.escalationYears,
+            weightSources: result.weightSources, constants: RAIL_TARIFF_CONSTANTS, constantsSource: TARIFF_CONSTANT_SOURCE,
+          };
+          const calculationNumber = await this.nextNumber(companyId, tx);
+          const row = await tx.railTariffCalculation.create({
+            data: {
+              companyId, calculationNumber, consignmentId: consignment.id, consignmentNumber: consignment.consignmentNumber, corridorCode: corridor!.code, financialYear,
+              scheduleId: result.scheduleId, status, inputs: inputs as unknown as Prisma.InputJsonValue, lines: result.lines as unknown as Prisma.InputJsonValue,
+              blockers: result.blockers as unknown as Prisma.InputJsonValue, warnings: result.warnings as unknown as Prisma.InputJsonValue,
+              gtkLoaded: result.gtkLoaded, gtkEmpty: result.gtkEmpty, subtotalZar: result.subtotalZar, currency: result.currency, holdTriggered: result.hold.held,
+              createdById: actor.id, createdByEmail: actor.email,
+            },
+          });
+          return { row, b };
         });
+        created = out.row;
+        built = out.b;
       } catch (err: any) {
+        // P2002 on the unique calculationNumber: another request took that
+        // number between the count and the insert.
         if (err?.code !== 'P2002' || attempt === 2) throw err;
       }
     }
+
     const calc = created as NonNullable<typeof created>;
+    const b = built as NonNullable<typeof built>;
+    const { consignment, corridor, financialYear, result } = b;
+    // After commit: a calculation that rolled back must not claim to have been
+    // calculated.
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.TARIFF_CALCULATED, { type: RAIL_AUDIT_TARGET.TARIFF_CALCULATION, id: calc.id, name: calc.calculationNumber }, {
       consignmentId: consignment.id, consignmentNumber: consignment.consignmentNumber, corridorCode: corridor!.code, financialYear, status: result.status,
       subtotalZar: result.subtotalZar, lines: result.lines.length, unpricedLines: result.blockers.length, escalationYears: result.escalationYears, holdTriggered: result.hold.held,
       formulaVersion: TARIFF_FORMULA_VERSION, scheduleId: result.scheduleId,
     });
-    return { calculation: calc, ...this.describe(built) };
+    return { calculation: calc, ...this.describe(b) };
   }
 
   async list(companyId: string, filters: { consignmentId?: string } = {}) {
     await this.assertEntitled(companyId);
     const where: Prisma.RailTariffCalculationWhereInput = { companyId };
     if (filters.consignmentId) where.consignmentId = filters.consignmentId;
-    return this.prisma.railTariffCalculation.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.railTariffCalculation.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 }));
   }
 
   async get(companyId: string, id: string) {
     await this.assertEntitled(companyId);
-    const row = await this.prisma.railTariffCalculation.findFirst({ where: { id, companyId } });
+    const row = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railTariffCalculation.findFirst({ where: { id, companyId } }));
     if (!row) throw new NotFoundException('Tariff calculation not found');
     return row;
   }
@@ -318,17 +377,21 @@ export class RailTariffService {
    */
   async generateInvoiceDraft(companyId: string, id: string, dto: InvoiceDraftDto, actor: RailActor, now = new Date()) {
     await this.assertEntitled(companyId);
-    const calc = await this.prisma.railTariffCalculation.findFirst({ where: { id, companyId } });
+    const calc = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railTariffCalculation.findFirst({ where: { id, companyId } }));
     if (!calc) throw new NotFoundException('Tariff calculation not found');
 
-    const existingDraft = (draftId: string) => this.prisma.invoiceDraft.findFirst({ where: { id: draftId, companyId } });
+    const existingDraft = (draftId: string) =>
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.invoiceDraft.findFirst({ where: { id: draftId, companyId } }));
     if (calc.invoiceDraftId) return { created: false, draft: await existingDraft(calc.invoiceDraftId) };
 
     const lines = (calc.lines as unknown as TariffLine[]) ?? [];
     if (calc.status !== 'PRICED' || lines.some((l) => l.amountZar === null)) {
       throw new BadRequestException(`${calc.calculationNumber} still has unpriced lines (${(calc.blockers as unknown as string[]).length}), so it cannot become an invoice draft. Load the missing rates and calculate again.`);
     }
-    const consignment = await this.prisma.railConsignment.findFirst({ where: { id: calc.consignmentId, companyId }, select: { clientName: true } });
+    const consignment = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railConsignment.findFirst({ where: { id: calc.consignmentId, companyId }, select: { clientName: true } }));
     const clientName = dto.clientName?.trim() || consignment?.clientName?.trim();
     if (!clientName) throw new BadRequestException('A client name is required for an invoice: set it on the consignment, or pass clientName.');
 
@@ -336,20 +399,21 @@ export class RailTariffService {
     let draft;
     let created = false;
     try {
-      draft = await this.prisma.invoiceDraft.create({
-        data: {
-          id: draftId, companyId, title: `Rail charges ${calc.consignmentNumber} (${calc.calculationNumber})`,
-          draftData: {
-            clientName,
-            notes: `Rail charges — consignment ${calc.consignmentNumber}, corridor ${calc.corridorCode}, financial year ${calc.financialYear} (calculation ${calc.calculationNumber}).`,
-            items: lines.map((l) => ({ description: this.lineDescription(l), quantity: 1, unitPrice: l.amountZar })),
-          } as unknown as Prisma.InputJsonValue,
-          aiAnalysis: {
-            source: 'RAIL_TARIFF', calculationId: calc.id, calculationNumber: calc.calculationNumber, consignmentId: calc.consignmentId, lineCount: lines.length,
-            warnings: calc.warnings, subtotalZar: calc.subtotalZar,
-          } as unknown as Prisma.InputJsonValue,
-        },
-      });
+      draft = await this.prisma.withTenant(companyId, (tx) =>
+        tx.invoiceDraft.create({
+          data: {
+            id: draftId, companyId, title: `Rail charges ${calc.consignmentNumber} (${calc.calculationNumber})`,
+            draftData: {
+              clientName,
+              notes: `Rail charges — consignment ${calc.consignmentNumber}, corridor ${calc.corridorCode}, financial year ${calc.financialYear} (calculation ${calc.calculationNumber}).`,
+              items: lines.map((l) => ({ description: this.lineDescription(l), quantity: 1, unitPrice: l.amountZar })),
+            } as unknown as Prisma.InputJsonValue,
+            aiAnalysis: {
+              source: 'RAIL_TARIFF', calculationId: calc.id, calculationNumber: calc.calculationNumber, consignmentId: calc.consignmentId, lineCount: lines.length,
+              warnings: calc.warnings, subtotalZar: calc.subtotalZar,
+            } as unknown as Prisma.InputJsonValue,
+          },
+        }));
       created = true;
     } catch (err: any) {
       if (err?.code !== 'P2002') throw err;
@@ -358,7 +422,8 @@ export class RailTariffService {
       if (!draft) throw err;
     }
     // Link the calculation to the draft (only if nobody has yet).
-    await this.prisma.railTariffCalculation.updateMany({ where: { id, companyId, invoiceDraftId: null }, data: { invoiceDraftId: draft.id, invoiceDraftedAt: now } });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.railTariffCalculation.updateMany({ where: { id, companyId, invoiceDraftId: null }, data: { invoiceDraftId: draft.id, invoiceDraftedAt: now } }));
     if (created) {
       await this.record(companyId, actor, RAIL_AUDIT_ACTION.TARIFF_INVOICE_DRAFT_CREATED, { type: RAIL_AUDIT_TARGET.TARIFF_CALCULATION, id: calc.id, name: calc.calculationNumber }, {
         invoiceDraftId: draft.id, consignmentNumber: calc.consignmentNumber, subtotalZar: calc.subtotalZar, lines: lines.length,

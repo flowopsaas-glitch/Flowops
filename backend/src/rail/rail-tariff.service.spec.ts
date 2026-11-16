@@ -37,6 +37,64 @@ function make(opts: { entitled?: boolean; schedules?: Record<string, any>[] } = 
     railConsignment: consignments, railWeighbridgeReading: readings, railTariffSchedule: schedules, railTariffCalculation: calcs,
     railAncillaryServiceCatalog: ancillary, railCorridorNode: corridors, invoiceDraft: drafts,
   };
+  // ── Simulated RLS ────────────────────────────────────────────────────────
+  // Postgres denies every row to a connection with no app.company_id set, and
+  // restricts the rest to that tenant. Modelling that is what makes a tenant
+  // boundary OBSERVABLE here at all: without it the `companyId` in each where
+  // clause does all the work, and every test below passes just as happily
+  // against a service that opens no context — which is exactly the state they
+  // exist to catch.
+  //
+  // Only TENANT tables are guarded. railTariffSchedule,
+  // railAncillaryServiceCatalog and railCorridorNode carry no companyId and
+  // are read outside a boundary by design: they are platform reference data.
+  const tenants: string[] = [];
+  const rlsOps: { table: string; op: string; inTenant: boolean }[] = [];
+  let activeTenant: string | null = null;
+
+  const guard = (table: FakeTable, label: string) => {
+    for (const op of ['create', 'findFirst', 'findUnique', 'findMany', 'count', 'update', 'updateMany', 'delete', 'upsert'] as const) {
+      const orig = (table as any)[op].bind(table);
+      (table as any)[op] = jest.fn(async (...args: any[]) => {
+        const open = activeTenant !== null;
+        rlsOps.push({ table: label, op, inTenant: open });
+        if (!open) {
+          // RLS with no tenant: nothing is visible and nothing can be written.
+          if (op === 'count') return 0;
+          if (op === 'findMany') return [];
+          if (op === 'findFirst' || op === 'findUnique') return null;
+          if (op === 'updateMany' || op === 'delete') return { count: 0 };
+          throw new Error(`RLS: ${label}.${op} with no tenant context — app.company_id is unset, so the policy matches nothing`);
+        }
+        return orig(...args);
+      });
+    }
+  };
+  guard(consignments, 'railConsignment');
+  guard(readings, 'railWeighbridgeReading');
+  guard(calcs, 'railTariffCalculation');
+  guard(drafts, 'invoiceDraft');
+
+  // withTenant is what the real PrismaService uses to enter a tenant: it opens
+  // a transaction AND sets app.company_id on it. An empty tenant is refused
+  // the way the real one refuses it — a double that accepted '' would let a
+  // "tenant-scoped" path test green while establishing nothing at all.
+  // Exposed so a test that stands up a second service over these same tables
+  // (`InvoicesService` below) can open the guard's context too. A double that
+  // entered a tenant of its own without telling the guard would see every
+  // guarded read come back empty.
+  const openTenant = async (companyId: string, fn: (client: unknown) => unknown) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('withTenant requires a non-empty companyId');
+    }
+    tenants.push(companyId);
+    const previous = activeTenant;
+    activeTenant = companyId;
+    try { return await fn(prisma); } finally { activeTenant = previous; }
+  };
+  (prisma as any).withTenant = jest.fn(openTenant);
+  (prisma as any).__tenants = tenants;
+  (prisma as any).__rlsOps = rlsOps;
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
   const svc = new RailTariffService(prisma as any, billing as any, audit as any);
@@ -52,7 +110,7 @@ function make(opts: { entitled?: boolean; schedules?: Record<string, any>[] } = 
     companyId: 'A', consignmentId, wagonNumber, actualTonnes: 100, status, excessTonnes: status === 'OVERLOADED' ? 3 : null, createdAt: new Date(createdAt), ...over,
   });
   const entries = () => audit.record.mock.calls.map(([e]) => e);
-  return { svc, prisma, billing, audit, consignments, readings, schedules, calcs, ancillary, corridors, drafts, seedConsignment, reading, entries };
+  return { svc, prisma, billing, audit, consignments, readings, schedules, calcs, ancillary, corridors, drafts, seedConsignment, reading, entries, tenants, openTenant };
 }
 const body = (consignmentId: string, over: Record<string, any> = {}) => ({ consignmentId, distanceKm: 100, ...over });
 
@@ -526,7 +584,9 @@ describe('Generate Invoice Draft', () => {
         invoiceDraft: h.drafts,
       });
       const invoicesPrisma = {
-        withTenant: jest.fn(async (_companyId: string, callback: (tx: any) => unknown) => callback(txFakes())),
+        // Opens the HARNESS's tenant context, not a private one: the guarded
+        // tables below are the harness's, and RLS is simulated there.
+        withTenant: jest.fn(async (companyId: string, callback: (tx: any) => unknown) => h.openTenant(companyId, () => callback(txFakes()))),
         // Mirrors PrismaService.scoped: join a caller's transaction when one
         // is handed in, otherwise open one. Without it a service that adopted
         // `scoped` fails with "scoped is not a function".
@@ -617,5 +677,43 @@ describe('tariff reference data belongs to a network', () => {
     // A Network Rail tenant must not be priced off Transnet's schedule.
     const st = await h.svc.status('A');
     expect(st).toBeDefined();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('every tenant-table query runs inside a tenant context', () => {
+  it('leaves no guarded read or write outside one, across the whole service', async () => {
+    // The aggregate. One query can be scoped by accident; the whole service
+    // cannot — and with RLS simulated in the double, a query made with no
+    // app.company_id set returns nothing, so a missing boundary shows up as
+    // wrong answers rather than as a missing assertion.
+    const h = make({ schedules: [schedule()] });
+    const c = h.seedConsignment();
+    h.reading(c.id, 'W1', 'OK', '2026-10-01T08:00:00.000Z');
+
+    await h.svc.status('A');
+    await h.svc.listAncillary('A');
+    await h.svc.preview('A', body(c.id) as any);
+    const saved = await h.svc.calculate('A', body(c.id) as any, MANAGER);
+    const rows = await h.svc.list('A');
+    await h.svc.get('A', rows[0].id);
+    await h.svc.generateInvoiceDraft('A', saved.calculation.id, {}, MANAGER, NOW);
+
+    const ops = (h.prisma as any).__rlsOps as { table: string; op: string; inTenant: boolean }[];
+    expect(ops.length).toBeGreaterThan(0);
+    const escaped = ops.filter((o) => !o.inTenant);
+    expect(escaped).toEqual([]);
+
+    // Not merely opened: every context opened was this tenant's.
+    expect(h.tenants.length).toBeGreaterThan(0);
+    expect(h.tenants.every((t) => t === 'A')).toBe(true);
+  });
+
+  it('refuses an empty tenant rather than matching every company', async () => {
+    // A boundary that cannot establish a tenant must fail, never quietly
+    // proceed with isolation switched off.
+    const h = make();
+    await expect(h.svc.list('')).rejects.toThrow(/non-empty companyId/);
+    expect(h.tenants).toEqual([]);
   });
 });
