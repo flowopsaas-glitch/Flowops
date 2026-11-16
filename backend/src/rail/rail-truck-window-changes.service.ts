@@ -356,7 +356,7 @@ export class RailTruckWindowChangesService {
     //    write and nothing else: the recipient rows written below carry its
     //    ackDueMinutes, which starts the acknowledgement clock the board
     //    reports against.
-    const { created, gatePolicy } = await this.prisma.withTenant(companyId, async (tx) => {
+    const { created } = await this.prisma.withTenant(companyId, async (tx) => {
       const gatePolicy = resolveAckPolicy(
         await tx.terminalGatePolicy.findFirst({
           where: { companyId, terminalName: { equals: appt.terminalName, mode: 'insensitive' } },
@@ -462,7 +462,6 @@ export class RailTruckWindowChangesService {
 
       return {
         created: { change, version, supersededCount: superseded.count },
-        gatePolicy,
       };
     });
 
