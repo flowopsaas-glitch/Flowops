@@ -13,7 +13,7 @@
  *                     clause. Strictly stronger than an application filter.
  *   platform        — a file listed in the policy as cross-tenant by design
  *   reviewed        — a method listed in the policy, with the reason recorded
- *   housekeeping    — credential/token cleanup that is platform-wide
+ *   platform-model — the table has no companyId column, so no tenant applies
  *   identity        — a lookup by email/token/reference, which is how the
  *                     tenant is discovered in the first place
  *   guarded-by-read — a preceding STATEMENT performs an actual DATABASE READ
@@ -50,14 +50,31 @@ import {
   PLATFORM_SCOPE,
   METHOD_SCOPE,
   IDENTITY_FIELDS,
-  HOUSEKEEPING_MODELS,
+  PLATFORM_MODELS,
 } from './tenant-scope-policy.mjs';
 
 const ROOT = process.argv.includes('--root')
   ? process.argv[process.argv.indexOf('--root') + 1]
   : 'src';
 
-const OPS = ['update', 'updateMany', 'delete', 'deleteMany', 'findUnique', 'findFirst', 'findMany'];
+// Every data operation the Prisma client offers, not just the reads.
+//
+// `count`, `create`, `createMany`, `upsert`, `groupBy` and `aggregate` used to
+// be missing, and the effect was not "fewer warnings": an operation that is
+// not in this list is never reported, so a `create` carrying another tenant's
+// companyId was invisible however wrongly it was written. Adding them
+// surfaced ten operations that had never been examined, three of them writes
+// on tenant tables with no context at all.
+//
+// `findRaw`/`aggregateRaw`/`runCommandRaw` are deliberately absent — they take
+// a raw query, which this scanner cannot parse and should not pretend to.
+// `$executeRaw`/`$queryRaw` are handled separately.
+const OPS = [
+  'findUnique', 'findFirst', 'findMany',
+  'create', 'createMany', 'update', 'updateMany', 'upsert',
+  'delete', 'deleteMany',
+  'count', 'aggregate', 'groupBy',
+];
 // The `(?:\s+as\s+any\s*\))?` alternatives match the cast form
 // `(this.prisma.aiEvent as any).create(...)`, used wherever the generated
 // client lacks a model or field. Without them those calls are invisible here:
@@ -167,7 +184,7 @@ function isShorthandWhere(text) {
     const ch = clean[i];
     if (ch === '{' || ch === '[') depth++;
     else if (ch === '}' || ch === ']') depth--;
-    else if (depth === 1 && /^where\s*[,\}]/.test(clean.slice(i))) return true;
+    else if (depth === 1 && /^where\s*[,}]/.test(clean.slice(i))) return true;
   }
   return false;
 }
@@ -348,20 +365,115 @@ function isReadStatement(stmt) {
  * `const waybill = await prisma.waybill.findFirst({\n  where: { trackingNumber, companyId },\n});`
  * feeds `update({ where: { id: waybill.id } })` three lines later.
  */
+/**
+ * Variables whose value carries companyId, resolved transitively.
+ *
+ * `const where: Prisma.XWhereInput = { companyId };` followed by
+ * `findMany({ where })` is the common shape, and it hides the tenant from the
+ * statement that does the reading: `companyId` appears two lines above the
+ * query, not in it. A scanner that only looks at the query line sees an
+ * unscoped read that is in fact scoped, and settles for a weaker explanation.
+ */
+function companyIdCarriers(text) {
+  const carriers = new Set(['companyId']);
+  const clean = stripComments(text);
+  for (let pass = 0; pass < 3; pass++) {
+    for (const m of clean.matchAll(/(?:const|let|var)\s+(\w+)\s*(?::[^=;]+)?=\s*([^;]*)/g)) {
+      const name = m[1];
+      if (carriers.has(name)) continue;
+      for (const c of carriers) {
+        if (new RegExp(`\\b${escapeId(c)}\\b`).test(m[2])) {
+          carriers.add(name);
+          break;
+        }
+      }
+    }
+  }
+  return carriers;
+}
+
+/**
+ * A call is tenant-guarded when the tenant reaches its arguments, either
+ * literally or through a variable that carries companyId.
+ *
+ * The check is deliberately confined to the call's own text. A method
+ * signature names companyId on the line above the query, so testing the whole
+ * statement lets `async sweep(companyId: string) { const all = await …}`
+ * qualify as a scoped read — it is not, and that is how `guardedNames` came to
+ * contain an unscoped collection and then excused a per-row write over it.
+ */
+const CALL_ARGS = new RegExp(`\\.\\s*(?:${OPS.join('|')}|\\w+)\\s*\\(`);
+
+function isGuardedCall(stmt, carriers) {
+  const clean = stripComments(stmt);
+  const at = clean.search(CALL_ARGS);
+  const argText = at >= 0 ? clean.slice(at) : clean;
+  if (/\bcompanyId\b/.test(argText)) return true;
+  const whereValue = argText.match(/\bwhere\s*:\s*(\w+)/);
+  const shorthand = /[{,]\s*where\s*[,}]/.test(argText);
+  const whereCarrier = whereValue ? whereValue[1] : shorthand ? 'where' : null;
+  return whereCarrier !== null && carriers.has(whereCarrier);
+}
+
 function guardedByRead(method, whereText) {
   const idents = identifiersIn(whereText);
   if (idents.size === 0) return null;
   const prefix = method.text.slice(0, method.offsetIn);
   const statements = prefix.split(';');
+  const carriers = companyIdCarriers(prefix);
+  const guardedNames = new Set();
+  for (const stmt of statements) {
+    const clean = stripComments(stmt);
+    if (!isReadStatement(clean) || !isGuardedCall(stmt, carriers)) continue;
+    for (const m of clean.matchAll(/(?:const|let|var)\s+(\w+)\s*(?::[^=;]+)?\s*=/g)) {
+      guardedNames.add(m[1]);
+    }
+    for (const m of clean.matchAll(/(\w+)\s*=\s*(?:await\s+)?(?:this\.)?prisma/g)) {
+      guardedNames.add(m[1]);
+    }
+  }
+
   for (let i = statements.length - 1; i >= 0; i--) {
     const stmt = statements[i];
-    if (!/\bcompanyId\b/.test(stripComments(stmt))) continue;
+    if (!isGuardedCall(stmt, carriers)) continue;
     // The statement must actually READ. A signature, a destructuring line or an
     // assignment can name companyId and the identifier while fetching nothing,
     // which is precisely how this rule used to be satisfied 182 times over.
     if (!isReadStatement(stripComments(stmt))) continue;
     for (const id of idents) {
       if (new RegExp(`\\b${escapeId(id)}\\b`).test(stmt)) return id;
+    }
+  }
+
+  // Second hop: an identifier bound by iterating a collection that WAS read
+  // scoped. `const reports = await …findMany({ where: { companyId } })` proves
+  // ownership of `reports`; the per-row query that follows names `r.id`, not
+  // `reports`, and without this hop the scanner cannot connect them.
+  //
+  // That matters more than tidiness: a rail-handshake count over `r.id` is
+  // confined to a report this tenant owns, but the scanner was falling back to
+  // "railHandshakeDeviation has no companyId column" — true, yet it is the
+  // weakest explanation available, and unlike a proof it excuses every future
+  // query on the model, including a genuinely unguarded one.
+  if (guardedNames.size > 0) {
+    const body = stripComments(prefix);
+    const aliasOf = new Map();
+    for (const name of guardedNames) {
+      const n = escapeId(name);
+      const iters = new RegExp(
+        `\\b${n}\\s*\\.\\w+\\s*\\(\\s*(?:async\\s+)?(?:\\(\\s*)?(\\w+)`,
+        'g',
+      );
+      for (const m of body.matchAll(iters)) aliasOf.set(m[1], name);
+      const ofLoop = new RegExp(
+        `for\\s*\\(\\s*(?:const|let|var)\\s+(\\w+)\\s+of\\s+${n}\\b`,
+        'g',
+      );
+      for (const m of body.matchAll(ofLoop)) aliasOf.set(m[1], name);
+    }
+    for (const id of idents) {
+      const src = aliasOf.get(id);
+      if (src) return `${id} (a row of ${src}, read scoped by companyId)`;
     }
   }
   return null;
@@ -482,7 +594,13 @@ for (const file of files) {
       tenantRanges.some(([a, b]) => match.index >= a && match.index <= b) ||
       tenantBound.has(name);
 
-    if (!inTenant && /companyId/.test(where)) continue; // already scoped: nothing to decide
+    // A create has no `where` at all — its tenant lives in the `data` it
+    // writes. `where` is undefined here, and `/companyId/.test()` would coerce
+    // it to the string "undefined" and return false, so the `&&` is NOT the
+    // fix for the blind spot (widening OPS was — mutation testing confirms it).
+    // It keeps this rule honest about a call shape it was not written for, so
+    // a future edit to the pattern cannot start matching the coercion.
+    if (!inTenant && where && /companyId/.test(where)) continue; // already scoped: nothing to decide
 
     const reviewed = reviewedByMethod.get(`${rel}#${name}`);
 
@@ -500,9 +618,6 @@ for (const file of files) {
     } else if (reviewed) {
       cls = 'reviewed';
       detail = reviewed;
-    } else if (HOUSEKEEPING_MODELS.includes(model)) {
-      cls = 'housekeeping';
-      detail = `${model} is platform-wide credential storage`;
     } else {
       const identity = IDENTITY_FIELDS.find((f) => new RegExp(`\\b${f}\\b`).test(where));
       if (identity) {
@@ -519,6 +634,17 @@ for (const file of files) {
         if (guard) {
           cls = 'guarded-by-read';
           detail = `a scoped read names \`${guard}\` with companyId`;
+        } else if (PLATFORM_MODELS.includes(model)) {
+          // Checked AFTER guarded-by-read on purpose.
+          //
+          // "This table has no companyId" is a structural excuse, and it is
+          // true — but it is the weakest of the explanations, so it must not
+          // preempt a stronger one. Two rail-handshake writes on
+          // railHandshakeDeviation prove tenancy through a scoped read on
+          // report.companyId; classifying them as platform-model would have
+          // discarded that evidence and made the report worse, not better.
+          cls = 'platform-model';
+          detail = `${model} has no companyId column, so there is no tenant to scope to`;
         } else if (/\bcompanyId\b/.test(stripComments(method.text))) {
           cls = 'tenant-in-method';
           detail = 'method has companyId in scope but no read ties it to this call';
@@ -549,7 +675,7 @@ const summary = {
   rlsProtected: byClass('rls-protected'),
   platform: byClass('platform'),
   reviewed: byClass('reviewed'),
-  housekeeping: byClass('housekeeping'),
+  'platform-model': byClass('platform-model'),
   identity: byClass('identity'),
   identityDerived: byClass('identity-derived'),
   guardedByRead: byClass('guarded-by-read'),
@@ -632,6 +758,7 @@ if (process.argv.includes('--check')) {
   console.log(
     `Tenant-scope audit: ${findings.length} id-only operations, all explained ` +
       `(${summary.rlsProtected} RLS-protected by withTenant, ${summary.guardedByRead} guarded by a scoped read, ${summary.platform} platform, ` +
-      `${summary.reviewed} reviewed, ${summary.identity} identity lookups, ${summary.housekeeping} housekeeping).`,
+      `${summary.reviewed} reviewed, ${summary.identity} identity lookups, ` +
+      `${summary['platform-model']} on platform-wide models).`,
   );
 }

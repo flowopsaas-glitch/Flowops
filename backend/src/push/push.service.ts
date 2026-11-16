@@ -63,13 +63,22 @@ export class PushService {
     if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
       throw new Error('Invalid push subscription');
     }
-    await this.prisma.driverPushSubscription.upsert({
-      where: { endpoint: sub.endpoint },
-      update: { driverId, companyId, p256dh: sub.keys.p256dh, auth: sub.keys.auth, userAgent },
-      create: {
-        driverId, companyId, endpoint: sub.endpoint,
-        p256dh: sub.keys.p256dh, auth: sub.keys.auth, userAgent,
-      },
+    // `endpoint` is @unique, so it cannot collide across tenants — which is
+    // what makes this safe to scope. A non-unique key here would mean an
+    // unscoped `where` could match another tenant's row and rewrite it.
+    //
+    // companyId is written into both branches of the upsert, so WITH CHECK has
+    // something to check; unscoped, nothing validated it against the tenant
+    // the caller is allowed to write for.
+    await this.prisma.withTenant(companyId, async (tx) => {
+      await tx.driverPushSubscription.upsert({
+        where: { endpoint: sub.endpoint },
+        update: { driverId, companyId, p256dh: sub.keys.p256dh, auth: sub.keys.auth, userAgent },
+        create: {
+          driverId, companyId, endpoint: sub.endpoint,
+          p256dh: sub.keys.p256dh, auth: sub.keys.auth, userAgent,
+        },
+      });
     });
     return { ok: true };
   }

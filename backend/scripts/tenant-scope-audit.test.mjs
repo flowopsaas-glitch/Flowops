@@ -315,3 +315,229 @@ test('no policy entry is called dead while the file it names still exists', () =
       'used by tenant-context-coverage.mjs, which scans a wider set of files',
   );
 });
+
+// ── The blind spot this script used to have ────────────────────────────────
+//
+// Until 2026-11-16 the scanner only examined reads: findUnique, findFirst,
+// findMany, update, updateMany, delete, deleteMany. Every create, upsert,
+// count, aggregate and groupBy in the whole service tree was invisible — not
+// under-reported, never looked at. Three real writes (a collection.create, a
+// waybill.create, a driverPushSubscription.upsert) were running with no tenant
+// context while the audit reported "all explained".
+//
+// A scanner that omits an operation is worse than a scanner with a bug in it,
+// because the omission is silent and self-confirming. These tests pin the
+// operation set itself, so a future narrowing fails loudly.
+
+const MUTATING_OPS = [
+  'create',
+  'createMany',
+  'update',
+  'updateMany',
+  'upsert',
+  'delete',
+  'deleteMany',
+  'count',
+  'aggregate',
+  'groupBy',
+];
+
+for (const op of MUTATING_OPS) {
+  test(`the scanner examines .${op}(), not just reads`, () => {
+    // No withTenant, no companyId anywhere: the scanner must SEE the call and
+    // report it. A snippet that is invisible produces no finding at all, which
+    // is exactly the failure mode being guarded against.
+    const arg =
+      op === 'create' || op === 'createMany' || op === 'upsert'
+        ? `{ data: { label: 'x' } }`
+        : `{ where: { id } }`;
+    const result = auditSnippet(`
+export class SampleService {
+  async doThing(id: string) {
+    return this.prisma.thing.${op}(${arg});
+  }
+}
+  `);
+
+    const finding = result.findings.find((f) => f.model === 'thing');
+    assert.ok(
+      finding,
+      `.${op}() produced no finding at all — the scanner is not examining it, ` +
+        'which is how three real cross-tenant writes went unnoticed',
+    );
+    assert.equal(finding.op, op);
+    assert.equal(finding.class, 'unscoped');
+  });
+}
+
+test('a create outside a tenant context is caught even though it has no where clause', () => {
+  // A create has no `where` clause at all: its tenant lives in `data`. The
+  // scanner must classify it on that basis, never drop it for the absence of
+  // the shape it was written to look for. (The blind spot itself came from OPS
+  // not containing `create` — this test fails if OPS is narrowed again, as
+  // mutation testing confirmed.)
+  const result = auditSnippet(`
+export class SampleService {
+  async createThing(dto: any) {
+    return this.prisma.thing.create({ data: { label: dto.label } });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'a create with no where clause must still be classified');
+  assert.equal(finding.class, 'unscoped');
+});
+
+test('a create is excused by a scoped read in the same method, not skipped', () => {
+  const result = auditSnippet(`
+export class SampleService {
+  async createChild(companyId: string, parentId: string) {
+    const parent = await this.prisma.parent.findFirst({
+      where: { id: parentId, companyId },
+    });
+    if (!parent) throw new Error('nope');
+    return this.prisma.child.create({ data: { parentId: parent.id } });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'child');
+  assert.ok(finding, 'the create must be seen before it can be excused');
+  assert.equal(
+    finding.class,
+    'guarded-by-read',
+    'a create proven by a scoped read is guarded-by-read, not unreported',
+  );
+});
+
+test('a create inside withTenant is RLS-protected, not skipped for having no where', () => {
+  const result = auditSnippet(`
+export class SampleService {
+  async createThing(companyId: string, dto: any) {
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.thing.create({ data: { companyId, label: dto.label } }),
+    );
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the create must be seen before it can be protected');
+  assert.equal(finding.class, 'rls-protected');
+});
+
+test('the platform-model excuse cannot preempt a scoped-read guard', () => {
+  // Precedence matters. "This table has no companyId" is a structural excuse
+  // and it is true, but it is the WEAKEST explanation available. Placing it
+  // above guarded-by-read discarded real evidence: two rail-handshake writes
+  // prove tenancy through a scoped read on report.companyId, and were being
+  // excused instead. A stronger explanation must always win.
+  const result = auditSnippet(`
+export class SampleService {
+  async editDeviation(companyId: string, deviationId: string) {
+    const report = await this.prisma.railHandshakeReport.findFirst({
+      where: { id: deviationId, companyId },
+    });
+    if (!report) throw new Error('nope');
+    return this.prisma.railHandshakeDeviation.update({
+      where: { id: deviationId },
+      data: { reason: 'x' },
+    });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'railHandshakeDeviation');
+  assert.ok(finding, 'expected the update to be classified');
+  assert.equal(
+    finding.class,
+    'guarded-by-read',
+    'a scoped read is proof; the absence of a companyId column is only an excuse',
+  );
+});
+
+// ── Two hops the scanner could not make ─────────────────────────────────────
+//
+// Both were discovered the same way: an operation was landing on the weakest
+// available explanation ("the table has no companyId column") when a stronger
+// one was sitting in the source. Preferring the structural excuse over the
+// proof is worse than a false positive, because the excuse is permanent — it
+// covers every future query on that model, including a genuinely unguarded one.
+
+test('a per-row query on a row of a scoped read is guarded, not unexplained', () => {
+  // `reports` is read scoped; the query inside `.map()` names `r.id`. The
+  // tenant evidence is real, it is just one hop away from the where clause.
+  const result = auditSnippet(`
+export class SampleService {
+  async listReports(companyId: string) {
+    const where: any = { companyId };
+    const reports = await this.prisma.railHandshakeReport.findMany({
+      where,
+      orderBy: { reportDate: 'desc' },
+    });
+    return Promise.all(
+      reports.map(async (r) => ({
+        ...r,
+        openItems: await this.prisma.railHandshakeDeviation.count({
+          where: { reportId: r.id },
+        }),
+      })),
+    );
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'railHandshakeDeviation');
+  assert.ok(finding, 'expected the per-row count to be classified');
+  assert.equal(
+    finding.class,
+    'guarded-by-read',
+    'iterating a collection that was read scoped must carry the proof through',
+  );
+});
+
+test('a where-object built on the previous line still scopes the read', () => {
+  // `const where = { companyId }` puts the tenant two lines above the query
+  // that uses it. Looking only at the query line finds no companyId and falls
+  // through — which is how a scoped list became an unexplained write.
+  const result = auditSnippet(`
+export class SampleService {
+  async editThing(companyId: string, id: string) {
+    const where: any = { companyId };
+    const row = await this.prisma.thing.findFirst({ where });
+    if (!row) throw new Error('nope');
+    return this.prisma.other.update({ where: { id: row.id }, data: { a: 1 } });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'other');
+  assert.ok(finding, 'expected the update to be classified');
+  assert.equal(finding.class, 'guarded-by-read');
+});
+
+test('iterating an UNSCOPED collection does not manufacture a guard', () => {
+  // The alias hop is only sound if the collection it starts from was actually
+  // read with companyId. Otherwise `.map((r) => …)` would excused anything.
+  const result = auditSnippet(`
+export class SampleService {
+  async sweep(companyId: string) {
+    const all = await this.prisma.thing.findMany({ where: { archived: false } });
+    return Promise.all(
+      all.map(async (r) =>
+        this.prisma.other.update({ where: { id: r.id }, data: { a: 1 } }),
+      ),
+    );
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'other');
+  assert.ok(finding, 'expected the update to be classified');
+  assert.notEqual(
+    finding.class,
+    'guarded-by-read',
+    'a collection read without companyId proves nothing about tenancy',
+  );
+});
