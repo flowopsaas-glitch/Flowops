@@ -34,7 +34,7 @@ type Row = Record<string, any>;
 function makeDb() {
   const db = {
     consignments: [] as Row[], events: [] as Row[], wagons: [] as Row[], legs: [] as Row[], aiEvents: [] as Row[], seq: 0,
-    tariffs: [] as Row[], auditRows: [] as Row[],
+    tariffs: [] as Row[], auditRows: [] as Row[], waybills: [] as Row[],
   };
   const id = (p: string) => `${p}-${++db.seq}`;
 
@@ -119,6 +119,21 @@ function makeDb() {
       count: jest.fn(async () => 0),
       findMany: jest.fn(async ({ where }: any) => db.wagons.filter((w) => matches(w, where)).map((w) => ({ ...w }))),
     },
+    // The waybill ownership check in create() had no double at all, so that
+    // branch had never run in this file. It counts by companyId, which is
+    // exactly the question the check exists to answer.
+    waybill: {
+      count: jest.fn(async ({ where }: any) =>
+        db.waybills.filter((w) => matches(w, where)).length),
+      // The link is a compare-and-set on companyId too: a waybill already
+      // attached to a consignment, or belonging to another operator, must not
+      // move. A fake that ignored the WHERE would make every link succeed.
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        const hits = db.waybills.filter((w) => matches(w, where));
+        for (const row of hits) Object.assign(row, data);
+        return { count: hits.length };
+      }),
+    },
     intermodalLeg: {
       create: jest.fn(async ({ data }: any) => {
         const row = { id: id('leg'), status: 'PENDING', actualStart: null, actualEnd: null, dwellHours: null, ...data };
@@ -176,7 +191,15 @@ function makeDb() {
     },
   };
   prisma.$transaction = jest.fn((callback: (tx: any) => Promise<any>) => callback(prisma));
-  (prisma as any).withTenant = jest.fn((_companyId: string, callback: (tx: any) => Promise<any>) => callback(prisma));
+  // Mirrors PrismaService: it refuses to run at all rather than set no tenant.
+  // A double that accepted '' would silently match every operator, so a read
+  // path could test green while establishing no boundary at all.
+  (prisma as any).withTenant = jest.fn((companyId: string, callback: (tx: any) => Promise<any>) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('withTenant requires a non-empty companyId');
+    }
+    return callback(prisma);
+  });
 
   const seedConsignment = (over: Row = {}) => {
     const row = {
@@ -734,10 +757,13 @@ describe('a consignment only moves from the state it was read in', () => {
     // withTenant is already a jest.fn here, so spyOn would re-wrap the same
     // mock and capturing it first would capture the spy — infinite recursion.
     // Reimplement it instead: same behaviour, plus the competing write.
-    jest.spyOn(prisma, 'withTenant').mockImplementation(async (_co: string, fn: any) => {
-      db.consignments.find((x: any) => x.id === c.id)!.status = 'DEPARTED';
-      return fn(prisma);
-    });
+    // Simulating the competing write at `withTenant` only worked while the
+    // status read sat OUTSIDE the transaction; it now sits inside, so the
+    // mutation would land before the read and be read as the current state.
+    // The property is the compare-and-set, so claim at the claim: make it
+    // match no row.
+    prisma.railConsignment.updateMany.mockImplementationOnce(async () => ({ count: 0 }));
+
 
     await expect(svc.cancel('A', c.id, MANAGER)).rejects.toThrow(ConflictException);
 
@@ -793,11 +819,11 @@ describe('a consignment only moves from the state it was read in', () => {
     const { svc, db, prisma, seedConsignment, audit } = makeService();
     const c = seedConsignment({ status: 'LOADING' });
 
-    // Two depots reporting at once: the other one got there first.
-    jest.spyOn(prisma, 'withTenant').mockImplementation(async (_co: string, fn: any) => {
-      db.consignments.find((x: any) => x.id === c.id)!.status = 'DEPARTED';
-      return fn(prisma);
-    });
+    // Two depots reporting at once: the other one got there first. Claimed at
+    // the claim rather than at the context boundary — see the cancel case
+    // above for why.
+    prisma.railConsignment.updateMany.mockImplementationOnce(async () => ({ count: 0 }));
+
 
     await expect(svc.advanceStatus('A', c.id, 'DEPARTED', MANAGER)).rejects.toThrow(ConflictException);
 
@@ -1142,5 +1168,117 @@ describe('weighbridge hold gate', () => {
     const c = seedConsignment({ companyId: 'A', ...HOLD });
     await expect(svc.advanceStatus('B', c.id, 'DEPARTED', MANAGER)).rejects.toBeInstanceOf(NotFoundException);
     expect(audit.record).not.toHaveBeenCalled();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('tenant context on every operation (RLS phase-2 ready)', () => {
+  // The suite above pins the state machine and the compare-and-set. What it
+  // could not pin, because withTenant was a pass-through that accepted any
+  // companyId, is that these paths establish a boundary at all. With RLS on, a
+  // read outside a context is answered by the application filter alone.
+  const contexts = (prisma: any) => prisma.withTenant.mock.calls.map((c: any[]) => c[0]);
+  const reset = (prisma: any) => prisma.withTenant.mockClear();
+
+  it('reads the command-centre dashboard in ONE context', async () => {
+    // Eight queries, one answer: nine separately established boundaries would
+    // be nine chances to establish the wrong one, and RLS only subtracts rows —
+    // so the symptom is a figure quietly too small, not an error.
+    const { svc, prisma, seedConsignment } = makeService();
+    seedConsignment({ status: 'IN_TRANSIT' });
+    reset(prisma);
+
+    await svc.overview('A');
+
+    expect(contexts(prisma)).toEqual(['A']);
+  });
+
+  it('reads a consignment and its dangerous-goods wagons in ONE context', async () => {
+    // The badge is computed from both, and the wagon read is keyed by ids the
+    // first returned — the tenant filter is the only thing saying those wagons
+    // belong to the consignments on screen.
+    const { svc, prisma, seedConsignment } = makeService();
+    seedConsignment({ id: 'con-1' });
+    reset(prisma);
+
+    await svc.list('A', {});
+
+    expect(contexts(prisma)).toEqual(['A']);
+  });
+
+  it('numbers a consignment from this operator’s own count', async () => {
+    // The sequence is per operator: numbering from another tenant's count would
+    // hand out a consignment number that already exists for somebody else.
+    const { svc, prisma } = makeService();
+    reset(prisma);
+
+    await svc.create('A', { commodity: 'Coal' } as any, MANAGER);
+
+    expect(contexts(prisma).every((t: string) => t === 'A')).toBe(true);
+    expect(contexts(prisma).length).toBeGreaterThan(0);
+  });
+
+  it('checks waybill ownership inside the tenant before attaching them', async () => {
+    // This is the check that says the waybills being attached to a consignment
+    // are this operator's. Outside the boundary it still filters by companyId —
+    // and would be the only thing standing between one operator's waybill and
+    // another's consignment.
+    const { svc, prisma, db } = makeService();
+    reset(prisma);
+
+    // One waybill in tenant A, one in tenant B. Asking for both must fail, and
+    // the refusal has to come from a count taken inside tenant A.
+    db.waybills.push(
+      { id: 'wb-1', companyId: 'A', railConsignmentId: null },
+      { id: 'wb-2', companyId: 'B', railConsignmentId: null },
+    );
+
+    await expect(
+      svc.create('A', { commodity: 'Coal', waybillIds: ['wb-1', 'wb-2'] } as any, MANAGER),
+    ).rejects.toThrow(/do not belong to this company/);
+
+    expect(contexts(prisma).every((t: string) => t === 'A')).toBe(true);
+    // And with only this operator's waybill asked for, the same check passes.
+    await svc.create('A', { commodity: 'Coal', waybillIds: ['wb-1'] } as any, MANAGER);
+    expect(db.consignments).toHaveLength(1);
+    // The link honoured companyId: only this operator's waybill moved.
+    expect(db.waybills.find((w: any) => w.id === 'wb-1').railConsignmentId).toBeTruthy();
+    expect(db.waybills.find((w: any) => w.id === 'wb-2').railConsignmentId).toBeNull();
+  });
+
+  it('updates a consignment in ONE context: entitlement, read, write', async () => {
+    const { svc, prisma, seedConsignment } = makeService();
+    seedConsignment({ id: 'con-1' });
+    reset(prisma);
+
+    await svc.update('A', 'con-1', { commodity: 'Manganese' }, MANAGER);
+
+    expect(contexts(prisma)).toEqual(['A']);
+  });
+
+  it('reads a single consignment inside the tenant', async () => {
+    const { svc, prisma, seedConsignment } = makeService();
+    seedConsignment({ id: 'con-1' });
+    reset(prisma);
+
+    await svc.get('A', 'con-1');
+
+    expect(contexts(prisma)).toEqual(['A']);
+  });
+
+  it('refuses an empty tenant instead of reading every operator’s rail book', async () => {
+    // '' means "no tenant set", and with no tenant set the query matches every
+    // operator on the platform.
+    const { svc, prisma, seedConsignment } = makeService();
+    seedConsignment({ id: 'con-1' });
+    reset(prisma);
+
+    await expect(svc.list('', {})).rejects.toThrow();
+    await expect(svc.get('', 'con-1')).rejects.toThrow();
+    await expect(svc.overview('')).rejects.toThrow();
+    // A recording mock logs the call it refused, so the point is that no
+    // context was ESTABLISHED and no query reached the tables.
+    for (const tenant of contexts(prisma)) expect(tenant).not.toBe('A');
+    expect(prisma.railConsignment.findMany).not.toHaveBeenCalled();
   });
 });

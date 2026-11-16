@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { IntermodalLegStatus, RailConsignmentStatus, RailHoldStatus } from '@prisma/client';
+import { IntermodalLegStatus, Prisma, RailConsignmentStatus, RailHoldStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { AuditService } from '../audit/audit.service';
@@ -67,9 +67,13 @@ export class RailService {
   private async nextConsignmentNumber(companyId: string): Promise<string> {
     const year = new Date().getFullYear();
     const yearStart = new Date(year, 0, 1);
-    const count = await this.prisma.railConsignment.count({
-      where: { companyId, createdAt: { gte: yearStart } },
-    });
+    // Counted per operator, inside that operator: the sequence is theirs, and
+    // numbering a consignment from another tenant's count would hand out a
+    // number that already exists for somebody else.
+    const count = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railConsignment.count({
+        where: { companyId, createdAt: { gte: yearStart } },
+      }));
     return `RAIL-${year}-${String(count + 1).padStart(5, '0')}`;
   }
 
@@ -110,9 +114,14 @@ export class RailService {
     await this.assertEntitled(companyId);
     const waybillIds = [...new Set(dto.waybillIds ?? [])];
     if (waybillIds.length) {
-      const count = await this.prisma.waybill.count({
-        where: { id: { in: waybillIds }, companyId },
-      });
+      // Inside the tenant: this is the check that says the waybills being
+      // attached to this consignment are this operator's. Run outside the
+      // boundary it would still filter by companyId — and be the only thing
+      // standing between one operator's waybill and another's consignment.
+      const count = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.count({
+          where: { id: { in: waybillIds }, companyId },
+        }));
       if (count !== waybillIds.length) {
         throw new BadRequestException('One or more waybills do not belong to this company');
       }
@@ -193,24 +202,33 @@ export class RailService {
         { railOperator: { contains: filters.q, mode: 'insensitive' } },
       ];
     }
-    const rows = await this.prisma.railConsignment.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      take: 100,
-      include: {
-        _count: { select: { wagons: true, legs: true, events: true } },
-      },
+    // ONE context for the consignments and the dangerous-goods wagons hung off
+    // them: the badge is computed from both, and the wagon read is keyed by ids
+    // the first returned — so the tenant filter is the only thing saying those
+    // wagons belong to the consignments on screen.
+    //
+    // Dangerous-goods readiness for the list badge. Only wagons that are
+    // themselves flagged are loaded (a handful), never every wagon of every
+    // consignment.
+    const { rows, dgWagons } = await this.prisma.withTenant(companyId, async (tx) => {
+      const rows = await tx.railConsignment.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+        include: {
+          _count: { select: { wagons: true, legs: true, events: true } },
+        },
+      });
+      return {
+        rows,
+        dgWagons: rows.length
+          ? await tx.wagon.findMany({
+              where: { consignmentId: { in: rows.map((r) => r.id) }, isDangerousGoods: true },
+              select: { consignmentId: true, wagonNumber: true, isDangerousGoods: true, unNumber: true, imdgClass: true, placardRef: true, emergencyContact24h: true, msdsDocumentUrl: true },
+            })
+          : [],
+      };
     });
-
-    // Dangerous-goods readiness for the list badge. Only wagons that are themselves flagged are loaded
-    // (a handful), never every wagon of every consignment.
-    const dgWagons = rows.length
-      ? await this.prisma.withTenant(companyId, (tx) =>
-          tx.wagon.findMany({
-            where: { consignmentId: { in: rows.map((r) => r.id) }, isDangerousGoods: true },
-            select: { consignmentId: true, wagonNumber: true, isDangerousGoods: true, unNumber: true, imdgClass: true, placardRef: true, emergencyContact24h: true, msdsDocumentUrl: true },
-          }))
-      : [];
     return rows.map((r) => {
       const dg = evaluateDangerousGoods(r, dgWagons.filter((w) => w.consignmentId === r.id));
       return {
@@ -230,29 +248,42 @@ export class RailService {
     return { ...dg, blocksDeparture: dg.required && !dg.ready, consignmentNumber: c.consignmentNumber };
   }
 
-  async get(companyId: string, id: string) {
+  /**
+   * `tx` lets a caller hand in the client it already holds, so this read joins
+   * the caller's tenant context instead of opening a second one. Called
+   * standalone it opens its own. It does not share the caller's snapshot —
+   * withTenant sets no isolation level, so this reads at read committed
+   * either way; the contract is tenancy, not consistency.
+   */
+  async get(companyId: string, id: string, tx?: Prisma.TransactionClient) {
     await this.assertEntitled(companyId);
-    const c = await this.prisma.railConsignment.findFirst({
-      where: { id, companyId },
-      include: {
-        wagons: { orderBy: { wagonNumber: 'asc' } },
-        legs: { orderBy: { sequence: 'asc' } },
-        events: { orderBy: { reachedAt: 'asc' } },
-        waybills: {
-          select: {
-            id: true, trackingNumber: true, status: true, totalAmount: true,
-            podDeliveredAt: true, createdAt: true,
+    const run = (db: Prisma.TransactionClient) =>
+      db.railConsignment.findFirst({
+        where: { id, companyId },
+        include: {
+          wagons: { orderBy: { wagonNumber: 'asc' } },
+          legs: { orderBy: { sequence: 'asc' } },
+          events: { orderBy: { reachedAt: 'asc' } },
+          waybills: {
+            select: {
+              id: true, trackingNumber: true, status: true, totalAmount: true,
+              podDeliveredAt: true, createdAt: true,
+            },
+            orderBy: { createdAt: 'asc' },
           },
-          orderBy: { createdAt: 'asc' },
         },
-      },
-    });
+      });
+    const c = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
     if (!c) throw new NotFoundException('Rail consignment not found');
     return c;
   }
 
   async update(companyId: string, id: string, dto: UpdateRailConsignmentDto, actor: RailActor) {
-    const existing = await this.get(companyId, id);
+    // Entitlement FIRST: the gate must be able to refuse without touching the
+    // database at all, and opening a tenant context is touching the database.
+    await this.assertEntitled(companyId);
+    return this.prisma.withTenant(companyId, async (tx) => {
+    const existing = await this.get(companyId, id, tx);
     const data: any = { ...dto };
     if (dto.plannedDeparture !== undefined) data.plannedDeparture = this.toDate(dto.plannedDeparture);
     if (dto.plannedArrival !== undefined) data.plannedArrival = this.toDate(dto.plannedArrival);
@@ -264,13 +295,14 @@ export class RailService {
     for (const k of ['placardRef', 'emergencyContact24h', 'msdsDocumentUrl'] as const) {
       if (dto[k] !== undefined) data[k] = dto[k]?.trim() || null;
     }
-    const updated = await this.prisma.railConsignment.update({ where: { id }, data });
+    const updated = await tx.railConsignment.update({ where: { id }, data });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.CONSIGNMENT_UPDATED,
       { type: RAIL_AUDIT_TARGET.CONSIGNMENT, id, name: existing.consignmentNumber },
       { fields: Object.keys(dto) },
     );
     return updated;
+    });
   }
 
   async cancel(companyId: string, id: string, actor: RailActor) {
@@ -387,7 +419,8 @@ export class RailService {
 
     // Surface in AI Control Tower (best-effort — never blocks the transition).
     try {
-      await (this.prisma as any).aiEvent.create({
+      await this.prisma.withTenant(companyId, (tx) =>
+        (tx as any).aiEvent.create({
         data: {
           companyId,
           type: 'RAIL_MILESTONE',
@@ -396,7 +429,7 @@ export class RailService {
           severity: 'info',
           resolved: true,
         },
-      });
+        }));
     } catch { /* best-effort */ }
 
     await this.record(
@@ -725,19 +758,39 @@ export class RailService {
   async overview(companyId: string) {
     await this.assertEntitled(companyId);
 
-    // ── Perf note (200+ tenants) ───────────────────────────────────────────────
-    // Every query below is company-scoped and backed by @@index([companyId,...]),
-    // so a tenant only ever touches its own rows — 200 tenants add zero fan-out.
-    // We NEVER load all consignments + wagons + legs into JS (the old N+1 risk for
-    // a single heavy tenant). Instead we push counts/sums/groupings into Postgres
-    // via count/aggregate/groupBy, and only pull the small set of rows we genuinely
-    // need to compute (arrived on-time %, transit + dwell averages).
-
     const where = { companyId } as const;
     const CLOSED = ['COMPLETED', 'CANCELLED'] as const;
 
+    // ── The dashboard is ONE tenant context ─────────────────────────────────
+    // Eight queries build one command-centre answer. Eight separately
+    // established boundaries would be eight chances to establish the wrong one,
+    // and RLS only ever subtracts rows — so the symptom is a figure quietly too
+    // small, not an error anyone sees.
+    //
+    // ── Perf note (200+ tenants) ────────────────────────────────────────────
+    // Every query below is company-scoped and backed by @@index([companyId,...]),
+    // so a tenant only ever touches its own rows — 200 tenants add zero fan-out.
+    // We NEVER load all consignments + wagons + legs into JS (the old N+1 risk
+    // for a single heavy tenant). Instead we push counts/sums/groupings into
+    // Postgres via count/aggregate/groupBy, and only pull the small set of rows
+    // we genuinely need to compute (arrived on-time %, transit + dwell averages).
+    const {
+      activeCount,
+      inTransitCount,
+      atInterchangeCount,
+      totalConsignments,
+      atRisk,
+      tonnagePlanned,
+      tonnageMoved,
+      totalWagons,
+      wagonsInTransit,
+      onTimePct,
+      avgTransitHours,
+      avgInterchangeDwellHours,
+      byCorridor,
+    } = await this.prisma.withTenant(companyId, async (tx) => {
     // Status counts in a single grouped query.
-    const statusGroups = await this.prisma.railConsignment.groupBy({
+    const statusGroups = await tx.railConsignment.groupBy({
       by: ['status'],
       where,
       _count: { _all: true },
@@ -752,14 +805,14 @@ export class RailService {
       totalConsignments - (countByStatus['COMPLETED'] ?? 0) - (countByStatus['CANCELLED'] ?? 0);
 
     // At-risk active consignments — DB count, not a JS scan.
-    const atRisk = await this.prisma.railConsignment.count({
+    const atRisk = await tx.railConsignment.count({
       where: { companyId, riskLevel: { in: ['HIGH', 'CRITICAL'] }, status: { notIn: [...CLOSED] } },
     });
 
     // Tonnage planned (all) and moved (offloaded/completed) via aggregate sums.
     const [tonnagePlannedAgg, tonnageMovedAgg] = await Promise.all([
-      this.prisma.railConsignment.aggregate({ where, _sum: { tonnage: true } }),
-      this.prisma.railConsignment.aggregate({
+      tx.railConsignment.aggregate({ where, _sum: { tonnage: true } }),
+      tx.railConsignment.aggregate({
         where: { companyId, status: { in: ['OFFLOADED', 'COMPLETED'] } },
         _sum: { tonnage: true },
       }),
@@ -769,8 +822,8 @@ export class RailService {
 
     // Wagon counts: total for tenant + those on in-transit consignments (DB counts).
     const [totalWagons, wagonsInTransit] = await Promise.all([
-      this.prisma.wagon.count({ where: { consignment: { companyId } } }),
-      this.prisma.wagon.count({
+      tx.wagon.count({ where: { consignment: { companyId } } }),
+      tx.wagon.count({
         where: { consignment: { companyId, status: 'IN_TRANSIT' } },
       }),
     ]);
@@ -781,7 +834,7 @@ export class RailService {
     // 90 days and carried a planned arrival. CANCELLED never counts, a missing
     // estimate is not "late", and one stuck 5-month-old row cannot set the number.
     const window = rollingWindow(90);
-    const arrivedRows = await this.prisma.railConsignment.findMany({
+    const arrivedRows = await tx.railConsignment.findMany({
       where: {
         companyId,
         status: { notIn: ['CANCELLED', 'PLANNED', 'WAGONS_ALLOCATED', 'LOADING'] },
@@ -812,7 +865,7 @@ export class RailService {
     // dwell, scoped to this tenant, bounded to a plausible 120 h. The sample
     // count travels with the value; legs outside the bounds are excluded and
     // counted instead of dragging the average.
-    const dwellSamples = await this.prisma.intermodalLeg.findMany({
+    const dwellSamples = await tx.intermodalLeg.findMany({
       where: { dwellHours: { not: null }, consignment: { companyId } },
       select: { dwellHours: true },
       take: 5000,
@@ -825,17 +878,32 @@ export class RailService {
     const avgInterchangeDwellHours = dwell.value;
 
     // Corridor breakdown — grouped sum/count in one DB query.
-    const corridorGroups = await this.prisma.railConsignment.groupBy({
+    const corridorGroups = await tx.railConsignment.groupBy({
       by: ['corridor'],
       where,
       _count: { _all: true },
       _sum: { tonnage: true },
     });
-    const byCorridor = corridorGroups.map((g) => ({
-      corridor: g.corridor || 'Unassigned',
-      consignments: g._count._all,
-      tonnage: Math.round(g._sum.tonnage ?? 0),
-    }));
+    return {
+      activeCount,
+      inTransitCount,
+      atInterchangeCount,
+      totalConsignments,
+      atRisk,
+      tonnagePlanned,
+      tonnageMoved,
+      totalWagons,
+      wagonsInTransit,
+      onTimePct,
+      avgTransitHours,
+      avgInterchangeDwellHours,
+      byCorridor: corridorGroups.map((g) => ({
+        corridor: g.corridor || 'Unassigned',
+        consignments: g._count._all,
+        tonnage: Math.round(g._sum.tonnage ?? 0),
+      })),
+    };
+    });
 
     return {
       generatedAt: new Date().toISOString(),
