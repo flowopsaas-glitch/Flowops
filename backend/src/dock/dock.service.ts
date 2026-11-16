@@ -153,8 +153,8 @@ export class DockService {
     );
   }
 
-  async getAppointment(companyId: string, id: string) {
-    const appt = await this.prisma.withTenant(companyId, (tx) =>
+  async getAppointment(companyId: string, id: string, db?: any) {
+    const appt = await this.prisma.scoped(companyId, db, (tx) =>
       tx.dockAppointment.findFirst({
         where: { id, companyId },
         include: { dockSlot: { select: { id: true, name: true, type: true, warehouseId: true } } },
@@ -257,14 +257,18 @@ export class DockService {
     const end = new Date(endRaw);
     this.assertWindow(start, end);
 
-    const existing = await this.getAppointment(companyId, id);
-    if (existing.status !== 'SCHEDULED') {
-      throw new ConflictException(
-        `An appointment that is ${existing.status} cannot be rescheduled; only SCHEDULED ones can.`,
-      );
-    }
-
     return this.prisma.withTenant(companyId, async (tx) => {
+      // The status check belongs in here, with the write it authorises. It was
+      // a separate read in its own transaction, so it proved "this was
+      // SCHEDULED when I looked" — and an appointment cancelled a moment later
+      // still took the move.
+      const existing = await this.getAppointment(companyId, id, tx);
+      if (existing.status !== 'SCHEDULED') {
+        throw new ConflictException(
+          `An appointment that is ${existing.status} cannot be rescheduled; only SCHEDULED ones can.`,
+        );
+      }
+
       const clash = await tx.dockAppointment.findMany({
         where: {
           dockSlotId: existing.dockSlotId,
@@ -282,9 +286,22 @@ export class DockService {
           `That window is taken (${clash[0].scheduledStart.toISOString()}–${clash[0].scheduledEnd.toISOString()}).`,
         );
       }
-      return tx.dockAppointment.update({
-        where: { id },
+      // Pin SCHEDULED on the write. The check above is a read; it says
+      // nothing about the status now. This is the same compare-and-swap
+      // `transition` uses, for the same reason: two operators can act on one
+      // appointment at once, and both pass a check that only re-reads history.
+      const moved = await tx.dockAppointment.updateMany({
+        where: { id, companyId, status: 'SCHEDULED' },
         data: { scheduledStart: start, scheduledEnd: end },
+      });
+      if (moved.count === 0) {
+        throw new ConflictException(
+          'Appointment moved while this change was in flight. Reload it and try again.',
+        );
+      }
+
+      return tx.dockAppointment.findFirstOrThrow({
+        where: { id, companyId },
         include: { dockSlot: { select: { id: true, name: true, type: true } } },
       });
     });
@@ -303,29 +320,32 @@ export class DockService {
     next: AppointmentStatus,
     notes?: string | null,
   ) {
-    const appt = await this.getAppointment(companyId, id);
-    const from = appt.status as AppointmentStatus;
-
-    if (from === next) return appt; // idempotent: a double-scan is not an error
-
-    const allowed = ALLOWED_TRANSITIONS[from] ?? [];
-    if (!allowed.includes(next)) {
-      throw new ConflictException(
-        `Cannot move an appointment from ${from} to ${next}. ` +
-          `Allowed: ${allowed.length ? allowed.join(', ') : 'none — this state is terminal'}.`,
-      );
-    }
-
-    const now = new Date();
-    const stamps: Record<string, Date | null> = {};
-    if (next === 'ARRIVED' || next === 'IN_PROGRESS') {
-      stamps.actualArrival = appt.actualArrival ?? now;
-    }
-    if (next === 'COMPLETED') {
-      stamps.actualDepart = appt.actualDepart ?? now;
-    }
-
     return this.prisma.withTenant(companyId, async (tx) => {
+      const appt = await this.getAppointment(companyId, id, tx);
+      const from = appt.status as AppointmentStatus;
+
+      // Idempotent: a double-scan is not an error. Returned from inside the
+      // transaction rather than before it, so the read that decides this is
+      // the same read the write is pinned to.
+      if (from === next) return appt;
+
+      const allowed = ALLOWED_TRANSITIONS[from] ?? [];
+      if (!allowed.includes(next)) {
+        throw new ConflictException(
+          `Cannot move an appointment from ${from} to ${next}. ` +
+            `Allowed: ${allowed.length ? allowed.join(', ') : 'none — this state is terminal'}.`,
+        );
+      }
+
+      const now = new Date();
+      const stamps: Record<string, Date | null> = {};
+      if (next === 'ARRIVED' || next === 'IN_PROGRESS') {
+        stamps.actualArrival = appt.actualArrival ?? now;
+      }
+      if (next === 'COMPLETED') {
+        stamps.actualDepart = appt.actualDepart ?? now;
+      }
+
       // Pin the status the transition was validated against.
       //
       // ALLOWED_TRANSITIONS above proved `from → next` is legal FROM THE STATUS

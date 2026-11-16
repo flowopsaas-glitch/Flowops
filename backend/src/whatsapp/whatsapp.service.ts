@@ -174,6 +174,12 @@ export class WhatsAppService {
     // Preserve conversation history even though sending happens client-side.
     const thread = await this.upsertThread(companyId, phone);
     if (message) {
+      // Folded into one transaction, unlike the outbound sends below. A
+      // click-to-chat message is never handed to a provider, so it carries no
+      // wabaMessageId — which means no delivery-status webhook can ever look
+      // it up, and there is no visibility race to protect against. With that
+      // gone, atomicity is the better trade: the history row and the thread
+      // summary either both land or neither does.
       await this.prisma.withTenant(companyId, async (tx) => {
         await tx.whatsAppMessage.create({
           data: {
@@ -261,12 +267,23 @@ export class WhatsAppService {
       },
     });
 
-    // The message and the thread summary are one fact recorded in two rows,
-    // so they are written in one transaction. Written apart, a failure between
-    // them leaves the message stored while the inbox still shows the previous
-    // line — the conversation reads as not sent by the person who just sent
-    // it. Note the create above stays outside: it must be committed before
-    // the delivery callback can reference it.
+    // The message row is deliberately written OUTSIDE the transaction, and it
+    // is not an oversight.
+    //
+    // whatsapp_messages has no companyId — it belongs to a thread, and the
+    // thread belongs to a tenant — so row-level security has nothing to
+    // enforce on it and wrapping it would buy no isolation.
+    //
+    // What wrapping it would cost is a race: Meta's delivery-status webhook
+    // arrives on its own connection and looks this row up by wabaMessageId.
+    // Held inside an uncommitted transaction the row is invisible to it, so
+    // the status update matches nothing and is dropped — and the sender never
+    // learns the message was delivered.
+    //
+    // So the message commits first, on its own. The thread summary below is
+    // derived state: if that update were lost the inbox would show the
+    // previous line while the message itself is stored and correct, which is
+    // the benign half of this pair to leave unatomic.
     await this.prisma.withTenant(companyId, async (tx) => {
       await tx.whatsAppThread.update({
         where: { id: thread.id },
@@ -387,15 +404,16 @@ export class WhatsAppService {
       }
       const summary = `[Template: ${name}]${variables.length ? ` ${variables.join(' · ')}` : ''}`;
       const thread = await this.upsertThread(companyId, phone);
-      const msg = await this.prisma.withTenant(companyId, async (tx) => {
-        const created = await tx.whatsAppMessage.create({
-          data: { content: summary, direction: 'OUTBOUND', status: 'sent', wabaMessageId: refId, threadId: thread.id },
-        });
+      const msg = await this.prisma.whatsAppMessage.create({
+        data: { content: summary, direction: 'OUTBOUND', status: 'sent', wabaMessageId: refId, threadId: thread.id },
+      });
+      // See sendMessage: the message row commits on its own so Meta's
+      // delivery-status webhook can see it; only the thread summary is scoped.
+      await this.prisma.withTenant(companyId, async (tx) => {
         await tx.whatsAppThread.update({
           where: { id: thread.id },
           data: { lastMessage: summary, lastMessageAt: new Date() },
         });
-        return created;
       });
       return msg;
     }
@@ -434,15 +452,16 @@ export class WhatsAppService {
       ? `[Template: ${name}] ${variables.join(' · ')}`
       : `[Template: ${name}]`;
     const thread = await this.upsertThread(companyId, phone);
-    const msg = await this.prisma.withTenant(companyId, async (tx) => {
-      const created = await tx.whatsAppMessage.create({
-        data: { content: summary, direction: 'OUTBOUND', status: 'sent', wabaMessageId, threadId: thread.id },
-      });
+    const msg = await this.prisma.whatsAppMessage.create({
+      data: { content: summary, direction: 'OUTBOUND', status: 'sent', wabaMessageId, threadId: thread.id },
+    });
+    // See sendMessage: the message row commits on its own so Meta's
+    // delivery-status webhook can see it; only the thread summary is scoped.
+    await this.prisma.withTenant(companyId, async (tx) => {
       await tx.whatsAppThread.update({
         where: { id: thread.id },
         data: { lastMessage: summary, lastMessageAt: new Date() },
       });
-      return created;
     });
     return msg;
   }

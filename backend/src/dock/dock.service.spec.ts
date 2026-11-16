@@ -110,6 +110,19 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
       if (typeof companyId !== 'string' || companyId.trim() === '') throw new Error('withTenant requires a non-empty companyId');
       return fn(api);
     }),
+    /**
+     * Mirrors the real `scoped`: hand a transaction in and the query joins it,
+     * omit it and one is opened. The empty-companyId guard applies in both
+     * directions — a helper reached with no tenant must refuse to run.
+     */
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') throw new Error('scoped requires a non-empty companyId');
+      // Delegates rather than inlining: the real scoped falls through to
+      // withTenant, and a method that only ever calls scoped must still show
+      // up as opening a tenant context.
+      if (txArg) return fn(txArg);
+      return api.withTenant(companyId, fn);
+    }),
     $transaction: jest.fn(async (fn: any) => fn(api)),
   };
   return Object.assign(api, overrides) as any;
@@ -201,14 +214,44 @@ describe('DockService', () => {
 
   describe('rescheduling', () => {
     it('does not collide with the appointment being moved', async () => {
-      const { prisma, docks } = svc();
+      const { docks } = svc();
       const appt = await docks.createAppointment(COMPANY, {
         dockSlotId: 'slot-1', type: 'INBOUND', scheduledStart: ISO(8), scheduledEnd: ISO(9),
       });
       // Extending in place overlaps its own current window. The obvious bug is
       // matching the row being updated and reporting the dock as busy.
-      await expect(docks.reschedule(COMPANY, appt.id, ISO(8), ISO(11))).resolves.toBeTruthy();
-      expect(prisma.dockAppointment.update).toHaveBeenCalled();
+      const moved = await docks.reschedule(COMPANY, appt.id, ISO(8), ISO(11));
+
+      // Asserted on the row rather than on which method wrote it: the write is
+      // a compare-and-swap now, so naming `update` would pin an
+      // implementation detail instead of the behaviour.
+      expect(moved.scheduledEnd.toISOString()).toBe(ISO(11));
+      expect(moved.scheduledStart.toISOString()).toBe(ISO(8));
+    });
+
+    it('refuses the move when the appointment is cancelled while it is in flight', async () => {
+      // The status check and the write used to sit in separate transactions,
+      // so the check proved "it was SCHEDULED when I looked". An appointment
+      // cancelled after that read still took the move. Pinning SCHEDULED on
+      // the write is what closes it — the same compare-and-swap `transition`
+      // already used.
+      const { prisma, docks } = svc();
+      const appt = await docks.createAppointment(COMPANY, {
+        dockSlotId: 'slot-1', type: 'INBOUND', scheduledStart: ISO(8), scheduledEnd: ISO(9),
+      });
+
+      const updateMany = prisma.dockAppointment.updateMany;
+      prisma.dockAppointment.updateMany = jest.fn(async (args: any) => {
+        // The other operator's write lands first, so the pinned status no
+        // longer matches and nothing moves.
+        prisma._state.appointments[0].status = 'CANCELLED';
+        return updateMany(args);
+      });
+
+      await expect(docks.reschedule(COMPANY, appt.id, ISO(12), ISO(13))).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(prisma._state.appointments[0].scheduledStart.toISOString()).toBe(ISO(8));
     });
 
     it('still refuses a move onto another appointment', async () => {

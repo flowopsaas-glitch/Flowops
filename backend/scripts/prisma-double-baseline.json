@@ -9,7 +9,6 @@
     "src/commercial-analytics/revenue-forecast.service.spec.ts",
     "src/courier-management/courier-management.service.spec.ts",
     "src/digital-payments/digital-payments.service.spec.ts",
-    "src/dock/dock.service.spec.ts",
     "src/driver-portal/driver-portal.service.spec.ts",
     "src/driver-safety/border-dwell.spec.ts",
     "src/driver-safety/field-records.spec.ts",
