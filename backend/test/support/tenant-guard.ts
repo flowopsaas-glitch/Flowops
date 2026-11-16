@@ -48,10 +48,13 @@ const EMPTY_FOR: Record<string, unknown> = {
   findMany: [],
   findFirst: null,
   findUnique: null,
-  findFirstOrThrow: null,
   updateMany: { count: 0 },
   deleteMany: { count: 0 },
   delete: { count: 0 },
+  // `findFirstOrThrow` is absent on purpose: Prisma THROWS when it finds
+  // nothing, and RLS makes it find nothing. Returning null instead would let
+  // a caller carry on holding no row, which is not a failure mode Postgres
+  // has and not one the tests should be able to see.
 };
 
 /**
@@ -73,9 +76,7 @@ export function guardTables(
   const ops: GuardedOp[] = [];
   const tenants: string[] = [];
   let activeTenant: string | null = null;
-  // Counted rather than boolean: a privileged lookup that itself opens a
-  // context must not have that context's own guard switched off.
-  let bypassDepth = 0;
+  let bypassTarget: { table: string; op: string } | null = null;
 
   const guarded: Record<string, Record<string, any>> = { ...models };
   for (const label of only ?? Object.keys(models)) {
@@ -97,7 +98,9 @@ export function guardTables(
         if (cached) return cached;
         const fn = value as (...a: any[]) => unknown;
         const spy = jest.fn(async (...args: any[]) => {
-          const open = bypassDepth > 0 || activeTenant !== null;
+          const privileged =
+            bypassTarget !== null && bypassTarget.table === label && bypassTarget.op === prop;
+          const open = privileged || activeTenant !== null;
           ops.push({ table: label, op: prop, inTenant: open, tenant: activeTenant });
           if (!open) {
             if (prop in EMPTY_FOR) return EMPTY_FOR[prop];
@@ -160,11 +163,14 @@ export function guardTables(
    */
   const bypass = async (label: string, op: string, fn: () => unknown) => {
     ops.push({ table: label, op: `${op} (privileged, pre-tenant lookup)`, inTenant: true, tenant: null });
-    bypassDepth++;
+    // Scoped to the one (table, op) named, so a bypass cannot quietly exempt
+    // anything else that happens to run inside the same window.
+    const previous = bypassTarget;
+    bypassTarget = { table: label, op };
     try {
       return await fn();
     } finally {
-      bypassDepth--;
+      bypassTarget = previous;
     }
   };
 
