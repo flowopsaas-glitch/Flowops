@@ -125,18 +125,38 @@ export class EcommerceService {
     marker: string,
     data: (trackingNumber: string) => any,
   ): Promise<{ status: string; waybillId: string; trackingNumber?: string }> {
+    // One transaction per attempt, not one around the loop.
+    //
+    // The transaction is NOT what makes this safe. withTenant sets no
+    // isolation level, so these statements run at read committed and two
+    // concurrent webhooks can still read the same count and build the same
+    // tracking number. What catches that is @@unique([trackingNumber,
+    // companyId]) and the P2002 retry below — the database, not the tx.
+    //
+    // What the transaction buys is smaller and still real: the insert is
+    // issued in the same tenant context the count was taken in, so RLS's WITH
+    // CHECK validates the companyId this method wrote, and the pair commits or
+    // rolls back together.
+    //
+    // It has to be one transaction PER ATTEMPT because a Postgres transaction
+    // cannot continue after an error. The re-read below therefore runs in a
+    // fresh one — the transaction it failed inside is already dead.
     for (let attempt = 0; attempt < 3; attempt++) {
-      const count = await this.prisma.waybill.count({ where: { companyId } });
-      const yr = new Date().getFullYear().toString().slice(-2);
-      const trackingNumber = `FO${yr}${String(count + 1).padStart(6, '0')}`;
       try {
-        const waybill = await this.prisma.waybill.create({ data: data(trackingNumber) });
-        return { status: 'created', waybillId: waybill.id, trackingNumber };
+        return await this.prisma.withTenant(companyId, async (tx) => {
+          const count = await tx.waybill.count({ where: { companyId } });
+          const yr = new Date().getFullYear().toString().slice(-2);
+          const trackingNumber = `FO${yr}${String(count + 1).padStart(6, '0')}`;
+          const waybill = await tx.waybill.create({ data: data(trackingNumber) });
+          return { status: 'created', waybillId: waybill.id, trackingNumber };
+        });
       } catch (err: any) {
         if (err?.code !== 'P2002') throw err;
-        const existing = await this.prisma.waybill.findFirst({
-          where: { companyId, description: { contains: marker } },
-        });
+        const existing = await this.prisma.withTenant(companyId, (tx) =>
+          tx.waybill.findFirst({
+            where: { companyId, description: { contains: marker } },
+          }),
+        );
         if (existing) return { status: 'duplicate', waybillId: existing.id };
       }
     }

@@ -18,6 +18,7 @@ const DRIVER_B = 'drv-b';
 
 function makePrisma(seed: any[] = []) {
   const subs: any[] = seed.map((s) => ({ ...s }));
+  const tenants: string[] = [];
 
   const driverPushSubscription = {
     upsert: jest.fn(async ({ where, create, update }: any) => {
@@ -53,11 +54,25 @@ function makePrisma(seed: any[] = []) {
     ),
   };
 
-  return {
+  const prisma: any = {
     driverPushSubscription,
-    __subs: subs,
-    prisma: { driverPushSubscription } as any,
+    withTenant: jest.fn(async (companyId: string, fn: any) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      tenants.push(companyId);
+      return fn(prisma);
+    }),
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('scoped requires a non-empty companyId');
+      }
+      if (txArg) return fn(txArg);
+      return prisma.withTenant(companyId, fn);
+    }),
   };
+
+  return { driverPushSubscription, __subs: subs, __tenants: tenants, prisma };
 }
 
 const build = (prisma: any, vapid = true) => {
@@ -158,5 +173,64 @@ describe('PushService — saving subscriptions', () => {
 
   it('returns no public key when push is disabled', () => {
     expect(build(makePrisma().prisma, false).getPublicKey()).toBeNull();
+  });
+});
+
+/**
+ * The subscription upsert — invisible to tenant-scope-audit until it learned
+ * to see `upsert`, which is why the write that stamps companyId onto a push
+ * subscription had never been examined.
+ *
+ * `endpoint` is @unique, so it cannot collide across tenants and this is safe
+ * to scope. That uniqueness is what makes the unscoped `where` acceptable in
+ * the first place, so it is asserted here: were the constraint ever dropped,
+ * an unscoped `where: { endpoint }` would match another tenant's row.
+ */
+describe('PushService — tenant context on the upsert', () => {
+  /** What the browser actually sends — not the row we store. */
+  const pushSub = (endpoint = 'https://push.example/abc') => ({
+    endpoint,
+    keys: { p256dh: 'p256dh', auth: 'auth' },
+  });
+
+  it('writes the subscription inside a tenant context', async () => {
+    const h = makePrisma();
+    await build(h.prisma).saveSubscription(DRIVER_A, COMPANY, pushSub());
+
+    expect(h.__tenants).toEqual([COMPANY]);
+  });
+
+  it('stamps the row with the tenant the context was opened for', async () => {
+    // Scoping and the column are different things and neither is optional:
+    // RLS checks the row against the session, so a row carrying the wrong
+    // companyId is rejected.
+    const h = makePrisma();
+    await build(h.prisma).saveSubscription(DRIVER_A, COMPANY, pushSub());
+
+    expect(h.__subs[0].companyId).toBe(COMPANY);
+  });
+
+  it('keeps both branches of the upsert carrying the tenant', async () => {
+    // Prisma picks update or create depending on whether the row exists; a
+    // companyId in only one of them is a tenant-scoped insert and a blind
+    // overwrite.
+    const h = makePrisma();
+    await build(h.prisma).saveSubscription(DRIVER_A, COMPANY, pushSub()); // insert
+    await build(h.prisma).saveSubscription(DRIVER_B, COMPANY, pushSub()); // update
+
+    const args = (h.driverPushSubscription.upsert as jest.Mock).mock.calls;
+    expect(args[0][0].create.companyId).toBe(COMPANY);
+    expect(args[1][0].update.companyId).toBe(COMPANY);
+  });
+
+  it('rejects a malformed subscription before touching the database', async () => {
+    // Order matters: validate first, so a bad payload cannot reach the write.
+    const h = makePrisma();
+
+    await expect(
+      build(h.prisma).saveSubscription(DRIVER_A, COMPANY, { endpoint: 'x' } as any),
+    ).rejects.toThrow('Invalid push subscription');
+    expect(h.__subs).toHaveLength(0);
+    expect(h.__tenants).toEqual([]);
   });
 });

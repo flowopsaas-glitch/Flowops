@@ -97,10 +97,35 @@ export const IDENTITY_FIELDS = [
 ];
 
 /**
- * Operations classified as internal housekeeping rather than tenant reads.
- * Kept explicit so the exemption is a decision and not a default.
+ * Models with no `companyId` column at all, so no tenant can be scoped to them.
+ *
+ * This is a structural fact about the schema, not a judgement call: a row in
+ * one of these tables cannot belong to a tenant, so wrapping the query in a
+ * tenant context would assert something untrue. Listing them here is what
+ * keeps them from showing up as unexplained findings.
+ *
+ * Deliberately named for the reason rather than for a category. The previous
+ * name, HOUSEKEEPING_MODELS, described three of them (session tokens) and
+ * mis-described the rest — an audit log is not housekeeping, it is
+ * platform-wide on purpose.
  */
-export const HOUSEKEEPING_MODELS = ['refreshToken', 'driverRefreshToken', 'ownerRefreshToken'];
+export const PLATFORM_MODELS = [
+  // Session and credential storage: exists to be looked up by token.
+  'refreshToken',
+  'driverRefreshToken',
+  'ownerRefreshToken',
+  // Platform-wide audit trail. actorType records who acted; there is no tenant
+  // to attribute it to, because the actor is often the platform owner.
+  'auditLog',
+  // Per-user preferences, keyed by userId @unique. There is no companyId on
+  // the row — the user carries the tenant, not the preference.
+  'notificationPreference',
+  // Rail reference data: cancellation codes, corridor nodes and the ancillary
+  // service catalogue are industry-wide tables seeded once, not per tenant.
+  'railCancellationCode',
+  'railCorridorNode',
+  'railAncillaryServiceCatalog',
+];
 
 /**
  * Individual methods reviewed and accepted, keyed `file#method`.
@@ -177,6 +202,12 @@ export const METHOD_SCOPE = [
     method: 'resolveCompanyByRef',
     reason:
       'Resolves the owning company FROM an inbound webhook routing key — the tenant is the answer, not an input, so there is nothing to filter on. Same shape as a Paystack callback arriving with a reference: the method returns companyId and every later query in the caller runs scoped to it. It selects companyId and nothing else.',
+  },
+  {
+    file: 'src/integrations/integration-credential.service.ts',
+    method: 'anyConfigured',
+    reason:
+      'Asks whether ANY tenant has configured a provider, so the answer is platform-wide by definition and there is no single company to scope by. Used only to gate the legacy single-tenant fallback in whatsapp.service.ts handleInboundMessage, which must stay reachable when the credential store is empty. It counts rows and discloses none. NOTE: this entry only became possible once the scanner learned to see `count` — before that it was unreportable, which is why the reason used to live in a code comment instead.',
   },
   {
     file: 'src/integrations/integration-credential.service.ts',

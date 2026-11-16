@@ -32,6 +32,15 @@ const containsMatch = (value: string | null | undefined, needle: any) =>
 
 function makeHarness(opts: { entitled?: boolean } = {}) {
   const waybills: any[] = [];
+  const tenants: string[] = [];
+  // Operations grouped by transaction, so a test can assert two statements
+  // SHARE one rather than merely that each ran inside one.
+  const txOps: string[][] = [];
+  let current: string[] | null = null;
+  const record = (op: string) => {
+    if (current) current.push(op);
+    else txOps.push([op]);
+  };
   let seq = 0;
   let raceHook: (() => void) | null = null;
 
@@ -52,16 +61,21 @@ function makeHarness(opts: { entitled?: boolean } = {}) {
         err.code = 'P2002';
         throw err;
       }
+      record('create');
       const row = { id: `wb-${++seq}`, ...data };
       waybills.push(row);
       return { ...row };
     }),
-    count: jest.fn(async ({ where }: any) => waybills.filter((w) => matches(w, where)).length),
+    count: jest.fn(async ({ where }: any) => {
+      record('count');
+      return waybills.filter((w) => matches(w, where)).length;
+    }),
     findFirst: jest.fn(async ({ where }: any) => {
       // `description: { contains }` is an operator object, not a value to
       // compare — strip it before the generic term-by-term match and apply it
       // separately, the way Prisma would.
       const { description, ...rest } = where ?? {};
+      record('findFirst');
       const found = waybills.find((w) => {
         if (!matches(w, rest)) return false;
         if (description && typeof description === 'object' && 'contains' in description) {
@@ -75,7 +89,33 @@ function makeHarness(opts: { entitled?: boolean } = {}) {
 
   const company = { findMany: jest.fn(async () => [{ id: COMPANY }, { id: VICTIM }]) };
 
-  const prisma: any = { waybill, company, __waybills: waybills };
+  const prisma: any = {
+    waybill,
+    company,
+    withTenant: jest.fn(async (companyId: string, fn: any) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      tenants.push(companyId);
+      current = [];
+      txOps.push(current);
+      try {
+        return await fn(prisma);
+      } finally {
+        current = null;
+      }
+    }),
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('scoped requires a non-empty companyId');
+      }
+      if (txArg) return fn(txArg);
+      return prisma.withTenant(companyId, fn);
+    }),
+    __waybills: waybills,
+    __tenants: tenants,
+    __txOps: txOps,
+  };
   const config: any = { get: jest.fn((_k: string, d?: any) => d) };
   const billing: any = { hasFeature: jest.fn(async () => opts.entitled !== false) };
   const creds: any = {
@@ -242,5 +282,76 @@ describe('EcommerceService — webhook signature verification', () => {
     const h = makeHarness();
     h.creds.getDecrypted.mockResolvedValue({ config: {}, secrets: { webhookSecret: SECRET } });
     expect(await (h.svc as any)[method](body, '', COMPANY)).toBe(false);
+  });
+});
+
+/**
+ * Tracking-number allocation — the write that decides row ownership.
+ *
+ * `create` was invisible to tenant-scope-audit until the scanner learned the
+ * operation, which is why the insert that stamps companyId onto a waybill was
+ * never examined.
+ *
+ * What the fix buys is that the COUNT allocating the number and the INSERT
+ * consuming it are issued in ONE tenant context, so RLS checks the companyId
+ * this method wrote. Note what it does NOT buy: withTenant sets no isolation
+ * level, so two concurrent webhooks can still read the same count and be
+ * handed the same tracking number even inside separate transactions. That
+ * collision is caught by @@unique([trackingNumber, companyId]) and the P2002
+ * retry below, not by the transaction — see the collision test.
+ */
+describe('EcommerceService — tracking-number allocation', () => {
+  it('counts and inserts inside a tenant context', async () => {
+    const h = makeHarness();
+    await h.svc.processShopifyOrder(shopifyOrder(1001), COMPANY);
+
+    expect(h.prisma.__tenants.length).toBeGreaterThan(0);
+    expect(h.prisma.__tenants.every((t) => t === COMPANY)).toBe(true);
+  });
+
+  it('takes the count and the insert in the SAME transaction', async () => {
+    // Pinned for shape, not for atomicity: withTenant sets no isolation level,
+    // so these run at read committed and two concurrent callers CAN still be
+    // handed the same count. What stops that is @@unique([trackingNumber,
+    // companyId]) and the P2002 retry, not the transaction.
+    //
+    // What the transaction does buy: the insert is issued in the same tenant
+    // context the count was taken in, and the pair commits or rolls back
+    // together. Asserted so the two statements cannot drift apart.
+    //
+    const h = makeHarness();
+    await h.svc.processShopifyOrder(shopifyOrder(1002), COMPANY);
+
+    const allocation = h.prisma.__txOps.find((ops) => ops.includes('create'));
+    expect(allocation).toEqual(['count', 'create']);
+  });
+
+  it('stamps the row with the tenant the context was opened for', async () => {
+    const h = makeHarness();
+    await h.svc.processShopifyOrder(shopifyOrder(1003), COMPANY);
+
+    const created = h.prisma.__waybills.find((w) => w.trackingNumber);
+    expect(created.companyId).toBe(COMPANY);
+  });
+
+  it('opens a fresh transaction for the retry after a collision', async () => {
+    // A Postgres transaction cannot continue after an error, so the recovery
+    // read has to run in a new one. Asserted so a future change cannot move it
+    // inside the transaction it failed in and quietly stop working.
+    const h = makeHarness();
+    h.collideOnce({
+      id: 'wb-other', companyId: COMPANY, trackingNumber: 'FO26000001',
+      description: 'shopify:123 #1001',
+    });
+
+    const out = await h.svc.processShopifyOrder(shopifyOrder(), COMPANY);
+
+    expect(out.status).toBe('duplicate');
+    // The recovery read is on its own: the transaction that hit the P2002 is
+    // aborted and cannot be continued.
+    const readBack = h.prisma.__txOps.find(
+      (ops) => ops.includes('findFirst') && !ops.includes('create'),
+    );
+    expect(readBack).toEqual(['findFirst']);
   });
 });

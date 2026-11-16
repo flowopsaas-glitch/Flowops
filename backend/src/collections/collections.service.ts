@@ -205,7 +205,18 @@ export class CollectionsService {
         }
       }
     }
-    const collection = await this.prisma.collection.create({ data });
+    // This create decides which tenant the row belongs to: companyId is a
+    // value this method produced, not one it verified, and nothing downstream
+    // re-checks it. Scoped, the database rejects a create whose companyId
+    // disagrees with the session — the one thing an application filter cannot
+    // do here, because the filter is the value under test.
+    //
+    // It was unreported before this: tenant-scope-audit's operation list had
+    // no `create`, so the write that decides ownership was the write nobody
+    // was looking at.
+    const collection = await this.prisma.withTenant(companyId, async (tx) =>
+      tx.collection.create({ data }),
+    );
 
     // ── COLLECTION SCHEDULED — notify client via WhatsApp + email ──
     void this.notifications.notifyCollectionScheduled(companyId, {
