@@ -221,9 +221,18 @@ test('the real tree: tenant tables come from the schema, and the scan is sane', 
   assert.equal(r.summary.tenantTables, 141);
   assert.ok(r.summary.operations > 1000, `expected a large tree, got ${r.summary.operations}`);
   assert.equal(
-    r.summary.contextualised + r.summary.bare + r.summary.exempt,
+    r.summary.contextualised + r.summary.bare + r.summary.exempt + r.summary.identity,
     r.summary.operations,
     'every operation must land in exactly one class',
+  );
+  // The two scanners must describe the same system. An identity lookup is
+  // explained by the isolation scanner, so if the coverage scanner called it
+  // bare the two numbers would disagree and the ratchet would chase a finding
+  // the other scanner says does not exist.
+  assert.ok(
+    r.summary.identity > 0,
+    'share-link and token lookups exist in this tree; zero identity ops means '
+      + 'detection broke and they are being counted bare',
   );
   assert.ok(
     r.summary.contextualised > 0,
@@ -539,4 +548,41 @@ export class SampleService {
     result.findings.some((f) => f.model === 'waybill'),
     'an optional tx parameter must still be recognised as a tenant-carrying client',
   );
+});
+
+test('a lookup keyed by a secret, before any tenant is known, is not bare', () => {
+  // A share link resolved by its token. There is no companyId to set until
+  // this read returns one, so wrapping it in withTenant would assert a tenant
+  // the code does not have. The isolation scanner already calls this an
+  // identity lookup; the coverage scanner must say the same thing or the two
+  // disagree and the number carries a permanent false positive.
+  const result = scan(`
+export class ShareService {
+  async sharedView(token: string) {
+    const appt = await this.prisma.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
+    return this.prisma.withTenant(appt.companyId, (tx) =>
+      tx.terminalTruckAppointment.findMany({ where: { companyId: appt.companyId } }));
+  }
+}
+`, 'share.service.ts');
+
+  const byToken = result.findings.find((f) => /shareToken/.test(f.snippet ?? ''));
+  assert.equal(byToken.class, 'identity', 'a token lookup has no tenant to set');
+  assert.match(byToken.detail, /no companyId to set/);
+  assert.equal(result.summary.bare, 0, 'nothing here is bare');
+});
+
+test('naming companyId removes the identity excuse', () => {
+  // The reason the identity class exists is that no tenant is known. As soon
+  // as the query names one, it can be scoped and must be.
+  const result = scan(`
+export class ShareService {
+  async find(companyId: string, token: string) {
+    return this.prisma.terminalTruckAppointment.findFirst({ where: { shareToken: token, companyId } });
+  }
+}
+`, 'share.service.ts');
+
+  const row = result.findings.find((f) => /shareToken/.test(f.snippet ?? ''));
+  assert.equal(row.class, 'bare', 'a tenant IS known here: the read must be scoped');
 });

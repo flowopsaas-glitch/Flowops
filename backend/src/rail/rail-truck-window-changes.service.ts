@@ -219,22 +219,44 @@ export class RailTruckWindowChangesService {
 
   // ── Tenant-scoped reads ────────────────────────────────────────────────────
 
-  private async ownedAppointment(companyId: string, appointmentId: string) {
-    const appt = await this.prisma.terminalTruckAppointment.findFirst({
-      where: { id: appointmentId, companyId },
-      include: { driver: { select: { id: true, name: true, companyId: true } } },
-    });
+  /**
+   * `tx` lets a caller hand in the client it already holds, so the read joins
+   * the caller's tenant context instead of opening a second one. Called
+   * standalone it opens its own, so this stays safe on a public read path.
+   *
+   * It does not give the read the caller's snapshot — withTenant sets no
+   * isolation level, so this reads at read committed either way. The contract
+   * is tenancy, not consistency.
+   */
+  private async ownedAppointment(
+    companyId: string,
+    appointmentId: string,
+    tx?: Prisma.TransactionClient,
+  ) {
+    const run = (db: Prisma.TransactionClient) =>
+      db.terminalTruckAppointment.findFirst({
+        where: { id: appointmentId, companyId },
+        include: { driver: { select: { id: true, name: true, companyId: true } } },
+      });
+    const appt = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
     // A missing appointment and another tenant's appointment are the same
     // answer: 404. Existence is not information a cross-tenant caller gets.
     if (!appt) throw new NotFoundException('Truck appointment not found');
     return appt;
   }
 
-  private async ownedChange(companyId: string, changeId: string) {
-    const change = await this.prisma.terminalTruckWindowChange.findFirst({
-      where: { id: changeId, companyId },
-      include: { recipients: true, appointment: true },
-    });
+  /** Takes an optional client for the same reason as `ownedAppointment`. */
+  private async ownedChange(
+    companyId: string,
+    changeId: string,
+    tx?: Prisma.TransactionClient,
+  ) {
+    const run = (db: Prisma.TransactionClient) =>
+      db.terminalTruckWindowChange.findFirst({
+        where: { id: changeId, companyId },
+        include: { recipients: true, appointment: true },
+      });
+    const change = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
     if (!change) throw new NotFoundException('Window change not found');
     return change;
   }
@@ -275,9 +297,13 @@ export class RailTruckWindowChangesService {
 
     // 1. Duplicate submit → the ORIGINAL change, not a second version.
     if (opts.idempotencyKey) {
-      const existing = await this.prisma.terminalTruckWindowChange.findFirst({
-        where: { companyId, idempotencyKey: opts.idempotencyKey },
-      });
+      // Read inside the tenant: an idempotency key is only unique per
+      // operator, so an unscoped lookup replays another operator's change to
+      // this caller.
+      const existing = await this.prisma.withTenant(companyId, (tx) =>
+        tx.terminalTruckWindowChange.findFirst({
+          where: { companyId, idempotencyKey: opts.idempotencyKey },
+        }));
       if (existing) {
         const view = await this.getChange(companyId, existing.id, now);
         return { ...view, idempotentReplay: true };
@@ -320,17 +346,22 @@ export class RailTruckWindowChangesService {
     //    scope is what makes the driver link trustworthy.
     const driver = appt.driver && appt.driver.companyId === companyId ? appt.driver : null;
     const shareValidity = assessShareToken(appt, now);
-    const gatePolicy = resolveAckPolicy(
-      await this.prisma.terminalGatePolicy.findFirst({
-        where: { companyId, terminalName: { equals: appt.terminalName, mode: 'insensitive' } },
-      }),
-    );
-
-    // 4. One transaction: supersede the previous ACTIVE version, insert the new
-    //    one, move the appointment's window, and create the recipient rows.
-    //    withTenant sets the RLS context so the new tables' policies are live
-    //    for these writes rather than stepped aside.
-    const created = await this.prisma.withTenant(companyId, async (tx) => {
+    // 4. One context, one transaction: resolve the acknowledgement policy,
+    //    supersede the previous ACTIVE version, insert the new one, move the
+    //    appointment's window, and create the recipient rows. withTenant sets
+    //    the RLS context so the new tables' policies are live for these writes
+    //    rather than stepped aside.
+    //
+    //    The policy read sits inside the boundary because it is read for this
+    //    write and nothing else: the recipient rows written below carry its
+    //    ackDueMinutes, which starts the acknowledgement clock the board
+    //    reports against.
+    const { created, gatePolicy } = await this.prisma.withTenant(companyId, async (tx) => {
+      const gatePolicy = resolveAckPolicy(
+        await tx.terminalGatePolicy.findFirst({
+          where: { companyId, terminalName: { equals: appt.terminalName, mode: 'insensitive' } },
+        }),
+      );
       const highest = await tx.terminalTruckWindowChange.aggregate({
         where: { companyId, appointmentId: appt.id },
         _max: { version: true },
@@ -429,15 +460,19 @@ export class RailTruckWindowChangesService {
         driverAssigned: Boolean(driver),
       });
 
-      return { change, version, supersededCount: superseded.count };
+      return {
+        created: { change, version, supersededCount: superseded.count },
+        gatePolicy,
+      };
     });
 
     // 5. Propagate. AFTER commit: a rolled-back change must never be announced.
     //    Best-effort by design — a notification failure is recorded on the
     //    recipient row, it does not undo a window the operator published.
-    const recipients = await this.prisma.terminalTruckWindowRecipient.findMany({
-      where: { changeId: created.change.id },
-    });
+    const recipients = await this.prisma.withTenant(companyId, (tx) =>
+      tx.terminalTruckWindowRecipient.findMany({
+        where: { changeId: created.change.id },
+      }));
     await this.propagate({
       companyId,
       appt,
@@ -516,63 +551,58 @@ export class RailTruckWindowChangesService {
   }): Promise<DriverAttachmentResult> {
     const now = opts.now ?? new Date();
     const { companyId, driver } = opts;
-    const appt = await this.ownedAppointment(companyId, opts.appointmentId);
-    if (appt.driverId !== driver.id) {
-      throw new ConflictException({
-        code: 'DRIVER_NOT_ASSIGNED_TO_APPOINTMENT',
-        message: 'That driver is not the driver assigned to this appointment',
+    // ONE tenant context from the first read to the last write. Every read
+    // below decides a write, and the recipients table is FORCE ROW LEVEL
+    // SECURITY — so the ownership read, the active-version lookup, the policy
+    // lookup, the upsert and the closing-out of the rows it replaces are one
+    // fact about one operator's window.
+    //
+    // The two early answers leave the context by returning normally rather
+    // than by throwing across it: "no change is open" is a real answer, not a
+    // rollback.
+    const outcome = await this.prisma.withTenant(companyId, async (tx) => {
+      const appt = await this.ownedAppointment(companyId, opts.appointmentId, tx);
+      if (appt.driverId !== driver.id) {
+        throw new ConflictException({
+          code: 'DRIVER_NOT_ASSIGNED_TO_APPOINTMENT',
+          message: 'That driver is not the driver assigned to this appointment',
+        });
+      }
+
+      const change = await tx.terminalTruckWindowChange.findFirst({
+        where: { companyId, appointmentId: appt.id, status: 'ACTIVE' },
+        include: { recipients: true },
       });
-    }
+      if (!change) {
+        return { appt, kind: 'NO_ACTIVE_CHANGE' as const, closedRecipientKeys: [] as string[] };
+      }
 
-    const change = await this.prisma.terminalTruckWindowChange.findFirst({
-      where: { companyId, appointmentId: appt.id, status: 'ACTIVE' },
-      include: { recipients: true },
-    });
-    if (!change) {
-      return {
-        attached: false,
-        reason: 'NO_ACTIVE_CHANGE',
-        changeId: null,
-        version: null,
-        closedRecipientKeys: [],
-        recipient: null,
-        message: 'No window change is open on this appointment. The next one will be addressed to this driver.',
-      };
-    }
+      const recipientKey = `DRIVER:${driver.id}`;
+      const existing = change.recipients.find((r: any) => r.recipientKey === recipientKey);
+      if (existing) {
+        // Already addressed. Nothing is created and the original delivery
+        // evidence is left exactly as it was observed; whoever this driver
+        // replaced is still closed out, so the board cannot show two live
+        // drivers.
+        const closedRecipientKeys = await this.closeStaleDriverRecipients(tx, {
+          companyId, changeId: change.id, keepDriverId: driver.id, now,
+        });
+        return {
+          appt,
+          change,
+          kind: existing.ackState === 'ACKNOWLEDGED' ? 'ALREADY_ACKNOWLEDGED' as const : 'ALREADY_A_RECIPIENT' as const,
+          closedRecipientKeys,
+        };
+      }
 
-    const recipientKey = `DRIVER:${driver.id}`;
-    const existing = change.recipients.find((r: any) => r.recipientKey === recipientKey);
-    if (existing) {
-      // Already addressed. Nothing is created and the original delivery
-      // evidence is left exactly as it was observed; whoever this driver
-      // replaced is still closed out, so the board cannot show two live drivers.
-      const closedRecipientKeys: string[] = await this.prisma.withTenant(companyId, (tx) =>
-        this.closeStaleDriverRecipients(tx, { companyId, changeId: change.id, keepDriverId: driver.id, now }),
+      // The acknowledgement clock is frozen from this terminal's policy, read
+      // under the same boundary the recipient row is written under.
+      const gatePolicy = resolveAckPolicy(
+        await tx.terminalGatePolicy.findFirst({
+          where: { companyId, terminalName: { equals: appt.terminalName, mode: 'insensitive' } },
+        }),
       );
-      const acknowledged = existing.ackState === 'ACKNOWLEDGED';
-      return {
-        attached: false,
-        reason: acknowledged ? 'ALREADY_ACKNOWLEDGED' : 'ALREADY_A_RECIPIENT',
-        changeId: change.id,
-        version: change.version,
-        closedRecipientKeys,
-        recipient: null,
-        message: acknowledged
-          ? `This driver had already confirmed v${change.version}.`
-          : `This driver was already a recipient of v${change.version}; their portal list still carries it.`,
-      };
-    }
 
-    const gatePolicy = resolveAckPolicy(
-      await this.prisma.terminalGatePolicy.findFirst({
-        where: { companyId, terminalName: { equals: appt.terminalName, mode: 'insensitive' } },
-      }),
-    );
-
-    // One tenant-scoped transaction: the new recipient and the closing of the
-    // placeholder or previous driver it replaces are one fact, and the
-    // recipients table is FORCE ROW LEVEL SECURITY.
-    const created = await this.prisma.withTenant(companyId, async (tx) => {
       const row = await tx.terminalTruckWindowRecipient.upsert({
         where: { changeId_recipientKey: { changeId: change.id, recipientKey } },
         create: {
@@ -598,22 +628,55 @@ export class RailTruckWindowChangesService {
       const closedRecipientKeys = await this.closeStaleDriverRecipients(tx, {
         companyId, changeId: change.id, keepDriverId: driver.id, now,
       });
-      return { row, closedRecipientKeys };
+      return { appt, change, gatePolicy, kind: 'ATTACHED' as const, row, closedRecipientKeys };
     });
 
+    const { appt } = outcome;
+
+    if (outcome.kind === 'NO_ACTIVE_CHANGE') {
+      return {
+        attached: false,
+        reason: 'NO_ACTIVE_CHANGE',
+        changeId: null,
+        version: null,
+        closedRecipientKeys: [],
+        recipient: null,
+        message: 'No window change is open on this appointment. The next one will be addressed to this driver.',
+      };
+    }
+
+    const { change } = outcome;
+
+    if (outcome.kind === 'ALREADY_ACKNOWLEDGED' || outcome.kind === 'ALREADY_A_RECIPIENT') {
+      return {
+        attached: false,
+        reason: outcome.kind,
+        changeId: change.id,
+        version: change.version,
+        closedRecipientKeys: outcome.closedRecipientKeys,
+        recipient: null,
+        message: outcome.kind === 'ALREADY_ACKNOWLEDGED'
+          ? `This driver had already confirmed v${change.version}.`
+          : `This driver was already a recipient of v${change.version}; their portal list still carries it.`,
+      };
+    }
+
+    const { row: createdRow, gatePolicy, closedRecipientKeys } = outcome;
+
     // Propagate AFTER commit, best-effort, over the same rails publication uses.
-    await this.propagateDriver({ companyId, driverRow: created.row, driver, now });
+    await this.propagateDriver({ companyId, driverRow: createdRow, driver, now });
 
     // Read back what the channels actually did, rather than reporting the
     // QUEUED state the row was born with.
-    const delivered = await this.prisma.terminalTruckWindowRecipient.findFirst({
-      where: { id: created.row.id, companyId },
-    });
+    const delivered = await this.prisma.withTenant(companyId, (tx) =>
+      tx.terminalTruckWindowRecipient.findFirst({
+        where: { id: createdRow.id, companyId },
+      }));
     const recipientState = {
-      deliveryState: (delivered?.deliveryState ?? created.row.deliveryState) as TruckWindowDeliveryState,
+      deliveryState: (delivered?.deliveryState ?? createdRow.deliveryState) as TruckWindowDeliveryState,
       deliveryReason: delivered?.deliveryReason ?? null,
-      ackState: (delivered?.ackState ?? created.row.ackState) as 'UNACKED' | 'ACKNOWLEDGED',
-      toldAt: new Date(created.row.toldAt ?? now).toISOString(),
+      ackState: (delivered?.ackState ?? createdRow.ackState) as 'UNACKED' | 'ACKNOWLEDGED',
+      toldAt: new Date(createdRow.toldAt ?? now).toISOString(),
     };
 
     const metadata = {
@@ -624,7 +687,7 @@ export class RailTruckWindowChangesService {
       version: change.version,
       driverId: driver.id,
       driverName: driver.name,
-      closedRecipientKeys: created.closedRecipientKeys,
+      closedRecipientKeys,
       ackDueMinutes: gatePolicy.ackDueMinutes,
       attachedAt: now.toISOString(),
     };
@@ -632,9 +695,9 @@ export class RailTruckWindowChangesService {
       this.audit, this.logger,
       opts.actor
         ? railAuditEntry(companyId, opts.actor, RAIL_AUDIT_ACTION.TRUCK_WINDOW_DRIVER_ATTACHED,
-          { type: RAIL_AUDIT_TARGET.TRUCK_WINDOW_RECIPIENT, id: created.row.id, name: driver.name }, metadata)
+          { type: RAIL_AUDIT_TARGET.TRUCK_WINDOW_RECIPIENT, id: createdRow.id, name: driver.name }, metadata)
         : railSystemAuditEntry(companyId, RAIL_AUDIT_ACTION.TRUCK_WINDOW_DRIVER_ATTACHED,
-          { type: RAIL_AUDIT_TARGET.TRUCK_WINDOW_RECIPIENT, id: created.row.id, name: driver.name }, metadata),
+          { type: RAIL_AUDIT_TARGET.TRUCK_WINDOW_RECIPIENT, id: createdRow.id, name: driver.name }, metadata),
     );
 
     // The board's rows changed, so tell the tenant's sessions — the same event
@@ -659,7 +722,7 @@ export class RailTruckWindowChangesService {
       reason: 'ATTACHED',
       changeId: change.id,
       version: change.version,
-      closedRecipientKeys: created.closedRecipientKeys,
+      closedRecipientKeys: closedRecipientKeys,
       recipient: recipientState,
       message: `${driver.name} was added to the open v${change.version} change and told over the driver portal.`,
     };
@@ -681,7 +744,7 @@ export class RailTruckWindowChangesService {
    * Returns the keys it actually closed, for the audit line and the response.
    */
   private async closeStaleDriverRecipients(
-    db: any,
+    db: Prisma.TransactionClient,
     params: { companyId: string; changeId: string; keepDriverId: string; now: Date },
   ): Promise<string[]> {
     const { companyId, changeId, keepDriverId, now } = params;
@@ -972,15 +1035,19 @@ export class RailTruckWindowChangesService {
 
     const dayStart = new Date(`${dto.date}T00:00:00.000Z`);
     const dayEnd = new Date(dayStart.getTime() + 24 * 3_600_000);
-    const rows = await this.prisma.terminalTruckAppointment.findMany({
-      where: {
-        companyId,
-        terminalName: { equals: dto.terminalName, mode: 'insensitive' },
-        status: TruckAppointmentStatus.BOOKED,
-        windowStart: { gte: dayStart, lt: dayEnd },
-      },
-      orderBy: { windowStart: 'asc' },
-    });
+    // Every truck on the terminal's day, read in one context: the loop below
+    // publishes a window change per row, and the set it iterates is the set
+    // this operator is allowed to move.
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.terminalTruckAppointment.findMany({
+        where: {
+          companyId,
+          terminalName: { equals: dto.terminalName, mode: 'insensitive' },
+          status: TruckAppointmentStatus.BOOKED,
+          windowStart: { gte: dayStart, lt: dayEnd },
+        },
+        orderBy: { windowStart: 'asc' },
+      }));
 
     const deltaMs = dto.shiftMinutes * 60_000;
     const changes: { appointmentId: string; version: number; changeId: string }[] = [];
@@ -1105,10 +1172,11 @@ export class RailTruckWindowChangesService {
 
     const activeVersion = change.status === 'ACTIVE'
       ? change.version
-      : (await this.prisma.terminalTruckWindowChange.findFirst({
-        where: { companyId: opts.companyId, appointmentId: change.appointmentId, status: 'ACTIVE' },
-        select: { version: true },
-      }))?.version ?? null;
+      : (await this.prisma.withTenant(opts.companyId, (tx) =>
+        tx.terminalTruckWindowChange.findFirst({
+          where: { companyId: opts.companyId, appointmentId: change.appointmentId, status: 'ACTIVE' },
+          select: { version: true },
+        })))?.version ?? null;
 
     const ack = assessAcknowledgement({
       changeStatus: change.status as 'ACTIVE' | 'SUPERSEDED',
@@ -1216,6 +1284,11 @@ export class RailTruckWindowChangesService {
   async acknowledgeByShareToken(token: string, opts: { deviceAckedAt?: Date | null; idempotencyKey?: string | null; now?: Date } = {}) {
     const now = opts.now ?? new Date();
     if (!token || token.length < 16) throw new NotFoundException('Shared appointment not found');
+    // UNSCOPED BY DESIGN. The share token is the caller's only credential and
+    // the only thing that names a row — there is no companyId to scope to until
+    // this read returns one. Every read after it is scoped to `appt.companyId`.
+    // The isolation scanner classifies this as an identity lookup, which is
+    // what keeps it from being a finding.
     const appt = await this.prisma.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
     if (!appt) throw new NotFoundException('Shared appointment not found or the link was revoked');
 
@@ -1230,10 +1303,11 @@ export class RailTruckWindowChangesService {
       );
     }
 
-    const active = await this.prisma.terminalTruckWindowChange.findFirst({
-      where: { companyId: appt.companyId, appointmentId: appt.id, status: 'ACTIVE' },
-      orderBy: { version: 'desc' },
-    });
+    const active = await this.prisma.withTenant(appt.companyId, (tx) =>
+      tx.terminalTruckWindowChange.findFirst({
+        where: { companyId: appt.companyId, appointmentId: appt.id, status: 'ACTIVE' },
+        orderBy: { version: 'desc' },
+      }));
     if (!active) throw new NotFoundException('There is no current window change to confirm on this appointment');
 
     return this.acknowledge({
@@ -1250,10 +1324,11 @@ export class RailTruckWindowChangesService {
   // ── Reads: change detail, history, board ───────────────────────────────────
 
   async getChange(companyId: string, changeId: string, now: Date = new Date()): Promise<WindowChangeView> {
-    const change = await this.prisma.terminalTruckWindowChange.findFirst({
-      where: { id: changeId, companyId },
-      include: { recipients: true, appointment: true },
-    });
+    const change = await this.prisma.withTenant(companyId, (tx) =>
+      tx.terminalTruckWindowChange.findFirst({
+        where: { id: changeId, companyId },
+        include: { recipients: true, appointment: true },
+      }));
     if (!change) throw new NotFoundException('Window change not found');
     await this.refreshEscalation([change], now);
     return this.toView(change, now);
@@ -1261,12 +1336,17 @@ export class RailTruckWindowChangesService {
 
   /** Full version history for one appointment, newest first. */
   async listForAppointment(companyId: string, appointmentId: string, now: Date = new Date()) {
-    await this.ownedAppointment(companyId, appointmentId);
-    const rows = await this.prisma.terminalTruckWindowChange.findMany({
-      where: { companyId, appointmentId },
-      include: { recipients: true, appointment: true },
-      orderBy: { version: 'desc' },
-      take: 100,
+    // The ownership check and the history it authorises are one context: the
+    // history is keyed by an appointment id, and the tenant filter is the only
+    // thing saying those rows belong to the appointment being asked about.
+    const rows = await this.prisma.withTenant(companyId, async (tx) => {
+      await this.ownedAppointment(companyId, appointmentId, tx);
+      return tx.terminalTruckWindowChange.findMany({
+        where: { companyId, appointmentId },
+        include: { recipients: true, appointment: true },
+        orderBy: { version: 'desc' },
+        take: 100,
+      });
     });
     await this.refreshEscalation(rows, now);
     return rows.map((r) => this.toView(r, now));
@@ -1286,12 +1366,13 @@ export class RailTruckWindowChangesService {
     }
     if (filters.ackState) where.recipients = { some: { ackState: filters.ackState as any } };
 
-    const rows = await this.prisma.terminalTruckWindowChange.findMany({
-      where,
-      include: { recipients: true, appointment: true },
-      orderBy: { changedAt: 'desc' },
-      take: 200,
-    });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.terminalTruckWindowChange.findMany({
+        where,
+        include: { recipients: true, appointment: true },
+        orderBy: { changedAt: 'desc' },
+        take: 200,
+      }));
     await this.refreshEscalation(rows, now);
     return rows.map((r) => this.toView(r, now));
   }
@@ -1308,12 +1389,13 @@ export class RailTruckWindowChangesService {
     const where: Prisma.TerminalTruckWindowChangeWhereInput = { companyId, status: 'ACTIVE' };
     if (filters.terminalName) where.appointment = { terminalName: { equals: filters.terminalName, mode: 'insensitive' } };
 
-    const rows = await this.prisma.terminalTruckWindowChange.findMany({
-      where,
-      include: { recipients: true, appointment: true },
-      orderBy: { changedAt: 'asc' },
-      take: 200,
-    });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.terminalTruckWindowChange.findMany({
+        where,
+        include: { recipients: true, appointment: true },
+        orderBy: { changedAt: 'asc' },
+        take: 200,
+      }));
     await this.refreshEscalation(rows, now);
     const views = rows.map((r) => this.toView(r, now));
 
@@ -1378,13 +1460,25 @@ export class RailTruckWindowChangesService {
   ): Promise<void> {
     if (!changes.length) return;
 
-    // One policy read for the whole batch, keyed by lowercased terminal name.
-    // Per-change lookups here would be an N+1 on a 200-row board.
+    // One policy read per tenant, each INSIDE that tenant's context. A single
+    // `companyId: { in: [...] }` read across tenants would have no boundary to
+    // establish — it would work only because the WHERE happened to be right,
+    // and the batch here can span operators (the ladder is refreshed for
+    // whatever set of changes the caller passed, which after a cross-tenant
+    // scheduler tick is more than one).
+    //
+    // Per-change lookups would be an N+1 on a 200-row board; one read per
+    // tenant is both batched and bounded.
     const companyIds = [...new Set(changes.map((c) => c.companyId))];
-    const policies = await this.prisma.terminalGatePolicy.findMany({
-      where: { companyId: { in: companyIds } },
-      take: 500,
-    });
+    const policies = (
+      await Promise.all(
+        companyIds.map((companyId) =>
+          this.prisma.withTenant(companyId, (tx) =>
+            tx.terminalGatePolicy.findMany({ where: { companyId }, take: 500 }),
+          ),
+        ),
+      )
+    ).flat();
     const policyByTerminal = new Map(
       policies.map((p) => [`${p.companyId}::${p.terminalName.toLowerCase()}`, p]),
     );
@@ -1481,12 +1575,13 @@ export class RailTruckWindowChangesService {
       };
     }
 
-    const changes = await this.prisma.terminalTruckWindowChange.findMany({
-      where,
-      include: { recipients: true, appointment: { select: { arrivedAt: true } } },
-      orderBy: { changedAt: 'asc' },
-      take: 1000,
-    });
+    const changes = await this.prisma.withTenant(companyId, (tx) =>
+      tx.terminalTruckWindowChange.findMany({
+        where,
+        include: { recipients: true, appointment: { select: { arrivedAt: true } } },
+        orderBy: { changedAt: 'asc' },
+        take: 1000,
+      }));
 
     // change → ack latency, per recipient, from SERVER-OBSERVED timestamps only.
     // `ackDeviceAt` is deliberately excluded: a device clock is a claim, not a
@@ -1632,24 +1727,35 @@ export class RailTruckWindowChangesService {
    */
   async sharedChangeView(token: string, now: Date = new Date()) {
     if (!token || token.length < 16) throw new NotFoundException('Shared appointment not found');
+    // UNSCOPED BY DESIGN. The share token is the caller's only credential and
+    // the only thing that names a row — there is no companyId to scope to until
+    // this read returns one. Every read after it is scoped to `appt.companyId`.
+    // The isolation scanner classifies this as an identity lookup, which is
+    // what keeps it from being a finding.
     const appt = await this.prisma.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
     if (!appt) throw new NotFoundException('Shared appointment not found or the link was revoked');
 
     const validity = assessShareToken(appt, now);
-    const active = await this.prisma.terminalTruckWindowChange.findFirst({
-      where: { companyId: appt.companyId, appointmentId: appt.id, status: 'ACTIVE' },
-      include: { recipients: true },
-      orderBy: { version: 'desc' },
-    });
-    const history = await this.prisma.terminalTruckWindowChange.findMany({
-      where: { companyId: appt.companyId, appointmentId: appt.id, status: 'SUPERSEDED' },
-      orderBy: { version: 'desc' },
-      take: 10,
-      select: {
-        version: true, changeKind: true, previousWindowStart: true, previousWindowEnd: true,
-        newWindowStart: true, newWindowEnd: true, reason: true, changedAt: true,
-      },
-    });
+    // Both reads belong to the tenant the token resolved to, and to one
+    // context: the shared view answers "what is the current window, and what
+    // was it before" — one question, asked about one operator's appointment.
+    const { active, history } = await this.prisma.withTenant(appt.companyId, (tx) =>
+      Promise.all([
+        tx.terminalTruckWindowChange.findFirst({
+          where: { companyId: appt.companyId, appointmentId: appt.id, status: 'ACTIVE' },
+          include: { recipients: true },
+          orderBy: { version: 'desc' },
+        }),
+        tx.terminalTruckWindowChange.findMany({
+          where: { companyId: appt.companyId, appointmentId: appt.id, status: 'SUPERSEDED' },
+          orderBy: { version: 'desc' },
+          take: 10,
+          select: {
+            version: true, changeKind: true, previousWindowStart: true, previousWindowEnd: true,
+            newWindowStart: true, newWindowEnd: true, reason: true, changedAt: true,
+          },
+        }),
+      ]).then(([active, history]) => ({ active, history })));
 
     const haulier = active?.recipients.find((r) => r.recipientType === TruckWindowRecipientType.HAULIER) ?? null;
 
@@ -1700,19 +1806,25 @@ export class RailTruckWindowChangesService {
    * values alongside so "they moved it twice" is visible rather than confusing.
    */
   async driverGateWindows(driverId: string, companyId: string, now: Date = new Date()) {
-    const appointments = await this.prisma.terminalTruckAppointment.findMany({
-      where: { driverId, companyId, status: { in: ['BOOKED', 'ARRIVED', 'LOADING'] as any } },
-      orderBy: { windowStart: 'asc' },
-      take: 50,
+    // One context for both: the second read is keyed by ids the first
+    // returned, so its only claim to be this operator's rows is the boundary
+    // the first was read under.
+    const { appointments, changes } = await this.prisma.withTenant(companyId, async (tx) => {
+      const appointments = await tx.terminalTruckAppointment.findMany({
+        where: { driverId, companyId, status: { in: ['BOOKED', 'ARRIVED', 'LOADING'] as any } },
+        orderBy: { windowStart: 'asc' },
+        take: 50,
+      });
+      if (!appointments.length) return { appointments, changes: [] };
+      const changes = await tx.terminalTruckWindowChange.findMany({
+        where: { companyId, appointmentId: { in: appointments.map((a) => a.id) } },
+        include: { recipients: true },
+        orderBy: { version: 'desc' },
+        take: 200,
+      });
+      return { appointments, changes };
     });
     if (!appointments.length) return { computedAt: now.toISOString(), items: [] };
-
-    const changes = await this.prisma.terminalTruckWindowChange.findMany({
-      where: { companyId, appointmentId: { in: appointments.map((a) => a.id) } },
-      include: { recipients: true },
-      orderBy: { version: 'desc' },
-      take: 200,
-    });
 
     return {
       computedAt: now.toISOString(),
@@ -1758,11 +1870,12 @@ export class RailTruckWindowChangesService {
   // ── Per-terminal acknowledgement policy ────────────────────────────────────
 
   async listGatePolicies(companyId: string) {
-    const rows = await this.prisma.terminalGatePolicy.findMany({
-      where: { companyId },
-      orderBy: { terminalName: 'asc' },
-      take: 200,
-    });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.terminalGatePolicy.findMany({
+        where: { companyId },
+        orderBy: { terminalName: 'asc' },
+        take: 200,
+      }));
     return {
       defaults: { ...resolveAckPolicy(null), source: 'DEFAULT' as const },
       policies: rows.map((r) => ({

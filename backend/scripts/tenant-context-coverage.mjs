@@ -33,6 +33,11 @@
  *
  *   contextualised — inside a `withTenant(...)` callback: RLS is active
  *   bare           — no tenant context: the database is not isolating this row
+ *   identity       — looked up by a secret BEFORE a tenant is known, so there
+ *                    is no tenant to set (a share link resolved by its token).
+ *                    Not bare: the isolation scanner already explains these,
+ *                    and counting them bare would invite wrapping them in a
+ *                    context there is no honest value to set.
  *   exempt         — the file is platform-scoped by design, recorded with a
  *                    reason in tenant-scope-policy.mjs
  *
@@ -56,7 +61,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLATFORM_SCOPE, METHOD_SCOPE } from './tenant-scope-policy.mjs';
+import { PLATFORM_SCOPE, METHOD_SCOPE, IDENTITY_FIELDS } from './tenant-scope-policy.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BACKEND = join(HERE, '..');
@@ -335,6 +340,19 @@ for (const file of files) {
     } else if (methodExemptReason) {
       cls = 'exempt';
       detail = methodExemptReason;
+    } else if (identityOf(source, match.index)) {
+      // The same shape the isolation scanner calls an identity lookup: the row
+      // is found by a secret the caller holds (a share token, a payment
+      // reference) and there is no companyId until it returns one. Possession
+      // of the secret is the entitlement.
+      //
+      // The two scanners have to agree here. Reporting this as bare while the
+      // audit calls it explained would leave a permanent false positive — and
+      // a permanent temptation to "fix" it by setting a tenant there is no
+      // basis for.
+      cls = 'identity';
+      detail = `looked up by \`${identityOf(source, match.index)}\` before a tenant is known: `
+        + 'there is no companyId to set until this read returns one';
     } else {
       cls = 'bare';
       detail = 'no tenant context: isolation depends on the application filter alone';
@@ -359,6 +377,24 @@ function moduleOf(rel) {
 }
 
 // ── Aggregate ──────────────────────────────────────────────────────────────
+
+/**
+ * The identity field a call is keyed on, when the call has no companyId to
+ * scope to. Returns the field name, or undefined when the call is not an
+ * identity lookup.
+ *
+ * The window is deliberately short — a few hundred characters from the call —
+ * because the question is only "what is THIS query filtered by". A longer
+ * window would let an unrelated `companyId` further down the method excuse the
+ * read, which is exactly the mistake a scanner must not make.
+ */
+function identityOf(source, index) {
+  const window = source.slice(index, index + 400);
+  const where = window.slice(window.indexOf('{'), window.indexOf('}', window.indexOf('{')) + 1);
+  if (!where) return undefined;
+  if (/\bcompanyId\b/.test(where)) return undefined; // a tenant IS known: scope it
+  return IDENTITY_FIELDS.find((f) => new RegExp(`\\b${f}\\s*:`).test(where));
+}
 
 const byClass = (c) => findings.filter((f) => f.class === c).length;
 
@@ -400,6 +436,7 @@ const summary = {
   operations: findings.length,
   contextualised: byClass('contextualised'),
   bare: byClass('bare'),
+  identity: byClass('identity'),
   exempt: byClass('exempt'),
   coveragePct: findings.length ? +((byClass('contextualised') / findings.length) * 100).toFixed(1) : 0,
 };
