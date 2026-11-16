@@ -32,62 +32,75 @@ export class TripCostsService {
     source: TripCostSource = TripCostSource.OFFICE,
     actor?: TripCostActor,
   ) {
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: dto.driverId, companyId },
-      select: { id: true, currentKm: true },
+    // The whole capture is one unit: reference checks, the insert, and the
+    // odometer advance. Split, a failure after the insert leaves a recorded
+    // cost whose odometer reading never reached the vehicle — and the
+    // maintenance schedules key off that reading.
+    //
+    // It is also one TENANT unit, which is the part that matters here: the
+    // insert decides which company this cost belongs to, and the reference
+    // checks decide whether another tenant's driver, waybill or manifest may
+    // be named on it. One boundary for the decision and the record of it.
+    const entry = await this.prisma.withTenant(companyId, async (tx) => {
+      const driver = await tx.driver.findFirst({
+        where: { id: dto.driverId, companyId },
+        select: { id: true, currentKm: true },
+      });
+      if (!driver) throw new NotFoundException('Driver not found');
+
+      if (dto.waybillId) {
+        const waybill = await tx.waybill.findFirst({
+          where: { id: dto.waybillId, companyId },
+          select: { id: true },
+        });
+        if (!waybill) throw new NotFoundException('Waybill not found');
+      }
+      if (dto.manifestId) {
+        const manifest = await tx.manifest.findFirst({
+          where: { id: dto.manifestId, companyId },
+          select: { id: true },
+        });
+        if (!manifest) throw new NotFoundException('Manifest not found');
+      }
+
+      const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
+      if (Number.isNaN(occurredAt.getTime())) {
+        throw new BadRequestException('occurredAt must be a valid date');
+      }
+      if (occurredAt.getTime() > Date.now() + DAY_MS) {
+        throw new BadRequestException('occurredAt cannot be in the future');
+      }
+
+      const created = await tx.tripCostEntry.create({
+        data: {
+          companyId,
+          driverId: driver.id,
+          waybillId: dto.waybillId ?? null,
+          manifestId: dto.manifestId ?? null,
+          type: dto.type,
+          amount: dto.amount,
+          // Litres only mean anything for fuel; never store them on tolls.
+          litres: dto.type === TripCostType.FUEL ? dto.litres ?? null : null,
+          odometerKm: dto.odometerKm ?? null,
+          note: dto.note?.trim() ? dto.note.trim() : null,
+          occurredAt,
+          source,
+          createdBy: actor?.id ?? null,
+        },
+      });
+
+      // Odometer discipline: a capture carrying a higher reading advances the
+      // vehicle's current km, which the maintenance schedules key off. Lower
+      // readings are kept on the entry but never rewind the vehicle.
+      if (dto.odometerKm != null && dto.odometerKm > (driver.currentKm ?? 0)) {
+        await tx.driver.update({
+          where: { id: driver.id },
+          data: { currentKm: dto.odometerKm },
+        });
+      }
+
+      return created;
     });
-    if (!driver) throw new NotFoundException('Driver not found');
-
-    if (dto.waybillId) {
-      const waybill = await this.prisma.waybill.findFirst({
-        where: { id: dto.waybillId, companyId },
-        select: { id: true },
-      });
-      if (!waybill) throw new NotFoundException('Waybill not found');
-    }
-    if (dto.manifestId) {
-      const manifest = await this.prisma.manifest.findFirst({
-        where: { id: dto.manifestId, companyId },
-        select: { id: true },
-      });
-      if (!manifest) throw new NotFoundException('Manifest not found');
-    }
-
-    const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
-    if (Number.isNaN(occurredAt.getTime())) {
-      throw new BadRequestException('occurredAt must be a valid date');
-    }
-    if (occurredAt.getTime() > Date.now() + DAY_MS) {
-      throw new BadRequestException('occurredAt cannot be in the future');
-    }
-
-    const entry = await this.prisma.tripCostEntry.create({
-      data: {
-        companyId,
-        driverId: driver.id,
-        waybillId: dto.waybillId ?? null,
-        manifestId: dto.manifestId ?? null,
-        type: dto.type,
-        amount: dto.amount,
-        // Litres only mean anything for fuel; never store them on tolls.
-        litres: dto.type === TripCostType.FUEL ? dto.litres ?? null : null,
-        odometerKm: dto.odometerKm ?? null,
-        note: dto.note?.trim() ? dto.note.trim() : null,
-        occurredAt,
-        source,
-        createdBy: actor?.id ?? null,
-      },
-    });
-
-    // Odometer discipline: a capture carrying a higher reading advances the
-    // vehicle's current km, which the maintenance schedules key off. Lower
-    // readings are kept on the entry but never rewind the vehicle.
-    if (dto.odometerKm != null && dto.odometerKm > (driver.currentKm ?? 0)) {
-      await this.prisma.driver.update({
-        where: { id: driver.id },
-        data: { currentKm: dto.odometerKm },
-      });
-    }
 
     return entry;
   }
@@ -117,24 +130,32 @@ export class TripCostsService {
       if (query.to) where.occurredAt.lte = new Date(query.to);
     }
 
-    const [entries, total, grouped] = await Promise.all([
-      this.prisma.tripCostEntry.findMany({
-        where,
-        orderBy: { occurredAt: 'desc' },
-        skip: (page - 1) * limit,
-        take: limit,
-        include: {
-          driver: { select: { id: true, name: true, vehicleReg: true } },
-        },
-      }),
-      this.prisma.tripCostEntry.count({ where }),
-      this.prisma.tripCostEntry.groupBy({
-        by: ['type'],
-        where,
-        _sum: { amount: true },
-        _count: { _all: true },
-      }),
-    ]);
+    // One context for the page, its count and its totals. Three separately
+    // established boundaries would be three chances to establish the wrong
+    // one, and RLS only ever subtracts rows — so the failure mode is a total
+    // that is quietly too small rather than an error anyone sees.
+    const [entries, total, grouped] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.tripCostEntry.findMany({
+            where,
+            orderBy: { occurredAt: 'desc' },
+            skip: (page - 1) * limit,
+            take: limit,
+            include: {
+              driver: { select: { id: true, name: true, vehicleReg: true } },
+            },
+          }),
+          tx.tripCostEntry.count({ where }),
+          tx.tripCostEntry.groupBy({
+            by: ['type'],
+            where,
+            _sum: { amount: true },
+            _count: { _all: true },
+          }),
+        ]),
+    );
 
     const byType: Record<string, { total: number; count: number }> = {};
     let filterTotal = 0;
@@ -157,30 +178,39 @@ export class TripCostsService {
       if (to) where.occurredAt.lte = new Date(to);
     }
 
-    const [byType, byDriverRows, entryCount] = await Promise.all([
-      this.prisma.tripCostEntry.groupBy({
-        by: ['type'],
-        where,
-        _sum: { amount: true },
-        _count: { _all: true },
-      }),
-      this.prisma.tripCostEntry.groupBy({
-        by: ['driverId'],
-        where,
-        _sum: { amount: true },
-        _count: { _all: true },
-      }),
-      this.prisma.tripCostEntry.count({ where }),
-    ]);
+    // The roll-ups and the driver lookup that turns their ids into names are
+    // one context. The second query is keyed on ids the first returned, so
+    // read apart it is safe only because of what the grouping happened to
+    // produce — an argument about this method, not a fact about the rows.
+    const { byType, byDriverRows, entryCount, driverById } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        const [byType, byDriverRows, entryCount] = await Promise.all([
+          tx.tripCostEntry.groupBy({
+            by: ['type'],
+            where,
+            _sum: { amount: true },
+            _count: { _all: true },
+          }),
+          tx.tripCostEntry.groupBy({
+            by: ['driverId'],
+            where,
+            _sum: { amount: true },
+            _count: { _all: true },
+          }),
+          tx.tripCostEntry.count({ where }),
+        ]);
 
-    const driverIds = byDriverRows.map((r) => r.driverId);
-    const drivers = driverIds.length
-      ? await this.prisma.driver.findMany({
-          where: { id: { in: driverIds }, companyId },
-          select: { id: true, name: true, vehicleReg: true },
-        })
-      : [];
-    const driverById = new Map(drivers.map((d) => [d.id, d]));
+        const driverIds = byDriverRows.map((r) => r.driverId);
+        const drivers = driverIds.length
+          ? await tx.driver.findMany({
+              where: { id: { in: driverIds }, companyId },
+              select: { id: true, name: true, vehicleReg: true },
+            })
+          : [];
+        return { byType, byDriverRows, entryCount, driverById: new Map(drivers.map((d) => [d.id, d])) };
+      },
+    );
 
     return {
       period: { from: from ?? null, to: to ?? null },
@@ -203,12 +233,19 @@ export class TripCostsService {
   }
 
   async remove(companyId: string, id: string) {
-    const existing = await this.prisma.tripCostEntry.findFirst({
-      where: { id, companyId },
-      select: { id: true },
+    // The delete targets `id` alone — it does not restate the company. That is
+    // safe because of the context it runs in, so the check and the delete
+    // share one: a second, independently established boundary would be a
+    // second chance to get the ownership question wrong on the destructive
+    // statement.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.tripCostEntry.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!existing) throw new NotFoundException('Trip cost entry not found');
+      await tx.tripCostEntry.delete({ where: { id } });
+      return { deleted: true };
     });
-    if (!existing) throw new NotFoundException('Trip cost entry not found');
-    await this.prisma.tripCostEntry.delete({ where: { id } });
-    return { deleted: true };
   }
 }
