@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { Prisma } from '@prisma/client';
 import { decodeCursor, encodeCursor } from './audit-trail.cursor';
 import {
   TRAIL_KINDS,
@@ -67,51 +68,61 @@ export class AuditTrailService {
     // `tracking_events` declares no relation to `waybills`, so a relation filter
     // is not available; two indexed lookups are, and they keep the keyset
     // pagination honest.
-    const entityIdsByKind = query.q ? await this.resolveEntityIds(companyId, query.q, kinds) : null;
-    const actorIds = query.q ? await this.resolveActorIds(companyId, query.q) : null;
+    // ONE context for the whole page: resolve the search to ids, read the
+    // events, then decorate them. Four separate boundaries would each be
+    // established for a fragment of one answer, and the decoration reads rows
+    // by id that only the tenant filter says are this operator's.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const entityIdsByKind = query.q
+        ? await this.resolveEntityIds(companyId, query.q, kinds, tx)
+        : null;
+      const actorIds = query.q ? await this.resolveActorIds(companyId, query.q, tx) : null;
 
-    const perSource = await Promise.all(
-      kinds.map(async (kind) => {
-        // NOTE: an empty entity-id list must NOT short-circuit the query. A
-        // search term can match an event description without matching any
-        // reference; returning early here hid every such row. The ids are only
-        // one arm of the OR inside the query.
-        return kind === 'waybill'
-          ? this.fetchWaybillEvents(companyId, limit + 1, {
-              cursor,
-              range,
-              actorType: query.actorType,
-              q: query.q,
-              matchingIds: entityIdsByKind?.waybill ?? null,
-              actorIds,
-            })
-          : this.fetchConsignmentEvents(companyId, limit + 1, {
-              cursor,
-              range,
-              actorType: query.actorType,
-              q: query.q,
-              matchingIds: entityIdsByKind?.consignment ?? null,
-            });
-      }),
-    );
+      const perSource = await Promise.all(
+        kinds.map(async (kind) => {
+          // NOTE: an empty entity-id list must NOT short-circuit the query. A
+          // search term can match an event description without matching any
+          // reference; returning early here hid every such row. The ids are
+          // only one arm of the OR inside the query.
+          return kind === 'waybill'
+            ? this.fetchWaybillEvents(companyId, limit + 1, {
+                cursor,
+                range,
+                actorType: query.actorType,
+                q: query.q,
+                matchingIds: entityIdsByKind?.waybill ?? null,
+                actorIds,
+              }, tx)
+            : this.fetchConsignmentEvents(companyId, limit + 1, {
+                cursor,
+                range,
+                actorType: query.actorType,
+                q: query.q,
+                matchingIds: entityIdsByKind?.consignment ?? null,
+                }, tx);
+        }),
+      );
 
-    const merged = perSource.flat().sort(compareDesc);
-    // Taking `limit` from the union of the top `limit + 1` of each source is
-    // exact: a record in the true top-N of the union cannot be the (limit+1)-th
-    // of its own source, because that source alone would then supply limit
-    // records ahead of it.
-    const page = merged.slice(0, limit);
-    const hasMore = merged.length > limit;
+      const merged = perSource.flat().sort(compareDesc);
+      // Taking `limit` from the union of the top `limit + 1` of each source is
+      // exact: a record in the true top-N of the union cannot be the
+      // (limit+1)-th of its own source, because that source alone would then
+      // supply limit records ahead of it.
+      const page = merged.slice(0, limit);
+      const hasMore = merged.length > limit;
 
-    const records = await this.decorate(companyId, page);
+      const records = await this.decorate(companyId, page, tx);
 
-    const last = page[page.length - 1];
-    return {
-      records,
-      hasMore,
-      nextCursor:
-        hasMore && last ? encodeCursor({ occurredAt: last.occurredAt.toISOString(), id: last.id }) : null,
-    };
+      const last = page[page.length - 1];
+      return {
+        records,
+        hasMore,
+        nextCursor:
+          hasMore && last
+            ? encodeCursor({ occurredAt: last.occurredAt.toISOString(), id: last.id })
+            : null,
+      };
+    });
   }
 
   // ── Single-entity history ─────────────────────────────────────────────────
@@ -121,25 +132,29 @@ export class AuditTrailService {
       throw new BadRequestException(`Unknown trail kind: ${kind}`);
     }
 
-    // Verify the entity belongs to this tenant first. Without this, an empty
-    // event list is ambiguous between "no history" and "someone else's id", and
-    // the 404 would leak nothing but the second would silently look like the
-    // first.
-    await this.assertEntityInTenant(companyId, kind, entityId);
+    // ONE context for the same reason as `list`: the history is read, then
+    // decorated by rows whose only claim to be this operator's is tenant
+    // scoping.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      // Verify the entity belongs to this tenant first, inside the same
+      // boundary the events are read under. Without this, an empty event list
+      // is ambiguous between "no history" and "someone else's id", and the 404
+      // would leak nothing but the second would silently look like the first.
+      await this.assertEntityInTenant(companyId, kind, entityId, tx);
+      const raw =
+        kind === 'waybill'
+          ? await this.fetchWaybillEvents(companyId, MAX_HISTORY, { entityId }, tx)
+          : await this.fetchConsignmentEvents(companyId, MAX_HISTORY, { entityId }, tx);
 
-    const raw =
-      kind === 'waybill'
-        ? await this.fetchWaybillEvents(companyId, MAX_HISTORY, { entityId })
-        : await this.fetchConsignmentEvents(companyId, MAX_HISTORY, { entityId });
+      raw.sort(compareAsc);
+      const records = await this.decorate(companyId, raw, tx);
 
-    raw.sort(compareAsc);
-    const records = await this.decorate(companyId, raw);
-
-    // Only here is a transition honest: the preceding event is in hand.
-    return records.map((record, index) => ({
-      ...record,
-      fromStatus: index === 0 ? null : records[index - 1].status,
-    }));
+      // Only here is a transition honest: the preceding event is in hand.
+      return records.map((record, index) => ({
+        ...record,
+        fromStatus: index === 0 ? null : records[index - 1].status,
+      }));
+    });
   }
 
   // ── Summary ───────────────────────────────────────────────────────────────
@@ -148,16 +163,20 @@ export class AuditTrailService {
     const window = Math.min(Math.max(days ?? 7, 1), 365);
     const since = new Date(Date.now() - window * 24 * 60 * 60 * 1000);
 
-    const [waybills, consignments] = await Promise.all([
-      this.prisma.trackingEvent.findMany({
-        where: { companyId, createdAt: { gte: since } },
-        select: { waybillId: true, actorType: true, createdAt: true },
-      }),
-      this.prisma.railConsignmentEvent.findMany({
-        where: { consignment: { companyId }, reachedAt: { gte: since } },
-        select: { consignmentId: true, reachedAt: true },
-      }),
-    ]);
+    // Two reads of one window. The rail arm is scoped through a relation, so
+    // nothing here fails loudly if the boundary is wrong — the summary just
+    // quietly counts another operator's consignments.
+    const [waybills, consignments] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.trackingEvent.findMany({
+          where: { companyId, createdAt: { gte: since } },
+          select: { waybillId: true, actorType: true, createdAt: true },
+        }),
+        tx.railConsignmentEvent.findMany({
+          where: { consignment: { companyId }, reachedAt: { gte: since } },
+          select: { consignmentId: true, reachedAt: true },
+        }),
+      ]));
 
     const byActorType: Record<string, number> = {};
     const entities = new Set<string>();
@@ -206,6 +225,7 @@ export class AuditTrailService {
       matchingIds?: string[];
       actorIds?: string[] | null;
     },
+    tx?: Prisma.TransactionClient,
   ): Promise<RawEvent[]> {
     const where: Record<string, unknown> = { companyId };
 
@@ -245,11 +265,13 @@ export class AuditTrailService {
     }
     if (and.length) where.AND = and;
 
-    const rows = await this.prisma.trackingEvent.findMany({
-      where,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      take,
-    });
+    const run = (db: Prisma.TransactionClient) =>
+      db.trackingEvent.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take,
+      });
+    const rows = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
 
     return rows.map((r) => ({
       id: r.id,
@@ -280,6 +302,7 @@ export class AuditTrailService {
       q?: string;
       matchingIds?: string[];
     },
+    tx?: Prisma.TransactionClient,
   ): Promise<RawEvent[]> {
     const where: Record<string, unknown> = { consignment: { companyId } };
 
@@ -317,11 +340,13 @@ export class AuditTrailService {
     // Rail events record no actor by design (see TrailSummary.byActorType).
     if (opts.actorType) return [];
 
-    const rows = await this.prisma.railConsignmentEvent.findMany({
-      where,
-      orderBy: [{ reachedAt: 'desc' }, { id: 'desc' }],
-      take,
-    });
+    const run = (db: Prisma.TransactionClient) =>
+      db.railConsignmentEvent.findMany({
+        where,
+        orderBy: [{ reachedAt: 'desc' }, { id: 'desc' }],
+        take,
+      });
+    const rows = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
 
     return rows.map((r) => ({
       id: r.id,
@@ -354,23 +379,30 @@ export class AuditTrailService {
     companyId: string,
     q: string,
     kinds: TrailKind[],
+    tx?: Prisma.TransactionClient,
   ): Promise<Record<TrailKind, string[]>> {
-    const [waybills, consignments] = await Promise.all([
-      kinds.includes('waybill')
-        ? this.prisma.waybill.findMany({
-            where: { companyId, trackingNumber: { contains: q, mode: 'insensitive' } },
-            select: { id: true },
-            take: 500,
-          })
-        : Promise.resolve([]),
-      kinds.includes('consignment')
-        ? this.prisma.railConsignment.findMany({
-            where: { companyId, consignmentNumber: { contains: q, mode: 'insensitive' } },
-            select: { id: true },
-            take: 500,
-          })
-        : Promise.resolve([]),
-    ]);
+    // The ids this resolves become a filter on the event read, so both lookups
+    // belong to the same tenant as the query they feed.
+    const run = (db: Prisma.TransactionClient) =>
+      Promise.all([
+        kinds.includes('waybill')
+          ? db.waybill.findMany({
+              where: { companyId, trackingNumber: { contains: q, mode: 'insensitive' } },
+              select: { id: true },
+              take: 500,
+            })
+          : Promise.resolve([]),
+        kinds.includes('consignment')
+          ? db.railConsignment.findMany({
+              where: { companyId, consignmentNumber: { contains: q, mode: 'insensitive' } },
+              select: { id: true },
+              take: 500,
+            })
+          : Promise.resolve([]),
+      ]);
+    const [waybills, consignments] = tx
+      ? await run(tx)
+      : await this.prisma.withTenant(companyId, run);
 
     return {
       waybill: waybills.map((w) => w.id),
@@ -378,19 +410,28 @@ export class AuditTrailService {
     };
   }
 
-  private async resolveActorIds(companyId: string, q: string): Promise<string[]> {
-    const [drivers, users] = await Promise.all([
-      this.prisma.driver.findMany({
-        where: { companyId, name: { contains: q, mode: 'insensitive' } },
-        select: { id: true },
-        take: 200,
-      }),
-      this.prisma.user.findMany({
-        where: { companyId, name: { contains: q, mode: 'insensitive' } },
-        select: { id: true },
-        take: 200,
-      }),
-    ]);
+  private async resolveActorIds(
+    companyId: string,
+    q: string,
+    tx?: Prisma.TransactionClient,
+  ): Promise<string[]> {
+    // Both lookups answer one question — who in this operator matches the term.
+    const run = (db: Prisma.TransactionClient) =>
+      Promise.all([
+        db.driver.findMany({
+          where: { companyId, name: { contains: q, mode: 'insensitive' } },
+          select: { id: true },
+          take: 200,
+        }),
+        db.user.findMany({
+          where: { companyId, name: { contains: q, mode: 'insensitive' } },
+          select: { id: true },
+          take: 200,
+        }),
+      ]);
+    const [drivers, users] = tx
+      ? await run(tx)
+      : await this.prisma.withTenant(companyId, run);
     return [...drivers, ...users].map((r) => r.id);
   }
 
@@ -401,7 +442,11 @@ export class AuditTrailService {
    * actor id is a `drivers` row, everything else is a `users` row (or a system
    * string, which the source already stored as the name).
    */
-  private async decorate(companyId: string, rows: RawEvent[]): Promise<TrailRecord[]> {
+  private async decorate(
+    companyId: string,
+    rows: RawEvent[],
+    tx?: Prisma.TransactionClient,
+  ): Promise<TrailRecord[]> {
     if (rows.length === 0) return [];
 
     const waybillIds = unique(rows.filter((r) => r.kind === 'waybill').map((r) => r.entityId));
@@ -409,32 +454,39 @@ export class AuditTrailService {
     const driverIds = unique(rows.filter((r) => r.actorType === 'DRIVER' && r.actorId).map((r) => r.actorId!));
     const userIds = unique(rows.filter((r) => r.actorType !== 'DRIVER' && r.actorId).map((r) => r.actorId!));
 
-    const [waybills, consignments, drivers, users] = await Promise.all([
-      waybillIds.length
-        ? this.prisma.waybill.findMany({
-            where: { id: { in: waybillIds }, companyId },
-            select: { id: true, trackingNumber: true },
-          })
-        : Promise.resolve([]),
-      consignmentIds.length
-        ? this.prisma.railConsignment.findMany({
-            where: { id: { in: consignmentIds }, companyId },
-            select: { id: true, consignmentNumber: true },
-          })
-        : Promise.resolve([]),
-      driverIds.length
-        ? this.prisma.driver.findMany({
-            where: { id: { in: driverIds }, companyId },
-            select: { id: true, name: true },
-          })
-        : Promise.resolve([]),
-      userIds.length
-        ? this.prisma.user.findMany({
-            where: { id: { in: userIds }, companyId },
-            select: { id: true, name: true },
-          })
-        : Promise.resolve([]),
-    ]);
+    // Four lookups, all keyed by id, all belonging to one page of trail. The
+    // tenant filter is the only thing saying these rows are this operator's:
+    // an id from another tenant resolves just as happily without it.
+    const run = (db: Prisma.TransactionClient) =>
+      Promise.all([
+        waybillIds.length
+          ? db.waybill.findMany({
+              where: { id: { in: waybillIds }, companyId },
+              select: { id: true, trackingNumber: true },
+            })
+          : Promise.resolve([]),
+        consignmentIds.length
+          ? db.railConsignment.findMany({
+              where: { id: { in: consignmentIds }, companyId },
+              select: { id: true, consignmentNumber: true },
+            })
+          : Promise.resolve([]),
+        driverIds.length
+          ? db.driver.findMany({
+              where: { id: { in: driverIds }, companyId },
+              select: { id: true, name: true },
+            })
+          : Promise.resolve([]),
+        userIds.length
+          ? db.user.findMany({
+              where: { id: { in: userIds }, companyId },
+              select: { id: true, name: true },
+            })
+          : Promise.resolve([]),
+      ]);
+    const [waybills, consignments, drivers, users] = tx
+      ? await run(tx)
+      : await this.prisma.withTenant(companyId, run);
 
     const refByEntity = new Map<string, string>([
       ...waybills.map((w) => [`waybill:${w.id}`, w.trackingNumber] as const),
@@ -470,14 +522,22 @@ export class AuditTrailService {
     }));
   }
 
-  private async assertEntityInTenant(companyId: string, kind: TrailKind, entityId: string) {
-    const found =
+  private async assertEntityInTenant(
+    companyId: string,
+    kind: TrailKind,
+    entityId: string,
+    tx?: Prisma.TransactionClient,
+  ) {
+    const run = async (db: Prisma.TransactionClient) =>
       kind === 'waybill'
-        ? await this.prisma.waybill.findFirst({ where: { id: entityId, companyId }, select: { id: true } })
-        : await this.prisma.railConsignment.findFirst({
+        ? db.waybill.findFirst({ where: { id: entityId, companyId }, select: { id: true } })
+        : db.railConsignment.findFirst({
             where: { id: entityId, companyId },
             select: { id: true },
           });
+    const found: { id: string } | null = tx
+      ? await run(tx)
+      : await this.prisma.withTenant(companyId, run);
 
     if (!found) throw new NotFoundException(`No ${kind} with that id in this account.`);
   }

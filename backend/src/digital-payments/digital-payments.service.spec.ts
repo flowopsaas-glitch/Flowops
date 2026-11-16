@@ -99,6 +99,12 @@ function makePrisma() {
   const prisma: any = {
     digitalPayment: model,
     withTenant: jest.fn(async (companyId: string, fn: any) => {
+      // Mirrors PrismaService, which refuses to run at all rather than set no
+      // tenant. A double that accepts '' silently matches every company, so a
+      // "tenant-scoped" path can test green while establishing nothing.
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
       tenants.push(companyId);
       return fn(prisma);
     }),
@@ -293,5 +299,107 @@ describe('DigitalPaymentsService — tenant context', () => {
     });
     expect(prisma.withTenant).toHaveBeenCalledWith(COMPANY, expect.any(Function));
     expect(prisma.__tenants).toContain(COMPANY);
+  });
+});
+
+describe('DigitalPaymentsService — tenant context on every operation', () => {
+  // These pin the tenancy, not the SQL. RLS only ever subtracts rows, so an
+  // unscoped payment read does not fail loudly — it quietly answers about
+  // another operator's money.
+  it('scopes every read of the payments list', async () => {
+    const prisma = makePrisma();
+    seed(prisma, { id: 'p-1', companyId: COMPANY });
+    seed(prisma, { id: 'p-2', companyId: 'company-other', reference: 'PAY-OTHER' });
+
+    const rows = await build(prisma).findAll(COMPANY);
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(rows.map((r: any) => r.id)).toEqual(['p-1']);
+  });
+
+  it('reads the payments for a waybill inside the tenant', async () => {
+    const prisma = makePrisma();
+    seed(prisma, { id: 'p-1', waybillId: 'waybill-1', companyId: COMPANY });
+    seed(prisma, { id: 'p-2', waybillId: 'waybill-1', companyId: 'company-other' });
+
+    const rows = await build(prisma).findByWaybill('waybill-1', COMPANY);
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(rows).toHaveLength(1);
+  });
+
+  it('takes all six dashboard reads in ONE context', async () => {
+    // Six reads of one revenue answer. Six separately established boundaries
+    // would be six chances to establish the wrong one.
+    const prisma = makePrisma();
+    seed(prisma, { id: 'p-1', status: 'SUCCESS', amount: 100, companyId: COMPANY });
+    seed(prisma, { id: 'p-2', status: 'SUCCESS', amount: 900, companyId: 'company-other' });
+
+    const stats = await build(prisma).getStats(COMPANY);
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(stats.successful).toBe(1);
+    // The other operator's 900 is revenue to them and noise to this company.
+    expect(stats.totalRevenue).toBe(100);
+  });
+
+  it('runs the confirm read, claim and re-read in ONE context', async () => {
+    const prisma = makePrisma();
+    seed(prisma, { id: 'p-1', reference: 'PAY-AAAAAA', companyId: COMPANY });
+
+    const result = await build(prisma).confirmPayment(COMPANY, {
+      reference: 'PAY-AAAAAA',
+      externalId: 'ext-1',
+    });
+
+    // One context, not one per statement: the claim decides from the row read
+    // above it and the re-read reports on that claim.
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(result.status).toBe('SUCCESS');
+  });
+
+  it('marks a payment failed inside the tenant', async () => {
+    const prisma = makePrisma();
+    seed(prisma, { id: 'p-1', status: 'PENDING', companyId: COMPANY });
+
+    await build(prisma).failPayment('p-1', COMPANY);
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('refunds inside the tenant', async () => {
+    const prisma = makePrisma();
+    seed(prisma, { id: 'p-1', status: 'SUCCESS', companyId: COMPANY });
+
+    await build(prisma).refundPayment('p-1', COMPANY);
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('never opens a context for another tenant', async () => {
+    const prisma = makePrisma();
+    seed(prisma, { id: 'p-1', companyId: COMPANY });
+    const service = build(prisma);
+
+    await Promise.all([
+      service.findAll(COMPANY),
+      service.getStats(COMPANY),
+      service.findOne('p-1', COMPANY),
+    ]);
+
+    expect(prisma.__tenants.every((t: string) => t === COMPANY)).toBe(true);
+  });
+
+  it('refuses an empty tenant instead of matching every company', async () => {
+    // '' means "no tenant set", and with no tenant set the query matches every
+    // operator on the platform.
+    const prisma = makePrisma();
+    seed(prisma, { id: 'p-1', companyId: COMPANY });
+    const service = build(prisma);
+
+    await expect(service.findAll('')).rejects.toThrow();
+    await expect(service.getStats('')).rejects.toThrow();
+    await expect(service.findOne('p-1', '')).rejects.toThrow();
+    expect(prisma.__tenants).toEqual([]);
   });
 });
