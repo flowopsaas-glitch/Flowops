@@ -521,3 +521,22 @@ export class SampleService {
       'operation count and invents findings',
   );
 });
+
+test('an OPTIONAL transaction-client parameter is recognised too', () => {
+  // `tx?: Prisma.TransactionClient` — the `?` sits between the name and the
+  // colon, which a pattern anchored on `name:` walks straight past. A helper
+  // that takes its client optionally is exactly the shape used when a method
+  // is readable both standalone and inside a caller's transaction.
+  const result = scan(`
+export class SampleService {
+  async findOne(id: string, companyId: string, tx?: Prisma.TransactionClient) {
+    const db = tx ?? this.prisma;
+    return db.waybill.findFirst({ where: { id, companyId } });
+  }
+}
+  `);
+  assert.ok(
+    result.findings.some((f) => f.model === 'waybill'),
+    'an optional tx parameter must still be recognised as a tenant-carrying client',
+  );
+});

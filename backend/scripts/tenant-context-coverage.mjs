@@ -299,7 +299,7 @@ for (const file of files) {
   // `scoped` with a tx supplied is a no-op: a real wrapper is not worth
   // replacing with a decorative one.
   const txClientParams = new Set();
-  for (const m of scan.matchAll(/(\w+)\s*:\s*(?:Prisma\.)?TransactionClient\b/g)) {
+  for (const m of scan.matchAll(/(\w+)\s*\??\s*:\s*(?:Prisma\.)?TransactionClient\b/g)) {
     txClientParams.add(m[1]);
   }
 

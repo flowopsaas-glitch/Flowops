@@ -111,7 +111,7 @@ const CALL = callFor([]);
  */
 function txClientParams(source) {
   const names = new Set();
-  for (const m of source.matchAll(/(\w+)\s*:\s*(?:Prisma\.)?TransactionClient\b/g)) names.add(m[1]);
+  for (const m of source.matchAll(/(\w+)\s*\??\s*:\s*(?:Prisma\.)?TransactionClient\b/g)) names.add(m[1]);
   return names;
 }
 

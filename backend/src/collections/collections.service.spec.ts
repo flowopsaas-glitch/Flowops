@@ -24,10 +24,18 @@ function makeHarness(status: CollectionStatus = CollectionStatus.PENDING) {
   const collectionUpdateMany = jest.fn(async () => ({ count: 1 }));
   lastTenantContext = null;
   const collectionCreate = jest.fn(async ({ data }: any) => ({ id: 'collection-new', ...data }));
+  // List and insights read through the transaction client, and the double only
+  // ever modelled the write paths — so neither had run in a test before.
+  const collectionFindMany = jest.fn(async (): Promise<any> => [collection]);
+  const collectionGroupBy = jest.fn(async ({ by }: any = {}) =>
+    by?.[0] ? [{ [by[0]]: collection[by[0]], _count: { _all: 1 } }] : [],
+  );
   const tx = {
     collection: {
       updateMany: collectionUpdateMany,
       create: collectionCreate,
+      findMany: collectionFindMany,
+      groupBy: collectionGroupBy,
       // Default to the harness collection so tenant-transaction reads behave like the
       // outer client. The lost-compare-and-set test overrides this per-test.
       findFirst: jest.fn(async (): Promise<any> => collection),
@@ -54,6 +62,12 @@ function makeHarness(status: CollectionStatus = CollectionStatus.PENDING) {
     $transaction: jest.fn(async (callback: (client: any) => unknown) => callback(tx)),
     // Mirrors PrismaService.withTenant: sets app.company_id, then hands the callback a client.
     withTenant: jest.fn(async (companyId: string, callback: (client: any) => unknown) => {
+      // Mirrors PrismaService, which refuses to run at all rather than set no
+      // tenant. A double that accepts '' silently matches every company, so a
+      // "tenant-scoped" path can be tested green while establishing nothing.
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
       lastTenantContext = companyId;
       return callback(tx);
     }),
@@ -69,7 +83,13 @@ function makeHarness(status: CollectionStatus = CollectionStatus.PENDING) {
   };
   const notifications = { notifyCollectionScheduled: jest.fn() };
   const push = { notifyDriver: jest.fn() };
-  const compliance = { evaluate: jest.fn().mockResolvedValue({ compliant: true, blockers: [] }), filterDispatchable: jest.fn() };
+  // filterDispatchable returns rows wrapped as `{ snapshot }`, which is what
+  // the real compliance service hands back. As a bare jest.fn() it returned
+  // undefined, so autoSuggest had never actually run end to end in a test.
+  const compliance = {
+    evaluate: jest.fn().mockResolvedValue({ compliant: true, blockers: [] }),
+    filterDispatchable: jest.fn((rows: any[]) => rows.map((r) => ({ snapshot: r }))),
+  };
   const service = new CollectionsService(prisma as any, geo as any, notifications as any, push as any, compliance as any);
   return { service, prisma, tx, collection, geo, notifications, push, compliance, collectionCreate };
 }
@@ -125,16 +145,27 @@ describe('CollectionsService state integrity', () => {
     expect(lastTenantContext).toBe('company-1');
   });
 
-  it('refuses to confirm a cancelled collection before entering a transaction', async () => {
-    const { service, prisma } = makeHarness(CollectionStatus.CANCELLED);
+  it('refuses to confirm a cancelled collection without writing anything', async () => {
+    // A context IS opened now: the ownership read has to happen before the
+    // status is known, and it belongs in the same boundary as the writes. What
+    // must hold is that a rejected confirmation claims nothing and creates
+    // nothing — a write is the part that cannot be taken back.
+    const { service, tx } = makeHarness(CollectionStatus.CANCELLED);
     await expect(service.confirmCollected('collection-1', 'company-1', {})).rejects.toThrow(BadRequestException);
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(tx.collection.updateMany).not.toHaveBeenCalled();
+    expect(tx.waybill.create).not.toHaveBeenCalled();
+    expect(tx.trackingEvent.create).not.toHaveBeenCalled();
   });
 
   it('claims only eligible source states and creates the waybill in the same transaction', async () => {
     const { service, prisma, tx } = makeHarness(CollectionStatus.PENDING);
     const result = await service.confirmCollected('collection-1', 'company-1', {});
-    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    // The claim, the waybill and the custody record must all land in ONE
+    // tenant transaction. Asserted on the tenant boundary rather than on
+    // `$transaction`: withTenant IS the transaction now, so a test pinned to
+    // the old call would pass against code that opens no tenant at all.
+    expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+    expect(prisma.withTenant).toHaveBeenCalledWith('company-1', expect.any(Function));
     expect(tx.collection.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       where: {
         id: 'collection-1',
@@ -151,8 +182,13 @@ describe('CollectionsService state integrity', () => {
 
   it('returns a conflict if a compare-and-set loses to cancellation rather than claiming a replay', async () => {
     const { service, tx } = makeHarness(CollectionStatus.PENDING);
+    // findOne and the post-loss re-read now share one mock, since the read
+    // runs inside the same context as the writes. Sequence them: confirmable
+    // on the way in, cancelled on the way out.
+    tx.collection.findFirst
+      .mockResolvedValueOnce({ id: 'collection-1', companyId: 'company-1', status: CollectionStatus.PENDING, driverId: null })
+      .mockResolvedValueOnce({ status: CollectionStatus.CANCELLED });
     tx.collection.updateMany.mockResolvedValue({ count: 0 });
-    tx.collection.findFirst.mockResolvedValue({ status: CollectionStatus.CANCELLED });
     tx.waybill.findFirst.mockResolvedValue(null);
 
     await expect(service.confirmCollected('collection-1', 'company-1', {})).rejects.toThrow(ConflictException);
@@ -201,5 +237,85 @@ describe('CollectionsService — creating a collection', () => {
       BadRequestException,
     );
     expect(prisma.withTenant).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Every read and write enters the tenant.
+ *
+ * These already filtered on companyId, so scoping does not change a row any
+ * behavioural test can see — RLS only ever subtracts. What it changes is
+ * whether the database objects when the filter is edited away.
+ */
+describe('CollectionsService — tenant context on every operation', () => {
+  it('lists inside a tenant context', async () => {
+    const { service, prisma } = makeHarness();
+    await service.findAll('company-1');
+    expect(prisma.withTenant).toHaveBeenCalledWith('company-1', expect.any(Function));
+  });
+
+  it('reads one collection inside a tenant context when called standalone', async () => {
+    // findOne takes an optional client. Called on its own it must open its own
+    // context rather than reading outside one — it is a public read path.
+    const { service, prisma } = makeHarness();
+    await service.findOne('collection-1', 'company-1');
+
+    expect(prisma.withTenant).toHaveBeenCalledWith('company-1', expect.any(Function));
+    expect(lastTenantContext).toBe('company-1');
+  });
+
+  it('reads one collection through the caller’s client when handed one', async () => {
+    // Handed a client, it must join that context rather than opening a second
+    // transaction inside the caller's.
+    const { service, prisma, tx } = makeHarness();
+    await service.findOne('collection-1', 'company-1', tx);
+
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+    expect(tx.collection.findFirst).toHaveBeenCalled();
+  });
+
+  it('assembles the whole insights view in ONE context', async () => {
+    // Three reads, one dispatch-desk answer.
+    const { service, prisma } = makeHarness();
+    await service.insights('company-1');
+
+    expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+    expect(prisma.withTenant).toHaveBeenCalledWith('company-1', expect.any(Function));
+  });
+
+  it('suggests drivers inside a tenant context', async () => {
+    const { service, prisma } = makeHarness();
+    await service.autoSuggest('collection-1', 'company-1');
+    expect(prisma.withTenant).toHaveBeenCalledWith('company-1', expect.any(Function));
+  });
+
+  it('confirms a collection in ONE context, from the read to the custody record', async () => {
+    // The claim decides from a row read in the same boundary the writes are
+    // made under. Two contexts would each be correct and would still leave the
+    // write justified by a read taken outside its boundary.
+    const { service, prisma, tx } = makeHarness(CollectionStatus.PENDING);
+    await service.confirmCollected('collection-1', 'company-1', {});
+
+    expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+    expect(tx.collection.updateMany).toHaveBeenCalled();
+    expect(tx.waybill.create).toHaveBeenCalled();
+  });
+
+  it('never opens a context for another tenant', async () => {
+    const { service, prisma } = makeHarness();
+    await service.findAll('company-1');
+    await service.findOne('collection-1', 'company-1');
+    await service.insights('company-1');
+    await service.autoSuggest('collection-1', 'company-1');
+
+    expect(prisma.withTenant.mock.calls.length).toBeGreaterThan(0);
+    for (const call of prisma.withTenant.mock.calls) expect(call[0]).toBe('company-1');
+  });
+
+  it('refuses an empty tenant instead of matching every company', async () => {
+    const { service } = makeHarness();
+    await expect(service.findAll('')).rejects.toThrow();
+    await expect(service.findOne('collection-1', '')).rejects.toThrow();
+    await expect(service.insights('')).rejects.toThrow();
   });
 });
