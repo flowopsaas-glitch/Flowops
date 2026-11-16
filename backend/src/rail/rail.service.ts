@@ -282,27 +282,34 @@ export class RailService {
     // Entitlement FIRST: the gate must be able to refuse without touching the
     // database at all, and opening a tenant context is touching the database.
     await this.assertEntitled(companyId);
-    return this.prisma.withTenant(companyId, async (tx) => {
-    const existing = await this.get(companyId, id, tx);
-    const data: any = { ...dto };
-    if (dto.plannedDeparture !== undefined) data.plannedDeparture = this.toDate(dto.plannedDeparture);
-    if (dto.plannedArrival !== undefined) data.plannedArrival = this.toDate(dto.plannedArrival);
-    // Dangerous-goods values are normalised on the way in, but only the ones actually sent are touched.
-    // `isDangerousGoods` is a NOT NULL column: an explicit null means "not sent", never "write NULL" (that would be a 500).
-    if (data.isDangerousGoods === null) delete data.isDangerousGoods;
-    if (dto.unNumber !== undefined) data.unNumber = normaliseUnNumber(dto.unNumber);
-    if (dto.imdgClass !== undefined) data.imdgClass = dto.imdgClass.trim() ? dto.imdgClass.trim().toUpperCase() : null;
-    for (const k of ['placardRef', 'emergencyContact24h', 'msdsDocumentUrl'] as const) {
-      if (dto[k] !== undefined) data[k] = dto[k]?.trim() || null;
-    }
-    const updated = await tx.railConsignment.update({ where: { id }, data });
+    const { updated, consignmentNumber } = await this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await this.get(companyId, id, tx);
+      const data: any = { ...dto };
+      if (dto.plannedDeparture !== undefined) data.plannedDeparture = this.toDate(dto.plannedDeparture);
+      if (dto.plannedArrival !== undefined) data.plannedArrival = this.toDate(dto.plannedArrival);
+      // Dangerous-goods values are normalised on the way in, but only the ones actually sent are touched.
+      // `isDangerousGoods` is a NOT NULL column: an explicit null means "not sent", never "write NULL" (that would be a 500).
+      if (data.isDangerousGoods === null) delete data.isDangerousGoods;
+      if (dto.unNumber !== undefined) data.unNumber = normaliseUnNumber(dto.unNumber);
+      if (dto.imdgClass !== undefined) data.imdgClass = dto.imdgClass.trim() ? dto.imdgClass.trim().toUpperCase() : null;
+      for (const k of ['placardRef', 'emergencyContact24h', 'msdsDocumentUrl'] as const) {
+        if (dto[k] !== undefined) data[k] = dto[k]?.trim() || null;
+      }
+      return {
+        updated: await tx.railConsignment.update({ where: { id }, data }),
+        consignmentNumber: existing.consignmentNumber,
+      };
+    });
+    // AFTER commit. `record` writes through AuditService on its own connection,
+    // not through `tx` — so putting it inside the callback would only look
+    // atomic. An audit row that survives a rollback claims a change that never
+    // happened, which is worse than no row at all.
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.CONSIGNMENT_UPDATED,
-      { type: RAIL_AUDIT_TARGET.CONSIGNMENT, id, name: existing.consignmentNumber },
+      { type: RAIL_AUDIT_TARGET.CONSIGNMENT, id, name: consignmentNumber },
       { fields: Object.keys(dto) },
     );
     return updated;
-    });
   }
 
   async cancel(companyId: string, id: string, actor: RailActor) {
