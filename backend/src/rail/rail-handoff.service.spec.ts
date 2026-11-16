@@ -70,7 +70,15 @@ function setup(overrides: Record<string, unknown> = {}) {
     },
   };
   const g = guardTables(models);
-  const prisma = { ...g.prisma, $transaction: jest.fn(async (fn: any) => fn(g.prisma)) } as unknown as PrismaService;
+  // `scoped` is named explicitly as well as spread: the double-parity guard
+  // reads the file text, and a double that defines withTenant without scoped
+  // is a trap — a service that adopts `scoped` then fails with "scoped is
+  // not a function".
+  const prisma = {
+    ...g.prisma,
+    scoped: g.scoped,
+    $transaction: jest.fn(async (fn: any) => fn(g.prisma)),
+  } as unknown as PrismaService;
   const billing = { hasFeature: jest.fn().mockResolvedValue(true) } as unknown as BillingService;
   const audit = { record: jest.fn().mockResolvedValue(undefined) } as unknown as AuditService;
   return {

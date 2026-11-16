@@ -56,6 +56,7 @@ function make(opts: { schedules?: Record<string, any>[] } = {}) {
   });
   const prisma = {
     withTenant: g.withTenant,
+    scoped: g.scoped,
     railConsignment: g.guarded.railConsignment, railWeighbridgeReading: g.guarded.railWeighbridgeReading,
     railTariffSchedule: schedules, railTariffCalculation: g.guarded.railTariffCalculation,
     railAncillaryServiceCatalog: ancillary, railCorridorNode: corridors, invoiceDraft: g.guarded.invoiceDraft,

@@ -397,43 +397,44 @@ export class RailChangeService {
   async allocateParty(companyId: string, id: string, dto: AllocatePartyDto, actor: RailActor, now = new Date()) {
     await this.assertEntitled(companyId);
     assertSignatoryRole(actor, 'Allocating a responsible party');
-    // The allocation is decided from the request as it stands and written to
-    // that same request, so the read and the update are one context: a
-    // request closed after the check must not still be re-allocated.
-    const result = await this.prisma.withTenant(companyId, async (tx) => {
+
+    // The annexure catalogue is reference data: no companyId, no tenant. It is
+    // resolved BEFORE the context opens so that everything below — the guard
+    // reads, the validation and the write — happens in ONE context over ONE
+    // read of the request. Splitting it meant reading the request twice and
+    // guarding against a state that could change between the two.
+    const catalogue = await this.codes(companyId);
+
+    const { updated, req, calc } = await this.prisma.withTenant(companyId, async (tx) => {
       const r = await this.getOrThrow(companyId, id, tx);
       if (r.codeResponsibleParty !== 'ALLOCATION_REQUIRED') {
         throw new BadRequestException(`Annexure 20b already allocates "${r.cancellationReason}" — only a "could be …" reason is allocated at the Clearinghouse.`);
       }
       if (r.status === 'CLOSED') throw new BadRequestException('A closed change request cannot be re-allocated.');
-      return r;
-    });
-    const req = result;
-    const code = (await this.codes(companyId)).find((c) => c.code === req.cancellationCode);
-    const allowed = allowedAllocations(code?.possibleParties ?? []);
-    if (!allowed.includes(dto.attribution)) {
-      throw new BadRequestException(`Annexure 20b allows ${allowed.join(' / ') || 'no party'} for "${req.cancellationReason}", not ${dto.attribution}.`);
-    }
-    // The guard read above and this write are one authorisation, so they are
-    // ONE context: the allocation is written to the request that was checked,
-    // not to whatever it has become since. `companyId` is in the where clause
-    // as well, so the update addresses this tenant's row by construction.
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
-      const current = await this.getOrThrow(companyId, id, tx);
-      const next = { ...current, attribution: dto.attribution as RailAttribution };
-      const calc = this.reevaluate(next, current.replacementAccepted);
-      return tx.railSlotChangeRequest.update({
+
+      const code = catalogue.find((c) => c.code === r.cancellationCode);
+      const allowed = allowedAllocations(code?.possibleParties ?? []);
+      if (!allowed.includes(dto.attribution)) {
+        throw new BadRequestException(`Annexure 20b allows ${allowed.join(' / ') || 'no party'} for "${r.cancellationReason}", not ${dto.attribution}.`);
+      }
+
+      const c = this.reevaluate({ ...r, attribution: dto.attribution as RailAttribution }, r.replacementAccepted);
+      // `companyId` is in the where clause as well as the context, so the
+      // update addresses this tenant's row by construction and cannot be
+      // pointed at another operator's request.
+      const written = await tx.railSlotChangeRequest.update({
         where: { id, companyId },
         data: {
-          attribution: dto.attribution, isForceMajeure: dto.attribution === 'FORCE_MAJEURE', consequence: calc.consequence,
-          penaltyApplicable: calc.penaltyApplicable, penaltyAgainst: calc.penaltyAgainst, penaltyBasis: calc.basis,
-          note: `${current.note ? `${current.note}\n` : ''}Clearinghouse allocation: ${dto.attribution} — ${dto.note.trim()}`,
+          attribution: dto.attribution, isForceMajeure: dto.attribution === 'FORCE_MAJEURE', consequence: c.consequence,
+          penaltyApplicable: c.penaltyApplicable, penaltyAgainst: c.penaltyAgainst, penaltyBasis: c.basis,
+          note: `${r.note ? `${r.note}\n` : ''}Clearinghouse allocation: ${dto.attribution} — ${dto.note.trim()}`,
         },
       });
+      return { updated: written, req: r, calc: c };
     });
-    const c = this.reevaluate({ ...req, attribution: dto.attribution as RailAttribution }, req.replacementAccepted);
+
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.CHANGE_PARTY_ALLOCATED, { type: RAIL_AUDIT_TARGET.CHANGE_REQUEST, id, name: req.requestNumber },
-      { from: req.attribution, to: dto.attribution, consequence: c.consequence, note: dto.note.trim().slice(0, 500) });
+      { from: req.attribution, to: dto.attribution, consequence: calc.consequence, note: dto.note.trim().slice(0, 500) });
     return this.withClock(updated, now);
   }
 }

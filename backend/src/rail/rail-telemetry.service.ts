@@ -101,7 +101,7 @@ export class RailTelemetryService {
     // compare-and-set below is made against, so it has to be the status at
     // the instant of the write. Read first and a status change in between
     // makes the guard stale — the write then lands on a state nobody checked.
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
       const device = await this.deviceOrThrow(companyId, id, tx);
       const before = device.status;
       const data = {
@@ -144,8 +144,8 @@ export class RailTelemetryService {
       return { updated: u, deviceCode: device.deviceCode };
     });
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.TELEMETRY_DEVICE_UPDATED,
-      { type: RAIL_AUDIT_TARGET.TELEMETRY_DEVICE, id, name: updated.deviceCode }, { fields: Object.keys(dto), status: updated.updated.status });
-    return updated.updated;
+      { type: RAIL_AUDIT_TARGET.TELEMETRY_DEVICE, id, name: result.deviceCode }, { fields: Object.keys(dto), status: result.updated.status });
+    return result.updated;
   }
 
   async rotateToken(companyId: string, id: string, actor: RailActor) {
@@ -214,7 +214,7 @@ export class RailTelemetryService {
    * Kept as its own method so the exemption is one auditable line rather than
    * an inline query indistinguishable from a scoping mistake.
    */
-  protected async lookupByTokenHash(hash: string) {
+  private async lookupByTokenHash(hash: string) {
     return this.prisma.railDevice.findUnique({ where: { tokenHash: hash } });
   }
 
@@ -419,7 +419,7 @@ export class RailTelemetryService {
     // the compare-and-set below is made against, so it has to be the state at
     // the instant of the write. Read first and a concurrent acknowledgement
     // makes the guard stale — the write then lands on a state nobody checked.
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
       const alert = await tx.railTelemetryAlert.findFirst({ where: { id, companyId } });
       if (!alert) throw new NotFoundException('Alert not found');
       if (alert.status === 'RESOLVED' || (to === 'ACKNOWLEDGED' && alert.status === 'ACKNOWLEDGED')) {
@@ -448,7 +448,7 @@ export class RailTelemetryService {
     });
     await this.record(companyId, actor,
       to === 'RESOLVED' ? RAIL_AUDIT_ACTION.TELEMETRY_ALERT_RESOLVED : RAIL_AUDIT_ACTION.TELEMETRY_ALERT_ACKNOWLEDGED,
-      { type: RAIL_AUDIT_TARGET.TELEMETRY_ALERT, id, name: updated.kind }, { from: updated.from, to, note: note ?? null });
-    return updated.updated;
+      { type: RAIL_AUDIT_TARGET.TELEMETRY_ALERT, id, name: result.kind }, { from: result.from, to, note: note ?? null });
+    return result.updated;
   }
 }

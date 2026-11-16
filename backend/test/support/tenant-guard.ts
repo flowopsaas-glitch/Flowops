@@ -132,6 +132,23 @@ export function guardTables(
   const withTenant = jest.fn(openTenant);
 
   /**
+   * Mirrors `PrismaService.scoped`: join the caller's transaction when one is
+   * handed in, otherwise open one.
+   *
+   * It is part of this helper rather than each spec's business, because a
+   * double that defines `withTenant` without `scoped` is a trap — a service
+   * that adopts `scoped` throws "scoped is not a function", and where the call
+   * sits inside a try/catch it does not even throw: the effect simply never
+   * happens and the test reports a domain bug instead of a missing stub. The
+   * repo's double-parity check fails the build on exactly that, so the guard
+   * supplies both together.
+   */
+  const scoped = jest.fn(
+    async (companyId: string, tx: unknown, fn: (client: unknown) => unknown) =>
+      tx ? fn(tx) : openTenant(companyId, fn),
+  );
+
+  /**
    * Run `fn` with the guard lifted, for the one class of read that genuinely
    * has no tenant yet: a device or portal client presenting a secret and
    * being looked up BY it, where `companyId` is a column on the row returned.
@@ -151,5 +168,8 @@ export function guardTables(
     }
   };
 
-  return { prisma: { ...guarded, withTenant }, guarded, withTenant, tenants, ops, openTenant, bypass };
+  return {
+    prisma: { ...guarded, withTenant, scoped },
+    guarded, withTenant, scoped, tenants, ops, openTenant, bypass,
+  };
 }

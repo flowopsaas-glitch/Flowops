@@ -40,7 +40,7 @@ export class RailHandoffService {
    */
   private async getReadiness(companyId: string, id: string, db?: Prisma.TransactionClient) {
     const run = (client: Prisma.TransactionClient) =>
-        client.railHandoffReadiness.findFirst({
+      client.railHandoffReadiness.findFirst({
         where: { id, companyId },
         include: {
           evidence: { orderBy: { capturedAt: 'asc' } },
@@ -51,10 +51,10 @@ export class RailHandoffService {
               },
             },
           },
-            leg: true,
-            warehouse: true,
-          },
-        });
+          leg: true,
+          warehouse: true,
+        },
+      });
     if (!db) return this.prisma.withTenant(companyId, run);
     return run(db);
   }
@@ -88,14 +88,14 @@ export class RailHandoffService {
   async create(companyId: string, consignmentId: string, dto: CreateHandoffReadinessDto) {
     await this.assertEntitled(companyId);
 
-    // The consignment, road-leg and warehouse checks above are what authorises
-    // this write, so all of them belong in the same context as it — otherwise a
+    // The consignment, road-leg and warehouse checks are what authorise this
+    // write, so all of them belong in the same context as it — otherwise a
     // consignment deleted between the check and the create still gets one.
     //
-    // `intermodalLeg` is deliberately left outside: it carries no companyId,
-    // and the `consignmentId` in its where clause is the tenant proof, because
-    // the consignment that id belongs to was already resolved as this
-    // tenant's. Scoping it would be decoration.
+    // `intermodalLeg` carries no companyId and is not behind RLS at all, so
+    // it is read here for consistency rather than for isolation: the
+    // `consignmentId` in its where clause is the tenant proof, because the
+    // consignment that id belongs to is resolved as this tenant's just above.
     const readiness = await this.prisma.withTenant(companyId, async (tx) => {
       const consignment = await tx.railConsignment.findFirst({
         where: { id: consignmentId, companyId },

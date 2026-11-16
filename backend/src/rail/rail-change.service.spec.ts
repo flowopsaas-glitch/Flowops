@@ -59,6 +59,7 @@ function make(opts: { entitled?: boolean } = {}) {
     // state it moved FROM, so the transition has to be one unit of work. The
     // tables are shared, so the write is visible to the assertions below.
     withTenant: g.withTenant,
+    scoped: g.scoped,
     $transaction: async (fn: any) => fn(prisma),
     railSlotChangeRequest: g.guarded.railSlotChangeRequest, railCancellationCode: codes,
     railConsignment: g.guarded.railConsignment,

@@ -45,6 +45,7 @@ function make(unique?: string[][]) {
   const prisma = {
     $transaction: async (fn: any) => fn(prisma),
     withTenant: g.withTenant,
+    scoped: g.scoped,
     railTelemetryAlert: g.guarded.railTelemetryAlert,
     railDevice: g.guarded.railDevice,
     railTelemetryPoint: g.guarded.railTelemetryPoint,
