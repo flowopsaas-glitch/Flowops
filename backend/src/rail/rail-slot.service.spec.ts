@@ -44,7 +44,15 @@ function make(opts: { entitled?: boolean } = {}) {
   };
   const prisma = {
     $transaction: async (fn: any) => fn(prisma),
-    withTenant: async (_companyId: string, fn: any, _opts?: any) => fn(prisma),
+    // Mirrors PrismaService: it refuses to run at all rather than set no
+    // tenant. A double that accepted '' would silently match every operator,
+    // so a read path could test green while establishing no boundary.
+    withTenant: jest.fn(async (companyId: string, fn: any, _opts?: any) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      return fn(prisma);
+    }),
     railSlotApplication: apps, railOperatorComplianceDoc: docs, railCorridorNode: corridors, railYardSpec: yards,
     railConsignment: consignmentDelegate, aiEvent: aiEvents,
     railCorridorCapacity: capacity, railPossessionWindow: possessions,
@@ -464,12 +472,14 @@ describe('a slot application only moves from the state it was read in', () => {
     const app = h.seedApp({ status: 'SUBMITTED' });
     const outbox = (h.svc as any).outbox;
 
-    // Another operator started the assessment after our guard passed.
-    const original = h.prisma.withTenant;
-    jest.spyOn(h.prisma, 'withTenant').mockImplementation(async (c: string, fn: any) => {
-      h.apps.rows.find((r: any) => r.id === app.id)!.status = 'UNDER_ASSESSMENT';
-      return original(c, fn);
-    });
+    // Another operator's transition committed between our guard read and our
+    // claim, so the compare-and-set matched no row. This used to be simulated
+    // by mutating the row before `withTenant` ran — which only worked because
+    // the guard read happened OUTSIDE the transaction, and stopped describing
+    // anything once the read moved inside it. Claiming at the claim is both
+    // honest and sharper: it is the compare-and-set being tested, not a
+    // detail of where the read sat.
+    h.apps.updateMany.mockImplementationOnce(async () => ({ count: 0 }));
 
     await expect(h.svc.startAssessment('A', app.id, MANAGER)).rejects.toThrow(ConflictException);
 
@@ -515,11 +525,9 @@ describe('a slot application only moves from the state it was read in', () => {
     const app = h.draftReady();
     const outbox = (h.svc as any).outbox;
 
-    const original = h.prisma.withTenant;
-    jest.spyOn(h.prisma, 'withTenant').mockImplementation(async (c: string, fn: any) => {
-      h.apps.rows.find((r: any) => r.id === app.id)!.status = 'SUBMITTED';
-      return original(c, fn);
-    });
+    // A concurrent submit won the claim — see the case above for why the
+    // simulation sits at the claim rather than at the context boundary.
+    h.apps.updateMany.mockImplementationOnce(async () => ({ count: 0 }));
 
     await expect(h.svc.submit('A', app.id, MANAGER, NOW)).rejects.toThrow(ConflictException);
 
@@ -1222,5 +1230,128 @@ describe('compliance document transitions are claimed, not merely checked', () =
 
     const r: any = await h.svc.revokeDoc('A', doc.id, { reason: 'withdrawn by issuer' }, MANAGER, NOW);
     expect(r).toMatchObject({ status: 'REVOKED', revokedReason: 'withdrawn by issuer' });
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('tenant context on every read (RLS phase-2 ready)', () => {
+  // The suite above pins the state machine and the compare-and-set. What it
+  // could not pin, because withTenant was a pass-through, is that the READS
+  // establish a boundary at all. With RLS on, a read outside a context is
+  // answered by the application filter alone — one forgotten filter here is a
+  // silent cross-tenant read of a competitor's slot book.
+  const contexts = (h: H) => h.prisma.withTenant.mock.calls.map((c: any[]) => c[0]);
+  const reset = (h: H) => h.prisma.withTenant.mockClear();
+
+  it('lists applications, docs, capacity and the overview inside the tenant', async () => {
+    const h: H = make();
+    h.seedApp();
+    h.seedDocs('A', ['RSR_OPERATOR_LICENCE']);
+    h.seedCapacity();
+    reset(h);
+
+    await Promise.all([
+      h.svc.list('A'),
+      h.svc.listDocs('A', NOW),
+      h.svc.complianceSummary('A', NOW),
+      h.svc.listCapacity('A'),
+      h.svc.overview('A', NOW),
+    ]);
+
+    const opened = contexts(h);
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.every((t: string) => t === 'A')).toBe(true);
+  });
+
+  it('reads the overview’s applications and permits in ONE context', async () => {
+    // The overview compares one set against the other. Two boundaries would
+    // each be correct, and the comparison would still be between lists that
+    // were not gathered under the same guarantee.
+    const h: H = make();
+    h.seedApp();
+    h.seedDocs('A', ['RSR_OPERATOR_LICENCE']);
+    reset(h);
+
+    await h.svc.overview('A', NOW);
+
+    expect(contexts(h)).toEqual(['A']);
+  });
+
+  it('gates a submission on this operator’s permits, read in its context', async () => {
+    // Crossed, this lets one operator's valid RSR permit clear another
+    // operator's application for submission.
+    const h: H = make();
+    const app = h.seedApp();
+    h.seedDocs('A', ['RSR_OPERATOR_LICENCE']);
+    reset(h);
+
+    await h.svc.readiness('A', app.id, NOW);
+
+    const opened = contexts(h);
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.every((t: string) => t === 'A')).toBe(true);
+  });
+
+  it('numbers an application from this operator’s own count', async () => {
+    // The sequence is per operator: numbering from another tenant's count
+    // would hand out a number that already exists for somebody else.
+    const h: H = make();
+    h.seedDocs('A', ['RSR_OPERATOR_LICENCE']);
+    h.yards.seed({ code: 'YARD-A', name: 'Origin', isActive: true, dataStatus: 'SOURCE_PENDING', electrification: [] });
+    h.yards.seed({ code: 'YARD-B', name: 'Destination', isActive: true, dataStatus: 'SOURCE_PENDING', electrification: [] });
+    reset(h);
+
+    await h.svc.createApplication('A', {
+      corridorCode: 'COR-ORE', originYardCode: 'YARD-A', destinationYardCode: 'YARD-B',
+      requestedFrom: at(30).toISOString(), requestedUntil: at(60).toISOString(),
+      trainsPerWeek: 4, isDangerousGoods: false,
+    } as any, MANAGER, NOW);
+
+    expect(contexts(h).every((t: string) => t === 'A')).toBe(true);
+  });
+
+  it('evaluates a corridor’s headroom in ONE context', async () => {
+    // Capacity, possessions and held applications are three thirds of one
+    // figure. RLS only subtracts rows, so a wrong boundary shows up as
+    // headroom quietly too generous, not as an error.
+    const h: H = make();
+    h.seedCapacity();
+    reset(h);
+
+    await h.svc.capacityPreview('A', 'COR-ORE', at(10), at(40));
+
+    expect(contexts(h).length).toBeGreaterThan(0);
+    expect(contexts(h).every((t: string) => t === 'A')).toBe(true);
+  });
+
+  it('moves a slot application through ONE context from guard to claim', async () => {
+    // The status read, the guard checked against it and the compare-and-set
+    // that claims it are one decision about one row.
+    const h: H = make();
+    const app = h.seedApp({ status: 'SUBMITTED' });
+    reset(h);
+
+    await h.svc.startAssessment('A', app.id, MANAGER);
+
+    expect(contexts(h)).toEqual(['A']);
+  });
+
+  it('refuses an empty tenant instead of reading every operator’s slot book', async () => {
+    // '' means "no tenant set", and with no tenant set the query matches every
+    // operator on the platform. A slot book is a competitor's commercial
+    // position, not a shared resource.
+    const h: H = make();
+    h.seedApp();
+    reset(h);
+
+    await expect(h.svc.list('')).rejects.toThrow();
+    await expect(h.svc.listDocs('', NOW)).rejects.toThrow();
+    await expect(h.svc.listCapacity('')).rejects.toThrow();
+    await expect(h.svc.overview('', NOW)).rejects.toThrow();
+    // A recording mock logs the call it refused, so the point is that no
+    // context was ESTABLISHED and no query reached the tables.
+    for (const tenant of contexts(h)) expect(tenant).not.toBe('A');
+    expect(h.apps.findMany).not.toHaveBeenCalled();
+    expect(h.docs.findMany).not.toHaveBeenCalled();
   });
 });

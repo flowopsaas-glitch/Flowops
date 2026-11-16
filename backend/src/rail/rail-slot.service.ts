@@ -168,8 +168,21 @@ export class RailSlotService {
   }
 
   /** The tenant's consignment and its wagons as envelope subjects. 404 if it is not this tenant's. */
-  private async consignmentSubjects(companyId: string, consignmentId: string) {
-    const c = await this.prisma.railConsignment.findFirst({ where: { id: consignmentId, companyId }, include: { wagons: true } });
+  /**
+   * `tx` lets a caller hand in the client it already holds so this read joins
+   * the caller's tenant context instead of opening a second one. Called
+   * standalone it opens its own. It does not share the caller's snapshot —
+   * withTenant sets no isolation level, so this reads at read committed
+   * either way; the contract is tenancy, not consistency.
+   */
+  private async consignmentSubjects(
+    companyId: string,
+    consignmentId: string,
+    tx?: Prisma.TransactionClient,
+  ) {
+    const run = (db: Prisma.TransactionClient) =>
+      db.railConsignment.findFirst({ where: { id: consignmentId, companyId }, include: { wagons: true } });
+    const c = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
     if (!c) throw new NotFoundException('Rail consignment not found');
     return { consignment: c, subjects: c.wagons.map((w) => wagonToSubject(w)) };
   }
@@ -226,13 +239,17 @@ export class RailSlotService {
     const where: Prisma.RailSlotApplicationWhereInput = { companyId };
     if (filters.status) where.status = filters.status as RailSlotApplicationStatus;
     if (filters.corridorCode) where.corridorCode = filters.corridorCode;
-    const rows = await this.prisma.railSlotApplication.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railSlotApplication.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 }));
     const now = new Date();
     return rows.map((r) => this.withClock(r, now));
   }
 
-  private async getOrThrow(companyId: string, id: string) {
-    const app = await this.prisma.railSlotApplication.findFirst({ where: { id, companyId } });
+  /** Takes an optional client for the same reason as `consignmentSubjects`. */
+  private async getOrThrow(companyId: string, id: string, tx?: Prisma.TransactionClient) {
+    const run = (db: Prisma.TransactionClient) =>
+      db.railSlotApplication.findFirst({ where: { id, companyId } });
+    const app = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
     if (!app) throw new NotFoundException('Slot application not found');
     return app;
   }
@@ -250,7 +267,11 @@ export class RailSlotService {
   }
 
   private async evaluateReadiness(companyId: string, app: Awaited<ReturnType<RailSlotService['getOrThrow']>>, asOf: Date) {
-    const docs = await this.prisma.railOperatorComplianceDoc.findMany({ where: { companyId } });
+    // The compliance gate is this operator's own permits, read in this
+    // operator's context. Crossed, it would let one tenant's valid RSR permit
+    // clear another tenant's application for submission.
+    const docs = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railOperatorComplianceDoc.findMany({ where: { companyId } }));
     const compliance = evaluateCompliance(docs, 'SUBMIT', { carriesDangerousGoods: app.isDangerousGoods }, asOf);
     const answers = ((app.selfScreening as { answers?: SelfScreeningAnswer[] } | null)?.answers ?? []) as SelfScreeningAnswer[];
     const selfScreening = evaluateSelfScreening(answers);
@@ -284,9 +305,16 @@ export class RailSlotService {
 
   async overview(companyId: string, now = new Date()) {
     await this.assertEntitled(companyId);
-    const [apps, docs, completeness] = await Promise.all([
-      this.prisma.railSlotApplication.findMany({ where: { companyId } }),
-      this.prisma.railOperatorComplianceDoc.findMany({ where: { companyId } }),
+    // One dashboard: the applications and the permits they are measured
+    // against, read under one boundary. Two boundaries would each be correct
+    // and the overview would still be comparing one operator's applications
+    // against a list the other could have contributed to.
+    const [[apps, docs], completeness] = await Promise.all([
+      this.prisma.withTenant(companyId, (tx) =>
+        Promise.all([
+          tx.railSlotApplication.findMany({ where: { companyId } }),
+          tx.railOperatorComplianceDoc.findMany({ where: { companyId } }),
+        ])),
       this.completeness(),
     ]);
     const byStatus: Record<string, number> = {};
@@ -314,7 +342,11 @@ export class RailSlotService {
 
   private async nextApplicationNumber(companyId: string): Promise<string> {
     const year = new Date().getFullYear();
-    const count = await this.prisma.railSlotApplication.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } });
+    // Counted per operator, inside that operator: the sequence is theirs, and
+    // numbering an application from another tenant's count would hand out a
+    // number that already exists for somebody else.
+    const count = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railSlotApplication.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } }));
     return `SA-${year}-${String(count + 1).padStart(5, '0')}`;
   }
 
@@ -369,46 +401,63 @@ export class RailSlotService {
 
   async updateApplication(companyId: string, id: string, dto: UpdateSlotApplicationDto, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const app = await this.getOrThrow(companyId, id);
-    if (app.status !== 'DRAFT') throw new BadRequestException(`Only a DRAFT application can be edited (this one is ${app.status}).`);
-    if (dto.corridorCode) await this.corridorOrThrow(dto.corridorCode);
-    await this.assertYardCodes(dto.originYardCode, dto.destinationYardCode);
-    const from = dto.requestedFrom ? (this.toDate(dto.requestedFrom, 'requestedFrom') as Date) : app.requestedFrom;
-    const until = dto.requestedUntil ? (this.toDate(dto.requestedUntil, 'requestedUntil') as Date) : app.requestedUntil;
-    this.assertWindow(from, until);
-    const { requestedFrom: _f, requestedUntil: _u, ...rest } = dto;
-    void _f; void _u;
-    const updated = await this.prisma.railSlotApplication.update({
-      where: { id },
-      data: { ...rest, requestedFrom: from, requestedUntil: until, envelopeCheckStatus: null, envelopeCheck: Prisma.DbNull },
+    // The DRAFT check below decides the write, so the read it checks runs
+    // inside the same boundary: a status read outside the write's context is
+    // the one thing standing between "DRAFT" and an edit of a submitted
+    // application.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const app = await this.getOrThrow(companyId, id, tx);
+      if (app.status !== 'DRAFT') throw new BadRequestException(`Only a DRAFT application can be edited (this one is ${app.status}).`);
+      if (dto.corridorCode) await this.corridorOrThrow(dto.corridorCode);
+      await this.assertYardCodes(dto.originYardCode, dto.destinationYardCode);
+      const from = dto.requestedFrom ? (this.toDate(dto.requestedFrom, 'requestedFrom') as Date) : app.requestedFrom;
+      const until = dto.requestedUntil ? (this.toDate(dto.requestedUntil, 'requestedUntil') as Date) : app.requestedUntil;
+      this.assertWindow(from, until);
+      const { requestedFrom: _f, requestedUntil: _u, ...rest } = dto;
+      void _f; void _u;
+      return {
+        updated: await tx.railSlotApplication.update({
+          where: { id },
+          data: { ...rest, requestedFrom: from, requestedUntil: until, envelopeCheckStatus: null, envelopeCheck: Prisma.DbNull },
+        }),
+        applicationNumber: app.applicationNumber,
+      };
     });
-    await this.record(companyId, actor, RAIL_AUDIT_ACTION.SLOT_UPDATED, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id, name: app.applicationNumber }, { fields: Object.keys(dto) });
-    return this.withClock(updated);
+    await this.record(companyId, actor, RAIL_AUDIT_ACTION.SLOT_UPDATED, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id, name: updated.applicationNumber }, { fields: Object.keys(dto) });
+    return this.withClock(updated.updated);
   }
 
   /** Annexure 25 — the cover page of the application. Stored as answered; evaluated by the shared rules. */
   async setSelfScreening(companyId: string, id: string, dto: SelfScreeningDto, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const app = await this.getOrThrow(companyId, id);
-    if (app.status !== 'DRAFT') throw new BadRequestException(`The self-screening form can only be changed while the application is DRAFT (this one is ${app.status}).`);
-    const seen = new Set<string>();
-    for (const a of dto.answers) {
-      if (seen.has(a.no)) throw new BadRequestException(`Question (${a.no}) is answered twice.`);
-      seen.add(a.no);
-    }
-    const evaluation = evaluateSelfScreening(dto.answers);
-    const completedAt = evaluation.complete ? new Date() : null;
-    const updated = await this.prisma.railSlotApplication.update({
-      where: { id },
-      data: {
-        selfScreening: { version: SELF_SCREENING_VERSION, answers: dto.answers.map((a) => ({ no: a.no, answer: a.answer, remarks: a.remarks?.trim() || undefined })) } as unknown as Prisma.InputJsonValue,
-        selfScreeningAccessType: dto.accessType ?? app.selfScreeningAccessType,
-        selfScreeningCompletedAt: completedAt,
-      },
+    // Same shape as updateApplication: the DRAFT check and the write it gates
+    // are one context.
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const app = await this.getOrThrow(companyId, id, tx);
+      if (app.status !== 'DRAFT') throw new BadRequestException(`The self-screening form can only be changed while the application is DRAFT (this one is ${app.status}).`);
+      const seen = new Set<string>();
+      for (const a of dto.answers) {
+        if (seen.has(a.no)) throw new BadRequestException(`Question (${a.no}) is answered twice.`);
+        seen.add(a.no);
+      }
+      const evaluation = evaluateSelfScreening(dto.answers);
+      const completedAt = evaluation.complete ? new Date() : null;
+      return {
+        updated: await tx.railSlotApplication.update({
+          where: { id },
+          data: {
+            selfScreening: { version: SELF_SCREENING_VERSION, answers: dto.answers.map((a) => ({ no: a.no, answer: a.answer, remarks: a.remarks?.trim() || undefined })) } as unknown as Prisma.InputJsonValue,
+            selfScreeningAccessType: dto.accessType ?? app.selfScreeningAccessType,
+            selfScreeningCompletedAt: completedAt,
+          },
+        }),
+        evaluation,
+        applicationNumber: app.applicationNumber,
+      };
     });
-    await this.record(companyId, actor, RAIL_AUDIT_ACTION.SLOT_SELF_SCREENED, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id, name: app.applicationNumber },
-      { complete: evaluation.complete, flagged: evaluation.flagged, unanswered: evaluation.unanswered, accessType: dto.accessType ?? null });
-    return { application: this.withClock(updated), evaluation, questions: SELF_SCREENING_QUESTIONS.length };
+    await this.record(companyId, actor, RAIL_AUDIT_ACTION.SLOT_SELF_SCREENED, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id, name: updated.applicationNumber },
+      { complete: updated.evaluation.complete, flagged: updated.evaluation.flagged, unanswered: updated.evaluation.unanswered, accessType: dto.accessType ?? null });
+    return { application: this.withClock(updated.updated), evaluation: updated.evaluation, questions: SELF_SCREENING_QUESTIONS.length };
   }
 
   /**
@@ -469,17 +518,22 @@ export class RailSlotService {
     event?: FlowOpsEvent,
   ) {
     await this.assertEntitled(companyId);
-    const app = await this.getOrThrow(companyId, id);
-    if (!canTransition(app.status, to)) throw new BadRequestException(`An application cannot move from ${app.status} to ${to}.`);
-    guard?.(app);
-    // The status change and its outbox event commit atomically: a webhook
+    // ONE context for the whole move: read the row, check the guard against
+    // it, claim the transition, publish — and write the outbox row. A webhook
     // subscriber can never observe an event for a change that rolled back (or
     // miss one because the process died after commit).
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
-      // Compare-and-set on the status the guard above was checked against.
-      // The read that passed the guard happened before this transaction
-      // opened, so two operators acting on the same application both passed
-      // it, both wrote, and both published — subscribers saw one transition
+    //
+    // The guard read used to happen before the transaction opened, which is
+    // why the compare-and-set below was added. Both are still needed: the CAS
+    // covers two callers whose contexts overlap in time, which reading inside
+    // the boundary does not prevent.
+    const { updated, app } = await this.prisma.withTenant(companyId, async (tx) => {
+      const app = await this.getOrThrow(companyId, id, tx);
+      if (!canTransition(app.status, to)) throw new BadRequestException(`An application cannot move from ${app.status} to ${to}.`);
+      guard?.(app);
+      // Compare-and-set on the status the guard above was checked against. Two
+      // operators acting on the same application could both pass the guard,
+      // both write, and both publish — subscribers saw one transition
       // announced twice. A losing caller now writes nothing and emits nothing.
       const { count } = await tx.railSlotApplication.updateMany({
         where: { id, companyId, status: app.status },
@@ -497,7 +551,7 @@ export class RailSlotService {
           corridorCode: app.corridorCode, from: app.status, to,
         });
       }
-      return u;
+      return { updated: u, app };
     });
     await this.record(companyId, actor, action, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id, name: app.applicationNumber }, { from: app.status, to, ...metadata(app) });
     return this.withClock(updated, now);
@@ -567,10 +621,11 @@ export class RailSlotService {
 
   async listCapacity(companyId: string, corridorCode?: string) {
     await this.assertEntitled(companyId);
-    return this.prisma.railCorridorCapacity.findMany({
-      where: { companyId, ...(corridorCode ? { corridorCode } : {}) },
-      orderBy: [{ corridorCode: 'asc' }, { validFrom: 'asc' }],
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.railCorridorCapacity.findMany({
+        where: { companyId, ...(corridorCode ? { corridorCode } : {}) },
+        orderBy: [{ corridorCode: 'asc' }, { validFrom: 'asc' }],
+      }));
   }
 
   async upsertCapacity(companyId: string, dto: UpsertCorridorCapacityDto, actor: RailActor) {
@@ -605,15 +660,20 @@ export class RailSlotService {
       createdByEmail: actor?.email ?? null,
     };
 
-    const saved = await this.prisma.railCorridorCapacity.upsert({
-      where: {
-        companyId_corridorCode_validFrom: {
-          companyId, corridorCode: dto.corridorCode, validFrom,
+    // Inside the tenant: the unique key it upserts on is
+    // (companyId, corridorCode, validFrom), and a capacity statement written
+    // outside the boundary is a headroom figure another operator can be
+    // measured against.
+    const saved = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railCorridorCapacity.upsert({
+        where: {
+          companyId_corridorCode_validFrom: {
+            companyId, corridorCode: dto.corridorCode, validFrom,
+          },
         },
-      },
-      create: data,
-      update: { ...data, createdById: undefined, createdByEmail: undefined },
-    });
+        create: data,
+        update: { ...data, createdById: undefined, createdByEmail: undefined },
+      }));
 
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.CORRIDOR_CAPACITY_SET,
       { type: RAIL_AUDIT_TARGET.CORRIDOR_CAPACITY, id: saved.id, name: `${dto.corridorCode} ${validFrom.toISOString().slice(0, 10)}` },
@@ -624,9 +684,15 @@ export class RailSlotService {
 
   async deleteCapacity(companyId: string, id: string, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const row = await this.prisma.railCorridorCapacity.findFirst({ where: { id, companyId } });
-    if (!row) throw new NotFoundException('Corridor capacity statement not found.');
-    await this.prisma.railCorridorCapacity.delete({ where: { id } });
+    // The ownership read and the delete it authorises are one context: the
+    // delete is by id, and the tenant filter on the read is the only thing
+    // saying whose statement it is.
+    const row = await this.prisma.withTenant(companyId, async (tx) => {
+      const row = await tx.railCorridorCapacity.findFirst({ where: { id, companyId } });
+      if (!row) throw new NotFoundException('Corridor capacity statement not found.');
+      await tx.railCorridorCapacity.delete({ where: { id } });
+      return row;
+    });
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.CORRIDOR_CAPACITY_CLEARED,
       { type: RAIL_AUDIT_TARGET.CORRIDOR_CAPACITY, id, name: `${row.corridorCode} ${row.validFrom.toISOString().slice(0, 10)}` }, {});
     return { deleted: true };
@@ -661,42 +727,52 @@ export class RailSlotService {
     until: Date,
     opts: { trainsPerWeek?: number | null; excludeApplicationId?: string } = {},
   ) {
-    const statements = await this.prisma.railCorridorCapacity.findMany({
-      where: {
-        companyId,
-        corridorCode,
-        validFrom: { lte: until },
-        validUntil: { gte: from },
-      },
-      orderBy: { practicalPathsPerDay: 'asc' },
-    });
+    // Three reads, one headroom figure: what the corridor can carry, what
+    // possessions are taking away from it, and what this operator is already
+    // holding. Three separately established boundaries would each govern a
+    // third of the answer, and RLS only ever subtracts rows — so a wrong one
+    // shows up as headroom that is quietly too generous, not as an error.
+    const [statements, possessions, applications] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.railCorridorCapacity.findMany({
+            where: {
+              companyId,
+              corridorCode,
+              validFrom: { lte: until },
+              validUntil: { gte: from },
+            },
+            orderBy: { practicalPathsPerDay: 'asc' },
+          }),
+          // Possessions take the corridor away for a while. Surfaced, never
+          // netted off: how much a possession actually costs depends on whether
+          // it is a full closure or single-line working, and inventing a factor
+          // would be a guess dressed up as arithmetic.
+          tx.railPossessionWindow.findMany({
+            where: {
+              companyId,
+              corridorCode,
+              status: { in: ['PLANNED', 'ACTIVE'] },
+              startsAt: { lte: until },
+              endsAt: { gte: from },
+            },
+            orderBy: { startsAt: 'asc' },
+          }),
+          tx.railSlotApplication.findMany({
+            where: {
+              companyId,
+              corridorCode,
+              status: { in: [...RailSlotService.CAPACITY_COMMITTED, ...RailSlotService.CAPACITY_PENDING] },
+            },
+            select: {
+              id: true, applicationNumber: true, status: true, trainsPerWeek: true,
+              requestedFrom: true, requestedUntil: true, validFrom: true, validUntil: true,
+            },
+          }),
+        ]),
+    );
 
-    // Possessions take the corridor away for a while. Surfaced, never netted
-    // off: how much a possession actually costs depends on whether it is a full
-    // closure or single-line working, and inventing a factor would be a guess
-    // dressed up as arithmetic.
-    const possessions = await this.prisma.railPossessionWindow.findMany({
-      where: {
-        companyId,
-        corridorCode,
-        status: { in: ['PLANNED', 'ACTIVE'] },
-        startsAt: { lte: until },
-        endsAt: { gte: from },
-      },
-      orderBy: { startsAt: 'asc' },
-    });
-
-    const applications = await this.prisma.railSlotApplication.findMany({
-      where: {
-        companyId,
-        corridorCode,
-        status: { in: [...RailSlotService.CAPACITY_COMMITTED, ...RailSlotService.CAPACITY_PENDING] },
-      },
-      select: {
-        id: true, applicationNumber: true, status: true, trainsPerWeek: true,
-        requestedFrom: true, requestedUntil: true, validFrom: true, validUntil: true,
-      },
-    });
 
     let committedPathsPerDay = 0;
     let pendingPathsPerDay = 0;
@@ -837,16 +913,22 @@ export class RailSlotService {
    */
   async markOperated(companyId: string, id: string, dto: MarkOperatedDto, actor: RailActor, now = new Date()) {
     await this.assertEntitled(companyId);
-    const app = await this.getOrThrow(companyId, id);
-    if (app.status !== 'ALLOCATED') throw new BadRequestException(`Only an ALLOCATED application can be marked operated (this one is ${app.status}).`);
-    if (app.firstOperatedAt) throw new BadRequestException('This application has already been marked as operated.');
-    const docs = await this.prisma.railOperatorComplianceDoc.findMany({ where: { companyId } });
-    const gate = evaluateCompliance(docs, 'OPERATE', { carriesDangerousGoods: app.isDangerousGoods }, now);
-    if (!gate.ok) throw new BadRequestException(`Cannot record operation of ${app.applicationNumber}: ${gate.blockers.join(' ')}`);
-    const operatedAt = this.toDate(dto.operatedAt, 'operatedAt') ?? now;
-    if (operatedAt.getTime() > now.getTime() + 86_400_000) throw new BadRequestException('operatedAt cannot be in the future.');
-    if (dto.consignmentId) await this.consignmentSubjects(companyId, dto.consignmentId); // tenant ownership
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+    // ONE context: the status read, the permit gate that decides it, the
+    // consignment ownership check and the write that stops the forfeiture
+    // clock. A permit from another operator must not be able to clear this
+    // operator's slot, and the gate is only meaningful if it reads the same
+    // rows the write is made under.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const app = await this.getOrThrow(companyId, id, tx);
+      if (app.status !== 'ALLOCATED') throw new BadRequestException(`Only an ALLOCATED application can be marked operated (this one is ${app.status}).`);
+      if (app.firstOperatedAt) throw new BadRequestException('This application has already been marked as operated.');
+      const docs = await tx.railOperatorComplianceDoc.findMany({ where: { companyId } });
+      const gate = evaluateCompliance(docs, 'OPERATE', { carriesDangerousGoods: app.isDangerousGoods }, now);
+      if (!gate.ok) throw new BadRequestException(`Cannot record operation of ${app.applicationNumber}: ${gate.blockers.join(' ')}`);
+      const operatedAt = this.toDate(dto.operatedAt, 'operatedAt') ?? now;
+      if (operatedAt.getTime() > now.getTime() + 86_400_000) throw new BadRequestException('operatedAt cannot be in the future.');
+      if (dto.consignmentId) await this.consignmentSubjects(companyId, dto.consignmentId, tx); // tenant ownership
+
       const u = await tx.railSlotApplication.update({
         where: { id },
         data: { firstOperatedAt: operatedAt, ...(dto.consignmentId ? { consignmentId: dto.consignmentId } : {}) },
@@ -855,8 +937,9 @@ export class RailSlotService {
         applicationId: id, applicationNumber: app.applicationNumber, corridorCode: app.corridorCode,
         operatedAt: operatedAt.toISOString(), consignmentId: dto.consignmentId ?? null,
       });
-      return u;
+      return { updated: u, app, operatedAt };
     });
+    const { updated, app, operatedAt } = result;
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.SLOT_OPERATED, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id, name: app.applicationNumber },
       { operatedAt: operatedAt.toISOString(), mobilizeBy: app.mobilizeBy?.toISOString() ?? null, afterForfeitureFlag: !!app.forfeitureFlaggedAt, consignmentId: dto.consignmentId ?? null });
     return this.withClock(updated, now);
@@ -865,15 +948,30 @@ export class RailSlotService {
   /** Attach a consignment to an ALLOCATED slot. REJECTS the link when its wagons violate the corridor's gauge or axle load. */
   async linkConsignment(companyId: string, id: string, dto: LinkConsignmentDto, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const app = await this.getOrThrow(companyId, id);
-    if (app.status !== 'ALLOCATED') throw new BadRequestException(`A consignment can only be linked to an ALLOCATED application (this one is ${app.status}).`);
-    const { consignment, subjects } = await this.consignmentSubjects(companyId, dto.consignmentId);
-    const corridor = (await this.corridors()).find((c) => c.code === app.corridorCode);
-    const envelope = checkEnvelope(corridor, subjects);
-    if (envelope.status === 'INCOMPATIBLE') {
-      throw new BadRequestException(`Consignment ${consignment.consignmentNumber} is not compatible with the ${corridor?.name ?? app.corridorCode} corridor: ${envelope.violations.map((v) => v.message).join(' ')}`);
-    }
-    const updated = await this.prisma.railSlotApplication.update({ where: { id }, data: { consignmentId: consignment.id } });
+    // ONE context: the link is written from a consignment whose ownership was
+    // proven by a read, and the envelope that accepts it was computed from
+    // that same read. Split, each step is correct and the write still asserts
+    // about a consignment whose only claim to be this operator's is a read
+    // made outside the boundary.
+    const { updated, app, consignment, subjects, envelope } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        const app = await this.getOrThrow(companyId, id, tx);
+        if (app.status !== 'ALLOCATED') throw new BadRequestException(`A consignment can only be linked to an ALLOCATED application (this one is ${app.status}).`);
+        const { consignment, subjects } = await this.consignmentSubjects(companyId, dto.consignmentId, tx);
+        const corridor = (await this.corridors()).find((c) => c.code === app.corridorCode);
+        const envelope = checkEnvelope(corridor, subjects);
+        if (envelope.status === 'INCOMPATIBLE') {
+          throw new BadRequestException(`Consignment ${consignment.consignmentNumber} is not compatible with the ${corridor?.name ?? app.corridorCode} corridor: ${envelope.violations.map((v) => v.message).join(' ')}`);
+        }
+        return {
+          updated: await tx.railSlotApplication.update({ where: { id }, data: { consignmentId: consignment.id } }),
+          app,
+          consignment,
+          subjects,
+          envelope,
+        };
+      });
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.SLOT_CONSIGNMENT_LINKED, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id, name: app.applicationNumber },
       { consignmentId: consignment.id, consignmentNumber: consignment.consignmentNumber, envelopeStatus: envelope.status, wagons: subjects.length });
     return { application: this.withClock(updated), envelope };
@@ -888,14 +986,20 @@ export class RailSlotService {
 
   async listDocs(companyId: string, now = new Date()) {
     await this.assertEntitled(companyId);
-    const docs = await this.prisma.railOperatorComplianceDoc.findMany({ where: { companyId }, orderBy: [{ docType: 'asc' }, { validUntil: 'desc' }] });
+    const docs = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railOperatorComplianceDoc.findMany({ where: { companyId }, orderBy: [{ docType: 'asc' }, { validUntil: 'desc' }] }));
     return docs.map((d) => this.withEffective(d, now));
   }
 
   /** Summary for the compliance tab: RSR permit guard + what SUBMIT and OPERATE are currently missing. */
   async complianceSummary(companyId: string, now = new Date()) {
     await this.assertEntitled(companyId);
-    const docs = await this.prisma.railOperatorComplianceDoc.findMany({ where: { companyId }, orderBy: [{ docType: 'asc' }, { validUntil: 'desc' }] });
+    // Every figure below is derived from this one set of permits, so they are
+    // read once, in this operator's context. A permit list that included
+    // another operator's documents would make an unqualified operator look
+    // clear to submit.
+    const docs = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railOperatorComplianceDoc.findMany({ where: { companyId }, orderBy: [{ docType: 'asc' }, { validUntil: 'desc' }] }));
     return {
       rsrPermit: rsrPermitGuard(docs, now),
       submit: evaluateCompliance(docs, 'SUBMIT', {}, now),
@@ -910,19 +1014,26 @@ export class RailSlotService {
     const validFrom = this.toDate(dto.validFrom, 'validFrom') as Date;
     const validUntil = this.toDate(dto.validUntil, 'validUntil') as Date;
     if (validUntil.getTime() < validFrom.getTime()) throw new BadRequestException('validUntil cannot be before validFrom.');
-    const doc = await this.prisma.railOperatorComplianceDoc.create({
-      data: {
-        companyId, docType: dto.docType, status: 'PENDING_REVIEW', referenceNumber: dto.referenceNumber ?? null, issuer: dto.issuer ?? null,
-        validFrom, validUntil, documentUrl: dto.documentUrl ?? null, notes: dto.notes ?? null, createdById: actor.id, createdByEmail: actor.email,
-      },
-    });
+    // Inside the tenant: a compliance document is what gates this operator's
+    // submissions, and one written outside the boundary is a permit the
+    // operator does not hold.
+    const doc = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railOperatorComplianceDoc.create({
+        data: {
+          companyId, docType: dto.docType, status: 'PENDING_REVIEW', referenceNumber: dto.referenceNumber ?? null, issuer: dto.issuer ?? null,
+          validFrom, validUntil, documentUrl: dto.documentUrl ?? null, notes: dto.notes ?? null, createdById: actor.id, createdByEmail: actor.email,
+        },
+      }));
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.COMPLIANCE_DOC_CREATED, { type: RAIL_AUDIT_TARGET.COMPLIANCE_DOC, id: doc.id, name: `${dto.docType}${dto.referenceNumber ? ` ${dto.referenceNumber}` : ''}` },
       { docType: dto.docType, validFrom: validFrom.toISOString(), validUntil: validUntil.toISOString() });
     return this.withEffective(doc);
   }
 
-  private async getDocOrThrow(companyId: string, id: string) {
-    const doc = await this.prisma.railOperatorComplianceDoc.findFirst({ where: { id, companyId } });
+  /** Takes an optional client for the same reason as `consignmentSubjects`. */
+  private async getDocOrThrow(companyId: string, id: string, tx?: Prisma.TransactionClient) {
+    const run = (db: Prisma.TransactionClient) =>
+      db.railOperatorComplianceDoc.findFirst({ where: { id, companyId } });
+    const doc = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
     if (!doc) throw new NotFoundException('Compliance document not found');
     return doc;
   }
