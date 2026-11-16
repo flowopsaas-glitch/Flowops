@@ -586,3 +586,43 @@ export class ShareService {
   const row = result.findings.find((f) => /shareToken/.test(f.snippet ?? ''));
   assert.equal(row.class, 'bare', 'a tenant IS known here: the read must be scoped');
 });
+
+test('a secret in a select clause does not excuse a query the tenant filters', () => {
+  // The scanner's worst failure is going blind: reporting a companyId-filtered
+  // query as an identity lookup removes it from `bare`, so a real gap becomes
+  // invisible and the ratchet banks it as covered.
+  //
+  // Reading the FIRST brace pair in the call gets this wrong — it sees
+  // `shareToken` in the select and never reaches the `where`.
+  const result = scan(`
+export class ShareService {
+  async find(companyId: string, token: string) {
+    return this.prisma.terminalTruckAppointment.findFirst({
+      select: { id: true, shareToken: true },
+      where: { companyId, id: token },
+    });
+  }
+}
+`, 'select-first.service.ts');
+
+  // `snippet` only carries the call prefix, so there is exactly one finding
+  // per query here and the assertion is on that one.
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].class, 'bare', 'the filter names companyId: it must be scoped');
+  assert.equal(result.summary.bare, 1);
+});
+
+test('a query with no where clause is never excused as an identity lookup', () => {
+  // "Cannot tell" must fall through to `bare`, the visible class, rather than
+  // to `identity`, which silently excuses it.
+  const result = scan(`
+export class ShareService {
+  async find(token: string) {
+    return this.prisma.terminalTruckAppointment.findFirst({ select: { shareToken: true } });
+  }
+}
+`, 'no-where.service.ts');
+
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].class, 'bare');
+});

@@ -321,6 +321,8 @@ for (const file of files) {
       ? 'this.prisma'
       : match[0].slice(0, match[0].indexOf('.'));
     const viaTxParam = txClientParams.has(receiver);
+    // Computed once: it is used by both the branch below and its detail line.
+    const identityLookup = identityOf(source, match.index);
     const txParamReason = viaTxParam
       ? 'through a Prisma.TransactionClient parameter: context comes from the caller, '
         + 'which can only have obtained it from withTenant'
@@ -340,7 +342,7 @@ for (const file of files) {
     } else if (methodExemptReason) {
       cls = 'exempt';
       detail = methodExemptReason;
-    } else if (identityOf(source, match.index)) {
+    } else if (identityLookup) {
       // The same shape the isolation scanner calls an identity lookup: the row
       // is found by a secret the caller holds (a share token, a payment
       // reference) and there is no companyId until it returns one. Possession
@@ -351,7 +353,7 @@ for (const file of files) {
       // a permanent temptation to "fix" it by setting a tenant there is no
       // basis for.
       cls = 'identity';
-      detail = `looked up by \`${identityOf(source, match.index)}\` before a tenant is known: `
+      detail = `looked up by \`${identityLookup}\` before a tenant is known: `
         + 'there is no companyId to set until this read returns one';
     } else {
       cls = 'bare';
@@ -390,10 +392,32 @@ function moduleOf(rel) {
  */
 function identityOf(source, index) {
   const window = source.slice(index, index + 400);
-  const where = window.slice(window.indexOf('{'), window.indexOf('}', window.indexOf('{')) + 1);
-  if (!where) return undefined;
-  if (/\bcompanyId\b/.test(where)) return undefined; // a tenant IS known: scope it
-  return IDENTITY_FIELDS.find((f) => new RegExp(`\\b${f}\\s*:`).test(where));
+
+  // The `where:` clause specifically — NOT the first brace pair in the call.
+  // `findFirst({ select: { shareToken: true }, where: { companyId } })` has a
+  // secret-looking field in its first brace pair and a tenant in its actual
+  // filter; reading the first pair would call that an identity lookup and
+  // excuse a query that must be scoped. Going blind is the one failure this
+  // scanner must never have, so an unclearable read is answered "not
+  // identity", which falls through to `bare` — visible, rather than excused.
+  const at = window.search(/\bwhere\s*:/);
+  if (at === -1) return undefined;
+  const open = window.indexOf('{', at);
+  if (open === -1) return undefined;
+
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < window.length; i += 1) {
+    if (window[i] === '{') depth += 1;
+    else if (window[i] === '}') {
+      depth -= 1;
+      if (depth === 0) { close = i; break; }
+    }
+  }
+  const clause = close === -1 ? window.slice(open) : window.slice(open, close + 1);
+  if (!clause) return undefined;
+  if (/\bcompanyId\b/.test(clause)) return undefined; // a tenant IS known: scope it
+  return IDENTITY_FIELDS.find((f) => new RegExp(`\\b${f}\\s*:`).test(clause));
 }
 
 const byClass = (c) => findings.filter((f) => f.class === c).length;
