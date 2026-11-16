@@ -272,26 +272,35 @@ describe('CopilotService — tenant scoping', () => {
  */
 describe('CopilotService — every query runs inside a tenant context', () => {
   /** Every intent the router can reach, and the question that reaches it. */
-  const INTENTS: { name: string; question: string }[] = [
-    { name: 'count: waybills', question: 'how many waybills' },
-    { name: 'count: collections', question: 'how many collections' },
-    { name: 'count: shipments', question: 'how many shipments' },
-    { name: 'count: drivers', question: 'how many active drivers' },
-    { name: 'revenue', question: 'revenue this week' },
-    { name: 'collected', question: 'how much did we collect' },
-    { name: 'cod', question: 'cod outstanding' },
-    { name: 'outstanding', question: 'outstanding receivables' },
-    { name: 'success_rate', question: 'delivery success rate' },
-    { name: 'driver_status', question: 'how many drivers are available' },
-    { name: 'top_drivers', question: 'top drivers by deliveries' },
-    { name: 'top_clients', question: 'top clients by revenue' },
-    { name: 'trend', question: 'waybills per day this week' },
+  // `intent` is the handler the question is expected to reach. Asserting it is
+  // what makes the rest of this list mean anything: two of these questions
+  // used to fall through to a different handler entirely, so the test named
+  // for one intent was silently proving another one's scoping.
+  const INTENTS: { name: string; question: string; intent: string }[] = [
+    { name: 'count: waybills', question: 'how many waybills', intent: 'count:waybill' },
+    { name: 'count: collections', question: 'how many collections', intent: 'count:collection' },
+    { name: 'count: shipments', question: 'how many shipments', intent: 'count:shipment' },
+    { name: 'driver_status: active', question: 'how many active drivers', intent: 'driver_status' },
+    { name: 'revenue', question: 'revenue this week', intent: 'revenue' },
+    { name: 'collected', question: 'how much did we collect', intent: 'collected' },
+    { name: 'cod', question: 'cod outstanding', intent: 'cod' },
+    { name: 'outstanding', question: 'outstanding receivables', intent: 'outstanding' },
+    { name: 'success_rate', question: 'delivery success rate', intent: 'success_rate' },
+    { name: 'driver_status', question: 'how many drivers are available', intent: 'driver_status' },
+    { name: 'top_drivers', question: 'top drivers by deliveries', intent: 'top_drivers' },
+    { name: 'top_clients', question: 'top clients by revenue', intent: 'top_clients' },
+    { name: 'trend', question: 'waybills per day this week', intent: 'trend' },
   ];
 
-  for (const { name, question } of INTENTS) {
+  for (const { name, question, intent } of INTENTS) {
     it(`${name} — opens a tenant context for the calling company`, async () => {
       const h = makeHarness();
-      await ask(h, question);
+      const answer = await ask(h, question);
+
+      // Reached the handler this test is named for. Without this, a question
+      // that routes elsewhere still passes every assertion below, and the
+      // handler it was supposed to cover has no test at all.
+      expect(answer.intent).toBe(intent);
 
       expect(h.prisma.__tenants).toContain(COMPANY);
       // Not merely opened: every company it was opened for is this one.

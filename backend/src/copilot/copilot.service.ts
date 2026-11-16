@@ -68,7 +68,7 @@ export class CopilotService {
     try {
       // ── Rankings / top-N ──────────────────────────────────────────────
       if (/\b(top|best|most|ranking|leaderboard|busiest)\b/.test(q) || /\bby (driver|client|customer)\b/.test(q)) {
-        if (/\b(client|customer)\b/.test(q)) return finish(await this.topClientsByRevenue(companyId, tf));
+        if (/\b(clients?|customers?)\b/.test(q)) return finish(await this.topClientsByRevenue(companyId, tf));
         return finish(await this.topDriversByDeliveries(companyId, tf));
       }
 
@@ -76,7 +76,7 @@ export class CopilotService {
       if (/\b(revenue|sales|turnover|income|invoiced?|billed)\b/.test(q)) {
         return finish(await this.revenue(companyId, tf, q));
       }
-      if (/\b(collected|received|payments?)\b/.test(q) && !/cod|cash on delivery/.test(q)) {
+      if (/\b(collect(ed)?|received|payments?)\b/.test(q) && !/cod|cash on delivery/.test(q)) {
         return finish(await this.collected(companyId, tf));
       }
       if (/\bcod\b|cash on delivery/.test(q)) {
