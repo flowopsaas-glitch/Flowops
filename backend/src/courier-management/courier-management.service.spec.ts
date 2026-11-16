@@ -341,19 +341,55 @@ describe('CourierManagementService — tenant context on the remaining paths', (
   });
 
   it('proves and writes an order update in the SAME transaction', async () => {
-    // Split across two transactions, the ownership check would be a snapshot
-    // from before the write — an order reassigned or cancelled in between still
-    // takes the update, because permission had already been granted.
+    // Split across two transactions, permission was granted by a row read on
+    // one connection and spent on another.
     const prisma = makePrisma();
     seed(prisma);
     await build(prisma).updateOrder(COMPANY, 'ord-seeded', { notes: 'x' });
 
-    expect(prisma.__txLog).toEqual([['findFirst', 'update']]);
+    expect(prisma.__txLog).toEqual([['findFirst', 'updateMany', 'findFirst']]);
   });
 
-  it('reads the orders and the drivers for a plan from one snapshot', async () => {
-    // Two transactions would let a driver go offline between them, leaving the
-    // plan dispatching work to someone no longer available.
+  it('pins the tenant on the update itself, not only on the check before it', async () => {
+    // Sharing a transaction narrows the window but does not close it: these
+    // run at read committed, so a concurrent change can still land between
+    // two statements of one transaction. companyId on the write is what makes
+    // the write self-guarding.
+    const prisma = makePrisma();
+    seed(prisma);
+    await build(prisma).updateOrder(COMPANY, 'ord-seeded', { notes: 'x' });
+
+    const write = (prisma.withTenant as jest.Mock).mock.calls[0][1];
+    const calls = prisma.__txLog[0];
+    expect(calls[1]).toBe('updateMany');
+    expect(write).toBeInstanceOf(Function);
+
+    const updateManyArgs = (prisma.courierOrder.updateMany as jest.Mock).mock.calls.at(-1)[0];
+    expect(updateManyArgs.where).toEqual({ id: 'ord-seeded', companyId: COMPANY });
+  });
+
+  it('reports not found rather than writing blind when the row is gone', async () => {
+    // The rows-updated check is what turns a silent no-op into an answer.
+    const prisma = makePrisma();
+    seed(prisma);
+    const svc = build(prisma);
+
+    // The proof sees the row; by the time the write runs it is gone.
+    const realUpdateMany = prisma.courierOrder.updateMany;
+    prisma.courierOrder.updateMany = jest.fn(async (args: any) => {
+      prisma.__orders.length = 0;
+      return realUpdateMany(args);
+    });
+
+    await expect(svc.updateOrder(COMPANY, 'ord-seeded', { notes: 'x' })).rejects.toThrow(
+      'Order not found',
+    );
+  });
+
+  it('reads the orders and the drivers for a plan in one transaction', async () => {
+    // Two transactions meant two connections and two separate commits for what
+    // is one decision about a fleet. Note this does NOT make the two reads
+    // consistent with each other — see the comment in orchestrate.
     const prisma = makePrisma();
     seed(prisma);
     await build(prisma).orchestrate(COMPANY);

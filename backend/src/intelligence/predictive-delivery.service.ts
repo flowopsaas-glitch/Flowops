@@ -347,13 +347,14 @@ export class PredictiveDeliveryService {
     zone: string,
     db?: any,
   ): Promise<DriverAreaScore | null> {
-    // One transaction for both reads, not one each.
+    // One transaction for both reads: halve the connections, which matters
+    // because getBestDriversForZone calls this in a loop.
     //
-    // The score and the name are halves of one answer. Taken from two
-    // snapshots they can disagree — a driver renamed or moved between the
-    // queries is scored under one state and labelled with another. It also
-    // halves the connections this holds, which matters because
-    // getBestDriversForZone calls this in a loop.
+    // It does not make the two consistent with each other. withTenant sets no
+    // isolation level, so these are read committed and a driver renamed
+    // between the two statements is still scored under one name and labelled
+    // with another. Flagged rather than fixed: the score is advisory, and
+    // REPEATABLE READ here would hold locks across an analytics endpoint.
     const { deliveries, driver } = await this.prisma.scoped(companyId, db, async (tx) => {
       const rows = await tx.waybill.findMany({
         where: {
@@ -413,8 +414,7 @@ export class PredictiveDeliveryService {
     // This scores up to twenty drivers, so the naive conversion — wrapping
     // each call — would open twenty-one transactions and hold a pooled
     // connection for each. Wrapping the loop once and passing the handle down
-    // gives the same guarantee for one connection, and the scores are then
-    // computed from a single snapshot rather than from twenty moments.
+    // gives the same guarantee for one connection instead of twenty-one.
     return this.prisma.withTenant(companyId, async (tx) => {
       const drivers = await tx.driver.findMany({
         where: { companyId, isActive: true },
@@ -580,7 +580,7 @@ export class PredictiveDeliveryService {
     // of N parcels opened 3N+1 transactions — and Promise.all ran them
     // concurrently, which is a manifest's worth of pooled connections held at
     // once. The handle is threaded down instead, so the batch is one
-    // connection and every parcel is scored against the same snapshot.
+    // connection and commits as a unit.
     const predictions = await this.prisma.withTenant(companyId, async (tx) => {
       const rows = await tx.waybill.findMany({
         where: { id: { in: waybillIds }, companyId },
