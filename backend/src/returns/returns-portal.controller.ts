@@ -1,6 +1,7 @@
 import { Controller, Get, Post, Body, Param, Query, NotFoundException } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { PrismaService } from '../prisma/prisma.service';
+import { Prisma } from '@prisma/client';
 import { Public } from '../common/decorators/public.decorator';
 
 /**
@@ -21,23 +22,91 @@ export class ReturnsPortalController {
   constructor(private readonly prisma: PrismaService) {}
 
   /**
+   * Resolve a tracking number to the single waybill it can only mean.
+   *
+   * WHY THIS EXISTS — a tracking number is NOT globally unique.
+   *
+   * The schema's constraint is `@@unique([trackingNumber, companyId])`, and
+   * `WaybillsService.generateTrackingNumber` allocates `FO<yy><6 digits>` from
+   * a per-company count. So every company's first waybill is `FO25000001`,
+   * every company's second is `FO25000002`, and so on — collisions across
+   * tenants are the common case, not an edge case.
+   *
+   * These routes are public and carry no tenant, so the lookup cannot be
+   * scoped: there is no companyId to filter on until a row has been read. A
+   * bare `findFirst` therefore returns whichever colliding row Postgres hands
+   * back first — which is to say, an arbitrary other tenant's recipient name,
+   * phone number and delivery address, served to whoever asks.
+   *
+   * `take: 2` distinguishes "exactly one tenant" from "several". When the
+   * number is ambiguous we refuse rather than guess, because guessing hands
+   * one customer another company's data. A legitimate customer whose number
+   * collides gets a 404 instead — worse for them, and the only safe answer
+   * available without knowing the tenant.
+   *
+   * The durable fix is to key the portal on a globally unique, unguessable
+   * token (Waybill already carries `liveTrackingToken @unique`) instead of the
+   * printed tracking number. That changes the QR payload, so it is a product
+   * decision and out of scope here; this guard is the safe behaviour until
+   * then, and it is what makes the lookup below defensible.
+   */
+  //
+  // THE GENERIC MUST BE CONSTRAINED, and it is worth saying why because the
+  // failure is silent. Written as `<T>` — unconstrained — Prisma's conditional
+  // select inference cannot bind to it, `findMany` falls back to its default
+  // payload, and the result type collapses to the waybill's SCALARS ONLY: the
+  // nested `company` relation vanishes from the type while still being
+  // returned at runtime. That compiled locally and failed `nest build` in CI
+  // with "Property 'company' does not exist".
+  //
+  // `T extends Prisma.WaybillSelect` lets `WaybillGetPayload` resolve, and the
+  // return type is spelled out rather than inferred so that a mistake surfaces
+  // HERE, in the helper, instead of as six errors at the call sites.
+  private async resolveWaybillByTracking<T extends Prisma.WaybillSelect>(
+    trackingNumber: string,
+    select: T,
+  ): Promise<
+    | { kind: 'none' }
+    | { kind: 'ambiguous' }
+    | { kind: 'one'; waybill: Prisma.WaybillGetPayload<{ select: T }> }
+  > {
+    const matches = await this.prisma.waybill.findMany({
+      where: { trackingNumber },
+      select,
+      take: 2,
+    });
+    if (matches.length === 0) return { kind: 'none' };
+    if (matches.length > 1) return { kind: 'ambiguous' };
+    // The cast is a type-level assertion, not a change in behaviour: `select`
+    // is passed through verbatim, so the row really does carry what `T` says
+    // it carries. It is here so the helper's contract does not depend on
+    // Prisma's inference matching this shape exactly.
+    return { kind: 'one', waybill: matches[0] as Prisma.WaybillGetPayload<{ select: T }> };
+  }
+
+  /**
    * GET /returns-portal/:trackingNumber — Get waybill info for return initiation
    */
   @Get(':trackingNumber')
   @ApiOperation({ summary: 'Get order info for returns (public — via QR code link)' })
   async getOrderForReturn(@Param('trackingNumber') trackingNumber: string) {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { trackingNumber },
-      select: {
-        id: true, trackingNumber: true, status: true,
-        recipientName: true, recipientPhone: true, recipientAddress: true,
-        senderName: true, senderAddress: true,
-        description: true, weight: true, podDeliveredAt: true,
-        company: { select: { id: true, name: true, brandName: true, logoUrl: true, primaryColor: true, phone: true } },
-      },
+    const resolved = await this.resolveWaybillByTracking(trackingNumber, {
+      id: true, companyId: true, trackingNumber: true, status: true,
+      recipientName: true, recipientPhone: true, recipientAddress: true,
+      senderName: true, senderAddress: true,
+      description: true, weight: true, podDeliveredAt: true,
+      company: { select: { id: true, name: true, brandName: true, logoUrl: true, primaryColor: true, phone: true } },
     });
 
-    if (!waybill) throw new NotFoundException('Order not found. Please check your tracking number.');
+    if (resolved.kind === 'none') {
+      throw new NotFoundException('Order not found. Please check your tracking number.');
+    }
+    if (resolved.kind === 'ambiguous') {
+      throw new NotFoundException(
+        'That tracking number is used by more than one company. Please open the return link sent with your order.',
+      );
+    }
+    const waybill = resolved.waybill;
 
     // Only allow returns on delivered orders
     if (waybill.status !== 'DELIVERED') {
@@ -49,11 +118,20 @@ export class ReturnsPortalController {
       };
     }
 
-    // Check if return already exists
-    const existingReturn = await this.prisma.return.findFirst({
-      where: { waybillId: waybill.id },
-      select: { id: true, status: true, createdAt: true },
-    });
+    // Check if return already exists.
+    //
+    // Scoped to the waybill's tenant. It was not before: the read left the
+    // whole table visible and relied entirely on `waybillId` happening to be
+    // unique per waybill — which it is not guaranteed to be, because the
+    // schema's only uniqueness on a return is its own id. Under strict RLS an
+    // unscoped read returns NOTHING, so this would have emptied the portal's
+    // "already requested" state rather than leaked it.
+    const existingReturn = await this.prisma.withTenant(waybill.companyId, (tx) =>
+      tx.return.findFirst({
+        where: { waybillId: waybill.id },
+        select: { id: true, status: true, createdAt: true },
+      }),
+    );
 
     return {
       trackingNumber: waybill.trackingNumber,
@@ -97,26 +175,47 @@ export class ReturnsPortalController {
       return { error: true, message: 'Returns can only be initiated for delivered orders.' };
     }
 
-    // Check for existing active return
-    const existing = await this.prisma.return.findFirst({
-      where: { waybillId: waybill.id, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
-    });
-    if (existing) {
-      return { error: true, message: 'A return is already in progress for this order.', returnId: existing.id };
-    }
+    // The duplicate check and the insert now share ONE transaction.
+    //
+    // They did not before, and that is a real bug rather than a scoping
+    // nicety: a customer double-tapping submit, or scanning the same QR on
+    // two devices, sent both requests through the check before either wrote,
+    // and one waybill ended up with two open returns. Nothing in the schema
+    // prevents it — there is no unique constraint on "an open return per
+    // waybill" — so the transaction is the only thing that makes the check
+    // mean anything.
+    //
+    // Scoping it also fixes a latent outage: the insert carries a companyId,
+    // so under strict RLS the row's WITH CHECK rejects an unscoped write
+    // outright. This endpoint would have started throwing on every submit.
+    const outcome = await this.prisma.withTenant(waybill.companyId, async (tx) => {
+      const existing = await tx.return.findFirst({
+        where: { waybillId: waybill.id, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
+      });
+      if (existing) {
+        return {
+          error: true as const,
+          message: 'A return is already in progress for this order.',
+          returnId: existing.id,
+        };
+      }
 
-    // Create the return
-    const returnRecord = await this.prisma.return.create({
-      data: {
-        waybillId: waybill.id,
-        companyId: waybill.companyId,
-        reason: body.reason as any,
-        customerName: waybill.recipientName,
-        customerPhone: body.customerPhone,
-        customerEmail: body.customerEmail,
-        status: 'REQUESTED',
-      } as any,
+      const created = await tx.return.create({
+        data: {
+          waybillId: waybill.id,
+          companyId: waybill.companyId,
+          reason: body.reason as any,
+          customerName: waybill.recipientName,
+          customerPhone: body.customerPhone,
+          customerEmail: body.customerEmail,
+          status: 'REQUESTED',
+        } as any,
+      });
+      return { error: false as const, record: created };
     });
+
+    if (outcome.error) return outcome;
+    const returnRecord = outcome.record;
 
     return {
       success: true,
@@ -180,10 +279,16 @@ export class ReturnsPortalController {
     @Query('lat') lat?: string,
     @Query('lng') lng?: string,
   ) {
-    const branches = await this.prisma.branch.findMany({
-      where: { companyId },
-      select: { id: true, name: true, address: true, city: true, lat: true, lng: true },
-    });
+    // The tenant is in the URL, so this one is simply scoped — no exemption
+    // and no judgement call. `branch` is a tenant table; an unscoped read
+    // returns nothing under strict RLS, which would have shown every customer
+    // an empty drop-off list.
+    const branches = await this.prisma.withTenant(companyId, (tx) =>
+      tx.branch.findMany({
+        where: { companyId },
+        select: { id: true, name: true, address: true, city: true, lat: true, lng: true },
+      }),
+    );
 
     // Sort by distance if coordinates provided
     if (lat && lng) {
@@ -214,12 +319,17 @@ export class ReturnsPortalController {
   @Get('qr/:trackingNumber')
   @ApiOperation({ summary: 'Generate return QR code data (for labels/emails)' })
   async getQrData(@Param('trackingNumber') trackingNumber: string) {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { trackingNumber },
-      select: { id: true, trackingNumber: true, recipientName: true, companyId: true },
+    const resolved = await this.resolveWaybillByTracking(trackingNumber, {
+      id: true, trackingNumber: true, recipientName: true, companyId: true,
     });
 
-    if (!waybill) throw new NotFoundException('Order not found');
+    if (resolved.kind === 'none') throw new NotFoundException('Order not found');
+    if (resolved.kind === 'ambiguous') {
+      throw new NotFoundException(
+        'That tracking number is used by more than one company. Please open the return link sent with your order.',
+      );
+    }
+    const waybill = resolved.waybill;
 
     const returnUrl = `https://app.flowop.work/returns/${trackingNumber}`;
 

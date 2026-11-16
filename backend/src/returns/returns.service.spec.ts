@@ -249,3 +249,306 @@ describe('ReturnsService — completed returns are financial records', () => {
     await expect(build(prisma).remove('ret-1', COMPANY)).rejects.toThrow(NotFoundException);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tenant-context scoping
+//
+// The double above hands the service the SAME model object whether it calls
+// `prisma.return.*` or `tx.return.*`, so it cannot tell the two apart: a
+// service that ignored the transaction entirely would pass every test in this
+// file. That is not a hypothetical — it is exactly the mistake this block
+// exists to catch, because `this.prisma.<model>` inside a `withTenant` closure
+// runs on the plain client, on its own connection, with no `app.company_id`
+// set. It compiles, it returns the right rows today, and under RLS Phase 2 it
+// returns nothing at all.
+//
+// So: two views, one recorder. `finished` collects, per context, the list of
+// statements that ran inside it; `leaked` catches a client call made while a
+// context is open; `unscoped` catches a client call made with none open. All
+// three must be asserted — a recorder that misses the last case reports an
+// empty log and a green suite for a service with no scoping whatsoever.
+// ─────────────────────────────────────────────────────────────────────────────
+
+function makeTwoView(over: { rows?: any[]; waybill?: any } = {}) {
+  const rows: any[] = over.rows ?? [];
+  const finished: string[][] = [];
+  const unscoped: string[] = [];
+  const leaked: string[] = [];
+  let current: string[] | null = null;
+
+  const match = (row: any, where: any) =>
+    Object.entries(where ?? {}).every(([k, v]) => {
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        if ('notIn' in v) return !(v.notIn as any[]).includes((row as any)[k]);
+        if ('in' in v) return (v.in as any[]).includes((row as any)[k]);
+        if ('not' in v) return (row as any)[k] !== v.not;
+      }
+      return (row as any)[k] === v;
+    });
+
+  const impls: Record<string, Record<string, (...a: any[]) => any>> = {
+    return: {
+      count: async ({ where }: any = {}) => rows.filter((r) => match(r, where)).length,
+      create: async ({ data }: any) => {
+        const row = { id: `ret-${rows.length + 1}`, status: 'REQUESTED', ...data };
+        rows.push(row);
+        return { ...row };
+      },
+      findFirst: async ({ where }: any = {}) => rows.find((r) => match(r, where)) ?? null,
+      findMany: async ({ where }: any = {}) => rows.filter((r) => match(r, where)),
+      update: async ({ where, data }: any) => {
+        const row = rows.find((r) => r.id === where.id);
+        if (!row) throw new Error('not found');
+        return Object.assign(row, data);
+      },
+      updateMany: async ({ where, data }: any) => {
+        let n = 0;
+        for (const r of rows) if (match(r, where)) { Object.assign(r, data); n += 1; }
+        return { count: n };
+      },
+      delete: async ({ where }: any) => {
+        const i = rows.findIndex((r) => r.id === where.id);
+        if (i < 0) throw new Error('not found');
+        return rows.splice(i, 1)[0];
+      },
+      aggregate: async ({ where }: any = {}) => {
+        const hit = rows.filter((r) => match(r, where));
+        const sum = (k: string) => hit.reduce((a, r) => a + (Number(r[k]) || 0), 0);
+        return {
+          _sum: { refundAmount: sum('refundAmount'), restockFee: sum('restockFee') },
+          _count: { _all: hit.length },
+        };
+      },
+      groupBy: async ({ by, where }: any = {}) => {
+        const hit = rows.filter((r) => match(r, where));
+        const buckets = new Map<string, any[]>();
+        for (const r of hit) {
+          const key = String((by ?? []).map((k: string) => r[k]).join('|'));
+          buckets.set(key, [...(buckets.get(key) ?? []), r]);
+        }
+        return [...buckets.values()].map((group) => {
+          const head = group[0];
+          const out: any = { _count: { _all: group.length } };
+          for (const k of by ?? []) out[k] = head[k];
+          out._sum = {
+            refundAmount: group.reduce((a, r) => a + (Number(r.refundAmount) || 0), 0),
+            restockFee: group.reduce((a, r) => a + (Number(r.restockFee) || 0), 0),
+          };
+          return out;
+        });
+      },
+    },
+    waybill: {
+      // Canned rather than null: `create` throws when the linked waybill is
+      // missing, and a test that dies on the throw never reaches the query
+      // under test. The double has to let the method run to completion.
+      findFirst: async () => over.waybill ?? null,
+    },
+  };
+
+  const view = (kind: 'client' | 'tx') => {
+    const out: any = {};
+    for (const model of Object.keys(impls)) {
+      out[model] = {};
+      for (const op of Object.keys(impls[model])) {
+        const impl = impls[model][op]; // bind BEFORE reassigning the slot
+        out[model][op] = jest.fn(async (...args: any[]) => {
+          if (kind === 'tx') (current ?? unscoped).push(`${model}.${op}`);
+          else if (current !== null) leaked.push(`${model}.${op}`);
+          else unscoped.push(`${model}.${op}`);
+          return impl(...args);
+        });
+      }
+    }
+    return out;
+  };
+
+  const tx = view('tx');
+  // The advisory lock that makes RMA allocation safe. The lock's own semantics
+  // are covered above by the other double; what matters here is that it is
+  // taken on the transaction and not on the plain client.
+  tx.$executeRaw = jest.fn(async () => []);
+
+  const prisma: any = {
+    ...view('client'),
+    withTenant: jest.fn(async (companyId: string, fn: any) => {
+      const previous = current;
+      const opened: string[] = [];
+      current = opened;
+      try {
+        return await fn(tx);
+      } finally {
+        current = previous;
+        finished.push(opened);
+      }
+    }),
+    $executeRaw: jest.fn(async () => []),
+    // The tenant-scoping primitive a helper uses when it may or may not have
+    // been handed a transaction. It is here because the parity guard requires
+    // every double that defines withTenant to define scoped too, and because
+    // the guard is right: withTenant without scoped means a service that
+    // adopts `scoped` fails against this double with "not a function" rather
+    // than being exercised.
+    scoped: jest.fn(async (companyId: string, existing: any, fn: any) => {
+      if (existing) return fn(existing); // join the caller's transaction
+      return prisma.withTenant(companyId, fn);
+    }),
+    __finished: finished,
+    __unscoped: unscoped,
+    __leaked: leaked,
+  };
+  return prisma;
+}
+
+/** Nothing reached the plain client, and every context was actually opened. */
+const expectFullyScoped = (prisma: any) => {
+  expect(prisma.__leaked).toEqual([]);
+  expect(prisma.__unscoped).toEqual([]);
+  expect(prisma.__finished.length).toBeGreaterThan(0);
+};
+
+describe('ReturnsService — every tenant query runs inside a tenant context', () => {
+  it('findAll lists through the transaction', async () => {
+    const prisma = makeTwoView();
+    await build(prisma).findAll(COMPANY);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished).toEqual([['return.findMany']]);
+  });
+
+  it('findOne reads through the transaction', async () => {
+    const prisma = makeTwoView({ rows: [{ id: 'ret-1', companyId: COMPANY }] });
+    await build(prisma).findOne('ret-1', COMPANY);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished).toEqual([['return.findFirst']]);
+  });
+
+  it('stats takes all four headline figures in ONE context', async () => {
+    // Not tidiness: `total` is the sum of the status buckets, `completed` is
+    // one of those buckets, and `refundsPaid` is a separate aggregate over the
+    // same completed set. Four connections means four different instants, and
+    // the page reports a completed count and a refund total that disagree.
+    const prisma = makeTwoView();
+    await build(prisma).stats(COMPANY);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished).toHaveLength(1);
+    expect(prisma.__finished[0].sort()).toEqual(
+      ['return.aggregate', 'return.count', 'return.groupBy', 'return.groupBy'].sort(),
+    );
+  });
+
+  it('insights takes all three reads in ONE context', async () => {
+    // The three feed one set of ratios: restockRatePct divides restocked rows
+    // by the completed set, and openRefundExposure is the complement of that
+    // same set. Split across connections one return is counted as both
+    // completed and open.
+    const prisma = makeTwoView();
+    await build(prisma).insights(COMPANY);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished).toHaveLength(1);
+    expect(prisma.__finished[0].sort()).toEqual(
+      ['return.aggregate', 'return.findMany', 'return.groupBy'].sort(),
+    );
+  });
+
+  it('transition claims and reads the result back in the SAME transaction', async () => {
+    // The read-back is now inside the claim's transaction, so what the caller
+    // is handed — and what the customer gets emailed about — is the row this
+    // request wrote, not a row someone else has since moved on.
+    const prisma = makeTwoView({
+      rows: [
+        { id: 'ret-1', companyId: COMPANY, status: 'REQUESTED', rmaNumber: 'RMA-2611-0001' },
+      ],
+    });
+    await build(prisma).transition('ret-1', COMPANY, 'approve', {} as any, 'user-1');
+
+    expectFullyScoped(prisma);
+    // findOne's own context, then the claim + read-back sharing one.
+    expect(prisma.__finished).toEqual([
+      ['return.findFirst'],
+      ['return.updateMany', 'return.findFirst'],
+    ]);
+  });
+
+  it('remove reads and deletes inside tenant contexts', async () => {
+    const prisma = makeTwoView({
+      rows: [{ id: 'ret-1', companyId: COMPANY, status: 'REQUESTED' }],
+    });
+    await build(prisma).remove('ret-1', COMPANY);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished).toEqual([['return.findFirst'], ['return.delete']]);
+  });
+
+  it('create allocates the RMA number inside the caller’s transaction', async () => {
+    // The count is advisory-locked and must share the transaction with the
+    // insert, or the lock is released before the number it protects is used.
+    const prisma = makeTwoView();
+    await build(prisma).create(COMPANY, {
+      reason: 'DAMAGED',
+      customerName: 'Test Customer',
+    } as any);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished).toHaveLength(1);
+    expect(prisma.__finished[0]).toContain('return.count');
+    expect(prisma.__finished[0]).toContain('return.create');
+  });
+
+  it('create resolves a linked waybill by id inside the transaction', async () => {
+    // The waybill lookup is the one read in `create` that a caller can skip by
+    // not passing a waybillId — so a test that only calls the bare path leaves
+    // this line unguarded and an unscoping there would pass the whole suite.
+    const prisma = makeTwoView({
+      waybill: { id: 'wb-1', trackingNumber: 'FO25000001', codAmount: 120 },
+    });
+    await build(prisma).create(COMPANY, {
+      waybillId: 'wb-1',
+      reason: 'DAMAGED',
+      customerName: 'Test Customer',
+    } as any);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished).toHaveLength(1);
+    expect(prisma.__finished[0].sort()).toEqual(
+      ['waybill.findFirst', 'return.count', 'return.create'].sort(),
+    );
+  });
+
+  it('create resolves a linked waybill by tracking number inside the transaction', async () => {
+    // The other branch of the same lookup, reached when the caller supplies a
+    // tracking number instead of an id. Same reason it needs its own test:
+    // the two branches are different statements on different lines.
+    const prisma = makeTwoView({
+      waybill: { id: 'wb-1', trackingNumber: 'FO25000001', totalAmount: 80 },
+    });
+    await build(prisma).create(COMPANY, {
+      trackingNumber: 'FO25000001',
+      reason: 'DAMAGED',
+      customerName: 'Test Customer',
+    } as any);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished).toHaveLength(1);
+    expect(prisma.__finished[0].sort()).toEqual(
+      ['waybill.findFirst', 'return.count', 'return.create'].sort(),
+    );
+  });
+
+  it('update writes inside a tenant context', async () => {
+    // `update` was already scoped before this change, which is exactly why it
+    // needed covering: the pre-existing tests call it through the shared
+    // double, so they would still pass with `this.prisma` here. An invariant
+    // only protects the statements it actually exercises.
+    const prisma = makeTwoView({
+      rows: [{ id: 'ret-1', companyId: COMPANY, status: 'REQUESTED' }],
+    });
+    await build(prisma).update('ret-1', COMPANY, { customerPhone: '0820000000' } as any);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished).toEqual([['return.findFirst'], ['return.update']]);
+  });
+});

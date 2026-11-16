@@ -19,29 +19,46 @@ export class CodService {
 
   // ── Summary KPIs ───────────────────────────────────────────────────────────
 
+  /**
+   * All four figures are read in ONE tenant context, because the page presents
+   * them as a single cash position and they are derived from each other:
+   * `collected` less `settled` is the cash the company is owed, and
+   * `driversHolding` is how many wallets are carrying it. Read across four
+   * connections, a settlement that lands between the second and third
+   * aggregate is counted as neither collected nor settled, so the two headings
+   * stop adding up and the company's own cash position does not reconcile.
+   *
+   * The cost is the usual one — the four queue on one connection instead of
+   * running in parallel. They are cheap indexed aggregates over one tenant, so
+   * a little latency is a fair price for a total that actually totals.
+   */
   async getSummary(companyId: string) {
-    const [outstanding, collected, settled, driversHolding] = await Promise.all([
-      // Total COD value on undelivered / uncollected waybills
-      this.prisma.waybill.aggregate({
-        where: { companyId, codAmount: { gt: 0 }, codCollected: false },
-        _sum: { codAmount: true },
-        _count: { id: true },
-      }),
-      // Amount collected but not yet settled
-      this.prisma.codTransaction.aggregate({
-        where: { companyId, type: 'COLLECTION' },
-        _sum: { amount: true },
-      }),
-      // Amount already settled to company
-      this.prisma.codTransaction.aggregate({
-        where: { companyId, type: 'SETTLEMENT' },
-        _sum: { amount: true },
-      }),
-      // Drivers with positive balance (holding cash)
-      this.prisma.driverWallet.count({
-        where: { balance: { gt: 0 }, driver: { companyId } },
-      }),
-    ]);
+    const [outstanding, collected, settled, driversHolding] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          // Total COD value on undelivered / uncollected waybills
+          tx.waybill.aggregate({
+            where: { companyId, codAmount: { gt: 0 }, codCollected: false },
+            _sum: { codAmount: true },
+            _count: { id: true },
+          }),
+          // Amount collected but not yet settled
+          tx.codTransaction.aggregate({
+            where: { companyId, type: 'COLLECTION' },
+            _sum: { amount: true },
+          }),
+          // Amount already settled to company
+          tx.codTransaction.aggregate({
+            where: { companyId, type: 'SETTLEMENT' },
+            _sum: { amount: true },
+          }),
+          // Drivers with positive balance (holding cash)
+          tx.driverWallet.count({
+            where: { balance: { gt: 0 }, driver: { companyId } },
+          }),
+        ]),
+    );
 
     return {
       outstanding:    outstanding._sum.codAmount ?? 0,
@@ -55,24 +72,26 @@ export class CodService {
   // ── Waybills pending COD collection ───────────────────────────────────────
 
   async getOutstandingWaybills(companyId: string) {
-    return this.prisma.waybill.findMany({
-      where: {
-        companyId,
-        codAmount: { gt: 0 },
-        codCollected: false,
-        status: { in: ['IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED'] },
-      },
-      select: {
-        id: true, trackingNumber: true, status: true, codAmount: true,
-        recipientName: true, recipientAddress: true, createdAt: true,
-        shipments: {
-          select: { driver: { select: { id: true, name: true } } },
-          take: 1,
-        },
-      },
-      orderBy: { createdAt: 'asc' },
-      take: 500,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findMany({
+          where: {
+            companyId,
+            codAmount: { gt: 0 },
+            codCollected: false,
+            status: { in: ['IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED'] },
+          },
+          select: {
+            id: true, trackingNumber: true, status: true, codAmount: true,
+            recipientName: true, recipientAddress: true, createdAt: true,
+            shipments: {
+              select: { driver: { select: { id: true, name: true } } },
+              take: 1,
+            },
+          },
+        orderBy: { createdAt: 'asc' },
+        take: 500,
+      }),
+    );
   }
 
   // ── Record cash collection ─────────────────────────────────────────────────
@@ -160,18 +179,27 @@ export class CodService {
     radiusM = Math.min(Math.max(Number(radiusM) || 500, 10), 2000); // 10m–2km
 
     // Tenant + driver safety: only this company's shipments for this driver.
-    const shipments = await this.prisma.shipment.findMany({
-      where: { driverId, companyId, status: { in: ['IN_TRANSIT'] } },
-      include: {
-        waybill: {
-          select: {
-            id: true, trackingNumber: true, recipientName: true,
-            recipientLat: true, recipientLng: true,
-            recipientEmail: true, status: true, companyId: true,
+    //
+    // One context for the read so the whole candidate set is a single snapshot
+    // — otherwise two parcels on overlapping geofences can be evaluated
+    // against different moments. The writes below are deliberately NOT in this
+    // transaction: the loop sends a customer notification per parcel, and a
+    // transaction held open across outbound network calls is how a hot
+    // endpoint runs out of connections.
+    const shipments = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipment.findMany({
+        where: { driverId, companyId, status: { in: ['IN_TRANSIT'] } },
+        include: {
+          waybill: {
+            select: {
+              id: true, trackingNumber: true, recipientName: true,
+              recipientLat: true, recipientLng: true,
+              recipientEmail: true, status: true, companyId: true,
+            },
           },
         },
-      },
-    });
+      }),
+    );
 
     const triggered: string[] = [];
 
@@ -193,10 +221,12 @@ export class CodService {
       // the loop, so between then and here a POD or a failed attempt may have
       // moved this parcel on. A blind update would drag a DELIVERED parcel back
       // to OUT_FOR_DELIVERY and re-fire the customer "arriving today" message.
-      const advanced = await this.prisma.waybill.updateMany({
-        where: { id: waybill.id, companyId, status: 'IN_TRANSIT' },
-        data: { status: 'OUT_FOR_DELIVERY' },
-      });
+      const advanced = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.updateMany({
+          where: { id: waybill.id, companyId, status: 'IN_TRANSIT' },
+          data: { status: 'OUT_FOR_DELIVERY' },
+        }),
+      );
       if (advanced.count === 0) continue;
       // Note: the linked Shipment intentionally stays IN_TRANSIT — ShipmentStatus
       // has no OUT_FOR_DELIVERY state; the shipment advances to DELIVERED/FAILED
