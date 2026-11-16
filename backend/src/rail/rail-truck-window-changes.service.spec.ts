@@ -278,7 +278,16 @@ function makeHarness(over: {
     ...tx,
     // withTenant opens the RLS context and hands the callback a tx client; the
     // double hands back the same tables, which is what the real tx client is.
-    withTenant: jest.fn(async (_companyId: string, fn: (t: any) => Promise<any>) => fn(tx)),
+    //
+    // It refuses an empty companyId, as PrismaService does. A double that
+    // accepted '' would silently match every operator, so a read path could be
+    // asserted green while establishing no boundary at all.
+    withTenant: jest.fn(async (companyId: string, fn: (t: any) => Promise<any>) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      return fn(tx);
+    }),
   };
 
   const gateway = {
@@ -1962,8 +1971,13 @@ describe('tenant context on every write (RLS phase-2 ready)', () => {
     await publish(h);
     const before = h.prisma.withTenant.mock.calls.length;
     await h.svc.ackBoard('c1', {}, minutes(20));
-    // One batch transaction for the whole board, not one per recipient.
-    expect(h.prisma.withTenant.mock.calls.length).toBe(before + 1);
+    // A bounded number of contexts, not one per recipient: the board read, the
+    // batch policy read the ladder is computed from, and the writes. Two
+    // recipients escalated here, so one context each would be at least
+    // before + 2 for the writes alone — and the count does not grow with the
+    // size of the board.
+    expect(h.prisma.withTenant.mock.calls.length).toBeLessThanOrEqual(before + 3);
+    expect(h.prisma.withTenant.mock.calls.length).toBeGreaterThan(before);
     const move = h.prisma.terminalTruckWindowRecipient.updateMany.mock.calls.at(-1)![0];
     expect(move.where.companyId).toBe('c1');
     expect(move.data.escalation).toBe('REMINDER');
@@ -2363,5 +2377,120 @@ describe('a driver assigned after the window moved', () => {
 
     expect(h.prisma.withTenant.mock.calls.length).toBeGreaterThan(before);
     expect(h.prisma.withTenant.mock.calls.every((c: any[]) => c[0] === 'c1')).toBe(true);
+  });
+});
+
+// ── Tenant context on every read ─────────────────────────────────────────────
+
+describe('tenant context on every read (RLS phase-2 ready)', () => {
+  // The suite above pins that WRITES are scoped and that another tenant's rows
+  // cannot be reached. What it could not pin, because the withTenant double was
+  // a pass-through, is that the READS establish a boundary at all: with RLS on,
+  // a read outside a context is answered by the application filter alone, and
+  // one forgotten filter here is a silent cross-tenant read of a terminal's
+  // gate board.
+  const contexts = (h: Harness) => h.prisma.withTenant.mock.calls.map((c: any[]) => c[0]);
+  /** Forget the contexts opened so far, so an assertion sees only the next read. */
+  const reset = (h: Harness) => h.prisma.withTenant.mockClear();
+
+  it('reads a change, its history and the board inside the tenant', async () => {
+    const h = makeHarness();
+    h.db.appointments.push(appointment());
+    const change = await publish(h);
+
+    reset(h); // keep only the reads below in view
+    await h.svc.getChange('c1', change.id);
+    await h.svc.listForAppointment('c1', 'a1');
+    await h.svc.listChanges('c1', {});
+    await h.svc.ackBoard('c1', {});
+    await h.svc.driverGateWindows('d1', 'c1');
+    await h.svc.listGatePolicies('c1');
+    await h.svc.kpis('c1', {});
+
+    const opened = contexts(h);
+    expect(opened.length).toBeGreaterThan(0);
+    // Every context this tenant's reads opened was for this tenant.
+    expect(opened.every((t: string) => t === 'c1')).toBe(true);
+  });
+
+  it('checks ownership and reads the history in ONE context', async () => {
+    const h = makeHarness();
+    h.db.appointments.push(appointment());
+    await publish(h);
+    reset(h);
+
+    const rows = await h.svc.listForAppointment('c1', 'a1');
+
+    // One context for the ownership check and the history it authorises, plus
+    // the one refreshEscalation opens for the ladder: the escalation write has
+    // to be its own transaction because it commits on its own. Three or more
+    // would mean a boundary per row.
+    expect(contexts(h).length).toBeLessThanOrEqual(2);
+    expect(contexts(h).every((t: string) => t === 'c1')).toBe(true);
+    expect(rows).toHaveLength(1);
+  });
+
+  it('reads the shared view in the tenant the token resolved to', async () => {
+    const h = makeHarness();
+    h.db.appointments.push(appointment({ shareToken: 'tok-valid-00000000', shareTokenExpiresAt: hours(24) }));
+    await publish(h);
+    reset(h);
+
+    await h.svc.sharedChangeView('tok-valid-00000000');
+
+    // The token lookup itself sets no tenant — it is the only credential the
+    // caller holds, and there is no companyId until it returns one. Everything
+    // after it is scoped to the company it resolved to.
+    const opened = contexts(h);
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.every((t: string) => t === 'c1')).toBe(true);
+  });
+
+  it('resolves the gate policy per tenant, never across tenants', async () => {
+    // refreshEscalation is handed whatever set of changes the caller passed,
+    // which after a cross-tenant scheduler tick is more than one operator. A
+    // single `{ companyId: { in: [...] } }` read would have no boundary to
+    // establish at all.
+    const h = makeHarness();
+    for (const companyId of ['c1', 'c2']) {
+      h.db.appointments.push(appointment({ id: `a-${companyId}`, companyId }));
+      h.db.policies.push({ id: `gp-${companyId}`, companyId, terminalName: 'Central Terminal', ackDueMinutes: 30 });
+    }
+    await h.svc.publishWindowChange({
+      companyId: 'c1', appointmentId: 'a-c1', kind: TruckWindowChangeKind.RESCHEDULED,
+      newWindowStart: hours(5), newWindowEnd: hours(6), actor: ACTOR,
+    });
+    await h.svc.publishWindowChange({
+      companyId: 'c2', appointmentId: 'a-c2', kind: TruckWindowChangeKind.RESCHEDULED,
+      newWindowStart: hours(5), newWindowEnd: hours(6), actor: ACTOR,
+    });
+    reset(h);
+
+    await h.svc.ackBoard('c1', {}, hours(20));
+
+    // Every context is for one tenant, and each tenant's policy was read under
+    // its own.
+    for (const tenant of contexts(h)) expect(['c1', 'c2']).toContain(tenant);
+    expect(contexts(h)).toContain('c1');
+  });
+
+  it('refuses an empty tenant instead of reading every operator’s board', async () => {
+    // '' means "no tenant set", and with no tenant set the query matches every
+    // operator on the platform. A gate board is the terminal's own picture of
+    // its day; serving another operator's is not a smaller failure than
+    // serving no one.
+    const h = makeHarness();
+    h.db.appointments.push(appointment());
+
+    await expect(h.svc.ackBoard('', {})).rejects.toThrow();
+    await expect(h.svc.getChange('', 'ch1')).rejects.toThrow();
+    await expect(h.svc.listGatePolicies('')).rejects.toThrow();
+    await expect(h.svc.kpis('', {})).rejects.toThrow();
+    // A recording mock logs the call it refused, so the point is not that no
+    // context was attempted — it is that no context was ESTABLISHED, and so no
+    // query ran against the tables.
+    for (const tenant of contexts(h)) expect(tenant).not.toBe('c1');
+    expect(h.prisma.terminalTruckWindowChange.findMany).not.toHaveBeenCalled();
+    expect(h.prisma.terminalGatePolicy.findMany).not.toHaveBeenCalled();
   });
 });

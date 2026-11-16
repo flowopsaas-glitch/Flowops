@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, BadRequestException, Logger } from '@nes
 import { claimTransition } from '../common/state-transition';
 import { Money } from '../common/money.util';
 import { PrismaService } from '../prisma/prisma.service';
+import { Prisma } from '@prisma/client';
 import { CreatePaymentDto, ConfirmPaymentDto } from './dto/digital-payment.dto';
 import { randomBytes } from 'crypto';
 
@@ -50,25 +51,31 @@ export class DigitalPaymentsService {
   }
 
   async confirmPayment(companyId: string, dto: ConfirmPaymentDto) {
-    const payment = await this.prisma.digitalPayment.findFirst({
-      where: { reference: dto.reference, companyId },
-    });
-    if (!payment) throw new NotFoundException('Payment not found');
-    if (payment.status === 'SUCCESS') {
-      throw new BadRequestException('Payment already confirmed');
-    }
-    // Only a payment still in flight may be confirmed. The guard used to be
-    // `status !== 'SUCCESS'`, which also matched FAILED and REFUNDED — so a
-    // payment the gateway had rejected, or money already paid back out, could be
-    // flipped to SUCCESS by a second confirm and re-enter totalRevenue.
-    if (!DigitalPaymentsService.CONFIRMABLE.includes(payment.status)) {
-      throw new BadRequestException(
-        `A ${payment.status.toLowerCase()} payment cannot be confirmed`,
-      );
-    }
+    // ONE context for the lookup, the claim and the row handed back. The claim
+    // decides from the row read above it, and the re-read returns what the
+    // claim produced — three statements of one answer. Split across contexts,
+    // each would be correct and the last one would still report on a write
+    // made under a boundary it did not share.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const payment = await tx.digitalPayment.findFirst({
+        where: { reference: dto.reference, companyId },
+      });
+      if (!payment) throw new NotFoundException('Payment not found');
+      if (payment.status === 'SUCCESS') {
+        throw new BadRequestException('Payment already confirmed');
+      }
+      // Only a payment still in flight may be confirmed. The guard used to be
+      // `status !== 'SUCCESS'`, which also matched FAILED and REFUNDED — so a
+      // payment the gateway had rejected, or money already paid back out,
+      // could be flipped to SUCCESS by a second confirm and re-enter
+      // totalRevenue.
+      if (!DigitalPaymentsService.CONFIRMABLE.includes(payment.status)) {
+        throw new BadRequestException(
+          `A ${payment.status.toLowerCase()} payment cannot be confirmed`,
+        );
+      }
 
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+      await claimTransition(
         () => tx.digitalPayment.updateMany({
           where: {
             id: payment.id,
@@ -78,45 +85,49 @@ export class DigitalPaymentsService {
           data: { status: 'SUCCESS', externalId: dto.externalId, paidAt: new Date() },
         }),
         'Payment was confirmed by someone else.',
-      ),
-    );
-    return this.prisma.digitalPayment.findUniqueOrThrow({ where: { id: payment.id } });
+      );
+      return tx.digitalPayment.findUniqueOrThrow({ where: { id: payment.id } });
+    });
   }
 
   async failPayment(id: string, companyId: string) {
-    const payment = await this.findOne(id, companyId);
-    if (payment.status !== 'PENDING' && payment.status !== 'PROCESSING') {
-      throw new BadRequestException('Payment cannot be marked as failed');
-    }
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+    // The read joins the same context as the claim it justifies — see
+    // confirmPayment.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const payment = await this.findOne(id, companyId, tx);
+      if (payment.status !== 'PENDING' && payment.status !== 'PROCESSING') {
+        throw new BadRequestException('Payment cannot be marked as failed');
+      }
+      await claimTransition(
         () => tx.digitalPayment.updateMany({
           where: { id, companyId, status: { in: ['PENDING', 'PROCESSING'] } },
           data: { status: 'FAILED' },
         }),
         'Payment was already resolved by someone else.',
-      ),
-    );
-    return this.prisma.digitalPayment.findUniqueOrThrow({ where: { id } });
+      );
+      return tx.digitalPayment.findUniqueOrThrow({ where: { id } });
+    });
   }
 
   async refundPayment(id: string, companyId: string) {
-    const payment = await this.findOne(id, companyId);
-    if (payment.status !== 'SUCCESS') {
-      throw new BadRequestException('Only successful payments can be refunded');
-    }
-    // Refunding twice is money out twice. Two callers who both read SUCCESS
-    // both pass the check above, so the WHERE is what actually stops it.
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+    // The read joins the same context as the claim it justifies — see
+    // confirmPayment.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const payment = await this.findOne(id, companyId, tx);
+      if (payment.status !== 'SUCCESS') {
+        throw new BadRequestException('Only successful payments can be refunded');
+      }
+      // Refunding twice is money out twice. Two callers who both read SUCCESS
+      // both pass the check above, so the WHERE is what actually stops it.
+      await claimTransition(
         () => tx.digitalPayment.updateMany({
           where: { id, companyId, status: 'SUCCESS' },
           data: { status: 'REFUNDED' },
         }),
         'Payment was refunded by someone else.',
-      ),
-    );
-    return this.prisma.digitalPayment.findUniqueOrThrow({ where: { id } });
+      );
+      return tx.digitalPayment.findUniqueOrThrow({ where: { id } });
+    });
   }
 
   async findAll(companyId: string, query?: { status?: string; method?: string; waybillId?: string }) {
@@ -125,38 +136,64 @@ export class DigitalPaymentsService {
     if (query?.method) where.method = query.method;
     if (query?.waybillId) where.waybillId = query.waybillId;
 
-    return this.prisma.digitalPayment.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.digitalPayment.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+      }));
   }
 
-  async findOne(id: string, companyId: string) {
-    const payment = await this.prisma.digitalPayment.findFirst({ where: { id, companyId } });
+  /**
+   * `tx` lets a caller pass the transaction client from `withTenant`, so the
+   * read runs inside the caller's tenant context rather than opening one of
+   * its own.
+   *
+   * It does NOT give the read the caller's snapshot: withTenant sets no
+   * isolation level, so this reads at read committed either way. The contract
+   * is tenancy, not consistency.
+   *
+   * Called standalone it opens its own context, so this is safe on a public
+   * read path too.
+   */
+  async findOne(id: string, companyId: string, tx?: Prisma.TransactionClient) {
+    const read = (db: Prisma.TransactionClient | typeof this.prisma) =>
+      db.digitalPayment.findFirst({ where: { id, companyId } });
+    const payment = tx ? await read(tx) : await this.prisma.withTenant(companyId, read);
     if (!payment) throw new NotFoundException('Payment not found');
     return payment;
   }
 
   async findByWaybill(waybillId: string, companyId: string) {
-    return this.prisma.digitalPayment.findMany({
-      where: { waybillId, companyId },
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.digitalPayment.findMany({
+        where: { waybillId, companyId },
+        orderBy: { createdAt: 'desc' },
+      }));
   }
 
   async getStats(companyId: string) {
-    const [total, pending, successful, failed, refunded] = await Promise.all([
-      this.prisma.digitalPayment.count({ where: { companyId } }),
-      this.prisma.digitalPayment.count({ where: { companyId, status: 'PENDING' } }),
-      this.prisma.digitalPayment.count({ where: { companyId, status: 'SUCCESS' } }),
-      this.prisma.digitalPayment.count({ where: { companyId, status: 'FAILED' } }),
-      this.prisma.digitalPayment.count({ where: { companyId, status: 'REFUNDED' } }),
-    ]);
-
-    const totalRevenue = await this.prisma.digitalPayment.aggregate({
-      where: { companyId, status: 'SUCCESS' },
-      _sum: { amount: true },
-    });
+    // Six reads, one dashboard. Six separately established boundaries would be
+    // six chances to establish the wrong one, and RLS only ever subtracts rows
+    // — so the symptom is a revenue figure that is quietly too small, not an
+    // error anyone sees.
+    const [counts, totalRevenue] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          Promise.all([
+            tx.digitalPayment.count({ where: { companyId } }),
+            tx.digitalPayment.count({ where: { companyId, status: 'PENDING' } }),
+            tx.digitalPayment.count({ where: { companyId, status: 'SUCCESS' } }),
+            tx.digitalPayment.count({ where: { companyId, status: 'FAILED' } }),
+            tx.digitalPayment.count({ where: { companyId, status: 'REFUNDED' } }),
+          ]),
+          tx.digitalPayment.aggregate({
+            where: { companyId, status: 'SUCCESS' },
+            _sum: { amount: true },
+          }),
+        ]),
+    );
+    const [total, pending, successful, failed, refunded] = counts;
 
     return {
       total,

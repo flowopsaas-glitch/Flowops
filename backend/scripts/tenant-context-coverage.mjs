@@ -33,6 +33,11 @@
  *
  *   contextualised — inside a `withTenant(...)` callback: RLS is active
  *   bare           — no tenant context: the database is not isolating this row
+ *   identity       — looked up by a secret BEFORE a tenant is known, so there
+ *                    is no tenant to set (a share link resolved by its token).
+ *                    Not bare: the isolation scanner already explains these,
+ *                    and counting them bare would invite wrapping them in a
+ *                    context there is no honest value to set.
  *   exempt         — the file is platform-scoped by design, recorded with a
  *                    reason in tenant-scope-policy.mjs
  *
@@ -56,7 +61,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLATFORM_SCOPE, METHOD_SCOPE } from './tenant-scope-policy.mjs';
+import { PLATFORM_SCOPE, METHOD_SCOPE, IDENTITY_FIELDS } from './tenant-scope-policy.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BACKEND = join(HERE, '..');
@@ -85,8 +90,33 @@ const OPS = [
 // -- including every aiEvent write in competitive-intelligence, which is a
 // tenant table. A coverage figure that omits the calls it cannot see is worse
 // than no figure, because it reports a module as done when it is not.
-const CLIENT = String.raw`(?:this\.)?(?:prisma|tx|trx|db)(?:\s+as\s+any\s*\))?\.(\w+)(?:\s+as\s+any\s*\))?\.(?:${OPS.join('|')})\s*\(`;
-const CALL = new RegExp(CLIENT, 'g');
+const CLIENT = String.raw`(?:this\.)?(?:__RECEIVERS__)(?:\s+as\s+any\s*\))?\.(\w+)(?:\s+as\s+any\s*\))?\.(?:${OPS.join('|')})\s*\(`;
+const BASE_RECEIVERS = ['prisma', 'tx', 'trx', 'db'];
+
+/**
+ * The call matcher for one file.
+ *
+ * Receivers are DERIVED, not just listed. This script already treats an op
+ * written through a `Prisma.TransactionClient` parameter as scoped by
+ * contract -- but the receiver list was hardcoded, so a parameter named
+ * anything other than prisma/tx/trx/db was never matched at all and the rule
+ * could not fire. Two real call sites were invisible that way (a reference
+ * check in disbursements, two in shipments): not reported bare, simply not
+ * counted at all.
+ *
+ * Renaming a parameter to `tx` so the scanner can see it is a workaround that
+ * expires the first time somebody picks a better name. Deriving the names from
+ * the type annotation makes visibility a property of the code, not of a
+ * convention nobody wrote down.
+ */
+function callFor(extraReceivers) {
+  const names = [...BASE_RECEIVERS, ...extraReceivers]
+    .filter((n) => /^[A-Za-z_$][\w$]*$/.test(n))
+    .join('|');
+  return new RegExp(CLIENT.replace('__RECEIVERS__', names), 'g');
+}
+
+const CALL = callFor([]);
 
 // ── Tenant tables, derived from the schema ──────────────────────────────────
 // Read rather than listed, so a new tenant model shows up here automatically
@@ -274,11 +304,11 @@ for (const file of files) {
   // `scoped` with a tx supplied is a no-op: a real wrapper is not worth
   // replacing with a decorative one.
   const txClientParams = new Set();
-  for (const m of scan.matchAll(/(\w+)\s*:\s*(?:Prisma\.)?TransactionClient\b/g)) {
+  for (const m of scan.matchAll(/(\w+)\s*\??\s*:\s*(?:Prisma\.)?TransactionClient\b/g)) {
     txClientParams.add(m[1]);
   }
 
-  for (const match of scan.matchAll(CALL)) {
+  for (const match of scan.matchAll(callFor(txClientParams))) {
     const model = match[1];
     if (!tenants.has(model)) continue; // not a tenant table: RLS does not apply
     const op = match[0].match(/\.(\w+)\s*\($/)?.[1] ?? '?';
@@ -291,6 +321,8 @@ for (const file of files) {
       ? 'this.prisma'
       : match[0].slice(0, match[0].indexOf('.'));
     const viaTxParam = txClientParams.has(receiver);
+    // Computed once: it is used by both the branch below and its detail line.
+    const identityLookup = identityOf(source, match.index);
     const txParamReason = viaTxParam
       ? 'through a Prisma.TransactionClient parameter: context comes from the caller, '
         + 'which can only have obtained it from withTenant'
@@ -310,6 +342,19 @@ for (const file of files) {
     } else if (methodExemptReason) {
       cls = 'exempt';
       detail = methodExemptReason;
+    } else if (identityLookup) {
+      // The same shape the isolation scanner calls an identity lookup: the row
+      // is found by a secret the caller holds (a share token, a payment
+      // reference) and there is no companyId until it returns one. Possession
+      // of the secret is the entitlement.
+      //
+      // The two scanners have to agree here. Reporting this as bare while the
+      // audit calls it explained would leave a permanent false positive — and
+      // a permanent temptation to "fix" it by setting a tenant there is no
+      // basis for.
+      cls = 'identity';
+      detail = `looked up by \`${identityLookup}\` before a tenant is known: `
+        + 'there is no companyId to set until this read returns one';
     } else {
       cls = 'bare';
       detail = 'no tenant context: isolation depends on the application filter alone';
@@ -334,6 +379,46 @@ function moduleOf(rel) {
 }
 
 // ── Aggregate ──────────────────────────────────────────────────────────────
+
+/**
+ * The identity field a call is keyed on, when the call has no companyId to
+ * scope to. Returns the field name, or undefined when the call is not an
+ * identity lookup.
+ *
+ * The window is deliberately short — a few hundred characters from the call —
+ * because the question is only "what is THIS query filtered by". A longer
+ * window would let an unrelated `companyId` further down the method excuse the
+ * read, which is exactly the mistake a scanner must not make.
+ */
+function identityOf(source, index) {
+  const window = source.slice(index, index + 400);
+
+  // The `where:` clause specifically — NOT the first brace pair in the call.
+  // `findFirst({ select: { shareToken: true }, where: { companyId } })` has a
+  // secret-looking field in its first brace pair and a tenant in its actual
+  // filter; reading the first pair would call that an identity lookup and
+  // excuse a query that must be scoped. Going blind is the one failure this
+  // scanner must never have, so an unclearable read is answered "not
+  // identity", which falls through to `bare` — visible, rather than excused.
+  const at = window.search(/\bwhere\s*:/);
+  if (at === -1) return undefined;
+  const open = window.indexOf('{', at);
+  if (open === -1) return undefined;
+
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < window.length; i += 1) {
+    if (window[i] === '{') depth += 1;
+    else if (window[i] === '}') {
+      depth -= 1;
+      if (depth === 0) { close = i; break; }
+    }
+  }
+  const clause = close === -1 ? window.slice(open) : window.slice(open, close + 1);
+  if (!clause) return undefined;
+  if (/\bcompanyId\b/.test(clause)) return undefined; // a tenant IS known: scope it
+  return IDENTITY_FIELDS.find((f) => new RegExp(`\\b${f}\\s*:`).test(clause));
+}
 
 const byClass = (c) => findings.filter((f) => f.class === c).length;
 
@@ -375,6 +460,7 @@ const summary = {
   operations: findings.length,
   contextualised: byClass('contextualised'),
   bare: byClass('bare'),
+  identity: byClass('identity'),
   exempt: byClass('exempt'),
   coveragePct: findings.length ? +((byClass('contextualised') / findings.length) * 100).toFixed(1) : 0,
 };

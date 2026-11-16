@@ -79,7 +79,7 @@ function build(seed: {
   drivers?: any[];
   users?: any[];
 }) {
-  const prisma = {
+  const prisma: any = {
     trackingEvent: fakeTable(seed.trackingEvents ?? [], { timeField: 'createdAt' }),
     railConsignmentEvent: fakeTable(seed.consignmentEvents ?? [], { timeField: 'reachedAt' }),
     waybill: fakeTable(seed.waybills ?? []),
@@ -87,7 +87,23 @@ function build(seed: {
     driver: fakeTable(seed.drivers ?? []),
     user: fakeTable(seed.users ?? []),
   };
-  return new AuditTrailService(prisma as any);
+  prisma.__tenants = [] as string[];
+  // Mirrors PrismaService: it refuses to run at all rather than set no tenant.
+  // A harness that accepted '' would let a tenant-scoped path test green while
+  // establishing nothing, which is the exact failure this suite exists to catch.
+  prisma.withTenant = async (companyId: string, fn: (tx: any) => unknown) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('withTenant requires a non-empty companyId');
+    }
+    prisma.__tenants.push(companyId);
+    return fn(prisma);
+  };
+  return new AuditTrailService(prisma);
+}
+
+/** The tenant contexts a service built by `makeService` has opened so far. */
+function tenants(service: any): string[] {
+  return (service as any).prisma.__tenants;
 }
 
 const waybills = [
@@ -407,5 +423,88 @@ describe('cursor encoding', () => {
   it('does not break when an id contains a delimiter', () => {
     const cursor = { occurredAt: '2026-11-04T08:00:00.000Z', id: 'a|b:c"d' };
     expect(decodeCursor(encodeCursor(cursor)).id).toBe('a|b:c"d');
+  });
+});
+
+describe('AuditTrailService — tenant context on every operation', () => {
+  // These pin the tenancy, not the SQL. RLS only ever subtracts rows, so an
+  // unscoped trail read does not fail loudly — it quietly reads another
+  // operator's audit history, which is the one log a tenant must be able to
+  // trust.
+  it('opens exactly one context for a whole page of trail', async () => {
+    // One page is one answer: resolve the search to ids, read the events,
+    // decorate them. Four separately established boundaries would each govern
+    // a fragment of it.
+    const svc = build({
+      waybills,
+      drivers: [{ id: 'driver-1', companyId: 'tenant-a', name: 'Thabo' }],
+      trackingEvents: [event('e1', 'wb-1', 'tenant-a', 1, { actorType: 'DRIVER', actorId: 'driver-1' })],
+    });
+
+    const page = await svc.list('tenant-a', { q: 'FO-A-001' });
+
+    expect(tenants(svc)).toEqual(['tenant-a']);
+    expect(page.records).toHaveLength(1);
+  });
+
+  it('reads the history of one entity inside a single context', async () => {
+    const svc = build({
+      waybills,
+      trackingEvents: [event('e1', 'wb-1', 'tenant-a', 1)],
+    });
+
+    await svc.history('tenant-a', 'waybill', 'wb-1');
+
+    // The ownership check, the event read and the decoration are one answer.
+    expect(tenants(svc)).toEqual(['tenant-a']);
+  });
+
+  it('takes both arms of the summary window in one context', async () => {
+    const svc = build({
+      waybills,
+      consignments: [{ id: 'rc-1', companyId: 'tenant-a' }, { id: 'rc-x', companyId: 'tenant-b' }],
+      trackingEvents: [event('e1', 'wb-1', 'tenant-a', 1)],
+      // The testkit resolves `consignment.companyId` as a nested relation, so
+      // each event carries the joined consignment it is filtered by.
+      consignmentEvents: [
+        { id: 'ce-1', consignmentId: 'rc-1', consignment: { companyId: 'tenant-a' }, reachedAt: new Date(), status: 'AT_TERMINAL' },
+        { id: 'ce-x', consignmentId: 'rc-x', consignment: { companyId: 'tenant-b' }, reachedAt: new Date(), status: 'AT_TERMINAL' },
+      ],
+    });
+
+    const summary = await svc.summary('tenant-a', 7);
+
+    expect(tenants(svc)).toEqual(['tenant-a']);
+    // The rail arm is scoped through a relation, so nothing fails loudly if the
+    // boundary is wrong — it just counts another operator's consignments.
+    expect(summary.entitiesTouched).toBe(2);
+  });
+
+  it('never opens a context for another tenant', async () => {
+    const svc = build({
+      waybills,
+      trackingEvents: [event('e1', 'wb-1', 'tenant-a', 1), event('e2', 'wb-x', 'tenant-b', 2)],
+    });
+
+    await Promise.all([
+      svc.list('tenant-a', {}),
+      svc.history('tenant-a', 'waybill', 'wb-1'),
+      svc.summary('tenant-a', 7),
+    ]);
+
+    expect(tenants(svc).every((t) => t === 'tenant-a')).toBe(true);
+    expect(tenants(svc).length).toBeGreaterThan(0);
+  });
+
+  it('refuses an empty tenant instead of reading every operator’s trail', async () => {
+    // '' means "no tenant set", and with no tenant set the query matches every
+    // operator on the platform — on an audit trail, that is the worst possible
+    // failure to have silently.
+    const svc = build({ waybills, trackingEvents: [event('e1', 'wb-1', 'tenant-a', 1)] });
+
+    await expect(svc.list('', {})).rejects.toThrow();
+    await expect(svc.history('', 'waybill', 'wb-1')).rejects.toThrow();
+    await expect(svc.summary('', 7)).rejects.toThrow();
+    expect(tenants(svc)).toEqual([]);
   });
 });

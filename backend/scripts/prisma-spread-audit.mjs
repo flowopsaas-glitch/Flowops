@@ -119,18 +119,29 @@ const lower = (n) => n.charAt(0).toLowerCase() + n.slice(1);
 /** Walk a `{ ... }` block and report each spread with the key it lands under. */
 function spreadsIn(blockBody) {
   const out = [];
-  const stack = []; // keys of the object literals currently open
+  const stack = []; // literals currently open: { key, isArray }
   let depth = 0;
+  // Which key does the literal opened at `i` belong to?
+  const keyBefore = (text, i) => {
+    const m = /([A-Za-z_]\w*)\s*:\s*$/.exec(text.slice(0, i));
+    return m ? m[1] : null;
+  };
   for (let i = 0; i < blockBody.length; i += 1) {
     const ch = blockBody[i];
     if (ch === '{') {
       depth += 1;
-      // Which key does this object literal belong to?
-      const before = blockBody.slice(0, i);
-      const key = /([A-Za-z_]\w*)\s*:\s*$/.exec(before);
-      stack.push(key ? key[1] : null);
+      stack.push({ key: keyBefore(blockBody, i), isArray: false });
     } else if (ch === '}') {
       depth -= 1;
+      stack.pop();
+    } else if (ch === '[') {
+      // An array literal. A `...` inside one spreads ELEMENTS of the array
+      // value, not keys into the enclosing object — `deliveryDetail:
+      // [...history, {...}]` cannot introduce a column the model does not
+      // have. Tracking `[` is what stops that shape being read as an object
+      // spread at the data root, which is a defect that does not exist.
+      stack.push({ key: keyBefore(blockBody, i), isArray: true });
+    } else if (ch === ']') {
       stack.pop();
     } else if (ch === '.' && blockBody.slice(i, i + 3) === '...') {
       // Read the expression up to the next delimiter at this level.
@@ -145,7 +156,12 @@ function spreadsIn(blockBody) {
         } else if (d === 0 && (c === ',' || c === '\n')) break;
         j += 1;
       }
-      out.push({ expr: blockBody.slice(i + 3, j).trim(), key: stack[stack.length - 1] ?? null });
+      const open = stack[stack.length - 1];
+      out.push({
+        expr: blockBody.slice(i + 3, j).trim(),
+        key: open ? open.key : null,
+        isArray: open ? open.isArray : false,
+      });
       i = j;
     }
   }
@@ -460,6 +476,9 @@ export function audit(root = ROOT) {
         const block = bodyAt(source, argOpen);
         if (!block) continue;
         for (const sp of spreadsIn(block.body)) {
+          // An element spread inside an array value: not a key spread into
+          // `data`, so there is nothing here for this audit to judge.
+          if (sp.isArray) continue;
           const at = argOpen + d.index;
           const line = source.slice(0, at).split('\n').length;
           // Inside a Json column: free-form payload, never a defect.

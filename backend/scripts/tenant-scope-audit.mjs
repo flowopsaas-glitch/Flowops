@@ -80,10 +80,40 @@ const OPS = [
 // client lacks a model or field. Without them those calls are invisible here:
 // an id-only write on a tenant table went unreported because of how it was
 // spelled, not because it was safe.
-const CALL = new RegExp(
-  `(?:this\\.)?(?:prisma|tx|db|trx)(?:\\s+as\\s+any\\s*\\))?\\.(\\w+)(?:\\s+as\\s+any\\s*\\))?\\.(${OPS.join('|')})\\s*\\(`,
-  'g',
-);
+/**
+ * Receivers are a placeholder here and substituted per file — see callFor().
+ * An operation written through a `Prisma.TransactionClient` parameter called
+ * anything but prisma/tx/db/trx was invisible to this scanner entirely: not
+ * flagged, simply never matched. tenant-context-coverage.mjs had the same bug
+ * and the same fix; a silent omission in one scanner is a silent omission in
+ * the other.
+ */
+const CLIENT_TEMPLATE =
+  `(?:this\\.)?(?:__RECEIVERS__)(?:\\s+as\\s+any\\s*\\))?\\.(\\w+)(?:\\s+as\\s+any\\s*\\))?\\.(${OPS.join('|')})\\s*\\(`;
+
+const BASE_RECEIVERS = ['prisma', 'tx', 'db', 'trx'];
+
+/** The call matcher for one file — see the note on CLIENT_TEMPLATE. */
+function callFor(extraReceivers) {
+  const names = [...BASE_RECEIVERS, ...extraReceivers]
+    .filter((n) => /^[A-Za-z_$][\w$]*$/.test(n))
+    .join('|');
+  return new RegExp(CLIENT_TEMPLATE.replace('__RECEIVERS__', names), 'g');
+}
+
+const CALL = callFor([]);
+
+/**
+ * Identifiers declared as a transaction client in `source`, e.g.
+ * `client: Prisma.TransactionClient`. In this codebase one is only ever
+ * obtained from withTenant, so an op written through it is inside a tenant
+ * context by contract rather than by anything visible at the call site.
+ */
+function txClientParams(source) {
+  const names = new Set();
+  for (const m of source.matchAll(/(\w+)\s*\??\s*:\s*(?:Prisma\.)?TransactionClient\b/g)) names.add(m[1]);
+  return names;
+}
 
 // A two-space-indented member declaration — but NOT `if (`, `for (`, `while (`
 // and friends, which match the same shape. Missing that truncates every method
@@ -341,7 +371,7 @@ function stripComments(text) {
 }
 
 // A read is either an inline Prisma query or a helper call handed companyId.
-const CLIENT = '(?:this\\.)?(?:prisma|tx|db|trx)';
+const CLIENT = '(?:this\\.)?(?:prisma|tx|db|trx|client)';
 const READ_OPS =
   'findFirst|findUnique|findMany|findFirstOrThrow|findUniqueOrThrow|count|aggregate|groupBy';
 const INLINE_READ = new RegExp(`${CLIENT}\\.[\\w$]+\\.(?:${READ_OPS})\\s*\\(`);
@@ -569,10 +599,11 @@ for (const file of files) {
   }
   const platformReason = platformByFile.get(rel);
 
+  const receivers = txClientParams(source);
   const tenantRanges = withTenantRanges(source);
   const tenantBound = tenantBoundMethods(source, tenantRanges);
 
-  for (const match of source.matchAll(CALL)) {
+  for (const match of source.matchAll(callFor(receivers))) {
     const args = extractArgs(source, match.index);
 
     const model = match[1];

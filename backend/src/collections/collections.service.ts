@@ -42,10 +42,11 @@ export class CollectionsService {
     const where: any = { companyId };
     if (query?.status) where.status = query.status;
     if (query?.driverId) where.driverId = query.driverId;
-    return this.prisma.collection.findMany({
-      where, include: { driver: true, agent: { select: { id: true, name: true } } },
-      orderBy: { updatedAt: 'desc' }, take: 200,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.collection.findMany({
+        where, include: { driver: true, agent: { select: { id: true, name: true } } },
+        orderBy: { updatedAt: 'desc' }, take: 200,
+      }));
   }
 
   async findByCompany(companyId: string) {
@@ -61,23 +62,31 @@ export class CollectionsService {
     const now = Date.now();
     const d30 = new Date(now - 30 * 86_400_000);
 
-    const [byStatus, unassigned, collectedRecent] = await Promise.all([
-      this.prisma.collection.groupBy({
-        by: ['status'],
-        where: { companyId },
-        _count: { _all: true },
-      }),
-      this.prisma.collection.findMany({
-        where: { companyId, status: 'PENDING', driverId: null },
-        select: { id: true, clientName: true, pickupAddress: true, createdAt: true, scheduledAt: true },
-        orderBy: { createdAt: 'asc' },
-        take: 500,
-      }),
-      this.prisma.collection.findMany({
-        where: { companyId, status: 'COLLECTED', pickedUpAt: { gte: d30 } },
-        select: { createdAt: true, scheduledAt: true, pickedUpAt: true },
-      }),
-    ]);
+    // One context for the whole dispatch-desk view: the funnel, the backlog
+    // and the recent completions are one answer, and RLS only ever subtracts
+    // rows — so a boundary established wrongly on one of them shows up as a
+    // number that is quietly too small, not as an error.
+    const [byStatus, unassigned, collectedRecent] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.collection.groupBy({
+            by: ['status'],
+            where: { companyId },
+            _count: { _all: true },
+          }),
+          tx.collection.findMany({
+            where: { companyId, status: 'PENDING', driverId: null },
+            select: { id: true, clientName: true, pickupAddress: true, createdAt: true, scheduledAt: true },
+            orderBy: { createdAt: 'asc' },
+            take: 500,
+          }),
+          tx.collection.findMany({
+            where: { companyId, status: 'COLLECTED', pickedUpAt: { gte: d30 } },
+            select: { createdAt: true, scheduledAt: true, pickedUpAt: true },
+          }),
+        ]),
+    );
 
     const sc: Record<string, number> = { PENDING: 0, ASSIGNED: 0, IN_PROGRESS: 0, COLLECTED: 0, FAILED: 0, CANCELLED: 0 };
     for (const r of byStatus) sc[r.status] = r._count._all;
@@ -141,15 +150,25 @@ export class CollectionsService {
   }
 
   /**
-   * `tx` lets a caller pass the transaction client from `withTenant`, so the read runs
-   * inside the same tenant context (and the same snapshot) as the writes that follow it.
+   * `tx` lets a caller pass the transaction client from `withTenant`, so the
+   * read runs inside the caller's tenant context rather than opening one of
+   * its own.
+   *
+   * It does NOT give the read the caller's snapshot. withTenant sets no
+   * isolation level, so this still reads at read committed whichever client it
+   * is handed — the earlier wording claimed otherwise, and a comment promising
+   * a guarantee the code does not make is worse than no comment.
+   *
+   * When no client is supplied the read opens its own context, so this method
+   * is safe whether it is called standalone or from inside a transaction.
    */
   async findOne(id: string, companyId: string, tx?: Prisma.TransactionClient) {
-    const db = tx ?? this.prisma;
-    const c = await db.collection.findFirst({
-      where: { id, companyId },
-      include: { driver: true, agent: { select: { id: true, name: true } } },
-    });
+    const read = (db: Prisma.TransactionClient | typeof this.prisma) =>
+      db.collection.findFirst({
+        where: { id, companyId },
+        include: { driver: true, agent: { select: { id: true, name: true } } },
+      });
+    const c = tx ? await read(tx) : await this.prisma.withTenant(companyId, read);
     if (!c) throw new NotFoundException('Collection not found');
     return c;
   }
@@ -292,8 +311,19 @@ export class CollectionsService {
       // A stale cancel/release must not clear a driver assigned by a concurrent edit.
       updateWhere.driverId = current.driverId;
     }
-    // Tenant context + one atomic snapshot: the guard read and the write now agree on
-    // what the row looked like, instead of racing another request between the two.
+    // Tenant context for the write and the read that reports it.
+    //
+    // This is NOT one atomic snapshot with the guard read at the top of this
+    // method: that read runs in a context of its own, opened by findOne before
+    // this boundary exists. An earlier wording claimed the two now "agree on
+    // what the row looked like, instead of racing" — the transaction cannot
+    // deliver that, and a comment promising a guarantee the code does not make
+    // is worse than no comment.
+    //
+    // What actually stops a concurrent edit being clobbered is the
+    // compare-and-set below: updateWhere carries `status: current.status`, so a
+    // row that moved on since the guard read matches nothing and the write
+    // reports a conflict instead of applying.
     return this.prisma.withTenant(companyId, async (tx) => {
       const updated = await tx.collection.updateMany({ where: updateWhere, data });
       if (updated.count !== 1) throw new ConflictException('Collection changed; refresh and try again');
@@ -397,8 +427,9 @@ export class CollectionsService {
    * auto-dispatch.
    */
   async autoSuggest(id: string, companyId: string) {
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, status: 'AVAILABLE', isActive: true },
+    const drivers = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { companyId, status: 'AVAILABLE', isActive: true },
       take: 20,
       select: {
         id: true, name: true, phone: true, vehicleType: true, vehicleReg: true,
@@ -407,7 +438,7 @@ export class CollectionsService {
         nextServiceDate: true, currentKm: true, nextServiceKm: true,
         complianceHold: true, complianceHoldReason: true,
       },
-    });
+    }));
     const eligible = this.compliance
       .filterDispatchable(
         drivers.map((d) => ({ ...d, driverId: d.id })),
@@ -432,35 +463,46 @@ export class CollectionsService {
     companyId: string,
     body: { parcelCount?: number; deliveryAddress?: string; recipientName?: string; recipientPhone?: string; notes?: string },
   ) {
-    const collection = await this.findOne(id, companyId);
-    if (collection.status === CollectionStatus.COLLECTED) {
-      // Replayed/duplicate confirmation: return the waybill linked to this collection.
-      const existing = await this.prisma.waybill.findFirst({
-        where: { companyId, sourceCollectionId: id },
-        select: { id: true, trackingNumber: true, status: true },
-      });
-      if (!existing) {
-        throw new ConflictException('Collection is marked collected but has no linked waybill; contact support');
-      }
-      return {
-        success: false,
-        alreadyCollected: true,
-        collection: { id, status: CollectionStatus.COLLECTED },
-        waybill: existing,
-        message: 'Already collected',
-      };
-    }
-    if (!CONFIRMABLE_COLLECTION_STATUSES.includes(collection.status)) {
-      throw new BadRequestException(`A ${collection.status.toLowerCase()} collection cannot be confirmed as collected`);
-    }
-
-    const trackingNumber = `FO${randomBytes(6).toString('hex').toUpperCase()}`;
-
-    // ONE transaction: claim the collection (compare-and-set), create the
-    // waybill (with its provenance link) and record custody. Either all of it
+    // ONE context for the whole confirmation: the ownership read, the
+    // compare-and-set, the waybill and the custody record. Either all of it
     // happened or none of it did — a COLLECTED collection can no longer exist
     // without its waybill.
-    const created = await this.prisma.$transaction(async (tx) => {
+    //
+    // The read is handed the transaction client so it joins this context
+    // instead of opening a second one. Two contexts would each be correct and
+    // would still leave the claim deciding from a row read outside the
+    // boundary the writes are made under.
+    //
+    // withTenant IS a transaction — it opens one and sets app.company_id on
+    // it — so it replaces $transaction rather than nesting inside it. Every
+    // write below names companyId in its data, and this is what makes the
+    // database check that claim instead of taking this method's word for it.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const collection = await this.findOne(id, companyId, tx);
+      if (collection.status === CollectionStatus.COLLECTED) {
+        // Replayed/duplicate confirmation: return the waybill linked to this
+        // collection.
+        const existing = await tx.waybill.findFirst({
+          where: { companyId, sourceCollectionId: id },
+          select: { id: true, trackingNumber: true, status: true },
+        });
+        if (!existing) {
+          throw new ConflictException('Collection is marked collected but has no linked waybill; contact support');
+        }
+        return {
+          success: false,
+          alreadyCollected: true,
+          collection: { id, status: CollectionStatus.COLLECTED },
+          waybill: existing,
+          message: 'Already collected',
+        };
+      }
+      if (!CONFIRMABLE_COLLECTION_STATUSES.includes(collection.status)) {
+        throw new BadRequestException(`A ${collection.status.toLowerCase()} collection cannot be confirmed as collected`);
+      }
+
+      const trackingNumber = `FO${randomBytes(6).toString('hex').toUpperCase()}`;
+
       const claim = await tx.collection.updateMany({
         where: {
           id,
@@ -481,7 +523,13 @@ export class CollectionsService {
         if (latest?.status !== CollectionStatus.COLLECTED || !existing) {
           throw new ConflictException('Collection changed; refresh and try again');
         }
-        return { alreadyCollected: true as const, waybill: existing };
+        return {
+          success: false,
+          alreadyCollected: true,
+          collection: { id, status: CollectionStatus.COLLECTED },
+          waybill: existing,
+          message: 'Already collected',
+        };
       }
 
       const waybill = await tx.waybill.create({
@@ -535,25 +583,13 @@ export class CollectionsService {
         },
       });
 
-      return { alreadyCollected: false as const, waybill };
-    });
-
-    if (created.alreadyCollected) {
       return {
-        success: false,
-        alreadyCollected: true,
-        collection: { id, status: 'COLLECTED' },
-        waybill: created.waybill ?? null,
-        message: 'Already collected',
+        success: true,
+        collection: { id, status: CollectionStatus.COLLECTED },
+        waybill: { id: waybill.id, trackingNumber, status: CollectionStatus.COLLECTED },
+        awaitingDepotReceive: true,
+        message: `Collected! Waybill ${trackingNumber} created. Receive it at the depot before loading or delivery.`,
       };
-    }
-
-    return {
-      success: true,
-      collection: { id, status: 'COLLECTED' },
-      waybill: { id: created.waybill!.id, trackingNumber, status: 'COLLECTED' },
-      awaitingDepotReceive: true,
-      message: `Collected! Waybill ${trackingNumber} created. Receive it at the depot before loading or delivery.`,
-    };
+    });
   }
 }

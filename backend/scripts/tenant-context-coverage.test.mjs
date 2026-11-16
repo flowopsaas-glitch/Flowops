@@ -221,9 +221,18 @@ test('the real tree: tenant tables come from the schema, and the scan is sane', 
   assert.equal(r.summary.tenantTables, 141);
   assert.ok(r.summary.operations > 1000, `expected a large tree, got ${r.summary.operations}`);
   assert.equal(
-    r.summary.contextualised + r.summary.bare + r.summary.exempt,
+    r.summary.contextualised + r.summary.bare + r.summary.exempt + r.summary.identity,
     r.summary.operations,
     'every operation must land in exactly one class',
+  );
+  // The two scanners must describe the same system. An identity lookup is
+  // explained by the isolation scanner, so if the coverage scanner called it
+  // bare the two numbers would disagree and the ratchet would chase a finding
+  // the other scanner says does not exist.
+  assert.ok(
+    r.summary.identity > 0,
+    'share-link and token lookups exist in this tree; zero identity ops means '
+      + 'detection broke and they are being counted bare',
   );
   assert.ok(
     r.summary.contextualised > 0,
@@ -424,4 +433,196 @@ test('the committed baseline leaves no headroom', () => {
     `baseline total ${baseline.total} is padded above the real count ${current.summary.bare}; ` +
       'that gap is silent headroom for regressions. Re-record with --update-baseline.',
   );
+});
+
+// ── Receivers are derived from the type, not from a name list ───────────────
+//
+// This script already treated an op written through a Prisma.TransactionClient
+// parameter as scoped by contract. What it could not do was SEE one: the
+// receiver list was hardcoded to prisma/tx/trx/db, so a parameter called
+// anything else was never matched at all — not reported bare, simply absent
+// from the count. Three real operations were invisible that way.
+//
+// The fix derives the receiver names from the type annotation. These tests pin
+// that, and pin the over-matching that the first attempt at it produced: an
+// empty receiver group matches `this.cache.delete(key)`, which is a Map.
+
+test('an op through a Prisma.TransactionClient parameter is counted', () => {
+  // The helper is called from inside withTenant, so the context is established
+  // by the caller rather than by anything at the call site.
+  const result = scan(`
+export class SampleService {
+  async save(companyId: string) {
+    return this.prisma.withTenant(companyId, (tx) => this.write(tx, 'x'));
+  }
+  private async write(client: Prisma.TransactionClient, id: string) {
+    return client.waybill.findFirst({ where: { id } });
+  }
+}
+  `);
+  const ops = result.findings.filter((f) => f.model === 'waybill');
+  assert.equal(
+    ops.length,
+    1,
+    'an op written through a transaction-client parameter must be visible, ' +
+      'however the parameter is named',
+  );
+  assert.notEqual(ops[0].class, 'bare');
+});
+
+test('the parameter ALONE scopes it, with no visible caller in the file', () => {
+  // Nothing here calls write(). The only evidence the tenant is real is the
+  // type annotation, which is exactly the contract being relied on: in this
+  // codebase a Prisma.TransactionClient is only ever obtained from withTenant.
+  const result = scan(`
+export class SampleService {
+  private async write(client: Prisma.TransactionClient, id: string) {
+    return client.waybill.findFirst({ where: { id } });
+  }
+}
+  `);
+  const ops = result.findings.filter((f) => f.model === 'waybill');
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].class, 'contextualised');
+  assert.match(ops[0].detail, /TransactionClient/);
+});
+
+test('the parameter name does not have to be one the scanner recognises', () => {
+  // `conn` is not in any receiver list. Visibility must come from the declared
+  // type, so a name chosen for readability cannot make an op disappear.
+  const result = scan(`
+export class SampleService {
+  async save(companyId: string) {
+    return this.prisma.withTenant(companyId, (tx) => this.write(tx, 'x'));
+  }
+  private async write(conn: Prisma.TransactionClient, id: string) {
+    return conn.waybill.findFirst({ where: { id } });
+  }
+}
+  `);
+  assert.equal(
+    result.findings.filter((f) => f.model === 'waybill').length,
+    1,
+    'a transaction client called `conn` must be matched: the type decides, not the name',
+  );
+});
+
+test('a method on a non-Prisma object is not mistaken for a query', () => {
+  // The over-matching regression: an empty receiver group turns the pattern
+  // into `anything.anything.delete(`, so Maps, caches and storage helpers all
+  // started reporting as tenant operations.
+  const result = scan(`
+export class SampleService {
+  private readonly cache = new Map<string, number>();
+  async geocode(key: string) {
+    if (this.cache.has(key)) this.cache.delete(key);
+    return this.localRunning.delete(key);
+  }
+}
+  `);
+  const bogus = result.findings.filter(
+    (f) => f.model === 'cache' || f.model === 'localRunning',
+  );
+  assert.deepEqual(
+    bogus,
+    [],
+    'a Map or a Set is not a Prisma delegate; matching it inflates the ' +
+      'operation count and invents findings',
+  );
+});
+
+test('an OPTIONAL transaction-client parameter is recognised too', () => {
+  // `tx?: Prisma.TransactionClient` — the `?` sits between the name and the
+  // colon, which a pattern anchored on `name:` walks straight past. A helper
+  // that takes its client optionally is exactly the shape used when a method
+  // is readable both standalone and inside a caller's transaction.
+  const result = scan(`
+export class SampleService {
+  async findOne(id: string, companyId: string, tx?: Prisma.TransactionClient) {
+    const db = tx ?? this.prisma;
+    return db.waybill.findFirst({ where: { id, companyId } });
+  }
+}
+  `);
+  assert.ok(
+    result.findings.some((f) => f.model === 'waybill'),
+    'an optional tx parameter must still be recognised as a tenant-carrying client',
+  );
+});
+
+test('a lookup keyed by a secret, before any tenant is known, is not bare', () => {
+  // A share link resolved by its token. There is no companyId to set until
+  // this read returns one, so wrapping it in withTenant would assert a tenant
+  // the code does not have. The isolation scanner already calls this an
+  // identity lookup; the coverage scanner must say the same thing or the two
+  // disagree and the number carries a permanent false positive.
+  const result = scan(`
+export class ShareService {
+  async sharedView(token: string) {
+    const appt = await this.prisma.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
+    return this.prisma.withTenant(appt.companyId, (tx) =>
+      tx.terminalTruckAppointment.findMany({ where: { companyId: appt.companyId } }));
+  }
+}
+`, 'share.service.ts');
+
+  const byToken = result.findings.find((f) => /shareToken/.test(f.snippet ?? ''));
+  assert.equal(byToken.class, 'identity', 'a token lookup has no tenant to set');
+  assert.match(byToken.detail, /no companyId to set/);
+  assert.equal(result.summary.bare, 0, 'nothing here is bare');
+});
+
+test('naming companyId removes the identity excuse', () => {
+  // The reason the identity class exists is that no tenant is known. As soon
+  // as the query names one, it can be scoped and must be.
+  const result = scan(`
+export class ShareService {
+  async find(companyId: string, token: string) {
+    return this.prisma.terminalTruckAppointment.findFirst({ where: { shareToken: token, companyId } });
+  }
+}
+`, 'share.service.ts');
+
+  const row = result.findings.find((f) => /shareToken/.test(f.snippet ?? ''));
+  assert.equal(row.class, 'bare', 'a tenant IS known here: the read must be scoped');
+});
+
+test('a secret in a select clause does not excuse a query the tenant filters', () => {
+  // The scanner's worst failure is going blind: reporting a companyId-filtered
+  // query as an identity lookup removes it from `bare`, so a real gap becomes
+  // invisible and the ratchet banks it as covered.
+  //
+  // Reading the FIRST brace pair in the call gets this wrong — it sees
+  // `shareToken` in the select and never reaches the `where`.
+  const result = scan(`
+export class ShareService {
+  async find(companyId: string, token: string) {
+    return this.prisma.terminalTruckAppointment.findFirst({
+      select: { id: true, shareToken: true },
+      where: { companyId, id: token },
+    });
+  }
+}
+`, 'select-first.service.ts');
+
+  // `snippet` only carries the call prefix, so there is exactly one finding
+  // per query here and the assertion is on that one.
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].class, 'bare', 'the filter names companyId: it must be scoped');
+  assert.equal(result.summary.bare, 1);
+});
+
+test('a query with no where clause is never excused as an identity lookup', () => {
+  // "Cannot tell" must fall through to `bare`, the visible class, rather than
+  // to `identity`, which silently excuses it.
+  const result = scan(`
+export class ShareService {
+  async find(token: string) {
+    return this.prisma.terminalTruckAppointment.findFirst({ select: { shareToken: true } });
+  }
+}
+`, 'no-where.service.ts');
+
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].class, 'bare');
 });

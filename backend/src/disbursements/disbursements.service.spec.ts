@@ -23,9 +23,26 @@ function makeHarness(seed: any = { id: 'disb-1', companyId: COMPANY_A, status: '
       return value === cond;
     });
 
+  const tenants: string[] = [];
+
   const prisma: any = {
     disbursement: {
       findFirst: jest.fn(async ({ where }: any) => rows.find((r) => matches(r, where)) ?? null),
+      findMany: jest.fn(async ({ where }: any) => rows.filter((r) => matches(r, where))),
+      count: jest.fn(async ({ where }: any) => rows.filter((r) => matches(r, where)).length),
+      create: jest.fn(async ({ data }: any) => {
+        const row = { id: `disb-${rows.length + 1}`, ...data };
+        rows.push(row);
+        return row;
+      }),
+      aggregate: jest.fn(async ({ where, _sum }: any) => {
+        const hits = rows.filter((r) => matches(r, where));
+        const sums: any = {};
+        for (const field of Object.keys(_sum ?? {})) {
+          sums[field] = hits.reduce((t, r) => t + (r[field] ?? 0), 0);
+        }
+        return { _sum: sums, _count: { _all: hits.length } };
+      }),
       updateMany: jest.fn(async ({ where, data }: any) => {
         const hits = rows.filter((r) => matches(r, where));
         for (const row of hits) Object.assign(row, data);
@@ -52,7 +69,29 @@ function makeHarness(seed: any = { id: 'disb-1', companyId: COMPANY_A, status: '
   // same client back, so the transaction is transparent to the rows it writes.
   prisma.$transaction = jest.fn(async (fn: any) => fn(prisma));
 
-  return { service: new DisbursementsService(prisma), prisma, rows };
+  // withTenant is what the real PrismaService uses to enter a tenant: it opens
+  // a transaction AND sets app.company_id on it. The double does the second
+  // half only in the sense that matters to a unit test — it records that the
+  // boundary was entered, and refuses an empty tenant the way the real one
+  // does, so a call that establishes no tenant fails loudly instead of
+  // silently matching everything.
+  prisma.withTenant = jest.fn(async (companyId: string, fn: any) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('withTenant requires a non-empty companyId');
+    }
+    tenants.push(companyId);
+    return fn(prisma);
+  });
+  prisma.scoped = jest.fn(async (companyId: string, txArg: any, fn: any) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('scoped requires a non-empty companyId');
+    }
+    if (txArg) return fn(txArg);
+    return prisma.withTenant(companyId, fn);
+  });
+  prisma.__tenants = tenants;
+
+  return { service: new DisbursementsService(prisma), prisma, rows, tenants };
 }
 
 describe('DisbursementsService invoice integrity', () => {
@@ -228,5 +267,133 @@ describe('DisbursementsService — concurrent status changes', () => {
     await expect(service.update(COMPANY_A, 'disb-1', { status: 'INVOICED' }))
       .rejects.toBeInstanceOf(ConflictException);
     expect(rows[0].status).toBe('RECOVERED');
+  });
+});
+
+/**
+ * Every read and write enters the tenant.
+ *
+ * Each of these methods already filtered on companyId, so scoping does not
+ * change a single row any test can observe — RLS only ever SUBTRACTS. What it
+ * changes is whether the database OBJECTS when the filter is edited away,
+ * which is why these tests assert that the boundary was entered rather than
+ * that the answer was correct.
+ */
+describe('DisbursementsService — tenant context on every operation', () => {
+  const dto = { clientName: 'Thabo Mokoena', authority: 'SARS', amount: 500 };
+
+  it('creates inside a tenant context', async () => {
+    // The insert decides which company the money belongs to. Nothing has read
+    // the row first, so the application filter and the row's tenant are the
+    // same unverified value.
+    const { service, prisma } = makeHarness();
+    await service.create(COMPANY_A, dto);
+
+    expect(prisma.withTenant).toHaveBeenCalledWith(COMPANY_A, expect.any(Function));
+  });
+
+  it('stamps the created row with the tenant the context was opened for', async () => {
+    const { service, rows } = makeHarness();
+    const created: any = await service.create(COMPANY_A, dto);
+
+    expect(created.companyId).toBe(COMPANY_A);
+    expect(rows[1].companyId).toBe(COMPANY_A);
+  });
+
+  it('lists inside a tenant context', async () => {
+    const { service, prisma } = makeHarness();
+    await service.list(COMPANY_A);
+    expect(prisma.__tenants).toEqual([COMPANY_A]);
+  });
+
+  it('reads one disbursement inside a tenant context', async () => {
+    const { service, prisma } = makeHarness();
+    await service.get(COMPANY_A, 'disb-1');
+    expect(prisma.__tenants).toEqual([COMPANY_A]);
+  });
+
+  it('takes the claim and the re-read in the SAME context', async () => {
+    // A compare-and-set pair: the row returned must be the row the CAS moved.
+    // Two contexts would be two independent chances to establish the wrong
+    // boundary on the one query whose result the caller displays.
+    const { service, prisma } = makeHarness();
+    await service.setStatus(COMPANY_A, 'disb-1', 'INVOICED');
+
+    // get() opens one, claimStatus() opens another — but the claim and the
+    // re-read after it share the second.
+    expect(prisma.__tenants.filter((t) => t === COMPANY_A).length).toBeGreaterThanOrEqual(2);
+    expect(prisma.__tenants.every((t) => t === COMPANY_A)).toBe(true);
+  });
+
+  it('deletes inside a tenant context', async () => {
+    const { service, prisma } = makeHarness();
+    await service.remove(COMPANY_A, 'disb-1');
+
+    // Exactly two: one for the ownership read, one for the delete. `toContain`
+    // could not tell the difference — drop either boundary and it still passed,
+    // so a delete with no tenant context at all still looked tested.
+    expect(prisma.__tenants).toEqual([COMPANY_A, COMPANY_A]);
+    expect(prisma.disbursement.deleteMany).toHaveBeenCalledWith({
+      where: { id: 'disb-1', companyId: COMPANY_A },
+    });
+  });
+
+  it('assembles the whole metrics dashboard in ONE context', async () => {
+    // Four reads, one answer. Four separately established tenants would be
+    // four chances to get one wrong, with no symptom when it happens.
+    const { service, prisma } = makeHarness();
+    await service.metrics(COMPANY_A);
+
+    expect(prisma.__tenants).toEqual([COMPANY_A]);
+  });
+
+  it('reads the recovery cockpit inside a tenant context', async () => {
+    const { service, prisma } = makeHarness();
+    await service.recoveryCockpit(COMPANY_A);
+    expect(prisma.__tenants).toEqual([COMPANY_A]);
+  });
+
+  it('validates the invoice inside a tenant context', async () => {
+    const { service, prisma } = makeHarness();
+    prisma.invoice.findFirst.mockResolvedValue({ id: 'invoice-1' });
+
+    await service.markRecovered(COMPANY_A, 'disb-1', 'invoice-1');
+
+    // Every tenant entered is this one — and at least one WAS entered. The
+    // `length` guard is not decoration: `[].every(...)` is true, so without it
+    // this assertion passes against a service that opens no context at all,
+    // which is precisely the state it exists to detect.
+    // Three, not merely "at least one": the claim, the invoice ownership read
+    // and the re-read each open their own. A `length > 0` guard passed with any
+    // one of them removed, so the ownership read — the one that decides whether
+    // a disbursement may be tied to another tenant's invoice — was uncovered.
+    expect(prisma.__tenants).toEqual([COMPANY_A, COMPANY_A, COMPANY_A]);
+    expect(prisma.invoice.findFirst).toHaveBeenCalledWith({
+      where: { id: 'invoice-1', companyId: COMPANY_A },
+      select: { id: true },
+    });
+  });
+
+  it('never opens a context for another tenant', async () => {
+    const { service, prisma } = makeHarness();
+    await service.list(COMPANY_A);
+    await service.get(COMPANY_A, 'disb-1');
+    await service.metrics(COMPANY_A);
+    await service.recoveryCockpit(COMPANY_A);
+    await service.create(COMPANY_A, dto);
+
+    expect(prisma.__tenants.length).toBeGreaterThan(0);
+    expect(prisma.__tenants.every((t) => t === COMPANY_A)).toBe(true);
+    expect(prisma.__tenants).not.toContain(COMPANY_B);
+  });
+
+  it('refuses an empty tenant instead of matching every company', async () => {
+    // The dangerous failure is a blank companyId that widens a query rather
+    // than failing it. PrismaService throws; the double must too, or these
+    // tests would pass against a call that establishes nothing.
+    const { service } = makeHarness();
+    await expect(service.list('')).rejects.toThrow(/non-empty companyId/);
+    await expect(service.get('', 'disb-1')).rejects.toThrow(/non-empty companyId/);
+    await expect(service.metrics('')).rejects.toThrow(/non-empty companyId/);
   });
 });

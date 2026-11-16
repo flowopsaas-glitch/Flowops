@@ -66,10 +66,11 @@ export class DisbursementsService {
     if (typeof invoiceId !== 'string' || invoiceId.length > 128) {
       throw new BadRequestException('invoiceId must identify an invoice in this company');
     }
-    const invoice = await this.prisma.invoice.findFirst({
-      where: { id: invoiceId, companyId },
-      select: { id: true },
-    });
+    const invoice = await this.prisma.withTenant(companyId, (tx) =>
+      tx.invoice.findFirst({
+        where: { id: invoiceId, companyId },
+        select: { id: true },
+      }));
     if (!invoice) throw new BadRequestException('Invoice does not exist for this company');
     return invoice.id;
   }
@@ -84,21 +85,29 @@ export class DisbursementsService {
         { reference: { contains: query.q, mode: 'insensitive' } },
       ];
     }
-    return this.prisma.disbursement.findMany({
-      where,
-      orderBy: [{ status: 'asc' }, { paidAt: 'desc' }],
-      take: 500,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.disbursement.findMany({
+        where,
+        orderBy: [{ status: 'asc' }, { paidAt: 'desc' }],
+        take: 500,
+      }));
   }
 
   async get(companyId: string, id: string) {
-    const d = await this.prisma.disbursement.findFirst({ where: { id, companyId } });
+    const d = await this.prisma.withTenant(companyId, (tx) =>
+      tx.disbursement.findFirst({ where: { id, companyId } }));
     if (!d) throw new NotFoundException('Disbursement not found');
     return d;
   }
 
   create(companyId: string, dto: any) {
-    return this.prisma.disbursement.create({
+    // This insert decides which tenant the money belongs to: companyId is a
+    // value this call was handed, not one it verified, and nothing downstream
+    // re-checks it. Scoped, RLS's WITH CHECK rejects a create whose companyId
+    // disagrees with the session — the one thing a WHERE clause cannot do here,
+    // because the clause is the value under test.
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.disbursement.create({
       data: {
         companyId,
         fileId: dto.fileId ?? null,
@@ -112,7 +121,7 @@ export class DisbursementsService {
         status: dto.status ?? 'OUTSTANDING',
         paidAt: dto.paidAt ? new Date(dto.paidAt) : new Date(),
       },
-    });
+    }));
   }
 
   /**
@@ -146,12 +155,18 @@ export class DisbursementsService {
     // turns this into a write Prisma refuses to compile.
     const statusGuard: Prisma.DisbursementWhereInput =
       to === null ? {} : { status: { in: legalPredecessors(to) } };
-    const claimed = await this.prisma.disbursement.updateMany({
-      where: { id, companyId, ...statusGuard },
-      data,
+    // The claim and the re-read share one context. They are a compare-and-set
+    // pair — the row returned must be the row the CAS moved — and reading it
+    // back under a second, independently established tenant is a second chance
+    // to get the boundary wrong on the one query whose result the caller shows.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const claimed = await tx.disbursement.updateMany({
+        where: { id, companyId, ...statusGuard },
+        data,
+      });
+      if (claimed.count === 0) return null;
+      return tx.disbursement.findFirst({ where: { id, companyId } });
     });
-    if (claimed.count === 0) return null;
-    return this.prisma.disbursement.findFirst({ where: { id, companyId } });
   }
 
   /**
@@ -227,7 +242,12 @@ export class DisbursementsService {
     // Claim first, then link, inside one transaction: a caller that loses the
     // race never attaches an invoice to a row it did not move, and a crash
     // between the two statements cannot leave a half-applied recovery.
-    return this.prisma.$transaction(async (tx) => {
+    //
+    // withTenant IS a transaction — it opens one and sets app.company_id on it
+    // — so it replaces $transaction here rather than nesting inside it. The
+    // wrapped form would open two transactions to do the work of one, and the
+    // outer one would be the only tenant-free thing left in the method.
+    return this.prisma.withTenant(companyId, async (tx) => {
       const claimed = await tx.disbursement.updateMany({
         where: { id, companyId, status: { in: legalPredecessors('RECOVERED') } },
         data: {
@@ -266,7 +286,8 @@ export class DisbursementsService {
     await this.get(companyId, id);
     // Scoped by companyId too: the tenancy check above is a separate read, and
     // a delete that trusts only `id` is one race away from the wrong row.
-    const { count } = await this.prisma.disbursement.deleteMany({ where: { id, companyId } });
+    const { count } = await this.prisma.withTenant(companyId, (tx) =>
+      tx.disbursement.deleteMany({ where: { id, companyId } }));
     if (count === 0) throw new NotFoundException('Disbursement not found');
     return { deleted: true };
   }
@@ -275,15 +296,25 @@ export class DisbursementsService {
   async metrics(companyId: string) {
     const now = Date.now();
     const day = 86_400_000;
-    const open = await this.prisma.disbursement.findMany({
-      where: { companyId, status: { in: ['OUTSTANDING', 'INVOICED'] } },
-      select: { amount: true, paidAt: true },
-    });
-    const [recoveredAgg, writtenAgg, totalCount] = await Promise.all([
-      this.prisma.disbursement.aggregate({ where: { companyId, status: 'RECOVERED' }, _sum: { amount: true } }),
-      this.prisma.disbursement.aggregate({ where: { companyId, status: 'WRITTEN_OFF' }, _sum: { amount: true } }),
-      this.prisma.disbursement.count({ where: { companyId } }),
-    ]);
+    // One context for the whole dashboard. These four reads are one answer,
+    // and a dashboard that assembles four numbers under four independently
+    // established tenants is four times as likely to get one wrong — with no
+    // visible symptom, since RLS only ever subtracts rows.
+    const { open, recoveredAgg, writtenAgg, totalCount } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        const open = await tx.disbursement.findMany({
+          where: { companyId, status: { in: ['OUTSTANDING', 'INVOICED'] } },
+          select: { amount: true, paidAt: true },
+        });
+        const [recoveredAgg, writtenAgg, totalCount] = await Promise.all([
+          tx.disbursement.aggregate({ where: { companyId, status: 'RECOVERED' }, _sum: { amount: true } }),
+          tx.disbursement.aggregate({ where: { companyId, status: 'WRITTEN_OFF' }, _sum: { amount: true } }),
+          tx.disbursement.count({ where: { companyId } }),
+        ]);
+        return { open, recoveredAgg, writtenAgg, totalCount };
+      },
+    );
 
     const buckets = { d0_30: 0, d31_60: 0, d61_90: 0, d90plus: 0 };
     let outstanding = 0;
@@ -322,10 +353,11 @@ export class DisbursementsService {
   async recoveryCockpit(companyId: string) {
     const now = Date.now();
     const day = 86_400_000;
-    const all = await this.prisma.disbursement.findMany({
-      where: { companyId },
-      select: { clientName: true, amount: true, status: true, paidAt: true, category: true },
-    });
+    const all = await this.prisma.withTenant(companyId, (tx) =>
+      tx.disbursement.findMany({
+        where: { companyId },
+        select: { clientName: true, amount: true, status: true, paidAt: true, category: true },
+      }));
 
     let recovered = 0, writtenOff = 0, openAmount = 0;
     let needsInvoiceAmount = 0, needsInvoiceCount = 0;

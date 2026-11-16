@@ -541,3 +541,77 @@ export class SampleService {
     'a collection read without companyId proves nothing about tenancy',
   );
 });
+
+// ── The receiver list is derived from the type, not hardcoded ──────────────
+//
+// Both scanners matched operations on a fixed list of receiver names
+// (prisma/tx/db/trx). An operation written through a Prisma.TransactionClient
+// parameter called anything else was therefore never matched at all: not
+// flagged, not counted, simply absent. Three real operations were invisible
+// that way — two reference checks in shipments and one in disbursements.
+
+test('an op through a Prisma.TransactionClient parameter is seen', () => {
+  // `client` is not in any receiver list. Visibility has to come from the
+  // declared type, or it silently depends on somebody picking an approved name.
+  const result = auditSnippet(`
+import { Prisma, PrismaService } from '../prisma/prisma.service';
+
+export class SampleService {
+  async save(companyId: string) {
+    return this.prisma.withTenant(companyId, (tx) => this.check(tx, 'x'));
+  }
+  private async check(client: Prisma.TransactionClient, id: string) {
+    return client.waybill.findFirst({ where: { id } });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'waybill');
+  assert.ok(
+    finding,
+    'an op through a transaction-client parameter must be visible whatever ' +
+      'the parameter is called — invisibility is not the same as safety',
+  );
+  assert.equal(finding.method, 'check');
+});
+
+test('the parameter name is not what makes it visible', () => {
+  const result = auditSnippet(`
+import { Prisma, PrismaService } from '../prisma/prisma.service';
+
+export class SampleService {
+  async save(companyId: string) {
+    return this.prisma.withTenant(companyId, (tx) => this.check(tx, 'x'));
+  }
+  private async check(conn: Prisma.TransactionClient, id: string) {
+    return conn.waybill.findFirst({ where: { id } });
+  }
+}
+  `);
+
+  assert.ok(
+    result.findings.find((f) => f.model === 'waybill'),
+    'a client called `conn` must be matched: the type decides, not the name',
+  );
+});
+
+test('a Map method is not mistaken for a Prisma op', () => {
+  // The over-matching this fix caused on the way past: an empty receiver group
+  // reduces the pattern to `anything.anything.delete(`, so in-memory Maps,
+  // caches and storage helpers across the tree started reporting as tenant
+  // operations.
+  const result = auditSnippet(`
+export class SampleService {
+  private readonly cache = new Map<string, number>();
+  async geocode(key: string) {
+    if (this.cache.has(key)) this.cache.delete(key);
+    return this.localRunning.delete(key);
+  }
+}
+  `);
+
+  const bogus = result.findings.filter(
+    (f) => f.model === 'cache' || f.model === 'localRunning',
+  );
+  assert.deepEqual(bogus, [], 'a Map is not a Prisma delegate');
+});

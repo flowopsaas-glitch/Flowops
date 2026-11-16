@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 
 /**
  * Shared plumbing for the terminal gate layer (truck appointments + window
@@ -59,14 +60,18 @@ export function validateGateWindow(startIso: string, endIso: string): { start: D
  * making an operational decision nobody asked it to make.
  */
 export async function findGateConflicts(
-  prisma: GatePrisma,
+  db: Prisma.TransactionClient,
   companyId: string,
   terminalName: string,
   start: Date,
   end: Date,
   excludeId?: string,
 ) {
-  return prisma.terminalTruckAppointment.findMany({
+  // Takes a transaction CLIENT, not a service: it cannot establish a tenant
+  // boundary for itself, and a conflict list drawn from every operator's gate
+  // would tell this terminal another operator's bookings. Making the parameter
+  // a client is what forces each caller to hand in one it got from withTenant.
+  return db.terminalTruckAppointment.findMany({
     where: {
       companyId,
       terminalName: { equals: terminalName, mode: 'insensitive' },

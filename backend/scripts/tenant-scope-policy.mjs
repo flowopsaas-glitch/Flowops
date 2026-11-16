@@ -303,12 +303,6 @@ export const METHOD_SCOPE = [
   },
   {
     file: 'src/rail/rail-slot.service.ts',
-    method: 'corridors',
-    reason:
-      'Private. Reads the shared rail-corridor catalogue, falling back to CORRIDOR_CATALOG when the table is empty. Shared reference data with no companyId.',
-  },
-  {
-    file: 'src/rail/rail-slot.service.ts',
     method: 'yards',
     reason:
       'Private. Reads the shared rail-yard catalogue, falling back to YARD_CATALOG when the table is empty. Shared reference data with no companyId.',
