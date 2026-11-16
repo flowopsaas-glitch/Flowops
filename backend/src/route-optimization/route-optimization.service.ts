@@ -21,16 +21,18 @@ export class RouteOptimizationService {
       throw new BadRequestException('At least one vehicle/driver is required');
     }
 
-    const optimization = await this.prisma.routeOptimization.create({
-      data: {
-        companyId,
-        name: dto.name || `Route Plan ${new Date().toLocaleDateString()}`,
-        status: 'PENDING',
-        deliveryIds: dto.deliveryIds,
-        vehicleIds: dto.vehicleIds,
-        depot: dto.depot ? dto.depot as any : undefined,
-      },
-    });
+    const optimization = await this.prisma.withTenant(companyId, (tx) =>
+      tx.routeOptimization.create({
+        data: {
+          companyId,
+          name: dto.name || `Route Plan ${new Date().toLocaleDateString()}`,
+          status: 'PENDING',
+          deliveryIds: dto.deliveryIds,
+          vehicleIds: dto.vehicleIds,
+          depot: dto.depot ? dto.depot as any : undefined,
+        },
+      }),
+    );
 
     // Trigger async optimization
     this.runOptimization(optimization.id, companyId).catch((err) =>
@@ -41,18 +43,22 @@ export class RouteOptimizationService {
   }
 
   async findAll(companyId: string) {
-    return this.prisma.routeOptimization.findMany({
-      where: { companyId },
-      orderBy: { createdAt: 'desc' },
-      include: { allocations: true },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.routeOptimization.findMany({
+        where: { companyId },
+        orderBy: { createdAt: 'desc' },
+        include: { allocations: true },
+      }),
+    );
   }
 
   async findOne(id: string, companyId: string) {
-    const opt = await this.prisma.routeOptimization.findFirst({
-      where: { id, companyId },
-      include: { allocations: { orderBy: { sequence: 'asc' } } },
-    });
+    const opt = await this.prisma.withTenant(companyId, (tx) =>
+      tx.routeOptimization.findFirst({
+        where: { id, companyId },
+        include: { allocations: { orderBy: { sequence: 'asc' } } },
+      }),
+    );
     if (!opt) throw new NotFoundException('Route optimization not found');
     return opt;
   }
@@ -74,28 +80,40 @@ export class RouteOptimizationService {
     // Was findUnique({ id }) — which resolves an optimisation belonging to ANY
     // tenant. Scoping the read to companyId also feeds the guarded-by-read rule
     // for the updates that follow, and lets RLS back it up.
-    const opt = await this.prisma.routeOptimization.findFirst({
-      where: { id: optimizationId, companyId },
+    // The ownership read and the status write share one transaction, so the
+    // row cannot change tenant between proving it is ours and marking it
+    // OPTIMIZING.
+    const opt = await this.prisma.withTenant(companyId, async (tx) => {
+      const found = await tx.routeOptimization.findFirst({
+        where: { id: optimizationId, companyId },
+      });
+      if (!found) return null;
+      return tx.routeOptimization.update({
+        where: { id: optimizationId },
+        data: { status: 'OPTIMIZING' },
+      });
     });
     if (!opt) return;
 
-    await this.prisma.routeOptimization.update({
-      where: { id: optimizationId },
-      data: { status: 'OPTIMIZING' },
-    });
-
     try {
       // Fetch delivery locations
-      const waybills = await this.prisma.waybill.findMany({
-        where: { id: { in: opt.deliveryIds }, companyId },
-        select: { id: true, recipientAddress: true, recipientLat: true, recipientLng: true },
-      });
-
-      // Fetch driver/vehicle info
-      const drivers = await this.prisma.driver.findMany({
-        where: { id: { in: opt.vehicleIds }, companyId },
-        select: { id: true, name: true, vehicleType: true },
-      });
+      // Both inputs in ONE context, and that context closes before the AI call
+      // below. The two reads are the dataset the route is computed from, so
+      // they must be one instant; and the Groq request that follows is an
+      // outbound HTTPS call whose latency — and whose retries — must not be
+      // charged to a pooled connection.
+      const [waybills, drivers] = await this.prisma.withTenant(companyId, (tx) =>
+        Promise.all([
+          tx.waybill.findMany({
+            where: { id: { in: opt.deliveryIds }, companyId },
+            select: { id: true, recipientAddress: true, recipientLat: true, recipientLng: true },
+          }),
+          tx.driver.findMany({
+            where: { id: { in: opt.vehicleIds }, companyId },
+            select: { id: true, name: true, vehicleType: true },
+          }),
+        ]),
+      );
 
       // Use Groq AI for intelligent route optimization
       const groqApiKey = this.config.get<string>('GROQ_API_KEY');
@@ -158,8 +176,21 @@ export class RouteOptimizationService {
         }
       }
 
-      await this.prisma.$transaction([
-        this.prisma.routeOptimization.update({
+      // withTenant, NOT $transaction.
+      //
+      // The array form kept these writes atomic but set no app.company_id, and
+      // every row here carries one. Under Phase 1 that is invisible — the
+      // policy steps aside when no tenant is set. Under Phase 2 it would not
+      // be: the status update matches no row, and the allocation inserts are
+      // refused by WITH CHECK. The whole completion would fail, or worse,
+      // partially fail, for a reason with nothing to do with routing.
+      //
+      // The writes are now sequential rather than issued as a batch, which is
+      // one round trip per allocation instead of one for the batch — the
+      // atomicity is unchanged and the tenant is established, which is the
+      // part that matters.
+      await this.prisma.withTenant(companyId, async (tx) => {
+        await tx.routeOptimization.update({
           where: { id: optimizationId },
           data: {
             status: 'COMPLETED',
@@ -170,17 +201,19 @@ export class RouteOptimizationService {
             modelUsed,
             aiInsights: aiInsights as any,
           },
-        }),
-        ...allocations.map((a) =>
-          this.prisma.deliveryAllocation.create({ data: a }),
-        ),
-      ]);
+        });
+        for (const a of allocations) {
+          await tx.deliveryAllocation.create({ data: a });
+        }
+      });
     } catch (error) {
       this.logger.error(`Optimization ${optimizationId} failed`, error);
-      await this.prisma.routeOptimization.update({
-        where: { id: optimizationId },
-        data: { status: 'FAILED', aiInsights: { error: error.message } as any },
-      });
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.routeOptimization.update({
+          where: { id: optimizationId },
+          data: { status: 'FAILED', aiInsights: { error: error.message } as any },
+        }),
+      );
     }
   }
 

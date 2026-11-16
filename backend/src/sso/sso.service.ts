@@ -195,7 +195,9 @@ export class SsoService implements OnModuleDestroy {
 
   async getConfig(companyId: string) {
     await this.assertEntitled(companyId);
-    const conn = await (this.prisma as any).ssoConnection.findUnique({ where: { companyId } });
+    const conn = await this.prisma.withTenant(companyId, async (tx) =>
+      (tx as any).ssoConnection.findUnique({ where: { companyId } }),
+    );
     return this.mask(conn) ?? { companyId, enabled: false, provider: 'oidc', redirectUri: this.redirectUri() };
   }
 
@@ -218,7 +220,15 @@ export class SsoService implements OnModuleDestroy {
       throw new BadRequestException(`defaultRole must be one of: ${VALID_ROLES.join(', ')}`);
     }
 
-    const existing = await (this.prisma as any).ssoConnection.findUnique({ where: { companyId } });
+    // Its own context, NOT shared with the upsert below. Between this read and
+    // that write the method resolves the issuer hostname over DNS and may fetch
+    // OIDC discovery metadata over HTTP. Holding a transaction across a DNS
+    // lookup or an outbound HTTPS request would pin a pooled connection for a
+    // third party's latency — and for an attacker-controlled issuer, for as
+    // long as they choose not to answer.
+    const existing = await this.prisma.withTenant(companyId, async (tx) =>
+      (tx as any).ssoConnection.findUnique({ where: { companyId } }),
+    );
     let issuer = existing?.issuer ?? null;
     if (dto.issuer !== undefined) {
       const value = String(dto.issuer ?? '').trim();
@@ -282,11 +292,13 @@ export class SsoService implements OnModuleDestroy {
     if (suppliedSecret) data.clientSecret = encryptedSecret;
     else if (discardLegacySecret) data.clientSecret = null;
 
-    const conn = await (this.prisma as any).ssoConnection.upsert({
-      where: { companyId },
-      update: data,
-      create: withCompanyId(companyId, { ...data, clientSecret: encryptedSecret ?? undefined }),
-    });
+    const conn = await this.prisma.withTenant(companyId, async (tx) =>
+      (tx as any).ssoConnection.upsert({
+        where: { companyId },
+        update: data,
+        create: withCompanyId(companyId, { ...data, clientSecret: encryptedSecret ?? undefined }),
+      }),
+    );
     return this.mask(conn);
   }
 
@@ -477,7 +489,9 @@ export class SsoService implements OnModuleDestroy {
   // ── Authorization-Code flow ───────────────────────────────────────────────
 
   async buildAuthorizeUrl(companyId: string): Promise<{ url: string; browserBinding: string }> {
-    const conn = await (this.prisma as any).ssoConnection.findUnique({ where: { companyId } });
+    const conn = await this.prisma.withTenant(companyId, async (tx) =>
+      (tx as any).ssoConnection.findUnique({ where: { companyId } }),
+    );
     if (!conn || !conn.enabled) throw new NotFoundException('SSO is not enabled for this workspace');
 
     const oidc = await this.oidcClient();
@@ -548,7 +562,9 @@ export class SsoService implements OnModuleDestroy {
       throw new UnauthorizedException('SSO state is invalid');
     }
 
-    const conn = await (this.prisma as any).ssoConnection.findUnique({ where: { companyId: saved.companyId } });
+    const conn = await this.prisma.withTenant(saved.companyId, async (tx) =>
+      (tx as any).ssoConnection.findUnique({ where: { companyId: saved.companyId } }),
+    );
     if (!conn || !conn.enabled) throw new NotFoundException('SSO is not enabled for this workspace');
 
     const oidc = await this.oidcClient();
@@ -623,28 +639,34 @@ export class SsoService implements OnModuleDestroy {
         typeof exchange.companyId !== 'string' || !exchange.companyId) {
       throw new UnauthorizedException('SSO exchange code is invalid');
     }
-    const user = await this.prisma.user.findFirst({
-      where: { id: exchange.userId, companyId: exchange.companyId },
-      include: { company: { select: { id: true, name: true, isActive: true } } },
-    });
+    const user = await this.prisma.withTenant(exchange.companyId, (tx) =>
+      tx.user.findFirst({
+        where: { id: exchange.userId, companyId: exchange.companyId },
+        include: { company: { select: { id: true, name: true, isActive: true } } },
+      }),
+    );
     if (!user || !user.isActive || !user.company?.isActive) {
       throw new UnauthorizedException('Account is inactive or workspace suspended');
     }
 
     const tokens = await this.auth.issueTokensForUser(user);
-    await (this.prisma as any).ssoConnection.update({
-      where: { companyId: exchange.companyId },
-      data: { lastLoginAt: new Date() },
-    });
+    await this.prisma.withTenant(exchange.companyId, async (tx) =>
+      (tx as any).ssoConnection.update({
+        where: { companyId: exchange.companyId },
+        data: { lastLoginAt: new Date() },
+      }),
+    );
     return tokens;
   }
 
   /** Find the tenant user by verified email, or JIT-provision one when allowed. */
   private async resolveUser(companyId: string, email: string, name: string, conn: any) {
-    let user = await this.prisma.user.findFirst({
-      where: { email, companyId },
-      include: { company: { select: { id: true, name: true, isActive: true } } },
-    });
+    let user = await this.prisma.withTenant(companyId, (tx) =>
+      tx.user.findFirst({
+        where: { email, companyId },
+        include: { company: { select: { id: true, name: true, isActive: true } } },
+      }),
+    );
 
     if (user) {
       if (!user.isActive || !user.company.isActive) {
@@ -661,17 +683,22 @@ export class SsoService implements OnModuleDestroy {
     if (!company?.isActive) throw new UnauthorizedException('Workspace is suspended');
 
     const passwordHash = await bcrypt.hash(randomBytes(24).toString('hex'), 12);
-    user = await this.prisma.user.create({
-      data: {
-        email,
-        name,
-        passwordHash,
-        role: (conn.defaultRole || 'AGENT') as any,
-        companyId,
-        emailVerified: true,
-      },
-      include: { company: { select: { id: true, name: true, isActive: true } } },
-    });
+    // Context opened here, after the hash, not around it: bcrypt at cost 12 is
+    // a few hundred milliseconds of synchronous CPU, and doing it inside an
+    // open transaction would hold a pooled connection for the whole of it.
+    user = await this.prisma.withTenant(companyId, (tx) =>
+      tx.user.create({
+        data: {
+          email,
+          name,
+          passwordHash,
+          role: (conn.defaultRole || 'AGENT') as any,
+          companyId,
+          emailVerified: true,
+        },
+        include: { company: { select: { id: true, name: true, isActive: true } } },
+      }),
+    );
     this.logger.log(`JIT-provisioned SSO user for company ${companyId}`);
     return user;
   }

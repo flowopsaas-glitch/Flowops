@@ -70,6 +70,16 @@ function makePrisma(seed: { carriers?: any[]; rates?: any[] } = {}) {
     __carriers: carriers,
     __rates: rates,
   };
+  // The service reaches through withTenant for every carrier row now. This
+  // fake is one in-memory store with no tenant of its own, so the honest stub
+  // is the identity: the transaction client IS the fake — which also keeps the
+  // spies above the ones the service writes through. What withTenant buys in
+  // production — a session GUC that makes Postgres enforce the boundary —
+  // cannot be reproduced in-process, so the tests that prove scoping are the
+  // ones asserting the `where` each call receives, not this stub.
+  prisma.withTenant = (_c: string, fn: (tx: any) => unknown) => fn(prisma);
+  prisma.scoped = (_c: string, tx: any, fn: (cl: any) => unknown) =>
+    tx ? fn(tx) : prisma.withTenant(_c, fn);
   return prisma;
 }
 

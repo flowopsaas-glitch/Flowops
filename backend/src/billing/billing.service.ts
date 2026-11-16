@@ -36,12 +36,20 @@ export class BillingService {
 
   private async usage(companyId: string) {
     const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-    const [waybillsThisMonth, drivers, users, branches] = await Promise.all([
-      this.prisma.waybill.count({ where: { companyId, createdAt: { gte: monthStart } } }),
-      this.prisma.driver.count({ where: { companyId, isActive: true } }),
-      this.prisma.user.count({ where: { companyId, isActive: true } }),
-      this.prisma.branch.count({ where: { companyId } }),
-    ]);
+    // ONE context. These four are the numbers a plan is measured against, and
+    // they are shown together as "usage against entitlements" — split across
+    // four connections they describe four different instants, and a tenant can
+    // be told they are at 10/10 drivers while the real number is 11.
+    const [waybillsThisMonth, drivers, users, branches] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.waybill.count({ where: { companyId, createdAt: { gte: monthStart } } }),
+          tx.driver.count({ where: { companyId, isActive: true } }),
+          tx.user.count({ where: { companyId, isActive: true } }),
+          tx.branch.count({ where: { companyId } }),
+        ]),
+    );
     return { waybillsThisMonth, drivers, users, branches };
   }
 
@@ -204,7 +212,24 @@ export class BillingService {
 
     // Acquire an advisory lock then re-count inside the same connection to
     // prevent concurrent requests from all reading the same pre-insert count.
-    await this.prisma.$transaction(async (tx) => {
+    // withTenant, NOT $transaction.
+    //
+    // This is the one conversion in the file that is a bug fix rather than
+    // coverage. Both open a single-connection transaction, so the advisory
+    // lock behaves identically either way — pg_advisory_xact_lock is taken on
+    // that connection and released when the transaction ends. But $transaction
+    // sets no app.company_id, and the four counts below are what decide
+    // whether a tenant has hit their plan limit.
+    //
+    // Under Phase 1 that is invisible: the policy steps aside when no tenant
+    // is set, so the explicit `where: { companyId }` filters do the work and
+    // the counts are right. Under Phase 2 they would not be — with no context
+    // the policy matches no rows, every count returns 0, `used >= limit` is
+    // never true, and every plan limit silently stops being enforced. The
+    // check would keep passing forever while looking like it works.
+    //
+    // Scoping the transaction is what keeps this check honest in both phases.
+    await this.prisma.withTenant(companyId, async (tx) => {
       // pg_advisory_xact_lock is released automatically at transaction end.
       await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(${lockKey})`);
 
@@ -266,54 +291,75 @@ export class BillingService {
     }
 
     // Only one open request at a time.
-    const existing = await this.prisma.planUpgradeRequest.findFirst({
-      where: { companyId, status: 'PENDING' },
-    });
-    if (existing) {
-      throw new BadRequestException(
-        'You already have an upgrade request awaiting approval. Please wait for it to be reviewed.',
-      );
-    }
-
-    const request = await this.prisma.planUpgradeRequest.create({
-      data: {
-        companyId,
-        currentPlan,
-        requestedPlan: target,
-        requestedById: user?.id ?? null,
-        requestedByEmail: user?.email ?? null,
-        note: note?.trim() || null,
-        status: 'PENDING',
-      },
+    //
+    // Scoping does NOT make this safe, and it is worth saying why: this is
+    // check-then-insert. Two requests submitted together both find no PENDING
+    // row and both create one, so "only one open request at a time" is not
+    // actually enforced under concurrency. Putting the read and the write in
+    // one transaction would not fix it either — at READ COMMITTED neither can
+    // see the other's uncommitted insert.
+    //
+    // What closes it is a partial unique index on (company_id) WHERE
+    // status = 'PENDING', plus catching the violation here. The model has only
+    // @@index([companyId]) and @@index([status]) separately, which do nothing
+    // for this. That is a migration, tracked with the same-shaped gaps on
+    // journey stages and order_sync_logs; this change only stops both
+    // statements being unscoped.
+    const request = await this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.planUpgradeRequest.findFirst({
+        where: { companyId, status: 'PENDING' },
+      });
+      if (existing) {
+        throw new BadRequestException(
+          'You already have an upgrade request awaiting approval. Please wait for it to be reviewed.',
+        );
+      }
+      return tx.planUpgradeRequest.create({
+        data: {
+          companyId,
+          currentPlan,
+          requestedPlan: target,
+          requestedById: user?.id ?? null,
+          requestedByEmail: user?.email ?? null,
+          note: note?.trim() || null,
+          status: 'PENDING',
+        },
+      });
     });
 
     // Alert the owner console (best-effort — never blocks the request).
     try {
-      await this.prisma.aiEvent.create({
-        data: {
-          companyId,
-          type: 'PLAN_UPGRADE_REQUEST',
-          title: `${company.name}: upgrade request → ${PLAN_ENTITLEMENTS[target as PlanId].name}`,
-          body:
-            `${company.name} requested an upgrade from ${currentPlan} to ${target}.` +
-            (note?.trim() ? ` Note: ${note.trim()}` : ''),
-          severity: 'critical',
-          sourceType: 'plan_upgrade_request',
-          sourceId: request.id,
-          resolved: false,
-        },
-      });
-    } catch { /* best-effort */ }
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.aiEvent.create({
+          data: {
+            companyId,
+            type: 'PLAN_UPGRADE_REQUEST',
+            title: `${company.name}: upgrade request → ${PLAN_ENTITLEMENTS[target as PlanId].name}`,
+            body:
+              `${company.name} requested an upgrade from ${currentPlan} to ${target}.` +
+              (note?.trim() ? ` Note: ${note.trim()}` : ''),
+            severity: 'critical',
+            sourceType: 'plan_upgrade_request',
+            sourceId: request.id,
+            resolved: false,
+          },
+        }),
+      );
+    } catch {
+      /* best-effort */
+    }
 
     return request;
   }
 
   /** The tenant's own upgrade requests (most recent first). */
   async listMyUpgradeRequests(companyId: string) {
-    return this.prisma.planUpgradeRequest.findMany({
-      where: { companyId },
-      orderBy: { createdAt: 'desc' },
-      take: 20,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.planUpgradeRequest.findMany({
+        where: { companyId },
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      }),
+    );
   }
 }

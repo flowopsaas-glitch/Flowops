@@ -143,11 +143,13 @@ export class AutopilotService {
   }
 
   private async detectSla(companyId: string, slaWarn: number, slaBreach: number): Promise<OpsSignal[]> {
-    const open = await this.prisma.shipment.findMany({
-      where: { companyId, status: { in: ['PENDING', 'IN_TRANSIT'] } },
-      include: { waybill: { select: { trackingNumber: true, recipientName: true } } },
-      take: 200,
-    });
+    const open = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipment.findMany({
+        where: { companyId, status: { in: ['PENDING', 'IN_TRANSIT'] } },
+        include: { waybill: { select: { trackingNumber: true, recipientName: true } } },
+        take: 200,
+      }),
+    );
     const out: OpsSignal[] = [];
     for (const s of open) {
       const age = this.minutesSince(s.createdAt);
@@ -178,14 +180,16 @@ export class AutopilotService {
   }
 
   private async detectStalled(companyId: string): Promise<OpsSignal[]> {
-    const inTransit = await this.prisma.shipment.findMany({
-      where: { companyId, status: 'IN_TRANSIT' },
-      include: {
-        waybill: { select: { trackingNumber: true } },
-        driver: { select: { name: true } },
-      },
-      take: 200,
-    });
+    const inTransit = await this.prisma.withTenant(companyId, (tx) =>
+      tx.shipment.findMany({
+        where: { companyId, status: 'IN_TRANSIT' },
+        include: {
+          waybill: { select: { trackingNumber: true } },
+          driver: { select: { name: true } },
+        },
+        take: 200,
+      }),
+    );
     const now = Date.now();
     const out: OpsSignal[] = [];
     for (const s of inTransit) {
@@ -210,16 +214,18 @@ export class AutopilotService {
   }
 
   private async detectCodMismatch(companyId: string): Promise<OpsSignal[]> {
-    const delivered = await this.prisma.waybill.findMany({
-      where: {
-        companyId,
-        status: 'DELIVERED',
-        codAmount: { gt: 0 },
-        codCollected: false,
-      },
-      select: { id: true, trackingNumber: true, codAmount: true },
-      take: 100,
-    });
+    const delivered = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findMany({
+        where: {
+          companyId,
+          status: 'DELIVERED',
+          codAmount: { gt: 0 },
+          codCollected: false,
+        },
+        select: { id: true, trackingNumber: true, codAmount: true },
+        take: 100,
+      }),
+    );
     return delivered.map((w) => ({
       kind: 'COD_MISMATCH' as const,
       severity: 'high' as const,
@@ -232,11 +238,13 @@ export class AutopilotService {
   }
 
   private async detectUnassigned(companyId: string): Promise<OpsSignal[]> {
-    const pending = await this.prisma.collection.findMany({
-      where: { companyId, status: 'PENDING', driverId: null },
-      select: { id: true, clientName: true, createdAt: true, scheduledAt: true },
-      take: 100,
-    });
+    const pending = await this.prisma.withTenant(companyId, (tx) =>
+      tx.collection.findMany({
+        where: { companyId, status: 'PENDING', driverId: null },
+        select: { id: true, clientName: true, createdAt: true, scheduledAt: true },
+        take: 100,
+      }),
+    );
     const out: OpsSignal[] = [];
     for (const c of pending) {
       const age = this.minutesSince(c.createdAt);
@@ -309,22 +317,34 @@ export class AutopilotService {
   }
 
   private async autoAssignCollection(companyId: string, sig: OpsSignal): Promise<string> {
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true, status: 'AVAILABLE' },
-      select: { id: true, name: true },
-    });
+    const drivers = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { companyId, isActive: true, status: 'AVAILABLE' },
+        select: { id: true, name: true },
+      }),
+    );
     if (drivers.length === 0) {
       await this.logEvent(companyId, sig, 'no-driver');
       return 'No available driver — left as a recommendation.';
     }
     // Pick the driver with the fewest active (PENDING) pickups.
-    const loads = await Promise.all(
-      drivers.map(async (d) => ({
-        d,
-        load: await this.prisma.collection.count({
-          where: { companyId, driverId: d.id, status: 'PENDING' },
-        }),
-      })),
+    // ONE transaction around the per-driver counts.
+    //
+    // Scoping each count individually would open one transaction per driver —
+    // two extra round trips each, on the autopilot sweep, for what is one
+    // question. One context is cheaper and, more to the point, makes the
+    // comparison fair: counting each driver's load at a different instant can
+    // pick a driver who looked least busy when we looked at them and is not
+    // least busy now, which is the opposite of what this ranking is for.
+    const loads = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all(
+        drivers.map(async (d) => ({
+          d,
+          load: await tx.collection.count({
+            where: { companyId, driverId: d.id, status: 'PENDING' },
+          }),
+        })),
+      ),
     );
     loads.sort((a, b) => a.load - b.load);
     const chosen = loads[0].d;
@@ -337,10 +357,12 @@ export class AutopilotService {
     // the WHERE, or two overlapping runs both act on the same signal. The
     // loser's update matches nothing, and we stop there — no second driver is
     // told to drive to a pickup someone else already owns.
-    const claim = await this.prisma.collection.updateMany({
-      where: { id: sig.entity.id, companyId, status: 'PENDING', driverId: null },
-      data: { driverId: chosen.id, status: 'ASSIGNED' },
-    });
+    const claim = await this.prisma.withTenant(companyId, (tx) =>
+      tx.collection.updateMany({
+        where: { id: sig.entity.id, companyId, status: 'PENDING', driverId: null },
+        data: { driverId: chosen.id, status: 'ASSIGNED' },
+      }),
+    );
 
     if (claim.count === 0) {
       await this.logEvent(companyId, sig, 'already-assigned');
@@ -383,16 +405,18 @@ export class AutopilotService {
 
   /** Notify the assigned driver in Driver Chat + ping the chat live. */
   private async notifyDriverOfAssignment(companyId: string, driver: { id: string; name: string }, collection: any): Promise<void> {
-    await this.prisma.driverChatMessage.create({
-      data: {
-        driverId: driver.id,
-        companyId,
-        senderType: 'dispatch',
-        message:
-          `📦 CLAW Autopilot assigned you a pickup: ${collection.clientName} at ` +
-          `${collection.pickupAddress}. Please action it as soon as you can.`,
-      },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.driverChatMessage.create({
+        data: {
+          driverId: driver.id,
+          companyId,
+          senderType: 'dispatch',
+          message:
+            `📦 CLAW Autopilot assigned you a pickup: ${collection.clientName} at ` +
+            `${collection.pickupAddress}. Please action it as soon as you can.`,
+        },
+      }),
+    );
     this.safeEmit(() => this.gateway.emitToCompany(companyId, 'driver-chat-message', { driverId: driver.id, source: 'autopilot' }));
   }
 
@@ -409,19 +433,21 @@ export class AutopilotService {
 
   private async logEvent(companyId: string, sig: OpsSignal, action: string, extra: Record<string, any> = {}) {
     const sev = sig.severity === 'critical' ? 'critical' : sig.severity === 'high' ? 'warning' : 'info';
-    await this.prisma.aiEvent.create({
-      data: {
-        companyId,
-        type: `AUTOPILOT_${sig.kind}`,
-        title: `Autopilot ${action}: ${sig.kind.replace(/_/g, ' ').toLowerCase()}`,
-        body: sig.summary,
-        severity: sev,
-        sourceType: 'AUTOPILOT',
-        sourceId: sig.entity.id,
-        metadata: { kind: sig.kind, confidence: sig.confidence, action, ...extra } as any,
-        resolved: false,
-      },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.aiEvent.create({
+        data: {
+          companyId,
+          type: `AUTOPILOT_${sig.kind}`,
+          title: `Autopilot ${action}: ${sig.kind.replace(/_/g, ' ').toLowerCase()}`,
+          body: sig.summary,
+          severity: sev,
+          sourceType: 'AUTOPILOT',
+          sourceId: sig.entity.id,
+          metadata: { kind: sig.kind, confidence: sig.confidence, action, ...extra } as any,
+          resolved: false,
+        },
+      }),
+    );
 
     // Surface high-impact escalations to staff (notification bell + live ping),
     // so they don't sit unseen until someone opens the Autopilot console.
@@ -438,11 +464,13 @@ export class AutopilotService {
   /** Recent autopilot activity, for the console + audit. */
   async getLog(companyId: string, limit = 50) {
     await this.assertEntitled(companyId);
-    return this.prisma.aiEvent.findMany({
-      where: { companyId, sourceType: 'AUTOPILOT' },
-      orderBy: { createdAt: 'desc' },
-      take: Math.min(limit, 200),
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.aiEvent.findMany({
+        where: { companyId, sourceType: 'AUTOPILOT' },
+        orderBy: { createdAt: 'desc' },
+        take: Math.min(limit, 200),
+      }),
+    );
   }
 
   // ── Scheduled autonomous sweep ───────────────────────────────────────────────

@@ -22,50 +22,70 @@ export class CarriersService {
         { code: { contains: query.q, mode: 'insensitive' } },
       ];
     }
-    return this.prisma.carrier.findMany({
-      where,
-      include: { rates: { orderBy: { createdAt: 'desc' } } },
-      orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
-      take: 500,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.carrier.findMany({
+        where,
+        include: { rates: { orderBy: { createdAt: 'desc' } } },
+        orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
+        take: 500,
+      }),
+    );
   }
 
   async get(companyId: string, id: string) {
-    const carrier = await this.prisma.carrier.findFirst({
-      where: { id, companyId },
-      include: { rates: { orderBy: { createdAt: 'desc' } } },
-    });
+    const carrier = await this.prisma.withTenant(companyId, (tx) =>
+      tx.carrier.findFirst({
+        where: { id, companyId },
+        include: { rates: { orderBy: { createdAt: 'desc' } } },
+      }),
+    );
     if (!carrier) throw new NotFoundException('Carrier not found');
     return carrier;
   }
 
   create(companyId: string, dto: any) {
-    return this.prisma.carrier.create({
-      data: {
-        companyId,
-        name: dto.name,
-        type: dto.type ?? 'OTHER',
-        code: dto.code ?? null,
-        contactName: dto.contactName ?? null,
-        contactEmail: dto.contactEmail ?? null,
-        contactPhone: dto.contactPhone ?? null,
-        accountNumber: dto.accountNumber ?? null,
-        notes: dto.notes ?? null,
-        isActive: dto.isActive ?? true,
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.carrier.create({
+        data: {
+          companyId,
+          name: dto.name,
+          type: dto.type ?? 'OTHER',
+          code: dto.code ?? null,
+          contactName: dto.contactName ?? null,
+          contactEmail: dto.contactEmail ?? null,
+          contactPhone: dto.contactPhone ?? null,
+          accountNumber: dto.accountNumber ?? null,
+          notes: dto.notes ?? null,
+          isActive: dto.isActive ?? true,
+        },
+      }),
+    );
   }
 
   async update(companyId: string, id: string, dto: any) {
-    await this.get(companyId, id);
+    // Ownership proof and write in ONE transaction. get() used to open and
+    // close one, then this opened a second for the write.
     const { id: _omit, companyId: _omit2, rates: _omit3, ...data } = dto ?? {};
-    return this.prisma.carrier.update({ where: { id }, data });
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.carrier.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Carrier not found');
+      return tx.carrier.update({ where: { id }, data });
+    });
   }
 
   async remove(companyId: string, id: string) {
-    await this.get(companyId, id);
-    await this.prisma.carrier.delete({ where: { id } });
-    return { deleted: true };
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.carrier.findFirst({
+        where: { id, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Carrier not found');
+      await tx.carrier.delete({ where: { id } });
+      return { deleted: true };
+    });
   }
 
   // ── Buy-rate contracts ──────────────────────────────────────────────────
@@ -102,36 +122,62 @@ export class CarriersService {
   }
 
   async addRate(companyId: string, carrierId: string, dto: any) {
-    await this.get(companyId, carrierId); // tenant-scope guard
-    return this.prisma.carrierRate.create({
-      data: {
-        carrierId,
-        companyId,
-        lane: dto.lane ?? null,
-        mode: dto.mode ?? null,
-        containerType: dto.containerType ?? null,
-        buyRate: this.toRate(dto.buyRate ?? 0),
-        currency: dto.currency ?? 'USD',
-        validFrom: dto.validFrom ? new Date(dto.validFrom) : null,
-        validTo: dto.validTo ? new Date(dto.validTo) : null,
-      },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      // tenant-scope guard, now in the same transaction as the write
+      const owned = await tx.carrier.findFirst({
+        where: { id: carrierId, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Carrier not found');
+      return tx.carrierRate.create({
+        data: {
+          carrierId,
+          companyId,
+          lane: dto.lane ?? null,
+          mode: dto.mode ?? null,
+          containerType: dto.containerType ?? null,
+          buyRate: this.toRate(dto.buyRate ?? 0),
+          currency: dto.currency ?? 'USD',
+          validFrom: dto.validFrom ? new Date(dto.validFrom) : null,
+          validTo: dto.validTo ? new Date(dto.validTo) : null,
+        },
+      });
     });
   }
 
   async removeRate(companyId: string, carrierId: string, rateId: string) {
-    await this.get(companyId, carrierId);
-    const rate = await this.prisma.carrierRate.findFirst({ where: { id: rateId, carrierId, companyId } });
-    if (!rate) throw new NotFoundException('Rate not found');
-    await this.prisma.carrierRate.delete({ where: { id: rateId } });
-    return { deleted: true };
+    // One transaction: prove the carrier is ours and the rate is attached to
+    // it, then delete — rather than proving it on one connection and deleting
+    // on another.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const owned = await tx.carrier.findFirst({
+        where: { id: carrierId, companyId },
+        select: { id: true },
+      });
+      if (!owned) throw new NotFoundException('Carrier not found');
+      const rate = await tx.carrierRate.findFirst({
+        where: { id: rateId, carrierId, companyId },
+        select: { id: true },
+      });
+      if (!rate) throw new NotFoundException('Rate not found');
+      await tx.carrierRate.delete({ where: { id: rateId } });
+      return { deleted: true };
+    });
   }
 
   async metrics(companyId: string) {
-    const [total, active, rates] = await Promise.all([
-      this.prisma.carrier.count({ where: { companyId } }),
-      this.prisma.carrier.count({ where: { companyId, isActive: true } }),
-      this.prisma.carrierRate.count({ where: { companyId } }),
-    ]);
+    // ONE context, and here it is arithmetic that depends on it: `active` is a
+    // filtered subset of `total`. Read across two connections a carrier
+    // toggling between the two can be counted in `total` but not in `active`,
+    // so the pair stops being consistent. `rates` is independent, but it is in
+    // the same context so the three describe one moment.
+    const [total, active, rates] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.carrier.count({ where: { companyId } }),
+        tx.carrier.count({ where: { companyId, isActive: true } }),
+        tx.carrierRate.count({ where: { companyId } }),
+      ]),
+    );
     return { total, active, rates };
   }
 
@@ -156,10 +202,12 @@ export class CarriersService {
    * "where am I leaving money on the table?" view a procurement desk lives in.
    */
   async laneAnalysis(companyId: string) {
-    const rates = await this.prisma.carrierRate.findMany({
-      where: { companyId, lane: { not: null } },
-      include: { carrier: { select: { id: true, name: true, type: true, isActive: true } } },
-    });
+    const rates = await this.prisma.withTenant(companyId, (tx) =>
+      tx.carrierRate.findMany({
+        where: { companyId, lane: { not: null } },
+        include: { carrier: { select: { id: true, name: true, type: true, isActive: true } } },
+      }),
+    );
 
     type Row = {
       lane: string; containerType: string | null; mode: string | null; currency: string;
