@@ -73,7 +73,13 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
       findFirst: jest.fn().mockResolvedValue(null),
       create: jest.fn().mockResolvedValue({ id: 'ct1' }),
     },
-    waybill: { update: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    // Delegate to the outer mock, as `driver` does below: the geofence write
+    // now runs on `tx`, so a canned value here would silently divorce it from
+    // the per-test overrides and from the assertions that check them.
+    waybill: {
+      update:     jest.fn(async (...args: any[]) => prisma.waybill.update(...args)),
+      updateMany: jest.fn(async (...args: any[]) => prisma.waybill.updateMany(...args)),
+    },
     // settleDriver now reads the driver inside the tenant transaction, so the tx
     // client needs it too — delegating to the outer mock so per-test overrides hold.
     driver: {

@@ -129,23 +129,44 @@ export class CodGuardianService {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    // Get all driver wallets with positive balance
-    const wallets = await this.prisma.driverWallet.findMany({
-      where: { driver: { companyId } },
-      include: { driver: { select: { id: true, name: true, phone: true, status: true } } },
-    });
+    // The header of the report — wallets plus today's two ledger movements —
+    // is read in ONE tenant context.
+    //
+    // `cashOnRoad` (summed from the wallets) and `cashDepositedToday` are the
+    // two numbers this report is actually about, and they are read from the
+    // same ledger at different granularities. Taken from separate connections,
+    // a settlement committed between the wallet read and the aggregate is
+    // counted in neither: the cash left the wallet but never arrived at the
+    // company, and the day's deposit total under-reports while the wallet
+    // total over-reports. On a cash report that is the one figure nobody can
+    // afford to be wrong.
+    //
+    // `driverWallet` carries no companyId of its own, so scoping it buys no
+    // RLS — it is in the context for the snapshot, not for isolation.
+    const { wallets, todayCollections, todaySettlements } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        // Get all driver wallets with positive balance
+        const wallets = await tx.driverWallet.findMany({
+          where: { driver: { companyId } },
+          include: { driver: { select: { id: true, name: true, phone: true, status: true } } },
+        });
 
-    // Today's transactions
-    const todayCollections = await this.prisma.codTransaction.aggregate({
-      where: { companyId, type: 'COLLECTION', createdAt: { gte: today } },
-      _sum: { amount: true },
-      _count: { _all: true },
-    });
+        // Today's transactions
+        const todayCollections = await tx.codTransaction.aggregate({
+          where: { companyId, type: 'COLLECTION', createdAt: { gte: today } },
+          _sum: { amount: true },
+          _count: { _all: true },
+        });
 
-    const todaySettlements = await this.prisma.codTransaction.aggregate({
-      where: { companyId, type: 'SETTLEMENT', createdAt: { gte: today } },
-      _sum: { amount: true },
-    });
+        const todaySettlements = await tx.codTransaction.aggregate({
+          where: { companyId, type: 'SETTLEMENT', createdAt: { gte: today } },
+          _sum: { amount: true },
+        });
+
+        return { wallets, todayCollections, todaySettlements };
+      },
+    );
 
     // Cash on road (total positive wallet balances)
     const cashOnRoad = wallets.reduce((sum, w) => sum + Math.max(0, w.balance), 0);
@@ -196,7 +217,7 @@ export class CodGuardianService {
   // DRIVER RISK SCORING (0-100)
   // ══════════════════════════════════════════════════════════════════════════
 
-  private async scoreDriver(wallet: any, _companyId: string): Promise<DriverCashRisk> {
+  private async scoreDriver(wallet: any, companyId: string): Promise<DriverCashRisk> {
     const factors: string[] = [];
     let score = 0;
 
@@ -217,12 +238,23 @@ export class CodGuardianService {
     else if (daysSinceSettlement > 1) { score += 10; factors.push(`${daysSinceSettlement} days since last deposit`); }
 
     // Factor 3: Collection frequency without settlement (0-20 points)
-    const recentCollections = await this.prisma.codTransaction.count({
-      where: { walletId: wallet.id, type: 'COLLECTION', createdAt: { gte: new Date(Date.now() - 7 * 86_400_000) } },
-    });
-    const recentSettlements = await this.prisma.codTransaction.count({
-      where: { walletId: wallet.id, type: 'SETTLEMENT', createdAt: { gte: new Date(Date.now() - 7 * 86_400_000) } },
-    });
+    // One context for the two counts, because the factor below is a statement
+    // about their RELATIONSHIP — "N collections this week and no settlements".
+    // Read apart, a settlement that lands between them turns a driver who
+    // settled five minutes ago into one who has not settled all week, which is
+    // the difference between a nudge and a wallet lock.
+    const { recentCollections, recentSettlements } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        const recentCollections = await tx.codTransaction.count({
+          where: { walletId: wallet.id, type: 'COLLECTION', createdAt: { gte: new Date(Date.now() - 7 * 86_400_000) } },
+        });
+        const recentSettlements = await tx.codTransaction.count({
+          where: { walletId: wallet.id, type: 'SETTLEMENT', createdAt: { gte: new Date(Date.now() - 7 * 86_400_000) } },
+        });
+        return { recentCollections, recentSettlements };
+      },
+    );
     if (recentCollections > 5 && recentSettlements === 0) {
       score += 20; factors.push(`${recentCollections} collections this week, 0 settlements`);
     } else if (recentCollections > 3 && recentSettlements === 0) {
@@ -267,22 +299,34 @@ export class CodGuardianService {
     const discrepancies: Array<{ type: string; description: string; amount: number; driverId?: string }> = [];
 
     // Check 1: Waybills marked codCollected but no matching COLLECTION transaction
-    const collectedWaybills = await this.prisma.waybill.findMany({
-      where: { companyId, codCollected: true, codAmount: { gt: 0 } },
-      select: { id: true, trackingNumber: true, codAmount: true, codCollectedAt: true },
-      orderBy: { codCollectedAt: 'desc' },
-      take: 100,
-    });
+    //
+    // The waybill list and the transactions for it are read in ONE tenant
+    // context. Previously the list was read unscoped and the transactions were
+    // read in their own transaction, so a collection recorded between the two
+    // made a perfectly reconciled waybill look like missing money. This check
+    // feeds a WhatsApp summary the owner reads first thing; a false
+    // "MISSING_TRANSACTION" line in it costs more trust than the check earns.
+    const { collectedWaybills, existingTransactions } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        const collectedWaybills = await tx.waybill.findMany({
+          where: { companyId, codCollected: true, codAmount: { gt: 0 } },
+          select: { id: true, trackingNumber: true, codAmount: true, codCollectedAt: true },
+          orderBy: { codCollectedAt: 'desc' },
+          take: 100,
+        });
 
-    // BATCH: Fetch all COD transactions for these waybills in ONE query
-    const waybillIds = collectedWaybills.slice(0, 50).map(w => w.id);
-    const existingTransactions = waybillIds.length > 0
-      ? await this.prisma.withTenant(companyId, (tx) =>
-          tx.codTransaction.findMany({
-            where: { waybillId: { in: waybillIds }, type: 'COLLECTION' },
-            select: { waybillId: true },
-          }))
-      : [];
+        // BATCH: Fetch all COD transactions for these waybills in ONE query
+        const waybillIds = collectedWaybills.slice(0, 50).map(w => w.id);
+        const existingTransactions = waybillIds.length > 0
+          ? await tx.codTransaction.findMany({
+              where: { waybillId: { in: waybillIds }, type: 'COLLECTION' },
+              select: { waybillId: true },
+            })
+          : [];
+        return { collectedWaybills, existingTransactions };
+      },
+    );
     const txWaybillIds = new Set(existingTransactions.map(t => t.waybillId));
 
     for (const wb of collectedWaybills.slice(0, 50)) {
@@ -297,26 +341,48 @@ export class CodGuardianService {
 
     // Check 2: Wallet balance doesn't match transaction sum
     // BATCH: Use groupBy to get all wallet totals in TWO queries instead of 2 per wallet
-    const wallets = await this.prisma.driverWallet.findMany({
-      where: { driver: { companyId }, balance: { gt: 0 } },
-      include: { driver: { select: { id: true, name: true } } },
-      take: 20,
-    });
+    //
+    // The wallet balances, the collection totals and the settlement totals are
+    // read in ONE tenant context. `expectedBalance` is collections minus
+    // settlements and it is compared against `wallet.balance`, so all three
+    // have to describe the same instant — a collection landing between the
+    // groupBy and the wallet read shows up as a cash discrepancy that does not
+    // exist.
+    //
+    // `driverWallet` carries no companyId, so scoping it buys no RLS. It is in
+    // the context for the snapshot, not for isolation, and it is worth saying
+    // so: the tempting reading of "one context" is that every query in it is
+    // now protected, which is not true here.
+    const { wallets, collectionsByWallet, settlementsByWallet } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        const wallets = await tx.driverWallet.findMany({
+          where: { driver: { companyId }, balance: { gt: 0 } },
+          include: { driver: { select: { id: true, name: true } } },
+          take: 20,
+        });
+
+        if (wallets.length === 0) {
+          return { wallets, collectionsByWallet: [], settlementsByWallet: [] };
+        }
+        const walletIds = wallets.map(w => w.id);
+
+        const collectionsByWallet = await tx.codTransaction.groupBy({
+          by: ['walletId'],
+          where: { walletId: { in: walletIds }, type: 'COLLECTION' },
+          _sum: { amount: true },
+        });
+
+        const settlementsByWallet = await tx.codTransaction.groupBy({
+          by: ['walletId'],
+          where: { walletId: { in: walletIds }, type: 'SETTLEMENT' },
+          _sum: { amount: true },
+        });
+        return { wallets, collectionsByWallet, settlementsByWallet };
+      },
+    );
 
     if (wallets.length > 0) {
-      const walletIds = wallets.map(w => w.id);
-
-      const collectionsByWallet = await this.prisma.codTransaction.groupBy({
-        by: ['walletId'],
-        where: { walletId: { in: walletIds }, type: 'COLLECTION' },
-        _sum: { amount: true },
-      });
-
-      const settlementsByWallet = await this.prisma.codTransaction.groupBy({
-        by: ['walletId'],
-        where: { walletId: { in: walletIds }, type: 'SETTLEMENT' },
-        _sum: { amount: true },
-      });
 
       const collectionMap = new Map(collectionsByWallet.map(c => [c.walletId, c._sum.amount || 0]));
       const settlementMap = new Map(settlementsByWallet.map(s => [s.walletId, s._sum.amount || 0]));
@@ -348,37 +414,53 @@ export class CodGuardianService {
   private async calculateAvgSettlementSpeed(companyId: string): Promise<number> {
     const last30Days = new Date(Date.now() - 30 * 86_400_000);
 
-    const settlements = await this.prisma.codTransaction.findMany({
-      where: { companyId, type: 'SETTLEMENT', createdAt: { gte: last30Days } },
-      select: { walletId: true, createdAt: true },
-      take: 100,
-      orderBy: { createdAt: 'desc' },
-    });
-
-    if (settlements.length === 0) return 0;
-
-    let totalHours = 0;
-    let count = 0;
-
-    for (const settlement of settlements.slice(0, 20)) {
-      // Find the most recent collection before this settlement for the same wallet
-      const lastCollection = await this.prisma.codTransaction.findFirst({
-        where: {
-          walletId: settlement.walletId,
-          type: 'COLLECTION',
-          createdAt: { lt: settlement.createdAt },
-        },
+    // The settlement list and every per-settlement lookup share ONE tenant
+    // context. Each iteration asks "what was the last collection before THIS
+    // settlement", which is only a meaningful question against the ledger as
+    // it was when the list was read — a new collection appearing mid-loop
+    // changes the answer for settlements already measured, so the average
+    // mixes two different instants.
+    //
+    // It is also the cheaper shape: one transaction instead of up to twenty,
+    // each of which would otherwise take its own connection from the pool.
+    //
+    // NOTE — this is still an N+1 (1 + up to 20 queries) and it is the first
+    // thing to fix if this report ever gets slow. Left alone here on purpose:
+    // collapsing it into one aggregation changes which collection counts as
+    // "the last one", which is a behaviour change, not a refactor.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const settlements = await tx.codTransaction.findMany({
+        where: { companyId, type: 'SETTLEMENT', createdAt: { gte: last30Days } },
+        select: { walletId: true, createdAt: true },
+        take: 100,
         orderBy: { createdAt: 'desc' },
       });
 
-      if (lastCollection) {
-        const hours = (settlement.createdAt.getTime() - lastCollection.createdAt.getTime()) / 3_600_000;
-        totalHours += hours;
-        count++;
-      }
-    }
+      if (settlements.length === 0) return 0;
 
-    return count > 0 ? Math.round((totalHours / count) * 10) / 10 : 0;
+      let totalHours = 0;
+      let count = 0;
+
+      for (const settlement of settlements.slice(0, 20)) {
+        // Find the most recent collection before this settlement for the same wallet
+        const lastCollection = await tx.codTransaction.findFirst({
+          where: {
+            walletId: settlement.walletId,
+            type: 'COLLECTION',
+            createdAt: { lt: settlement.createdAt },
+          },
+          orderBy: { createdAt: 'desc' },
+        });
+
+        if (lastCollection) {
+          const hours = (settlement.createdAt.getTime() - lastCollection.createdAt.getTime()) / 3_600_000;
+          totalHours += hours;
+          count++;
+        }
+      }
+
+      return count > 0 ? Math.round((totalHours / count) * 10) / 10 : 0;
+    });
   }
 
   // ══════════════════════════════════════════════════════════════════════════

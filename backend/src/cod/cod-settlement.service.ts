@@ -5,6 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { Money } from '../common/money.util';
 import { createHash } from 'crypto';
@@ -223,7 +224,22 @@ export class CodSettlementService {
    * Settle cash from a driver back to the company. Tenant-scoped, atomic, and
    * guarded so concurrent settlements cannot overdraw the wallet.
    */
-  private async settlementReplay(db: any, walletId: string, idempotencyKey: string, fingerprint: string) {
+  /**
+   * The replay lookup for an idempotent settlement.
+   *
+   * `db` was typed `any`. It is a transaction client — both callers pass the
+   * `tx` from the settlement's `withTenant` — and naming that matters here
+   * more than usual: this read decides whether a retried settlement returns
+   * the ORIGINAL result instead of settling twice. If it ever ran on the plain
+   * client it would read outside the caller's transaction and could miss a row
+   * written moments ago by a request that has not committed yet.
+   */
+  private async settlementReplay(
+    db: Prisma.TransactionClient,
+    walletId: string,
+    idempotencyKey: string,
+    fingerprint: string,
+  ) {
     const existing = await db.codTransaction.findFirst({
       where: { walletId, type: 'SETTLEMENT', idempotencyKey },
       select: { id: true, amount: true, balance: true, requestFingerprint: true },
@@ -346,24 +362,44 @@ export class CodSettlementService {
    * waybill's collection flag agree with the ledger and the wallet?
    */
   async verifyConsistency(waybillId: string, companyId: string) {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: waybillId, companyId },
-      include: {
-        shipments: { take: 1, orderBy: { createdAt: 'desc' }, select: { driverId: true } },
-      },
+    // The waybill and its ledger rows are read in ONE tenant context, because
+    // this method exists to say whether they AGREE. A collection landing
+    // between the two reads makes it report a phantom inconsistency — "marked
+    // collected but no COLLECTION row exists" — against a waybill that is in
+    // fact perfectly consistent. A reconciliation check that cries wolf is
+    // worse than none: it is the thing an auditor stops trusting.
+    //
+    // The clean read also matters for the opposite failure. `codCollected` and
+    // the ledger are written in separate statements elsewhere, so there is a
+    // real window in which they genuinely disagree; taking both from one
+    // snapshot is what makes the verdict about that window rather than about
+    // the order in which this method happened to issue its queries.
+    const { waybill, collections } = await this.prisma.withTenant(companyId, async (tx) => {
+      const waybill = await tx.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        include: {
+          shipments: { take: 1, orderBy: { createdAt: 'desc' }, select: { driverId: true } },
+        },
+      });
+      if (!waybill) throw new NotFoundException('Waybill not found');
+
+      // Read eagerly rather than after the early returns below: the point of
+      // sharing the transaction is that BOTH reads see the same snapshot, and
+      // that only holds if both actually run. The extra query costs nothing on
+      // the paths that bail out early — they are the rare ones.
+      const collections = await tx.codTransaction.findMany({
+        where: { waybillId, companyId, type: 'COLLECTION' },
+        select: { id: true, amount: true },
+      });
+      return { waybill, collections };
     });
-    if (!waybill) throw new NotFoundException('Waybill not found');
+
     if (!waybill.codCollected) return { consistent: true, detail: 'Not yet collected' };
 
     const driverId = (waybill as any).shipments?.[0]?.driverId ?? null;
     if (!driverId) {
       return { consistent: false, detail: 'Waybill marked collected but has no assigned driver' };
     }
-
-    const collections = await this.prisma.codTransaction.findMany({
-      where: { waybillId, companyId, type: 'COLLECTION' },
-      select: { id: true, amount: true },
-    });
 
     if (collections.length === 0) {
       return {

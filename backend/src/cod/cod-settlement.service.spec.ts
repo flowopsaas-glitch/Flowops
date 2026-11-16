@@ -108,6 +108,16 @@ function makeHarness() {
     findFirst: jest.fn(async (...args: any[]) => (prisma as any).driverWallet.findFirst(...args)),
   });
 
+  // verifyConsistency now reads the waybill and its COLLECTION ledger rows in
+  // ONE tenant transaction, so the ledger read moves onto `tx` too. It
+  // delegates rather than returning a canned value, because the four
+  // consistency specs each override prisma.codTransaction.findMany to model a
+  // different disagreement — a canned copy would ignore them all and every
+  // test would pass for the same wrong reason.
+  (tx as any).codTransaction = Object.assign({}, (tx as any).codTransaction, {
+    findMany: jest.fn(async (...args: any[]) => (prisma as any).codTransaction.findMany(...args)),
+  });
+
   const prisma = {
     waybill: { findFirst: jest.fn(async () => waybill) },
     invoiceItem: { findFirst: jest.fn(async () => ({ id: 'ii-1', invoice: { id: 'inv-1', status: 'SENT' } })) },
