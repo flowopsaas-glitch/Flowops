@@ -135,23 +135,44 @@ function parseJsonFields(schema) {
  *                                                   generated stub is missing
  *   (this.prisma.aiEvent as any).create(          - cast on the delegate
  *   (this.prisma as any)[model].count(           - dynamic model name
+ *   tx.waybill.findMany(                         - inside withTenant/scoped
+ *   (tx as any).ssoConnection.findUnique(        - cast inside withTenant
  *
  * The cast forms matter more than the plain one: the cast is what silences the
  * type error that would otherwise flag an unknown column, so those are where a
  * nonexistent field survives to production. Matching only the plain form left
  * 66 cast call sites entirely unchecked.
+ *
+ * THE tx FORMS ARE NOT OPTIONAL.
+ *
+ * Every query converted to run inside withTenant is written against `tx`, and
+ * this checker ties a `where` to the model of the query it feeds. While it
+ * matched only `this.prisma.<model>` it could not see a single converted
+ * query, so its forward search for "the query this `where` feeds" ran past the
+ * end of the method and picked up the FIRST query of the NEXT method —
+ * reporting `where.read` in notifications.findAll as a field of
+ * NotificationPreference, which is nonsense, while being blind to the
+ * `tx.notification` query it actually feeds.
+ *
+ * That is the dangerous direction for a guard-rail to fail: not noisy, but
+ * silently checking the wrong model, and therefore passing code it should
+ * reject.
  */
-const DELEGATE_CALL = /this\.prisma\s+as\s+any\)\.\[?\w+\]?[.?]\w+\(|prisma\.\w+\s+as\s+any\)\.\w+\(|this\.prisma\.\w+\.\w+\(/g;
+const DELEGATE_CALL = /this\.prisma\s+as\s+any\)\.\[?\w+\]?[.?]\w+\(|prisma\.\w+\s+as\s+any\)\.\w+\(|this\.prisma\.\w+\.\w+\(|\(\s*tx\s+as\s+any\)\s*\.\w+\.\w+\(|\btx\.\w+\.\w+\(/g;
 
 /**
  * The model a delegate call targets. Returns null for a dynamic model name
  * (`[model]`), where no model-specific check is possible.
  */
 function callModel(text) {
+  // The cast form is checked first and already covers `(tx as any).x.y(`:
+  // it matches on `as any).<model>` regardless of what precedes it.
   const cast = /as\s+any\)\.\[?(\w+)\]?[.?]\w+\(/.exec(text);
   if (cast) return cast[1];
   const plain = /this\.prisma\.(\w+)\.\w+\(/.exec(text);
-  return plain ? plain[1] : null;
+  if (plain) return plain[1];
+  const tx = /\btx\.(\w+)\.\w+\(/.exec(text);
+  return tx ? tx[1] : null;
 }
 
 const schema = readFileSync(join(backend, 'prisma', 'schema.prisma'), 'utf8');
@@ -187,18 +208,41 @@ export function checkKeys(targets, root = backend) {
     const lineOf = (index) => source.slice(0, index).split('\n').length;
 
     for (const match of source.matchAll(DELEGATE_CALL)) {
+      // withTenant / scoped are wrappers, not queries. Their argument is a
+      // callback containing ordinary code — return objects, response
+      // builders, helper calls — and treating it as a query argument checks
+      // every object literal inside it against the wrapper's (nonexistent)
+      // model. Only a real model delegate call opens a query argument.
+      const called = callModel(match[0]);
+      if (!called || !modelByKey.get(called)) continue;
       let index = match.index + match[0].length;
       let depth = 1;
       let quote = null;
       let escaped = false;
       while (index < source.length && depth > 0) {
         const char = source[index];
+        const next = source[index + 1];
         if (quote) {
           if (escaped) escaped = false;
           else if (char === '\\') escaped = true;
           else if (char === quote) quote = null;
         } else if (char === '"' || char === "'" || char === '`') {
           quote = char;
+        } else if (char === '/' && next === '/') {
+          // Comments are skipped for the same reason strings are. A query
+          // argument in this codebase routinely carries several lines of
+          // explanation, and a bracket inside one of them is prose, not
+          // syntax. Without this a single '(' in a comment left depth
+          // permanently positive, so the call appeared to run to the end of
+          // the file and every object literal after it was treated as a query
+          // argument — which is how a destructuring pattern
+          // (`const { existing: update } = ...`) 250 lines later came to be
+          // reported as a nonexistent Prisma column.
+          while (index < source.length && source[index] !== '\n') index += 1;
+        } else if (char === '/' && next === '*') {
+          index += 2;
+          while (index < source.length && !(source[index] === '*' && source[index + 1] === '/')) index += 1;
+          index += 1;
         } else if (char === '(') {
           depth += 1;
         } else if (char === ')') {
@@ -333,6 +377,11 @@ for (const relPath of targets) {
       let localModel = decl?.model ?? null;
       if (!localModel && decl) {
         for (let j = decl.line; j < Math.min(lines.length, decl.line + 60); j += 1) {
+          // Stop at the next method. A `where` cannot feed a query in the
+          // method AFTER the one that declares it, so continuing past this
+          // point can only borrow another method's model — which is exactly
+          // how the tx-blindness above produced a false positive.
+          if (j !== decl.line && /^\s{2}(?:private\s+)?(?:async\s+)?\w+\s*[<(]/.test(lines[j])) break;
           for (const match of lines[j].matchAll(DELEGATE_CALL)) {
             const called = callModel(match[0]);
             if (called && modelByKey.get(called)) { localModel = modelByKey.get(called); break; }
