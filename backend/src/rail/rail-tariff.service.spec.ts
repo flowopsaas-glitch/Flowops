@@ -32,10 +32,11 @@ function make(opts: { entitled?: boolean; schedules?: Record<string, any>[] } = 
   const ancillary = new FakeTable('anc');
   const corridors = new FakeTable('cor');
   const drafts = new FakeTable('draft', { unique: [['id']] }); // the primary key is the idempotency key
+  const networks = new FakeTable('net');
   for (const s of opts.schedules ?? []) schedules.seed(s);
   const prisma = {
     railConsignment: consignments, railWeighbridgeReading: readings, railTariffSchedule: schedules, railTariffCalculation: calcs,
-    railAncillaryServiceCatalog: ancillary, railCorridorNode: corridors, invoiceDraft: drafts,
+    railAncillaryServiceCatalog: ancillary, railCorridorNode: corridors, invoiceDraft: drafts, railNetwork: networks,
   };
   // ── Simulated RLS ────────────────────────────────────────────────────────
   // Postgres denies every row to a connection with no app.company_id set, and
@@ -74,6 +75,7 @@ function make(opts: { entitled?: boolean; schedules?: Record<string, any>[] } = 
   guard(readings, 'railWeighbridgeReading');
   guard(calcs, 'railTariffCalculation');
   guard(drafts, 'invoiceDraft');
+  guard(networks, 'railNetwork');
 
   // withTenant is what the real PrismaService uses to enter a tenant: it opens
   // a transaction AND sets app.company_id on it. An empty tenant is refused
@@ -110,7 +112,7 @@ function make(opts: { entitled?: boolean; schedules?: Record<string, any>[] } = 
     companyId: 'A', consignmentId, wagonNumber, actualTonnes: 100, status, excessTonnes: status === 'OVERLOADED' ? 3 : null, createdAt: new Date(createdAt), ...over,
   });
   const entries = () => audit.record.mock.calls.map(([e]) => e);
-  return { svc, prisma, billing, audit, consignments, readings, schedules, calcs, ancillary, corridors, drafts, seedConsignment, reading, entries, tenants, openTenant };
+  return { svc, prisma, billing, audit, consignments, readings, schedules, calcs, ancillary, corridors, drafts, seedConsignment, reading, entries, tenants, openTenant , networks };
 }
 const body = (consignmentId: string, over: Record<string, any> = {}) => ({ consignmentId, distanceKm: 100, ...over });
 
@@ -623,15 +625,13 @@ describe('tariff reference data belongs to a network', () => {
   const withNetwork = (h: any, id: string) => {
     netDb.length = 0;
     netDb.push({ id, isDefault: true, companyId: null });
-    h.prisma.railNetwork = {
-      findFirst: jest.fn(async ({ where }: any) => {
-        if (where?.companyId && where.companyId !== null) return null;
-        return where?.isDefault ? { id } : null;
-      }),
-    };
-    // The service reads the network inside withTenant(), so the fake has to
-    // hand the same client back for tx.railNetwork to resolve.
-    h.prisma.withTenant = jest.fn(async (_c: string, fn: any) => fn(h.prisma));
+    // Seed the harness's GUARDED network table rather than replacing it. The
+    // previous version installed a hand-rolled railNetwork mock AND
+    // overwrote withTenant with a pass-through — which silently switched the
+    // RLS simulation off for every network test, so the boundary around the
+    // network read could be removed without a single failure here.
+    h.networks.rows.length = 0;
+    h.networks.seed({ id, isDefault: true, companyId: null });
     return h;
   };
 

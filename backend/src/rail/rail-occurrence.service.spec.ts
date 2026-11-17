@@ -8,6 +8,7 @@
 import { BadRequestException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { FakeTable, snapshot } from '../../test/support/in-memory-db';
+import { guardTables } from '../../test/support/tenant-guard';
 import { PRELIMINARY_REPORT_HOURS, RailOccurrenceService } from './rail-occurrence.service';
 import { RailActor, RAIL_AUDIT_ACTION } from './rail-audit';
 
@@ -32,16 +33,27 @@ function make(opts: { entitled?: boolean; auditResult?: string | null } = {}) {
   });
   const consignments = new FakeTable('con');
   const reports = new FakeTable('hr');
-  // withTenant is the tenant-context wrapper the service runs writes through.
-  // In memory there is no transaction to open, so it just hands back the same
-  // delegates — the service's logic is what these tests are checking, not the
-  // transaction. What matters is that the CAS in the WHERE clause still runs.
-  const prisma: Record<string, any> = {
+  // ── Simulated RLS ────────────────────────────────────────────────────────
+  // Postgres denies every row to a connection with no app.company_id set.
+  // Modelling that is what makes a tenant boundary OBSERVABLE here at all.
+  //
+  // The comment this replaced said the transaction did not matter and only
+  // the CAS in the WHERE clause did. True as far as it went, and it is also
+  // exactly the blind spot: with a pass-through, the `companyId` in each
+  // where clause does all the filtering, so a service that opens no context
+  // at all passes this suite as happily as a correctly scoped one.
+  const g = guardTables({
     railOccurrenceReport: occurrences,
     railConsignment: consignments,
     railHandshakeReport: reports,
+  });
+  const prisma: Record<string, any> = {
+    withTenant: g.withTenant,
+    scoped: g.scoped,
+    railOccurrenceReport: g.guarded.railOccurrenceReport,
+    railConsignment: g.guarded.railConsignment,
+    railHandshakeReport: g.guarded.railHandshakeReport,
   };
-  prisma.withTenant = async (_companyId: string, fn: (tx: unknown) => Promise<unknown>) => fn(prisma);
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue(opts.auditResult === undefined ? 'audit-1' : opts.auditResult) };
   const handshake = { logDeviation: jest.fn(async () => ({ id: 'dev-1' })) };
@@ -56,7 +68,7 @@ function make(opts: { entitled?: boolean; auditResult?: string | null } = {}) {
     });
   const actions = () => audit.record.mock.calls.map(([e]) => e.action);
   const entries = () => audit.record.mock.calls.map(([e]) => e);
-  return { svc, prisma, billing, audit, handshake, occurrences, consignments, reports, seedOccurrence, actions, entries };
+  return { svc, prisma, billing, audit, handshake, occurrences, consignments, reports, seedOccurrence, actions, entries , ops: g.ops, tenants: g.tenants };
 }
 type H = ReturnType<typeof make>;
 
@@ -275,11 +287,17 @@ describe('tenant isolation of the workflow', () => {
     const o = h.seedOccurrence({ status: 'UNDER_INVESTIGATION', preliminaryReportFiledAt: atH(-1) });
     const before = snapshot(h.occurrences);
     const s = h.svc;
-    const attempts = [
-      s.notify('B', o.id, { to: 'TCO' }, MANAGER, NOW), s.startInvestigation('B', o.id, { note: 'abc' }, MANAGER, NOW),
-      s.filePreliminary('B', o.id, { note: 'abc' }, MANAGER, NOW), s.close('B', o.id, { note: 'abc' }, MANAGER, NOW),
+    // Thunks, not promises — see the note on `entitlement` above. Starting all
+    // four at once means any that rejects before the loop reaches it is an
+    // unhandled rejection, which under Node's default takes the runner down
+    // before a single result is reported.
+    const attempts: Array<() => Promise<unknown>> = [
+      () => s.notify('B', o.id, { to: 'TCO' }, MANAGER, NOW),
+      () => s.startInvestigation('B', o.id, { note: 'abc' }, MANAGER, NOW),
+      () => s.filePreliminary('B', o.id, { note: 'abc' }, MANAGER, NOW),
+      () => s.close('B', o.id, { note: 'abc' }, MANAGER, NOW),
     ];
-    for (const a of attempts) await expect(a).rejects.toBeInstanceOf(NotFoundException);
+    for (const a of attempts) await expect(a()).rejects.toBeInstanceOf(NotFoundException);
     expect(snapshot(h.occurrences)).toBe(before);
     expect(h.audit.record).not.toHaveBeenCalled();
   });
@@ -497,5 +515,73 @@ describe('transitions are claimed, not merely checked', () => {
 
     expect(filed.status).toBe('PRELIMINARY_REPORT_FILED');
     expect(filed.investigationNote).toBe('first note\nmy prelim');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('RailOccurrenceService tenant isolation', () => {
+  /**
+   * The aggregate. One query can be scoped by accident; the whole service
+   * cannot — and with RLS simulated in the double, a query made with no
+   * app.company_id set returns nothing, so a missing boundary shows up as
+   * wrong answers rather than as a missing assertion.
+   */
+  it('leaves no tenant-table query outside a context, across every method', async () => {
+    const h = make();
+    const o = h.seedOccurrence();
+
+    await h.svc.list('A');
+    await h.svc.get('A', o.id);
+    await h.svc.notify('A', o.id, { to: 'TCO' } as any, MANAGER, NOW);
+    await h.svc.notify('A', o.id, { to: 'RSR' } as any, MANAGER, NOW);
+    await h.svc.startInvestigation('A', o.id, { note: 'investigating' } as any, MANAGER, NOW);
+    await h.svc.filePreliminary('A', o.id, { note: 'preliminary' } as any, MANAGER, NOW);
+    await h.svc.close('A', o.id, { note: 'closed' } as any, MANAGER, NOW);
+
+    const ops = h.ops as { table: string; op: string; inTenant: boolean }[];
+    expect(ops.length).toBeGreaterThan(0);
+    expect(ops.filter((x) => !x.inTenant)).toEqual([]);
+    expect(h.tenants.length).toBeGreaterThan(0);
+    expect(h.tenants.every((t) => t === 'A')).toBe(true);
+  });
+
+  it('checks the guard and makes the claim in one context, for every transition', async () => {
+    // The point of moving the status check inside the context: a guard read in
+    // one transaction and enforced in another is a guard against a row that no
+    // longer exists. Asserted on the number of contexts opened, which is the
+    // only thing that distinguishes the two shapes — both produce the same
+    // answer in every non-racing test, which is why the old shape passed.
+    for (const step of ['startInvestigation', 'filePreliminary', 'close'] as const) {
+      const h = make();
+      const o = h.seedOccurrence();
+      if (step !== 'startInvestigation') await h.svc.startInvestigation('A', o.id, { note: 'i' } as any, MANAGER, NOW);
+      if (step === 'close') await h.svc.filePreliminary('A', o.id, { note: 'p' } as any, MANAGER, NOW);
+
+      const before = h.tenants.length;
+      await (h.svc as any)[step]('A', o.id, { note: 'n' }, MANAGER, NOW);
+      expect(h.tenants.length - before).toBe(1); // one context, not two
+    }
+  });
+
+  it('refuses an empty tenant rather than matching every company', async () => {
+    // A boundary that cannot establish a tenant must fail, never quietly
+    // proceed with isolation switched off.
+    const h = make();
+    await expect(h.svc.list('')).rejects.toThrow(/non-empty companyId/);
+    await expect(h.svc.get('', 'or-1')).rejects.toThrow(/non-empty companyId/);
+    expect(h.tenants).toEqual([]);
+  });
+
+  it('will not read another tenant\'s occurrence through a scoped method', async () => {
+    // Behaviour, not argument-matching: tenant B's occurrence really is
+    // invisible to tenant A's calls, because the context denies it at the row
+    // level rather than the filter happening to exclude it.
+    const h = make();
+    const theirs = h.seedOccurrence({ companyId: 'B', occurrenceNumber: 'OR-B-1' });
+
+    await expect(h.svc.get('A', theirs.id)).rejects.toThrow(NotFoundException);
+    await expect(h.svc.notify('A', theirs.id, { to: 'TCO' } as any, MANAGER, NOW))
+      .rejects.toThrow(NotFoundException);
+    expect(h.occurrences.rows.find((r: any) => r.id === theirs.id)!.reportedToTcoAt).toBeNull();
   });
 });

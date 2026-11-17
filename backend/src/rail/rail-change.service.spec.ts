@@ -40,6 +40,7 @@ function make(opts: { entitled?: boolean } = {}) {
   const consignments = new FakeTable('con');
   const slotApps = new FakeTable('sa');
   const reports = new FakeTable('hr');
+  const networkRows = new FakeTable('net');
   // ── Simulated RLS ────────────────────────────────────────────────────────
   // Postgres denies every row to a connection with no app.company_id set.
   // Modelling that is what makes a tenant boundary OBSERVABLE here at all:
@@ -53,6 +54,7 @@ function make(opts: { entitled?: boolean } = {}) {
   const g = guardTables({
     railSlotChangeRequest: requests, railConsignment: consignments,
     railSlotApplication: slotApps, railHandshakeReport: reports,
+    railNetwork: networkRows,
   });
   const prisma = {
     // A change request carries a consequence and a penalty computed from the
@@ -65,6 +67,7 @@ function make(opts: { entitled?: boolean } = {}) {
     railConsignment: g.guarded.railConsignment,
     railSlotApplication: g.guarded.railSlotApplication,
     railHandshakeReport: g.guarded.railHandshakeReport,
+    railNetwork: g.guarded.railNetwork,
   };
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
@@ -111,7 +114,7 @@ function make(opts: { entitled?: boolean } = {}) {
     });
   const actions = () => audit.record.mock.calls.map(([e]) => e.action);
   const entries = () => audit.record.mock.calls.map(([e]) => e);
-  return { svc, prisma, billing, audit, handshake, networks, seedNetwork, requests, codes, consignments, slotApps, reports, seedRequest, seedTrim, seedUndetermined, actions, entries, ops: g.ops, tenants: g.tenants };
+  return { svc, prisma, billing, audit, handshake, networks, seedNetwork, requests, codes, consignments, slotApps, reports, networkRows, seedRequest, seedTrim, seedUndetermined, actions, entries, ops: g.ops, tenants: g.tenants };
 }
 type H = ReturnType<typeof make>;
 
@@ -740,17 +743,12 @@ describe('the cancellation codes a tenant is offered belong to their network', (
    * cancellation, and attribution decides money.
    */
   const seedNetwork = (h: any, id: string) => {
-    const net = {
-      findFirst: jest.fn(async ({ where }: any) => {
-        if (where?.companyId && where.companyId !== null) return null; // no tenant-defined network
-        return where?.isDefault ? { id } : null;
-      }),
-    };
-    h.prisma.railNetwork = net;
-    // The service reads the network inside withTenant(), so the fake has to
-    // hand the same client back for tx.railNetwork to resolve.
-    h.prisma.withTenant = jest.fn(async (_c: string, fn: any) => fn(h.prisma));
-    return net;
+    // Seed the harness's GUARDED network table. The previous version installed
+    // a hand-rolled mock AND overwrote withTenant with a pass-through, which
+    // silently switched the RLS simulation off for these tests — so the
+    // boundary around the network read could be removed without a failure.
+    h.networkRows.rows.length = 0;
+    return h.networkRows.seed({ id, isDefault: true, companyId: null });
   };
 
   it('offers a Transnet tenant the seeded Transnet codes', async () => {
