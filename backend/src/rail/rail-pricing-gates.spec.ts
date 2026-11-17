@@ -11,6 +11,7 @@ import { UserRole } from '@prisma/client';
 import { FakeTable } from '../../test/support/in-memory-db';
 import { guardTables } from '../../test/support/tenant-guard';
 import { RailTariffService } from './rail-tariff.service';
+import { RailNetworkService } from './rail-network.service';
 import { RailActor } from './rail-audit';
 import {
   ScheduleLike, TARIFF_FORMULA_VERSION, calculateTariff, TariffContext, TariffRequest,
@@ -50,20 +51,26 @@ function make(opts: { schedules?: Record<string, any>[] } = {}) {
   // Only TENANT tables are guarded — railTariffSchedule, railCorridorNode and
   // railAncillaryServiceCatalog carry no companyId and are platform reference
   // data, read outside a context by design.
+  const networks = new FakeTable('net');
   const g = guardTables({
     railConsignment: consignments, railWeighbridgeReading: readings,
     railTariffCalculation: calcs, invoiceDraft: drafts,
-  });
+    railNetwork: networks,
+    // Present on the transaction client but not guarded: no companyId for RLS
+    // to enforce. Its boundary is the network filter the service applies.
+    railCorridorNode: corridors, railAncillaryServiceCatalog: ancillary, railTariffSchedule: schedules,
+  }, ['railConsignment', 'railWeighbridgeReading', 'railTariffCalculation', 'invoiceDraft', 'railNetwork']);
   const prisma = {
     withTenant: g.withTenant,
     scoped: g.scoped,
     railConsignment: g.guarded.railConsignment, railWeighbridgeReading: g.guarded.railWeighbridgeReading,
     railTariffSchedule: schedules, railTariffCalculation: g.guarded.railTariffCalculation,
     railAncillaryServiceCatalog: ancillary, railCorridorNode: corridors, invoiceDraft: g.guarded.invoiceDraft,
+    railNetwork: g.guarded.railNetwork,
   };
   const billing = { hasFeature: jest.fn().mockResolvedValue(true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
-  const svc = new RailTariffService(prisma as any, billing as any, audit as any);
+  const svc = new RailTariffService(prisma as any, billing as any, audit as any, new RailNetworkService(prisma as any));
   const seedConsignment = (over: Record<string, any> = {}) => consignments.seed({
     companyId: 'A', consignmentNumber: 'RAIL-2026-00007', status: 'LOADING', clientName: 'Seriti Resources', corridor: 'Ore',
     plannedDeparture: new Date('2026-10-05T04:00:00Z'),

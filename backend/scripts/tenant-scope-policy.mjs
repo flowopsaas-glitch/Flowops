@@ -145,12 +145,27 @@ export const PLATFORM_MODELS = [
   // Per-user preferences, keyed by userId @unique. There is no companyId on
   // the row — the user carries the tenant, not the preference.
   'notificationPreference',
-  // Rail reference data: cancellation codes, corridor nodes and the ancillary
-  // service catalogue are industry-wide tables seeded once, not per tenant.
-  'railCancellationCode',
-  'railCorridorNode',
-  'railAncillaryServiceCatalog',
 ];
+
+/**
+ * Why the three rail reference tables are NOT in PLATFORM_MODELS.
+ *
+ * They used to be, on the stated grounds that they are "industry-wide tables
+ * seeded once, not per tenant" — true at the time, and true of their
+ * companyId, which is absent. But each of them carries a `networkId`, and
+ * `RailNetwork` carries a companyId, so a row in one of these tables does
+ * belong to a tenant: indirectly, through its network.
+ *
+ * Listing the MODEL here excused every query on it, including reads that
+ * crossed tenants — which is what four separate private `corridors()` helpers
+ * were doing, returning every operator's corridors and axle-load limits to
+ * every operator. The exemption that made that invisible outlived the fact it
+ * was written about.
+ *
+ * The three genuinely unscoped queries left on these tables are the
+ * "is the table seeded at all?" probes, and those are exempted by METHOD below
+ * rather than by model, so the excuse cannot spread.
+ */
 
 /**
  * Individual methods reviewed and accepted, keyed `file#method`.
@@ -359,13 +374,31 @@ export const METHOD_SCOPE = [
     file: 'src/rail/rail-slot.service.ts',
     method: 'yards',
     reason:
-      'Private. Reads the shared rail-yard catalogue, falling back to YARD_CATALOG when the table is empty. Shared reference data with no companyId.',
+      'Private. Reads the shared rail-yard catalogue, falling back to YARD_CATALOG when the table is empty. rail_yard_specs is the one rail reference table with neither a companyId nor a networkId, so it really is shared.',
   },
   {
-    file: 'src/rail/rail-weighbridge.service.ts',
+    file: 'src/rail/rail-change.service.ts',
+    method: 'codes',
+    reason:
+      'Counts the whole table to ask whether it is seeded at all — the ONLY condition under which the CANCELLATION_CODE_CATALOG fallback is served. It must not be network-scoped: the question is about the table, not about this tenant. The read above it IS scoped, and the fallback fires only when the scoped read is empty AND this count is zero, so a tenant on another network gets [] rather than the full annexure.',
+  },
+  {
+    file: 'src/rail/rail-tariff.service.ts',
     method: 'corridors',
     reason:
-      'Private. Reads the shared rail-corridor catalogue for axle-load limits, falling back to CORRIDOR_CATALOG. Shared reference data with no companyId.',
+      'Counts the whole table to ask whether it is seeded at all, for the same reason as rail-change#codes: the CORRIDOR_CATALOG fallback must not fire merely because this tenant has no corridors on their network. The read it guards is network-scoped via RailNetworkService.scopeFor.',
+  },
+  {
+    file: 'src/rail/rail-slot.service.ts',
+    method: 'corridors',
+    reason:
+      'Same seeded-table probe as rail-tariff#corridors. The callback into CORRIDOR_CATALOG is a bootstrap for an empty table, not a substitute for scoping: without this count, one operator seeding any corridor would hand every other operator the whole catalog, gauge and axle-load limits included.',
+  },
+  {
+    file: 'src/rail/rail-tariff.service.ts',
+    method: 'ancillaryRows',
+    reason:
+      'Same seeded-table probe as rail-tariff#corridors, for the Annexure 40 catalogue. Unscoped on purpose, and the scoped read it guards is what decides what the tenant actually sees.',
   },
 
   // ── Resolving a tenant before one is known ────────────────────────────────

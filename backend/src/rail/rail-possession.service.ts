@@ -13,6 +13,7 @@ import { CreatePossessionDto } from './dto/rail-possession.dto';
 import { CORRIDOR_CATALOG } from './catalog/corridors.catalog';
 import { CorridorIdentity } from './rail-reference';
 import { ACTIVE_CONSIGNMENT_STATUSES, ConflictScan, detectPossessionConflicts, isEffectivelyLocked, possessionLockedFrom } from './rail-possession.rules';
+import { RailNetworkService } from './rail-network.service';
 
 /**
  * Possession windows (Annual Plan / 60-day Locked / Ad-hoc Emergency) and automatic conflict detection
@@ -29,6 +30,7 @@ export class RailPossessionService {
     private readonly audit: AuditService,
     private readonly outbox: OutboxService,
     private readonly cronLock: CronLockService,
+    private readonly networks: RailNetworkService,
   ) {}
 
   private async assertEntitled(companyId: string): Promise<void> {
@@ -71,33 +73,12 @@ export class RailPossessionService {
    */
   private async corridorRows(companyId?: string, tx?: Prisma.TransactionClient) {
     const db = tx ?? this.prisma;
-    const networkId = companyId ? await this.defaultNetworkId(companyId, tx) : null;
-    const where = networkId
-      ? { isActive: true, OR: [{ networkId }, { networkId: null }] }
-      : { isActive: true };
-    return db.railCorridorNode.findMany({ where });
-  }
-
-  /**
-   * The tenant's default network, or null when there is none. Never throws.
-   *
-   * `scoped` rather than `withTenant`: when a caller already holds a
-   * transaction this joins it, and the network lookup stops being a second
-   * connection held inside the first.
-   */
-  private async defaultNetworkId(companyId: string, tx?: Prisma.TransactionClient): Promise<string | null> {
-    try {
-      // Inside a tenant context, so RLS is active on rail_networks: a tenant
-      // sees the shared presets and their own rows and nothing else.
-      return await this.prisma.scoped(companyId, tx, async (db: any) => {
-        const own = await db.railNetwork.findFirst({ where: { isDefault: true, companyId } });
-        if (own?.id) return own.id;
-        const preset = await db.railNetwork.findFirst({ where: { isDefault: true, companyId: null } });
-        return preset?.id ?? null;
-      });
-    } catch {
-      return null;
-    }
+    // `tx` is passed through so the network lookup joins the scan's
+    // transaction instead of opening a second one. A nested `withTenant`
+    // holds two pooled connections for one request and deadlocks once the
+    // pool is saturated — and it reads the network from a different snapshot
+    // than the windows it is about to scan against.
+    return db.railCorridorNode.findMany({ where: await this.networks.scopeFor(companyId, { isActive: true }, tx) });
   }
 
   private view<T extends { kind: any; startsAt: Date }>(w: T, now = new Date()) {

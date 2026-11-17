@@ -11,6 +11,7 @@ import { CORRIDOR_CATALOG } from './catalog/corridors.catalog';
 import { CorridorEnvelopeException, resolveCorridor } from './rail-reference';
 import { axleLoadBand } from './rail-envelope';
 import { deriveHold, evaluateOverload } from './rail-tariff.rules';
+import { RailNetworkService } from './rail-network.service';
 
 interface CorridorLimit {
   code: string; name: string; aliases: string[]; workbookRoutes: string[]; maxAxleLoadTonnes: number | null; dataStatus: RailDataStatus;
@@ -57,6 +58,7 @@ export class RailWeighbridgeService {
     private readonly prisma: PrismaService,
     private readonly billing: BillingService,
     private readonly audit: AuditService,
+    private readonly networks: RailNetworkService,
   ) {}
 
   private async assertEntitled(companyId: string): Promise<void> {
@@ -69,8 +71,29 @@ export class RailWeighbridgeService {
     return recordRailAudit(this.audit, this.logger, railAuditEntry(companyId, actor, action, target, metadata));
   }
 
-  private async corridors(): Promise<CorridorLimit[]> {
-    const rows = await this.prisma.railCorridorNode.findMany({ where: { isActive: true } });
+  /**
+   * The corridors on this tenant's network.
+   *
+   * The comment this replaced said the table "carries no companyId", which is
+   * true and was the wrong conclusion: it carries a networkId, and networks
+   * are tenant-owned. Reading it unfiltered returned every operator's
+   * corridors — including the axle-load limits that decide whether a load is
+   * held — to every operator.
+   */
+  private async corridors(companyId?: string, tx?: Prisma.TransactionClient): Promise<CorridorLimit[]> {
+    const where = await this.networks.scopeFor(companyId, { isActive: true }, tx);
+    const db = tx ?? this.prisma;
+    const rows = await db.railCorridorNode.findMany({ where });
+    // Serve the catalog ONLY when the table is unseeded. Falling back whenever
+    // the scoped query came back empty would be decoration: a tenant whose
+    // network has no corridors of its own would silently be weighed against
+    // the catalog's published limits — and those are not their network's
+    // limits. No corridor data means UNVERIFIED, which never passes and never
+    // holds, rather than a confident number borrowed from somewhere else.
+    if (!rows.length) {
+      const seeded = await db.railCorridorNode.count({ where: { isActive: true } });
+      if (seeded > 0) return [];
+    }
     const source: ReadonlyArray<{ code: string; name: string; aliases?: string[] | null; workbookRoutes?: string[] | null; maxAxleLoadTonnes?: number | null; envelopeExceptions?: unknown; dataStatus: RailDataStatus }> = rows.length ? rows : CORRIDOR_CATALOG;
     return source.map((c) => ({
       code: c.code, name: c.name, aliases: [...(c.aliases ?? [])], workbookRoutes: [...(c.workbookRoutes ?? [])], maxAxleLoadTonnes: c.maxAxleLoadTonnes ?? null, dataStatus: c.dataStatus,
@@ -98,12 +121,6 @@ export class RailWeighbridgeService {
       if (Number.isNaN(weighedAt.getTime())) throw new BadRequestException('weighedAt is not a valid date.');
       if (weighedAt.getTime() > now.getTime() + FUTURE_SKEW_MS) throw new BadRequestException('weighedAt cannot be in the future.');
     }
-
-    // Corridor limits are platform reference data — rail_corridor_nodes carries
-    // no companyId — so they are loaded outside the transaction. It keeps the
-    // transaction short, and only the pure `resolveCorridor` lookup depends on
-    // the consignment, not the fetch.
-    const corridorList = await this.corridors();
 
     // ONE context for the whole decision: read the consignment, record the
     // reading, re-derive the hold from every reading, write the hold.
@@ -162,6 +179,20 @@ export class RailWeighbridgeService {
       // A limit entered with the reading (the wagon's own rating) can only make it STRICTER — a
       // higher figure must never relax a published limit, or an overload could be typed away.
       // With no published corridor limit, an entered one stands alone (MANUAL); neither, no limit.
+      // The corridor limits are read here rather than before the transaction.
+      //
+      // They used to be fetched outside it, on the grounds that the table is
+      // reference data and the transaction should be short. That reasoning
+      // stopped holding when the fetch gained a network lookup: it opened a
+      // second tenant context, on a second connection, before the advisory
+      // lock was taken — so the limit came from one snapshot and the readings
+      // from another. A hold decided from a corridor limit that no longer
+      // matches the wagon it is applied to is the failure this whole method is
+      // built to prevent.
+      //
+      // It is also cheaper now: one connection instead of two, and the
+      // network lookup joins the transaction rather than opening one.
+      const corridorList = await this.corridors(companyId, tx);
       const corridor = resolveCorridor(corridorList, consignment.corridor);
       const cited = corridor?.dataStatus === 'VERIFIED' || corridor?.dataStatus === 'PARTIAL';
       const envelope = cited && corridor ? axleLoadBand(corridor.maxAxleLoadTonnes, corridor.envelopeExceptions) : null;

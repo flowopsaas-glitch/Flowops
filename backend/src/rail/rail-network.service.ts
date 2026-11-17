@@ -21,6 +21,19 @@ import { PrismaService } from '../prisma/prisma.service';
  *   The clock stops at the terminal rung. The final decision-maker is entitled
  *   to their full window before anyone refers the item onward.
  */
+/** The two reads of `defaultNetwork`, shared between the tx and non-tx paths. */
+async function defaultNetworkIn(db: Prisma.TransactionClient, tenant: string): Promise<RailNetwork | null> {
+  const own = await db.railNetwork.findFirst({
+    where: { isDefault: true, companyId: tenant },
+    orderBy: { createdAt: 'asc' },
+  });
+  if (own) return own;
+  return db.railNetwork.findFirst({
+    where: { isDefault: true, companyId: null },
+    orderBy: { createdAt: 'asc' },
+  });
+}
+
 @Injectable()
 export class RailNetworkService {
   constructor(private readonly prisma: PrismaService) {}
@@ -230,7 +243,7 @@ export class RailNetworkService {
    * changing whose escalation clock a report runs on. Read the tenant's own
    * default first, then fall back to the shared preset.
    */
-  async defaultNetwork(companyId?: string | null): Promise<RailNetwork | null> {
+  async defaultNetwork(companyId?: string | null, tx?: Prisma.TransactionClient): Promise<RailNetwork | null> {
     const tenant = RailNetworkService.tenantOf(companyId);
     // No tenant: only the shared presets are reachable, and that is the safe
     // failure the policy intends. There is no context to open — `withTenant('')`
@@ -246,17 +259,42 @@ export class RailNetworkService {
     // connections lets them disagree: the tenant's own default could be
     // created between the two, so a report resolves against a network the
     // first read had already said was not there.
-    return this.prisma.withTenant(tenant, async (tx) => {
-      const own = await tx.railNetwork.findFirst({
-        where: { isDefault: true, companyId: tenant },
-        orderBy: { createdAt: 'asc' },
-      });
-      if (own) return own;
-      return tx.railNetwork.findFirst({
-        where: { isDefault: true, companyId: null },
-        orderBy: { createdAt: 'asc' },
-      });
-    });
+    // `db` is the caller's transaction when there is one. Taking the network
+    // on a second connection is not wrong, but it is a second snapshot: a
+    // weighbridge decision that reads its corridor limit from one instant and
+    // its readings from another is a decision about a network that no longer
+    // quite matches the data it is applied to.
+    if (tx) return defaultNetworkIn(tx, tenant);
+    return this.prisma.withTenant(tenant, async (inner) => defaultNetworkIn(inner, tenant));
+  }
+
+  /**
+   * The WHERE fragment that confines a reference-table read to this tenant's
+   * network.
+   *
+   * Corridors, cancellation codes and the ancillary catalogue carry a
+   * `networkId`, not a `companyId`, and networks are tenant-owned — so these
+   * tables are NOT platform-wide, whatever the absence of a companyId
+   * suggests. Reading them with `{ isActive: true }` alone hands every tenant
+   * every network's catalogue: another operator's corridor names, aliases and
+   * workbook routes, and the envelope limits that go with them.
+   *
+   * Rows with a NULL network are still returned. Those were seeded before
+   * networks existed, and treating NULL as "not mine" rather than "not
+   * attributed yet" would empty the catalogue the moment this shipped.
+   *
+   * With no tenant, the result is presets only — never everything. That is the
+   * same safe direction `defaultNetwork` takes, and it is the opposite of what
+   * four separate private helpers did when handed an undefined companyId.
+   */
+  async scopeFor<T extends Record<string, unknown>>(
+    companyId?: string | null,
+    extra: T = {} as T,
+    tx?: Prisma.TransactionClient,
+  ): Promise<T & { networkId?: null; OR?: Array<{ networkId: string | null }> }> {
+    const network = await this.defaultNetwork(companyId, tx);
+    if (!network) return { ...extra, networkId: null };
+    return { ...extra, OR: [{ networkId: network.id }, { networkId: null }] };
   }
 
   /**
