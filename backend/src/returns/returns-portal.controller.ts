@@ -1,8 +1,10 @@
-import { Controller, Get, Post, Body, Param, Query, NotFoundException } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, Query, NotFoundException, BadRequestException } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
 import { Public } from '../common/decorators/public.decorator';
+import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
 
 /**
  * Consumer Returns Portal — PUBLIC endpoints (no auth required).
@@ -12,14 +14,49 @@ import { Public } from '../common/decorators/public.decorator';
  * 2. Track their return status
  * 3. Find nearest drop-off locations
  *
- * The QR code contains: https://app.flowop.work/returns/{trackingNumber}
- * When scanned, the customer lands on the returns form pre-filled with their order.
+ * WHAT IDENTIFIES A PARCEL HERE, AND WHY IT IS NOT THE TRACKING NUMBER
+ *
+ * The QR code and the return link contain
+ * `https://app.flowop.work/returns/{returnToken}`, where the token is the
+ * waybill's `liveTrackingToken` — random, unguessable, never printed on the
+ * parcel, and unique across every tenant.
+ *
+ * The tracking number cannot do that job. It is `FO<yy><6 digits>` off a
+ * per-company counter and is printed on the box, so it is both guessable and
+ * public: anyone who can read a label, or walk a sequence, can name one. It
+ * is accepted on the lookup routes for the customer who is typing a number
+ * they were given, and those routes are rate-limited accordingly — but they
+ * hand back a token, and only the token opens a return.
  */
+/**
+ * Per-route limits, because these routes are not equally exposed.
+ *
+ * The tracker is the real client: authenticated user id where there is one,
+ * else CF-Connecting-IP, else the left-most X-Forwarded-For hop (see
+ * ThrottlerProxyGuard). Behind Cloudflare + nginx the raw socket address is
+ * the tunnel's, so without that guard every customer would share one bucket
+ * and throttle each other.
+ *
+ * The limits are not uniform on purpose. A tracking number is `FO<yy><6
+ * digits>` allocated from a per-company count, so it is effectively a
+ * sequence: an attacker can walk it. A tracking token is 16 random hex-ish
+ * characters and cannot be walked at all. Enumeration gets the tight limit;
+ * the token gets a looser one, because a customer reloading their return page
+ * must not be locked out by their own refresh.
+ */
+const ENUMERABLE_LOOKUP = { limit: 10, ttl: 60_000 };
+const TOKEN_LOOKUP = { limit: 30, ttl: 60_000 };
+const WRITE = { limit: 5, ttl: 60_000 };
+
 @ApiTags('Returns Portal (Public)')
 @Public()
+@Throttle({ default: TOKEN_LOOKUP })
 @Controller('returns-portal')
 export class ReturnsPortalController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly trackingLinks: LiveTrackingLinkService,
+  ) {}
 
   /**
    * Resolve a tracking number to the single waybill it can only mean.
@@ -44,11 +81,17 @@ export class ReturnsPortalController {
    * collides gets a 404 instead — worse for them, and the only safe answer
    * available without knowing the tenant.
    *
-   * The durable fix is to key the portal on a globally unique, unguessable
-   * token (Waybill already carries `liveTrackingToken @unique`) instead of the
-   * printed tracking number. That changes the QR payload, so it is a product
-   * decision and out of scope here; this guard is the safe behaviour until
-   * then, and it is what makes the lookup below defensible.
+   * The durable fix is a globally unique, unguessable token, and it now
+   * exists: `return/:returnToken` resolves a `liveTrackingToken`, and only
+   * that token can open a return. This lookup remains for the customer who
+   * was given a tracking number rather than a link, and it answers with a
+   * token — so the enumerable route is a way to obtain the capability, never
+   * a way to exercise it.
+   *
+   * A customer whose number collides across companies still gets a 404 here.
+   * That is the only safe answer while the tenant is unknown, and it is not a
+   * dead end: the link sent with their order carries the token, which is
+   * unambiguous by construction.
    */
   //
   // THE GENERIC MUST BE CONSTRAINED, and it is worth saying why because the
@@ -85,9 +128,31 @@ export class ReturnsPortalController {
   }
 
   /**
+   * GET /returns-portal/return/:returnToken — the same view, keyed by token.
+   *
+   * This is where a QR or a link in an SMS lands, and it must be declared
+   * BEFORE the `:trackingNumber` route below: Nest matches in declaration
+   * order, and a leading `:trackingNumber` would swallow this path and read
+   * the token as a number — every return link 404s, silently, and nothing in
+   * a unit test that calls the method directly would notice.
+   *
+   * The token is also the one key here that cannot be enumerated, so it gets
+   * the looser class-level limit rather than the enumerable one.
+   */
+  @Get('return/:returnToken')
+  @ApiOperation({ summary: 'Get order info for returns by return token (public — from QR code)' })
+  async getOrderForReturnByToken(@Param('returnToken') returnToken: string) {
+    const waybill = await this.trackingLinks.resolveToken(returnToken);
+    if (!waybill) throw new NotFoundException('Order not found');
+
+    return this.buildReturnContext(waybill.id, waybill.companyId);
+  }
+
+  /**
    * GET /returns-portal/:trackingNumber — Get waybill info for return initiation
    */
   @Get(':trackingNumber')
+  @Throttle({ default: ENUMERABLE_LOOKUP })
   @ApiOperation({ summary: 'Get order info for returns (public — via QR code link)' })
   async getOrderForReturn(@Param('trackingNumber') trackingNumber: string) {
     const resolved = await this.resolveWaybillByTracking(trackingNumber, {
@@ -106,50 +171,89 @@ export class ReturnsPortalController {
         'That tracking number is used by more than one company. Please open the return link sent with your order.',
       );
     }
-    const waybill = resolved.waybill;
 
-    // Only allow returns on delivered orders
-    if (waybill.status !== 'DELIVERED') {
-      return {
-        error: true,
-        message: 'Returns can only be initiated for delivered orders.',
-        status: waybill.status,
-        trackingNumber: waybill.trackingNumber,
-      };
-    }
+    const context = await this.buildReturnContext(
+      resolved.waybill.id,
+      resolved.waybill.companyId,
+    );
+    return context ?? { error: true, message: 'Order not found.' };
+  }
 
-    // Check if return already exists.
-    //
-    // Scoped to the waybill's tenant. It was not before: the read left the
-    // whole table visible and relied entirely on `waybillId` happening to be
-    // unique per waybill — which it is not guaranteed to be, because the
-    // schema's only uniqueness on a return is its own id. Under strict RLS an
-    // unscoped read returns NOTHING, so this would have emptied the portal's
-    // "already requested" state rather than leaked it.
-    const existingReturn = await this.prisma.withTenant(waybill.companyId, (tx) =>
-      tx.return.findFirst({
+  /**
+   * Everything the return screen shows, resolved from a waybill the caller is
+   * already entitled to — by tracking number above, by token here.
+   *
+   * WHY IT RE-READS INSIDE THE TENANT
+   *
+   * Both entry points resolve a waybill with an unscoped read, because a
+   * tracking number or a token is the only thing a public caller can offer and
+   * neither names a tenant. That read is the lookup; it is not the load. What
+   * follows runs inside `withTenant`, so the address, the item and the
+   * company branding all come back through RLS rather than on the strength of
+   * one row having matched. If the two ever disagree, this returns nothing
+   * instead of serving another tenant's customer data.
+   */
+  private async buildReturnContext(waybillId: string, companyId: string) {
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const waybill = await tx.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: {
+          id: true, trackingNumber: true, status: true,
+          recipientName: true, recipientPhone: true, recipientAddress: true,
+          senderName: true, senderAddress: true,
+          description: true, weight: true, podDeliveredAt: true,
+          company: { select: { id: true, name: true, brandName: true, logoUrl: true, primaryColor: true, phone: true } },
+        },
+      });
+      if (!waybill) return null;
+
+      // Only allow returns on delivered orders
+      if (waybill.status !== 'DELIVERED') {
+        return {
+          error: true,
+          message: 'Returns can only be initiated for delivered orders.',
+          status: waybill.status,
+          trackingNumber: waybill.trackingNumber,
+        };
+      }
+
+      // Check if return already exists.
+      //
+      // Scoped to the waybill's tenant. It was not before: the read left the
+      // whole table visible and relied entirely on `waybillId` happening to be
+      // unique per waybill — which it is not guaranteed to be, because the
+      // schema's only uniqueness on a return is its own id. Under strict RLS an
+      // unscoped read returns NOTHING, so this would have emptied the portal's
+      // "already requested" state rather than leaked it.
+      const existingReturn = await tx.return.findFirst({
         where: { waybillId: waybill.id },
         select: { id: true, status: true, createdAt: true },
-      }),
-    );
+      });
 
-    return {
-      trackingNumber: waybill.trackingNumber,
-      waybillId: waybill.id,
-      recipient: { name: waybill.recipientName, phone: waybill.recipientPhone, address: waybill.recipientAddress },
-      sender: { name: waybill.senderName, address: waybill.senderAddress },
-      item: { description: waybill.description, weight: waybill.weight },
-      deliveredAt: waybill.podDeliveredAt,
-      company: {
-        id: waybill.company.id,
-        name: waybill.company.brandName || waybill.company.name,
-        logo: waybill.company.logoUrl,
-        color: waybill.company.primaryColor || '#3b82f6',
-        phone: waybill.company.phone,
-      },
-      existingReturn: existingReturn ? { id: existingReturn.id, status: existingReturn.status, createdAt: existingReturn.createdAt } : null,
-      canReturn: !existingReturn || existingReturn.status === 'CANCELLED',
-    };
+      return {
+        trackingNumber: waybill.trackingNumber,
+        recipient: { name: waybill.recipientName, phone: waybill.recipientPhone, address: waybill.recipientAddress },
+        sender: { name: waybill.senderName, address: waybill.senderAddress },
+        item: { description: waybill.description, weight: waybill.weight },
+        deliveredAt: waybill.podDeliveredAt,
+        company: {
+          id: waybill.company.id,
+          name: waybill.company.brandName || waybill.company.name,
+          logo: waybill.company.logoUrl,
+          color: waybill.company.primaryColor || '#3b82f6',
+          phone: waybill.company.phone,
+        },
+        existingReturn: existingReturn ? { id: existingReturn.id, status: existingReturn.status, createdAt: existingReturn.createdAt } : null,
+        canReturn: !existingReturn || existingReturn.status === 'CANCELLED',
+        // What the client sends back to act on this parcel. The tracking number
+        // got them this far; it must not also authorise the write, or the token
+        // is decoration. Minted on read because the QR endpoint is not the only
+        // way into `initiate`, and `ensureToken` will not disturb one that
+        // already exists. It joins this transaction — nesting `withTenant`
+        // would hold two pooled connections and deadlock under load.
+        returnToken: await this.trackingLinks.ensureToken(companyId, waybill.id, tx),
+      };
+    });
   }
 
   /**
@@ -157,18 +261,27 @@ export class ReturnsPortalController {
    */
   @Post('initiate')
   @ApiOperation({ summary: 'Customer initiates a return (public — from QR code flow)' })
+  @Throttle({ default: WRITE })
   async initiateReturn(@Body() body: {
-    waybillId: string;
+    returnToken: string;
     reason: string;
     description?: string;
     customerPhone: string;
     customerEmail?: string;
     preferredMethod?: 'PICKUP' | 'DROPOFF';
   }) {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { id: body.waybillId },
-      select: { id: true, trackingNumber: true, companyId: true, status: true, recipientName: true },
-    });
+    // The token is the only thing identifying the parcel, and it names its own
+    // tenant. This replaced a raw `waybillId` taken straight from the body,
+    // which was a cross-tenant write: any caller could name any waybill in any
+    // tenant and open a return against it, collect the recipient's name and
+    // phone off the response, and leave the real customer with a return they
+    // never asked for. No identifier the client can guess is a permission.
+    if (typeof body.returnToken !== 'string' || body.returnToken.trim() === '') {
+      // 400 rather than 404: the request is malformed, and saying "not found"
+      // for a missing field makes a client bug look like a wrong QR code.
+      throw new BadRequestException('A return token is required');
+    }
+    const waybill = await this.trackingLinks.resolveToken(body.returnToken);
 
     if (!waybill) throw new NotFoundException('Order not found');
     if (waybill.status !== 'DELIVERED') {
@@ -318,6 +431,7 @@ export class ReturnsPortalController {
    */
   @Get('qr/:trackingNumber')
   @ApiOperation({ summary: 'Generate return QR code data (for labels/emails)' })
+  @Throttle({ default: ENUMERABLE_LOOKUP })
   async getQrData(@Param('trackingNumber') trackingNumber: string) {
     const resolved = await this.resolveWaybillByTracking(trackingNumber, {
       id: true, trackingNumber: true, recipientName: true, companyId: true,
@@ -331,12 +445,25 @@ export class ReturnsPortalController {
     }
     const waybill = resolved.waybill;
 
-    const returnUrl = `https://app.flowop.work/returns/${trackingNumber}`;
+    // The QR carries the token, and lands on the token route above.
+    //
+    // Printed on a box, a token buys nothing over the number printed beside
+    // it — both are public the moment the parcel leaves the depot. The reason
+    // to key the URL on the token is the copy that is NOT printed: the same
+    // string goes into an SMS and an email, where it is the only thing
+    // standing between the recipient and anyone who guessed a tracking number.
+    // One artefact, one key, so the weak case cannot become the default.
+    //
+    // Re-minting is safe: `ensureToken` leaves an existing token alone, so
+    // reprinting a label cannot break a link already sent to that customer.
+    const returnToken = await this.trackingLinks.ensureToken(waybill.companyId, waybill.id);
+    const returnUrl = `https://app.flowop.work/returns/${returnToken}`;
 
     return {
       trackingNumber: waybill.trackingNumber,
       returnUrl,
       qrContent: returnUrl,
+      returnToken,
       recipientName: waybill.recipientName,
       instructions: [
         'Scan this QR code with your phone camera',

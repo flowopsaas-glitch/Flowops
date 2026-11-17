@@ -103,6 +103,22 @@ export const IDENTITY_FIELDS = [
    * companyId this read produced.
    */
   'tokenHash',
+  /**
+   * The waybill's tracking token — the capability behind both the public
+   * tracking page and the return portal.
+   *
+   * It is looked up globally, before a tenant is known, because the token is
+   * the only thing an unauthentified recipient has; `Waybill.companyId` is a
+   * column on the row the read returns, so there is nothing to set a context
+   * to until it does. Possession of the token is the entitlement, and every
+   * read and write that follows is scoped to the companyId this produced.
+   *
+   * Added so the two scanners agree. The isolation audit recognised the shape
+   * already and called it `identity`; the coverage scanner did not, and
+   * reported it `bare` — the same operation explained by one and flagged by
+   * the other, which is worse than either answer alone.
+   */
+  'liveTrackingToken',
 ];
 
 /**

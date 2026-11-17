@@ -1,5 +1,6 @@
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ReturnsPortalController } from './returns-portal.controller';
+import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
 
 /**
  * Consumer returns portal.
@@ -22,16 +23,29 @@ import { ReturnsPortalController } from './returns-portal.controller';
  *    recipient name, phone number and delivery address, served to anyone who
  *    asks. `resolveWaybillByTracking` refuses when the number is ambiguous;
  *    these tests are what stop that guard from being quietly removed.
+ *
+ * 3. WHAT AUTHORISES THE WRITE. A tracking number is a label, not a
+ *    permission — it is printed on the parcel and readable by everyone who
+ *    handles it. `initiate` therefore takes the waybill's
+ *    `liveTrackingToken`: random, never printed, and self-describing as to
+ *    tenant. The tests pin that down from the direction that matters — a
+ *    guessed or enumerated number must not be enough to open a return, and a
+ *    token must never be re-minted out from under a customer already holding
+ *    one.
  */
 
 const COMPANY = 'co-1';
 const OTHER = 'co-2';
+
+/** A token WAYBILL already holds. `flw_` + 16 hex, as the service mints them. */
+const TOKEN = 'flw-9f3c1a7e04b2d618';
 
 const WAYBILL = {
   id: 'wb-1',
   companyId: COMPANY,
   trackingNumber: 'FO25000001',
   status: 'DELIVERED',
+  liveTrackingToken: TOKEN,
   recipientName: 'Thandi Mokoena',
   recipientPhone: '0820000000',
   recipientAddress: '14 Oxford Road, Johannesburg',
@@ -75,11 +89,37 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
         const hit = waybills.filter((w) => (where?.trackingNumber ? w.trackingNumber === where.trackingNumber : true));
         return take ? hit.slice(0, take) : hit;
       },
+      // Matches on every field a caller actually filters by. A fake that only
+      // understood `id` would satisfy `ensureToken`'s read with the wrong row
+      // and the suite would pass while the real query would not.
       findFirst: async ({ where }: any = {}) =>
-        waybills.find((w) => (where?.id ? w.id === where.id : true)) ?? null,
+        waybills.find((w) =>
+          (where?.id === undefined || w.id === where.id) &&
+          (where?.companyId === undefined || w.companyId === where.companyId) &&
+          (where?.liveTrackingToken === undefined || w.liveTrackingToken === where.liveTrackingToken),
+        ) ?? null,
+      updateMany: async ({ where, data }: any = {}) => {
+        const hits = waybills.filter((w) =>
+          (where?.id === undefined || w.id === where.id) &&
+          (where?.companyId === undefined || w.companyId === where.companyId) &&
+          // `liveTrackingToken: null` is a real predicate here — the
+          // compare-and-swap that makes concurrent minting safe — not the
+          // "no filter" that an undefined field would mean.
+          (!('liveTrackingToken' in (where ?? {})) ||
+            (where.liveTrackingToken === null
+              ? w.liveTrackingToken == null
+              : w.liveTrackingToken === where.liveTrackingToken)),
+        );
+        for (const w of hits) Object.assign(w, data);
+        return { count: hits.length };
+      },
     },
     return: {
-      findFirst: async ({ where }: any = {}) => returns.find((r) => (where?.id ? r.id === where.id : true)) ?? null,
+      findFirst: async ({ where }: any = {}) =>
+        returns.find((r) =>
+          (where?.id === undefined || r.id === where.id) &&
+          (where?.waybillId === undefined || r.waybillId === where.waybillId),
+        ) ?? null,
       create: async ({ data }: any) => {
         const row = { id: `ret-${returns.length + 1}`, status: 'REQUESTED', ...data };
         returns.push(row);
@@ -133,11 +173,23 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
     __finished: finished,
     __unscoped: unscoped,
     __leaked: leaked,
+    __returns: returns,
+    __waybills: waybills,
+    __tx: tx,
   };
   return prisma;
 }
 
-const build = (prisma: any) => new ReturnsPortalController(prisma);
+/**
+ * The real LiveTrackingLinkService over the same fake prisma.
+ *
+ * Faking the collaborator would let the token rules — one format, never
+ * rotate, compare-and-swap on mint — drift out of the tests entirely. Those
+ * rules are the whole point of routing the write through a token, so they are
+ * exercised for real here.
+ */
+const build = (prisma: any) =>
+  new ReturnsPortalController(prisma, new LiveTrackingLinkService(prisma, {} as any));
 
 describe('ReturnsPortalController — resolving a tracking number to a tenant', () => {
   it('refuses when the tracking number belongs to more than one company', async () => {
@@ -207,16 +259,56 @@ describe('ReturnsPortalController — resolving a tracking number to a tenant', 
 });
 
 describe('ReturnsPortalController — what is scoped and what cannot be', () => {
-  it('scopes the existing-return read to the waybill’s tenant', async () => {
+  it('loads the return context inside the tenant the lookup resolved', async () => {
     // The lookup itself is bare by necessity — no companyId until the row is
     // read — so this asserts the shape precisely: exactly one bare statement,
-    // and the read that follows it is inside a context.
+    // and EVERY read that follows it, including the token mint, is inside that
+    // tenant's context rather than on the strength of one row having matched.
     const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
     await build(prisma).getOrderForReturn('FO25000001');
 
     expect(prisma.__leaked).toEqual([]);
     expect(prisma.__unscoped).toEqual(['waybill.findMany']);
-    expect(prisma.__finished).toEqual([['return.findFirst']]);
+    // One context, opened once, holding the waybill reload, the duplicate
+    // check and the token read. Not three transactions — see the note on
+    // `ensureToken` about nested `withTenant` exhausting the pool.
+    expect(prisma.__finished).toEqual([
+      ['waybill.findFirst', 'return.findFirst', 'waybill.findFirst'],
+    ]);
+    expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+  });
+
+  it('reloads the waybill under RLS rather than trusting the bare lookup', async () => {
+    // The unscoped lookup says "a row matches". It does not say the row is in
+    // the tenant this request goes on to act as. Here the lookup's answer and
+    // the tenant's own answer disagree — the scoped read sees nothing — and
+    // the endpoint must return nothing rather than fall back to the unscoped
+    // row it already has in hand.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    prisma.withTenant = jest.fn(async (companyId: string, fn: any) =>
+      companyId === COMPANY ? fn({ waybill: { findFirst: async () => null } }) : null,
+    );
+
+    const result: any = await build(prisma).getOrderForReturn('FO25000001');
+    expect(result).toEqual({ error: true, message: 'Order not found.' });
+  });
+
+  it('names the tenant in the reload, not just in the context', async () => {
+    // Defence in depth, asserted so it cannot be edited away as redundant.
+    // `withTenant` sets app.company_id, so RLS enforces the boundary on its
+    // own — and `warnIfRlsIsInert` exists precisely because that can be a
+    // superuser connection where policies are never consulted. The explicit
+    // `companyId` is what still holds if they are not, so it is asserted on
+    // the query rather than assumed from the wrapper.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    await build(prisma).getOrderForReturn('FO25000001');
+
+    // The FIRST read inside the tenant, specifically. The token mint that
+    // follows also carries a companyId, so `toHaveBeenCalledWith` would be
+    // satisfied by it alone and would not notice the reload dropping its
+    // filter — the trap a looser assertion falls straight into.
+    const [reloadArgs] = prisma.__tx.waybill.findFirst.mock.calls[0];
+    expect(reloadArgs.where).toEqual(expect.objectContaining({ companyId: COMPANY }));
   });
 
   it('checks for an open return and inserts it in ONE transaction', async () => {
@@ -227,7 +319,7 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
     // this is a latent outage as well as a race.
     const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
     const result: any = await build(prisma).initiateReturn({
-      waybillId: 'wb-1',
+      returnToken: TOKEN,
       reason: 'DAMAGED',
       customerPhone: '0820000000',
     } as any);
@@ -241,7 +333,7 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
   it('scopes the insert to the waybill’s company, not a caller-supplied one', async () => {
     const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
     await build(prisma).initiateReturn({
-      waybillId: 'wb-1',
+      returnToken: TOKEN,
       reason: 'DAMAGED',
       customerPhone: '0820000000',
     } as any);
@@ -255,7 +347,7 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
       returns: [{ id: 'ret-existing', waybillId: 'wb-1', status: 'REQUESTED', companyId: COMPANY }],
     });
     const result: any = await build(prisma).initiateReturn({
-      waybillId: 'wb-1',
+      returnToken: TOKEN,
       reason: 'DAMAGED',
       customerPhone: '0820000000',
     } as any);
@@ -316,7 +408,7 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
       waybills: [{ ...WAYBILL, status: 'IN_TRANSIT' }],
     });
     const result: any = await build(prisma).initiateReturn({
-      waybillId: 'wb-1',
+      returnToken: TOKEN,
       reason: 'DAMAGED',
       customerPhone: '0820000000',
     } as any);
@@ -324,5 +416,235 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
     expect(result.error).toBe(true);
     // Rejected before any context is opened — nothing to roll back.
     expect(prisma.__finished).toEqual([]);
+  });
+});
+
+describe('ReturnsPortalController — what authorises the write', () => {
+  it('refuses a body that names a waybill instead of presenting a token', async () => {
+    // THE REGRESSION. `initiate` used to take `waybillId` straight from the
+    // request body, which made it a cross-tenant write: name any waybill in
+    // any company, open a return against it, and read the recipient's name
+    // and phone off the response. A tracking number or an id the caller can
+    // supply is not a permission, so neither is accepted any more.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+
+    await expect(
+      build(prisma).initiateReturn({
+        waybillId: 'wb-1',
+        reason: 'DAMAGED',
+        customerPhone: '0820000000',
+      } as any),
+    ).rejects.toThrow(BadRequestException);
+
+    expect(prisma.__returns).toEqual([]);
+    expect(prisma.__finished).toEqual([]);
+  });
+
+  it('does not treat a missing token as "whichever waybill comes first"', async () => {
+    // The failure mode this guards is Prisma's, not ours: `where: { field:
+    // undefined }` is NO FILTER rather than `IS NULL`, so an absent token
+    // would match an arbitrary row and hand the caller a return against a
+    // parcel they never named — worse than the raw-id lookup it replaced,
+    // which at least required knowing which row to ask for. Same for the
+    // empty string and for whitespace, which must not be normalised away.
+    for (const token of [undefined, null, '', '   ']) {
+      const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+      await expect(
+        build(prisma).initiateReturn({
+          returnToken: token,
+          reason: 'DAMAGED',
+          customerPhone: '0820000000',
+        } as any),
+      ).rejects.toThrow(BadRequestException);
+      expect(prisma.__returns).toEqual([]);
+    }
+  });
+
+  it("does not resolve a token to another tenant's waybill", async () => {
+    // Two tenants, two tokens. `resolveToken` is unscoped by construction —
+    // the token is the only way in — so what makes it safe is that the token
+    // is looked up globally and is unique. Assert it returns the row whose
+    // token it is, not the first row in the table.
+    const prisma = makeTwoView({
+      waybills: [
+        { ...WAYBILL, id: 'wb-1', companyId: COMPANY, liveTrackingToken: 'flw-co1token000000a' },
+        { ...WAYBILL, id: 'wb-2', companyId: OTHER, liveTrackingToken: 'flw-co2token000000b' },
+      ],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken('flw-co2token000000b');
+
+    expect(result.trackingNumber).toBe('FO25000001');
+    expect(prisma.withTenant).toHaveBeenCalledWith(OTHER, expect.any(Function));
+    expect(prisma.__waybills.find((w: any) => w.id === 'wb-2').liveTrackingToken)
+      .toBe('flw-co2token000000b');
+  });
+
+  it('404s on a token that matches nothing, and writes nothing', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+
+    await expect(
+      build(prisma).initiateReturn({
+        returnToken: 'flw-notarealtoken',
+        reason: 'DAMAGED',
+        customerPhone: '0820000000',
+      } as any),
+    ).rejects.toThrow(NotFoundException);
+
+    expect(prisma.__returns).toEqual([]);
+  });
+
+  it('takes the tenant from the token, never from the caller', async () => {
+    // The whole point of routing the write through a token: the tenant is
+    // derived, not supplied. If a future change reintroduces a body field
+    // that can steer the insert, this assertion is what catches it.
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, companyId: OTHER, liveTrackingToken: 'flw-othercotoken1234' }],
+    });
+
+    await build(prisma).initiateReturn({
+      returnToken: 'flw-othercotoken1234',
+      reason: 'DAMAGED',
+      customerPhone: '0820000000',
+    } as any);
+
+    expect(prisma.withTenant).toHaveBeenCalledWith(OTHER, expect.any(Function));
+    expect(prisma.__returns[0].companyId).toBe(OTHER);
+  });
+
+  it('refuses when the waybill was not delivered, with nothing to roll back', async () => {
+    // A token is permission to act on a parcel; it is not permission to act
+    // on it in any state. Returns open against delivered orders only.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, status: 'IN_TRANSIT' }] });
+    const result: any = await build(prisma).initiateReturn({
+      returnToken: TOKEN,
+      reason: 'DAMAGED',
+      customerPhone: '0820000000',
+    } as any);
+
+    expect(result.error).toBe(true);
+    expect(prisma.__returns).toEqual([]);
+  });
+});
+
+describe('ReturnsPortalController — the token itself', () => {
+  it('mints a token for a waybill that has none, and keeps it', async () => {
+    // Rotation is the trap. `liveTrackingToken` is one column shared by the
+    // live-tracking link and the return label, so re-minting on every read
+    // would silently break whichever link the customer is already holding.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
+    const controller = build(prisma);
+
+    const first: any = await controller.getOrderForReturn('FO25000001');
+    const second: any = await controller.getOrderForReturn('FO25000001');
+
+    expect(first.returnToken).toMatch(/^flw_[0-9a-f]{16}$/);
+    expect(second.returnToken).toBe(first.returnToken);
+  });
+
+  it('converges on one token when two labels are minted at once', async () => {
+    // Both callers read "no token" and both try to write. The loser's
+    // `updateMany` matches no row — it is a compare-and-swap on
+    // `liveTrackingToken IS NULL` — so it re-reads and returns the winner's
+    // token instead of its own. Without that, the first QR code printed
+    // would resolve to nothing forever.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
+    const controller = build(prisma);
+
+    const [a, b] = await Promise.all([
+      controller.getOrderForReturn('FO25000001'),
+      controller.getOrderForReturn('FO25000001'),
+    ]);
+
+    expect((a as any).returnToken).toBe((b as any).returnToken);
+    expect(prisma.__waybills.filter((w) => w.liveTrackingToken).length).toBe(1);
+  });
+
+  it('opens the same view from a token as from a tracking number', async () => {
+    // The QR and the SMS land here. Same payload, so the client has one
+    // shape to render regardless of how the customer arrived.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+
+    expect(result.trackingNumber).toBe('FO25000001');
+    expect(result.recipient.name).toBe('Thandi Mokoena');
+    expect(result.returnToken).toBe(TOKEN);
+    expect(prisma.withTenant).toHaveBeenCalledWith(COMPANY, expect.any(Function));
+  });
+
+  it('404s on an unknown token without opening a tenant', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    await expect(build(prisma).getOrderForReturnByToken('flw-nope')).rejects.toThrow(NotFoundException);
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+  });
+
+  it('puts the token in the QR, not the tracking number', async () => {
+    // Printed on a box the token buys nothing over the number printed beside
+    // it. The reason to key the URL on it is the copy that is not printed —
+    // the same string goes into an SMS and an email, where a guessable
+    // tracking number is the only other thing a customer could be sent.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const result: any = await build(prisma).getQrData('FO25000001');
+
+    expect(result.returnUrl).toBe(`https://app.flowop.work/returns/${TOKEN}`);
+    expect(result.qrContent).toBe(result.returnUrl);
+    expect(result.returnUrl).not.toContain('FO25000001');
+  });
+});
+
+describe('ReturnsPortalController — rate limits', () => {
+  // The limit that actually applies: a method's own `@Throttle` when it has
+  // one, otherwise the class-level default it inherits. Reading only the
+  // method would report `undefined` for every route that relies on the class
+  // default — and would quietly pass a comparison against it.
+  const limitOn = (proto: any, method: string) =>
+    (Reflect.getMetadata('THROTTLER:LIMITdefault', proto[method]) ??
+      Reflect.getMetadata('THROTTLER:LIMITdefault', ReturnsPortalController)) as number;
+
+  it('throttles the enumerable lookups tighter than the token lookup', async () => {
+    // The limits differ because the keys differ. A tracking number is
+    // `FO<yy><6 digits>` off a per-company counter and can be walked; a token
+    // is 16 random hex characters and cannot. Asserting the relationship
+    // rather than the constants means tightening one does not silently make
+    // it the looser of the two.
+    const proto = ReturnsPortalController.prototype as any;
+
+    expect(limitOn(proto, 'getOrderForReturn')).toBeLessThan(limitOn(proto, 'getOrderForReturnByToken')!);
+    expect(limitOn(proto, 'getQrData')).toBeLessThan(limitOn(proto, 'getOrderForReturnByToken')!);
+  });
+
+  it('gives the write the tightest limit of all', async () => {
+    // A return is a real-world consequence: a truck is dispatched. It should
+    // be the hardest thing on this controller to do repeatedly.
+    const proto = ReturnsPortalController.prototype as any;
+    expect(limitOn(proto, 'initiateReturn')).toBeLessThan(limitOn(proto, 'getOrderForReturn')!);
+  });
+
+  it('registers the token route before the wildcard that would swallow it', async () => {
+    // Nest matches routes in DECLARATION order, so `@Get(':trackingNumber')`
+    // declared first answers `/returns-portal/return/flw-...` — the token is
+    // read as a tracking number, the lookup finds nothing, and every QR code
+    // and return link 404s. Nothing in a unit test that calls the method
+    // directly can see this, so assert the registration order itself.
+    const proto = ReturnsPortalController.prototype as any;
+    const paths = Object.getOwnPropertyNames(proto)
+      .filter((m) => m !== 'constructor' && typeof proto[m] === 'function')
+      .map((m) => Reflect.getMetadata('path', proto[m]) as string | undefined)
+      .filter((p): p is string => typeof p === 'string');
+
+    const tokenRoute = paths.indexOf('return/:returnToken');
+    const wildcard = paths.indexOf(':trackingNumber');
+
+    expect(tokenRoute).toBeGreaterThanOrEqual(0);
+    expect(tokenRoute).toBeLessThan(wildcard);
+  });
+
+  it('leaves no public route on this controller unthrottled', async () => {
+    // The class-level default catches routes added later. This asserts the
+    // default exists, so a new endpoint inherits a limit instead of the
+    // 600/min global one, which is far too generous for an unauthenticated
+    // surface.
+    const cls = Reflect.getMetadata('THROTTLER:LIMITdefault', ReturnsPortalController);
+    expect(typeof cls).toBe('number');
+    expect(cls).toBeLessThan(600);
   });
 });

@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { ConfigService } from '@nestjs/config';
 import { v4 as uuid } from 'uuid';
+import type { Prisma } from '@prisma/client';
 
 /**
  * CUSTOMER LIVE TRACKING — "Your driver is 3 stops away"
@@ -66,6 +67,76 @@ export class LiveTrackingLinkService {
   ) {}
 
   /**
+   * One format, one place. The token is a bearer capability — anyone holding
+   * it can view the parcel and its customer — so length and randomness are the
+   * only thing standing between a customer and a stranger reading their
+   * delivery address. Two callers minting their own would inevitably drift.
+   */
+  private mintToken(): string {
+    return `flw_${uuid().replace(/-/g, '').slice(0, 16)}`;
+  }
+
+  /**
+   * The waybill's tracking token, minting one only if it has none.
+   *
+   * WHY IT NEVER ROTATES
+   *
+   * `generateLink` overwrites the token on every call, which is right for a
+   * tracking link the operator is deliberately reissuing. It is wrong for a
+   * return label. The column is single-slot and shared, so re-minting here
+   * would silently break every link already handed out: the customer's live
+   * tracking URL starts 404ing the moment someone reprints a return label for
+   * the same parcel, and vice versa. Two printed artefacts, one token, so the
+   * token has to be stable once it exists.
+   *
+   * WHY THE WRITE IS CONDITIONAL
+   *
+   * Two labels printed at once both read "no token" and both mint. A plain
+   * update means the second write wins and the first QR code — already stuck
+   * to a parcel — resolves to nothing forever. The update is therefore
+   * `WHERE liveTrackingToken IS NULL`: the loser's write matches no row, and
+   * it re-reads whichever token won instead.
+   *
+   * WHY IT TAKES A `tx`
+   *
+   * `withTenant` opens a real interactive transaction, and Prisma pins one to
+   * a single pooled connection — so calling it from inside another
+   * `withTenant` holds two connections for one request and deadlocks once the
+   * pool is saturated. Every caller that mints a token is already inside a
+   * transaction, so `scoped` joins theirs when there is one and opens one
+   * only at the outermost point.
+   */
+  async ensureToken(
+    companyId: string,
+    waybillId: string,
+    tx?: Prisma.TransactionClient,
+  ): Promise<string | null> {
+    return this.prisma.scoped(companyId, tx, async (db) => {
+      const waybill = await db.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: { id: true, liveTrackingToken: true },
+      });
+      if (!waybill) return null;
+      if (waybill.liveTrackingToken) return waybill.liveTrackingToken;
+
+      const token = this.mintToken();
+      const claimed = await db.waybill.updateMany({
+        where: { id: waybillId, companyId, liveTrackingToken: null },
+        data: { liveTrackingToken: token },
+      });
+      if (claimed.count > 0) return token;
+
+      // Lost the race by a row that committed in between. Theirs is the token
+      // now, and returning ours would mint a QR code that never resolves.
+      const after = await db.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: { liveTrackingToken: true },
+      });
+      return after?.liveTrackingToken ?? null;
+    });
+  }
+
+  /**
    * Generate a live tracking link for a waybill.
    * Creates a unique token and optionally sends it via SMS/WhatsApp.
    */
@@ -84,7 +155,7 @@ export class LiveTrackingLinkService {
       if (!waybill) throw new Error('Waybill not found');
 
       // Generate unique tracking token
-      const token = `flw_${uuid().replace(/-/g, '').slice(0, 16)}`;
+      const token = this.mintToken();
 
       // Persist the token. This used to be `data: { liveTrackingToken: token } as
       // any` — the cast silenced the fact that the column did not exist, so the
@@ -112,6 +183,48 @@ export class LiveTrackingLinkService {
    * Get live tracking data for a public tracking link.
    * No authentication required — token-based access.
    */
+  /**
+   * Who does this token belong to?
+   *
+   * The token-to-tenant step for callers that need to act, not just render.
+   * `getTrackingData` is a display DTO — it deliberately carries no ids, and
+   * deriving a tenant from it would mean inferring one from a rendered string.
+   * This returns the minimum a write path needs: the row, its tenant, and
+   * enough state to decide whether the action is allowed.
+   *
+   * Unscoped by construction: a token is the only way in, and the tenant is
+   * the answer rather than a filter.
+   */
+  async resolveToken(token: string): Promise<{
+    id: string;
+    companyId: string;
+    trackingNumber: string;
+    status: string;
+    recipientName: string;
+  } | null> {
+    // Refuse a missing token before it reaches the query.
+    //
+    // Prisma reads `where: { liveTrackingToken: undefined }` as NO FILTER, not
+    // as "is null" — so a body carrying no token at all would return an
+    // arbitrary waybill rather than none, and the caller would be handed
+    // permission over a parcel they never named. That is strictly worse than
+    // the raw-id lookup this replaced, which at least required the attacker
+    // to know which row they wanted. A capability check that fails open on
+    // absent input is not a capability check.
+    if (typeof token !== 'string' || token.trim() === '') return null;
+
+    return this.prisma.waybill.findFirst({
+      where: { liveTrackingToken: token },
+      select: {
+        id: true,
+        companyId: true,
+        trackingNumber: true,
+        status: true,
+        recipientName: true,
+      },
+    });
+  }
+
   async getTrackingData(token: string): Promise<LiveTrackingData | null> {
     const waybill = await this.prisma.waybill.findFirst({
       where: { liveTrackingToken: token },

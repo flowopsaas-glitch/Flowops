@@ -232,6 +232,67 @@ export class SampleService {
   assert.equal(finding.class, 'rls-protected');
 });
 
+test('an operation inside scoped() is classified as RLS-protected', () => {
+  // `scoped` is the tenant primitive for a helper that may or may not already
+  // be inside a transaction: it joins the caller's tx when there is one and
+  // opens a withTenant when there is not. Either way app.company_id is set.
+  //
+  // The defect this catches is quieter than a misclassification. Before
+  // `scoped` was recognised, these operations were not flagged — an explicit
+  // companyId in the where clause sent them down the "already scoped: nothing
+  // to decide" short-circuit, so they were skipped before any rule ran. The
+  // audit stayed green and the operations went uncounted, which is the worst
+  // possible outcome for a scanner whose job is to have an opinion.
+  const result = auditSnippet(`
+export class SampleService {
+  async updateThing(id: string, companyId: string, data: any) {
+    return this.prisma.scoped(companyId, undefined, async (db) => {
+      return db.thing.update({ where: { id }, data });
+    });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'expected the update to be reported, not silently skipped');
+  assert.equal(finding.class, 'rls-protected');
+});
+
+test('a scoped() block that reuses a caller transaction is still a tenant context', () => {
+  // The tx form: no new transaction is opened, but the body runs inside the
+  // caller's, where app.company_id is already set.
+  const result = auditSnippet(`
+export class SampleService {
+  async updateThing(id: string, companyId: string, data: any, tx: any) {
+    return this.prisma.scoped(companyId, tx, async (db) => {
+      return db.thing.update({ where: { id }, data });
+    });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'expected the update to be reported');
+  assert.equal(finding.class, 'rls-protected');
+});
+
+test('an operation AFTER the scoped block is not excused by it', () => {
+  const result = auditSnippet(`
+export class SampleService {
+  async updateThing(id: string, companyId: string, data: any) {
+    await this.prisma.scoped(companyId, undefined, async (db) => {
+      await db.thing.findFirst({ where: { id } });
+    });
+    return this.prisma.thing.update({ where: { id }, data });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'thing' && f.op === 'update');
+  assert.ok(finding, 'expected the update to be reported');
+  assert.notEqual(finding.class, 'rls-protected');
+});
+
 test('an operation AFTER the withTenant block is not excused by it', () => {
   const result = auditSnippet(`
 export class SampleService {
