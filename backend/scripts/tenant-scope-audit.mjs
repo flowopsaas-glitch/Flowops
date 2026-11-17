@@ -571,6 +571,24 @@ function tenantBoundMethods(source, ranges) {
   return names;
 }
 
+/**
+ * Methods this script declined to judge, and why that does not make their
+ * policy entries dead.
+ *
+ * The early exit below skips any operation outside a tenant context whose
+ * where clause names `companyId` — on the assumption that the clause is doing
+ * the scoping. That assumption does not hold for `companyId: null`: selecting
+ * rows WITH companyId NULL is how a platform-owned row is read, and it scopes
+ * nothing to a tenant. Such a method produces no finding here at all, so its
+ * METHOD_SCOPE entry would look dead and get deleted — while
+ * tenant-context-coverage.mjs, which does not make that assumption, still
+ * reports the operation and still needs the entry to classify it.
+ *
+ * Recording the skip lets the dead-entry check tell the two apart, the same way
+ * `filesOutsideScan` already does for whole files.
+ */
+const methodsNotJudged = new Set();
+
 const allTsFiles = walk(ROOT);
 const files = allTsFiles.filter((f) => /\.service\.ts$/.test(f));
 // Files that exist but sit outside this script's scan set. A policy entry
@@ -631,7 +649,10 @@ for (const file of files) {
     // fix for the blind spot (widening OPS was — mutation testing confirms it).
     // It keeps this rule honest about a call shape it was not written for, so
     // a future edit to the pattern cannot start matching the coercion.
-    if (!inTenant && where && /companyId/.test(where)) continue; // already scoped: nothing to decide
+    if (!inTenant && where && /companyId/.test(where)) {
+      methodsNotJudged.add(`${rel}#${name}`);
+      continue; // already scoped: nothing to decide
+    }
 
     const reviewed = reviewedByMethod.get(`${rel}#${name}`);
 
@@ -723,7 +744,10 @@ const deadEntries = [
     (p) => `file ${p.file}`,
   ),
   ...METHOD_SCOPE.filter(
-    (p) => !usedMethods.has(`${p.file}#${p.method}`) && !filesOutsideScan.has(p.file),
+    (p) =>
+      !usedMethods.has(`${p.file}#${p.method}`) &&
+      !filesOutsideScan.has(p.file) &&
+      !methodsNotJudged.has(`${p.file}#${p.method}`),
   ).map((p) => `method ${p.file}#${p.method}`),
 ];
 
