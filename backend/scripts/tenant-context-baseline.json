@@ -1,7 +1,7 @@
 {
-  "_why": "Bare tenant operations per module, at the time this was recorded. The invariant enforced by --check is that the TOTAL may never rise. Re-record only when coverage has genuinely improved, and say how in the commit.",
+  "_why": "Bare tenant operations per module, at the time this was recorded. The invariant enforced by --check is that the TOTAL may never rise. Re-record only when coverage has genuinely improved, and say how in the commit. Re-recorded 2026-11-17: rail-network's three bare reads (roleLabel, defaultNetwork x2) now run inside withTenant; the remaining no-tenant preset read in defaultNetwork is exempt in tenant-scope-policy.mjs with its reason. Rail is 0 bare \u2014 all twelve rail services are done.",
   "recorded": "2026-11-17",
-  "total": 58,
+  "total": 55,
   "byModule": {
     "auth": 1,
     "booking-portal": 1,
@@ -14,7 +14,7 @@
     "geocoding": 5,
     "market-trends": 2,
     "push": 1,
-    "rail": 3,
+    "rail": 0,
     "routing": 5,
     "sla": 4,
     "smart-routing": 5,

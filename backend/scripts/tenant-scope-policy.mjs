@@ -315,10 +315,29 @@ export const METHOD_SCOPE = [
   // no companyId to filter on, and adding one would mean storing the same
   // corridor once per tenant and letting them drift apart.
   {
+    // `rungs`, not `ladderFor`: the read moved into a private helper so both
+    // ladderFor and the rung lookups share one boundary, and the policy entry
+    // has to name the method that actually issues the query.
     file: 'src/rail/rail-network.service.ts',
-    method: 'ladderFor',
+    method: 'rungs',
     reason:
-      'Rail escalation ladders are shared reference data keyed by network, not by tenant. Falls back to the built-in ladder when none is configured.',
+      'Rail escalation ladders are keyed by network, not by tenant, and rail_escalation_rungs has no companyId ' +
+      'column — there is nothing to put in the where clause. Visibility is inherited from the parent network instead ' +
+      '(the rung policy is an EXISTS against rail_networks), so the boundary has to be the connection: the method ' +
+      'takes companyId and opens withTenant around the read, and that branch is counted contextualised, not by this ' +
+      'entry. Without the context a tenant-owned network\'s rungs are invisible and the caller degrades silently to ' +
+      'the built-in Transnet ladder — a tenant\'s escalation clock running on Transnet\'s thresholds. Only the ' +
+      'no-tenant branch is exempt, and it can reach nothing but rows whose network is shared.',
+  },
+  {
+    file: 'src/rail/rail-network.service.ts',
+    method: 'defaultNetwork',
+    reason:
+      'Resolves the network assumed when a report names none. With a tenant it opens withTenant(companyId) and both ' +
+      'reads are counted contextualised, not by this exemption. Only the no-tenant branch is exempt: it filters ' +
+      '`companyId: null`, so it can return nothing but the shared platform presets, and there is no tenant to open a ' +
+      'context for — `withTenant("")` refuses to run rather than isolate nothing. Phase 2 safe: ' +
+      'app_tenant_guard_shared admits NULL-companyId rows with no context set, so the presets stay reachable.',
   },
   {
     file: 'src/rail/rail-slot.service.ts',

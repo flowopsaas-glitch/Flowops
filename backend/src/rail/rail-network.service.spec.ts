@@ -1,6 +1,6 @@
 import { Test } from '@nestjs/testing';
 import { RailNetworkService } from './rail-network.service';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, assertCompanyId } from '../prisma/prisma.service';
 
 /**
  * Rail networks and their escalation ladders.
@@ -18,26 +18,91 @@ import { PrismaService } from '../prisma/prisma.service';
  * nothing and should not have been made.
  */
 
-/** Minimal Prisma exposing only what the resolver reads. */
-function makePrisma(rungs: any[] = [], networks: any[] = []) {
-  const state = { rungs, networks };
-  return {
-    prisma: {
-      railEscalationRung: {
-        findMany: async ({ where, orderBy }: any) => {
-          const rows = state.rungs.filter((r) => !where?.networkId || r.networkId === where.networkId);
-          const spec = Array.isArray(orderBy) ? orderBy[0] : orderBy;
-          const [[field, dir]] = Object.entries(spec ?? { afterHours: 'asc' }) as [string, string][];
-          return [...rows].sort((a, b) => (dir === 'desc' ? b[field] - a[field] : a[field] - b[field]));
-        },
-      },
-      railNetwork: {
-        findFirst: async ({ where }: any) =>
-          state.networks.find((n) => (where?.isDefault ? n.isDefault : true)) ?? null,
-      },
-    } as unknown as PrismaService,
-    state,
+/**
+ * A Prisma fake that behaves the way the database actually does.
+ *
+ * Both tables this service reads sit behind `app_tenant_guard_shared`:
+ *
+ *   companyId IS NULL OR companyId = app_tenant()
+ *     OR (app_tenant() IS NULL AND NOT rls_strict)
+ *
+ * so a row with a NULL companyId is shared platform data — visible inside
+ * every tenant and with no tenant at all — and a row owned by a tenant is
+ * visible only inside that tenant's context. The fake enforces this from the
+ * CONNECTION, not from the WHERE clause, because that is where the real
+ * policy is applied and it is the only way a test can tell a scoped read from
+ * an unscoped read that happens to carry the right id.
+ *
+ * It models the STRICT branch: with no context open, tenant-owned rows are
+ * invisible. That is Phase 2. A fake modelling the lax branch would let a
+ * test pass today and mean nothing the day `rls_strict` is switched on,
+ * which is the exact gap this whole service is being hardened against.
+ */
+function fakePrisma(seed: { rungs?: any[]; networks?: any[] } = {}) {
+  const rungs = seed.rungs ?? [];
+  const networks = seed.networks ?? [];
+  /** Every context opened, in order — asserted on directly. */
+  const opened: string[] = [];
+  let current: string | null = null;
+
+  const shared = (row: any) => row.companyId === null || row.companyId === undefined;
+  const guard = (row: any) => (current === null ? shared(row) : shared(row) || row.companyId === current);
+
+  const matches = (row: any, where: any = {}): boolean => {
+    for (const [key, val] of Object.entries(where)) {
+      if (val === undefined) continue;
+      if (key === 'OR') {
+        if (!Array.isArray(val) || !val.some((clause: any) => matches(row, clause))) return false;
+        continue;
+      }
+      if (row[key] !== val) return false;
+    }
+    return true;
   };
+
+  const tx = {
+    railEscalationRung: {
+      findMany: jest.fn(async ({ where, orderBy }: any = {}) => {
+        const rows = rungs.filter((r) => guard(r) && matches(r, where));
+        const spec = Array.isArray(orderBy) ? orderBy[0] : orderBy;
+        const [[field, dir]] = Object.entries(spec ?? { afterHours: 'asc' }) as [string, string][];
+        return [...rows].sort((a, b) => (dir === 'desc' ? b[field] - a[field] : a[field] - b[field]));
+      }),
+    },
+    railNetwork: {
+      findFirst: jest.fn(async ({ where }: any = {}) => networks.find((n) => guard(n) && matches(n, where)) ?? null),
+    },
+  };
+
+  const withTenant = jest.fn(async (companyId: string, fn: any) => {
+    // The production guard, imported rather than reimplemented: an empty
+    // tenant must refuse to run, not silently isolate nothing.
+    assertCompanyId(companyId);
+    opened.push(companyId);
+    const previous = current;
+    current = companyId;
+    try {
+      return await fn(tx);
+    } finally {
+      current = previous;
+    }
+  });
+
+  return {
+    ...tx,
+    withTenant,
+    /**
+     * Sits next to `withTenant` deliberately. A double that defines one
+     * without the other is a trap: a service that adopts `scoped` throws
+     * "scoped is not a function", and where the call sits inside a try/catch
+     * the effect simply never happens and the test reports a domain bug
+     * instead of a missing stub. The repo's parity check fails the build on
+     * exactly that.
+     */
+    scoped: async (companyId: string, tx2: any, fn: any) =>
+      tx2 ? fn(tx2) : withTenant(companyId, fn),
+    opened,
+  } as any;
 }
 
 const rung = (over: Record<string, any>) => ({
@@ -56,11 +121,17 @@ const rung = (over: Record<string, any>) => ({
 });
 
 async function build(rungs: any[] = [], networks: any[] = []) {
-  const { prisma } = makePrisma(rungs, networks);
+  return (await buildWith(rungs, networks)).svc;
+}
+
+/** As `build`, but hands back the fake so a test can assert on which tenant
+ *  contexts were opened — the mechanism, not just the outcome. */
+async function buildWith(rungs: any[] = [], networks: any[] = []) {
+  const prisma = fakePrisma({ rungs, networks });
   const mod = await Test.createTestingModule({
     providers: [RailNetworkService, { provide: PrismaService, useValue: prisma }],
   }).compile();
-  return mod.get(RailNetworkService);
+  return { svc: mod.get(RailNetworkService), prisma };
 }
 
 describe('RailNetworkService — the Transnet ladder is reproduced exactly', () => {
@@ -191,23 +262,7 @@ describe('RailNetworkService — the default network is tenant-scoped', () => {
    * shared platform preset, and never another tenant's.
    */
   function svcWith(networks: Array<Record<string, unknown>>) {
-    const prisma = {
-      railNetwork: {
-        // Mirrors the real two-step read: honour companyId, then fall back to
-        // the shared preset. A fake that ignores the clause would let an
-        // unscoped query look correct.
-        findFirst: jest.fn(async ({ where }: any) => {
-          const hit = networks.find((n) => {
-            if (where?.isDefault !== undefined && !!n.isDefault !== !!where.isDefault) return false;
-            if (where && 'companyId' in where && n.companyId !== where.companyId) return false;
-            return true;
-          });
-          return hit ?? null;
-        }),
-      },
-      railEscalationRung: { findMany: jest.fn(async () => []) },
-    } as any;
-    return new RailNetworkService(prisma);
+    return new RailNetworkService(fakePrisma({ networks }));
   }
 
   const preset = { id: 'net-transnet', isDefault: true, companyId: null, code: 'transnet' };
@@ -348,25 +403,7 @@ describe('RailNetworkService — reading a network by id is tenant-scoped', () =
    * anywhere, that query reads another tenant's network just as happily as
    * this tenant's.
    */
-  const prismaWith = (networks: Array<Record<string, unknown>>) =>
-    ({
-      railNetwork: {
-        findFirst: jest.fn(async ({ where }: any) => {
-          const hit = networks.find((n) => {
-            if (where?.id && n.id !== where.id) return false;
-            if (where && 'companyId' in where && n.companyId !== where.companyId) return false;
-            if (Array.isArray(where?.OR)) {
-              const allowed = where.OR.some((c: any) =>
-                c.companyId === null ? n.companyId === null : n.companyId === c.companyId);
-              if (!allowed) return false;
-            }
-            return true;
-          });
-          return hit ?? null;
-        }),
-      },
-      railEscalationRung: { findMany: jest.fn(async () => []) },
-    }) as any;
+  const prismaWith = (networks: Array<Record<string, unknown>>) => fakePrisma({ networks });
 
   const shared = { id: 'net-preset', companyId: null, roleLabels: { TRIM: 'Transnet' } };
   const mine = { id: 'net-mine', companyId: 'A', roleLabels: { TRIM: 'My Rail' } };
@@ -393,5 +430,193 @@ describe('RailNetworkService — reading a network by id is tenant-scoped', () =
     const svc = new RailNetworkService(prismaWith([shared, mine, theirs]));
     expect(await svc.roleLabel('net-mine', 'TRIM')).not.toBe('My Rail');
     expect(await svc.roleLabel('net-preset', 'TRIM')).toBe('Transnet');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('RailNetworkService — reads run inside a tenant context', () => {
+  /**
+   * The three sites the tenant-scope audit flagged were all reading with a
+   * `companyId` in the WHERE clause and no tenant on the connection. That is
+   * a convention, not a boundary: it holds for as long as every caller of
+   * every future change to these queries remembers to repeat it, and the
+   * moment one does not, the read crosses tenants with the database's
+   * blessing. The context is enforcement; the clause is documentation.
+   */
+  const mine = { id: 'net-mine', companyId: 'A', isDefault: true, roleLabels: { TRIM: 'My Rail' } };
+
+  it('roleLabel opens a context when it is given a tenant', async () => {
+    const { svc, prisma } = await buildWith([], [mine]);
+    await svc.roleLabel('net-mine', 'TRIM', 'A');
+    expect(prisma.opened).toEqual(['A']);
+  });
+
+  it('opens none when it is not — there is no tenant to assert, and no context is not the same as the wrong one', async () => {
+    const { svc, prisma } = await buildWith([], [mine]);
+    await svc.roleLabel('net-mine', 'TRIM');
+    // Deliberate: with no tenant only the shared presets are reachable, which
+    // is the fail-closed behaviour. Opening a context with an empty id would
+    // be worse — it isolates nothing while the audit reports it as covered.
+    expect(prisma.opened).toEqual([]);
+  });
+
+  it('defaultNetwork answers both reads in ONE context', async () => {
+    const { svc, prisma } = await buildWith([], [mine]);
+    await svc.defaultNetwork('A');
+    // One question — which network does this tenant's report run on — asked
+    // over one connection. Two contexts would let the answer to "does this
+    // tenant have a default" and "then use the preset" disagree, if a row
+    // appeared between them.
+    expect(prisma.opened).toEqual(['A']);
+  });
+
+  it('defaultNetwork keeps ONE context across the fallback read too', async () => {
+    // The case that distinguishes: with no network of their own the tenant's
+    // read falls through to the shared preset, so BOTH queries run. Two
+    // contexts would make that a two-transaction answer — the tenant could
+    // gain a default between "do they have one" and "then use the preset",
+    // and the report would resolve against a network the first read had
+    // already ruled out.
+    const preset = { id: 'net-preset', companyId: null, isDefault: true };
+    const { svc, prisma } = await buildWith([], [preset]);
+    expect((await svc.defaultNetwork('A'))?.id).toBe('net-preset');
+    expect(prisma.opened).toEqual(['A']);
+  });
+
+  it('ladderFor opens a context, and only when it has a tenant to open one for', async () => {
+    const { svc, prisma } = await buildWith();
+    await svc.ladderFor('net-x', 'A');
+    expect(prisma.opened).toEqual(['A']);
+
+    const unthreaded = await buildWith();
+    await unthreaded.svc.ladderFor('net-x');
+    expect(unthreaded.prisma.opened).toEqual([]);
+  });
+
+  it('rungForElapsedHours carries the tenant through to the ladder', async () => {
+    const { svc, prisma } = await buildWith();
+    await svc.rungForElapsedHours('net-x', 30, 'A');
+    expect(prisma.opened).toEqual(['A']);
+  });
+
+  it('rungForLegacyStage carries the tenant through to the ladder', async () => {
+    const { svc, prisma } = await buildWith();
+    await svc.rungForLegacyStage('net-x', 'HEAD_NSPO_72H', 'A');
+    expect(prisma.opened).toEqual(['A']);
+  });
+
+  it('treats a blank tenant as no tenant, not as a tenant that matches nothing', async () => {
+    // `withTenant` rejects a blank id on purpose, but a caller holding one is
+    // not asserting a tenant — it is dirty data. Throwing here would turn that
+    // into a 500 on a read path that used to answer correctly, so blank takes
+    // the same branch as null: the shared presets only, and no context opened.
+    const { svc, prisma } = await buildWith([], [mine]);
+    expect(await svc.roleLabel('net-mine', 'TRIM', '   ')).not.toBe('My Rail');
+    await svc.defaultNetwork('   ');
+    await svc.ladderFor('net-x', '   ');
+    expect(prisma.opened).toEqual([]);
+  });
+
+  it('refuses an empty tenant rather than isolating nothing', async () => {
+    const { prisma } = await buildWith();
+    await expect(prisma.withTenant('', async () => null)).rejects.toThrow(/non-empty companyId/);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('RailNetworkService — a tenant-owned ladder is reachable only inside that tenant', () => {
+  /**
+   * This is the gap the coverage scanner could not see.
+   *
+   * `rail_escalation_rungs` has no `companyId` column, so the scanner has
+   * nothing to flag: every rung read looks unscoped-but-unscopable. The rungs'
+   * policy inherits visibility from the parent network instead:
+   *
+   *   EXISTS (SELECT 1 FROM rail_networks n
+   *            WHERE n.id = "networkId" AND app_tenant_guard_shared(n."companyId"))
+   *
+   * Which means the ladder for a tenant-owned network is INVISIBLE to a
+   * connection with no tenant on it. The query returns zero rows, `ladderFor`
+   * sees `rows.length === 0`, and falls through to `TRANSNET_FALLBACK` — no
+   * error, no log, no row missing from a report. Just a tenant's escalation
+   * clock running on Transnet's thresholds, naming Transnet's people, in the
+   * one feature that exists to stop exactly that.
+   *
+   * It is latent in Phase 1, where `NOT rls_strict` lets a tenant-less
+   * connection see everything. It becomes a silent wrong answer the day
+   * Phase 2 flips.
+   */
+  const ukRungs = [
+    rung({ networkId: 'net-uk', companyId: 'A', code: 'duty-controller', title: 'Duty Access Controller', role: 'Network Rail Duty Access Controller', afterHours: 0, ordinal: 10 }),
+    rung({ networkId: 'net-uk', companyId: 'A', code: 'access-manager', title: 'Access Manager', role: 'Network Rail Access Manager', afterHours: 12, ordinal: 20 }),
+    rung({ networkId: 'net-uk', companyId: 'A', code: 'head-access', title: 'Head of Access', role: 'Network Rail Head of Access', afterHours: 36, ordinal: 30 }),
+    rung({ networkId: 'net-uk', companyId: 'A', code: 'orr-referral', title: 'Referral to ORR', role: 'Office of Rail and Road', afterHours: 72, ordinal: 40, isTerminal: true }),
+    rung({ networkId: 'net-uk', companyId: 'A', code: 'regulator-dispute', title: 'Dispute with the Regulator', role: 'Office of Rail and Road', afterHours: 72, ordinal: 50, isManualOnly: true, isTerminal: true }),
+  ];
+  const ukNetwork = { id: 'net-uk', companyId: 'A', isDefault: true, code: 'network-rail' };
+
+  it("resolves the tenant's own ladder when the tenant is threaded", async () => {
+    const { svc } = await buildWith(ukRungs, [ukNetwork]);
+    const ladder = await svc.ladderFor('net-uk', 'A');
+    expect(ladder.map((r) => r.code)).toEqual([
+      'duty-controller', 'access-manager', 'head-access', 'orr-referral', 'regulator-dispute',
+    ]);
+  });
+
+  it('without the tenant it would silently fall back to Transnet — the bug threading prevents', async () => {
+    // Pinned as the reason the argument exists, not as desired behaviour.
+    // With no companyId there is no other input that could reach these rows:
+    // the fallback is the only thing left. Callers must thread the tenant.
+    const { svc } = await buildWith(ukRungs, [ukNetwork]);
+    const ladder = await svc.ladderFor('net-uk');
+    expect(ladder.some((r) => r.code === 'orr-referral')).toBe(false);
+    expect(ladder.some((r) => r.code === 'route-logistics-forum')).toBe(true);
+  });
+
+  it('climbs on the tenant’s clock, not Transnet’s', async () => {
+    const { svc } = await buildWith(ukRungs, [ukNetwork]);
+    // 20h: second rung here (12h threshold passed), still the FIRST on
+    // Transnet, whose first threshold is 24h. A UK item escalates a day early
+    // if the wrong ladder is used — and a day early on a 72h clock is the
+    // difference between a resolved item and a referred one.
+    expect((await svc.rungForElapsedHours('net-uk', 20, 'A'))?.code).toBe('access-manager');
+    expect((await svc.rungForElapsedHours('net-uk', 40, 'A'))?.code).toBe('head-access');
+    expect((await svc.rungForElapsedHours('net-uk', 100, 'A'))?.code).toBe('orr-referral');
+  });
+
+  it('keeps the exclusive threshold on a tenant ladder too', async () => {
+    const { svc } = await buildWith(ukRungs, [ukNetwork]);
+    // A rung is reached once its threshold has been PASSED. An item at exactly
+    // 36h is still with the access manager and moves only after it.
+    expect((await svc.rungForElapsedHours('net-uk', 36, 'A'))?.code).toBe('access-manager');
+    expect((await svc.rungForElapsedHours('net-uk', 36.01, 'A'))?.code).toBe('head-access');
+  });
+
+  it('never promotes the tenant’s manual-only rung on the clock', async () => {
+    const { svc } = await buildWith(ukRungs, [ukNetwork]);
+    for (const hours of [72, 100, 100_000]) {
+      expect((await svc.rungForElapsedHours('net-uk', hours, 'A'))?.code).not.toBe('regulator-dispute');
+    }
+  });
+
+  it("another tenant does not get this tenant's ladder", async () => {
+    // The inheritance cuts both ways: the rungs of A's network are as
+    // invisible to B as they are to nobody. B gets the fallback, which is
+    // wrong for them but is at least not A's data.
+    const { svc } = await buildWith(ukRungs, [ukNetwork]);
+    const ladder = await svc.ladderFor('net-uk', 'B');
+    expect(ladder.some((r) => r.code === 'orr-referral')).toBe(false);
+  });
+
+  it('a shared preset ladder is still readable inside any tenant', async () => {
+    // The guard admits NULL-companyId rows from everywhere, so threading a
+    // tenant must not make Transnet's own ladder vanish. This is the property
+    // that makes the whole change safe to ship: presets are shared, by design,
+    // in Phase 1 and Phase 2 alike.
+    const presetRungs = [
+      rung({ networkId: 'net-transnet', companyId: null, code: 'liaison-manager', afterHours: 0, ordinal: 10 }),
+    ];
+    const { svc } = await buildWith(presetRungs, [{ id: 'net-transnet', companyId: null, isDefault: true }]);
+    expect((await svc.ladderFor('net-transnet', 'A')).map((r) => r.code)).toEqual(['liaison-manager']);
   });
 });

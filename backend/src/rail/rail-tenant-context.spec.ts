@@ -76,7 +76,30 @@ describe('tenant-context rollout — rail services', () => {
     expect(withTx.length).toBeGreaterThanOrEqual(7);
     for (const { src } of files) {
       if (/this\.(prisma\.)?withTenant\(|prisma\.withTenant\(/.test(src)) {
-        expect(src).toMatch(/withTenant\(companyId/);
+        // Comments are stripped before the literal checks: a doc comment that
+        // quotes `withTenant('')` to explain why it throws is not a call, and
+        // a guard that cannot tell the two apart is a guard against writing
+        // documentation.
+        const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+        // The invariant is that a context is opened with the tenant the caller
+        // supplied — not with a constant, not with some other row's id. Two
+        // spellings satisfy it, and the second is only acceptable because it
+        // demonstrably comes from the first:
+        //
+        //   withTenant(companyId, …            — the parameter, as written
+        //   withTenant(tenant, …               — companyId with blank discarded
+        //
+        // The normalised spelling exists because a blank companyId is not a
+        // tenant, and passing it to withTenant would throw on a read path that
+        // used to answer correctly. A file using it must show the derivation.
+        if (/withTenant\(tenant\b/.test(code)) {
+          expect(code).toMatch(/tenantOf\(companyId\)/);
+        } else {
+          expect(code).toMatch(/withTenant\(companyId/);
+        }
+        // Neither spelling may be a literal: a context opened with a constant
+        // tenant is a hard-coded cross-tenant read.
+        expect(code).not.toMatch(/withTenant\(\s*['"`]/);
       }
     }
   });

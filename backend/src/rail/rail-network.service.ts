@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import type { EscalationStage, RailEscalationRung, RailNetwork } from '@prisma/client';
+import type { EscalationStage, Prisma, RailEscalationRung, RailNetwork } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
 /**
@@ -96,18 +96,54 @@ export class RailNetworkService {
   ];
 
   /**
+   * Blank is not a tenant.
+   *
+   * `withTenant` refuses an empty id on purpose: a context that establishes no
+   * tenant isolates nothing, while the coverage audit still counts everything
+   * inside it as protected. But a caller holding a blank companyId is not
+   * asserting a tenant either — it is dirty data — and throwing here would turn
+   * it into a 500 on a read path that used to answer correctly. So blank means
+   * "no tenant": reach only the shared presets, which is the fail-closed
+   * answer and what this service did before the contexts existed.
+   */
+  private static tenantOf(companyId?: string | null): string | null {
+    return typeof companyId === 'string' && companyId.trim() !== '' ? companyId : null;
+  }
+
+  /**
+   * Rungs for one network.
+   *
+   * `companyId` is not decoration. A rung carries no `companyId` of its own —
+   * its policy is `EXISTS (SELECT 1 FROM rail_networks n WHERE n.id = "networkId"
+   * AND app_tenant_guard_shared(n."companyId"))`, so a rung is visible exactly
+   * when its network is. A network that belongs to a tenant is invisible to a
+   * connection with no tenant set, and once Phase 2 turns `rls_strict` on this
+   * read would find no rows for that tenant's network, fall through to the
+   * fallback below, and hand a tenant Transnet's escalation clock as if it were
+   * their own — silently, in the one place this service exists to prevent it.
+   */
+  private rungs(networkId: string, companyId?: string | null) {
+    const tenant = RailNetworkService.tenantOf(companyId);
+    const find = (db: Prisma.TransactionClient | PrismaService) =>
+      db.railEscalationRung.findMany({
+        where: { networkId },
+        orderBy: [{ afterHours: 'asc' }, { ordinal: 'asc' }],
+      });
+    // With no tenant there is no context to open. The shared presets are all
+    // that remains reachable, which is the safe failure the policy intends.
+    return tenant ? this.prisma.withTenant(tenant, (tx) => find(tx)) : find(this.prisma);
+  }
+
+  /**
    * The ladder for a network, rungs in ascending order.
    *
    * Falls back to the Transnet ladder when the network is unknown or the table
    * has no rows for it, so a missing seed degrades to today's behaviour rather
    * than to an empty ladder that silently stops escalating.
    */
-  async ladderFor(networkId: string | null | undefined): Promise<RailEscalationRungView[]> {
+  async ladderFor(networkId: string | null | undefined, companyId?: string | null): Promise<RailEscalationRungView[]> {
     if (networkId) {
-      const rows = await this.prisma.railEscalationRung.findMany({
-        where: { networkId },
-        orderBy: [{ afterHours: 'asc' }, { ordinal: 'asc' }],
-      });
+      const rows = await this.rungs(networkId, companyId);
       if (rows.length > 0) return rows;
     }
     return RailNetworkService.TRANSNET_FALLBACK.map((r, i) => ({
@@ -158,13 +194,25 @@ export class RailNetworkService {
     // WHERE clause reads another tenant's row just as happily as this
     // tenant's -- the id is not a permission. With no companyId the lookup
     // deliberately matches only the shared presets, which is the safe failure.
+    //
+    // The tenant context is the mechanism and the WHERE clause is only the
+    // convention, so the lookup now runs inside one. It is safe to do:
+    // `rail_networks` is on `app_tenant_guard_shared`, which admits rows whose
+    // companyId IS NULL on its own — the presets stay readable from inside a
+    // tenant, in Phase 1 and Phase 2 alike. On the STRICT guard this change
+    // would instead have made every preset vanish.
+    const tenant = RailNetworkService.tenantOf(companyId);
+    const find = (db: Prisma.TransactionClient | PrismaService) =>
+      db.railNetwork.findFirst({
+        where: {
+          id: networkId,
+          ...(tenant ? { OR: [{ companyId: tenant }, { companyId: null }] } : { companyId: null }),
+        },
+      });
+    // With no tenant there is no context to open, and only the shared presets
+    // are reachable — the safe failure, matching rungs() above.
     const network = networkId
-      ? await this.prisma.railNetwork.findFirst({
-          where: {
-            id: networkId,
-            ...(companyId ? { OR: [{ companyId }, { companyId: null }] } : { companyId: null }),
-          },
-        })
+      ? await (tenant ? this.prisma.withTenant(tenant, (tx) => find(tx)) : find(this.prisma))
       : null;
     const labels = (network?.roleLabels ?? null) as Record<string, unknown> | null;
     const own = labels && typeof labels === 'object' ? labels[role] : null;
@@ -183,16 +231,31 @@ export class RailNetworkService {
    * default first, then fall back to the shared preset.
    */
   async defaultNetwork(companyId?: string | null): Promise<RailNetwork | null> {
-    if (companyId) {
-      const own = await this.prisma.railNetwork.findFirst({
-        where: { isDefault: true, companyId },
+    const tenant = RailNetworkService.tenantOf(companyId);
+    // No tenant: only the shared presets are reachable, and that is the safe
+    // failure the policy intends. There is no context to open — `withTenant('')`
+    // throws rather than isolating nothing, and a blank id is no tenant at all.
+    if (!tenant) {
+      return this.prisma.railNetwork.findFirst({
+        where: { isDefault: true, companyId: null },
+        orderBy: { createdAt: 'asc' },
+      });
+    }
+    // Both reads in ONE context. They are a single question — which network
+    // does this tenant's report run on — and answering them from two
+    // connections lets them disagree: the tenant's own default could be
+    // created between the two, so a report resolves against a network the
+    // first read had already said was not there.
+    return this.prisma.withTenant(tenant, async (tx) => {
+      const own = await tx.railNetwork.findFirst({
+        where: { isDefault: true, companyId: tenant },
         orderBy: { createdAt: 'asc' },
       });
       if (own) return own;
-    }
-    return this.prisma.railNetwork.findFirst({
-      where: { isDefault: true, companyId: null },
-      orderBy: { createdAt: 'asc' },
+      return tx.railNetwork.findFirst({
+        where: { isDefault: true, companyId: null },
+        orderBy: { createdAt: 'asc' },
+      });
     });
   }
 
@@ -205,8 +268,9 @@ export class RailNetworkService {
   async rungForElapsedHours(
     networkId: string | null | undefined,
     hours: number,
+    companyId?: string | null,
   ): Promise<RailEscalationRungView | null> {
-    const ladder = (await this.ladderFor(networkId)).filter((r) => !r.isManualOnly);
+    const ladder = (await this.ladderFor(networkId, companyId)).filter((r) => !r.isManualOnly);
     if (ladder.length === 0) return null;
     // `afterHours` is exclusive: a rung is reached once elapsed time has gone
     // PAST its threshold, not on reaching it. Transnet's ladder was written as
@@ -225,8 +289,9 @@ export class RailNetworkService {
   async rungForLegacyStage(
     networkId: string | null | undefined,
     stage: EscalationStage,
+    companyId?: string | null,
   ): Promise<RailEscalationRungView | null> {
-    const ladder = await this.ladderFor(networkId);
+    const ladder = await this.ladderFor(networkId, companyId);
     return ladder.find((r) => r.legacyStage === stage) ?? null;
   }
 }

@@ -76,19 +76,43 @@ function make(opts: { entitled?: boolean } = {}) {
   // expectation below exercises the Transnet fallback: the wording a tenant
   // sees today is unchanged unless a network says otherwise.
   const networksDb: Array<Record<string, unknown>> = [];
+  /**
+   * The network service resolves the default network INSIDE a tenant context
+   * now, so this double has to offer one — and has to apply the table's real
+   * policy rather than just the where-clause, or it would hand back rows no
+   * connection could see.
+   *
+   * `rail_networks` is on `app_tenant_guard_shared`: a row is admitted when
+   * its companyId IS NULL, or when it equals the tenant on the connection.
+   */
+  let currentTenant: string | null = null;
+  const visibleTo = (n: Record<string, unknown>) =>
+    n.companyId === null || n.companyId === undefined || n.companyId === currentTenant;
+  const findNetwork = jest.fn(async ({ where }: any) => {
+    const hit = networksDb.find((n) => {
+      if (!visibleTo(n)) return false;
+      if (where?.id && n.id !== where.id) return false;
+      if (where?.isDefault !== undefined && !!n.isDefault !== !!where.isDefault) return false;
+      if (where && 'companyId' in where && n.companyId !== where.companyId) return false;
+      return true;
+    });
+    return hit ?? null;
+  });
   const networks = new RailNetworkService({
-    railNetwork: {
-      findFirst: jest.fn(async ({ where }: any) => {
-        const hit = networksDb.find((n) => {
-          if (where?.id && n.id !== where.id) return false;
-          if (where?.isDefault !== undefined && !!n.isDefault !== !!where.isDefault) return false;
-          if (where && 'companyId' in where && n.companyId !== where.companyId) return false;
-          return true;
-        });
-        return hit ?? null;
-      }),
-    },
+    railNetwork: { findFirst: findNetwork },
     railEscalationRung: { findMany: jest.fn(async () => []) },
+    withTenant: jest.fn(async (companyId: string, fn: any) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      const previous = currentTenant;
+      currentTenant = companyId;
+      try {
+        return await fn({ railNetwork: { findFirst: findNetwork } });
+      } finally {
+        currentTenant = previous;
+      }
+    }),
   } as any);
   const seedNetwork = (n: Record<string, unknown>) => { networksDb.push(n); return n; };
   const svc = new RailChangeService(prisma as any, billing as any, audit as any, handshake as any, networks);
