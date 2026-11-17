@@ -21,6 +21,22 @@ interface CorridorLimit {
 const FUTURE_SKEW_MS = 5 * 60_000;
 
 /**
+ * Namespace for the advisory lock that serialises a hold decision.
+ *
+ * Postgres advisory locks are one 64-bit key space shared by every user in the
+ * database. Hashing a bare consignment id would put this decision in that space
+ * unnamed, where a collision with another subsystem's lock is a silent
+ * cross-subsystem serialisation nobody can trace. Prefixing the id with a
+ * literal makes the key ours and makes the `pg_locks` row readable.
+ *
+ * Changing this string changes every lock key at once, i.e. during a deploy the
+ * old and new code stop mutualising — two readings can interleave across that
+ * boundary. It is therefore part of the contract, alongside the SQL that uses
+ * it, and `scripts/advisory-lock-semantics.test.mjs` pins both.
+ */
+const WEIGHBRIDGE_HOLD_LOCK_NS = 'rail-weighbridge-hold-decision:';
+
+/**
  * Weighbridge readings and the HOLD_FOR_LOAD_ADJUSTMENT hold (RAIL-014/015).
  *
  * The rule is the brief's: a wagon is overloaded when `actualTonnes > maxAxleLoadTonnes × axles`. The limit comes from the
@@ -100,15 +116,41 @@ export class RailWeighbridgeService {
     // consignment whose hold contradicts its own readings — the one thing a
     // weighbridge must never assert, because the hold is what tells a train it
     // may depart.
-    //
-    // KNOWN RESIDUAL RACE, stated rather than papered over: at READ COMMITTED
-    // two concurrent readings of the same consignment can still each derive a
-    // hold from a set that excludes the other, and the later update wins.
-    // Closing that needs SERIALIZABLE with a retry on P2034, or an advisory
-    // lock keyed on the consignment. Neither is added here: both change what a
-    // caller sees on conflict, and that is a decision for the module owner
-    // rather than a side effect of a scoping change.
     const outcome = await this.prisma.withTenant(companyId, async (tx) => {
+      // ── Serialise this decision per consignment ──────────────────────────
+      // One transaction is necessary but not sufficient. At READ COMMITTED two
+      // operators weighing two wagons of the same consignment at the same
+      // moment can each read the readings as they stand, each add one, and each
+      // derive a hold from a set that excludes the other's. Both then try to
+      // write the consignment: the second blocks on the first's row lock, and
+      // when it is released it overwrites the hold with its own stale decision.
+      // A wagon found 5 t over the limit is cleared by a clean reading of a
+      // different wagon that never saw it.
+      //
+      // `pg_advisory_xact_lock` closes it, and it is taken BEFORE the first
+      // read — a lock acquired after the readings have been read guards
+      // nothing. It is released by the commit or the rollback, so there is no
+      // unlock to forget and no lock survives a crash: a session-scoped
+      // `pg_advisory_lock` would leak onto the pooled connection and serialise
+      // unrelated requests for the life of the process.
+      //
+      // The key is the consignment, so two consignments never wait on each
+      // other and the common case costs one round trip. The literal prefix is
+      // the namespace: without it a hash of a bare id shares the lock space
+      // with every other advisory-lock user in the database.
+      //
+      // Why a lock and not SERIALIZABLE: raising the isolation level changes
+      // what every caller sees on conflict — a P2034 each one must learn to
+      // retry — and it changes it for a read-modify-write that is the whole of
+      // this one decision. The lock is local to the decision and invisible to
+      // everyone else.
+      //
+      // The wait is bounded: it counts against the interactive-transaction
+      // timeout, so a second reading that cannot get the lock in time fails
+      // with a P2028 instead of waiting forever. That is the right way round —
+      // an error the operator can retry beats a hold derived from a stale set.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${WEIGHBRIDGE_HOLD_LOCK_NS} || ${dto.consignmentId}, 0))`;
+
       // 404, not 403: another tenant's consignment is invisible, as everywhere else in the rail module.
       const consignment = await tx.railConsignment.findFirst({ where: { id: dto.consignmentId, companyId }, include: { wagons: true } });
       if (!consignment) throw new NotFoundException('Rail consignment not found');

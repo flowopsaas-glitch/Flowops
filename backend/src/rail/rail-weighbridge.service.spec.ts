@@ -61,8 +61,47 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
     }
   };
 
+  // ── The advisory lock, modelled ────────────────────────────────────────────
+  // `recordReading` takes `pg_advisory_xact_lock` on the consignment before it
+  // reads anything. A double with no `$executeRaw` fails with a TypeError the
+  // first time the service asks for one, which reads like a bug in the service
+  // rather than a gap in the double; a double that HAS one and ignores it is
+  // worse, because then the lock can be deleted without a test noticing.
+  //
+  // What is modelled here is the half a mock can model honestly: that the lock
+  // is requested at all, inside the context, before any table is read, and
+  // keyed on the consignment. What is NOT modelled is the BLOCKING — that needs
+  // two connections and these doubles share one table — so it is proved against
+  // a real PostgreSQL in `scripts/advisory-lock-semantics.test.mjs`, where
+  // `pg_locks` can be read. Both halves are pinned, neither is assumed.
+  const raw: { sql: string; values: unknown[] }[] = [];
+  const openTenant = (companyId: string, fn: (tx: any) => Promise<unknown>) =>
+    g.withTenant(companyId, (tx: any) => fn({
+      ...tx,
+      $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        // Recorded in `ops` alongside the table calls, because the ordering
+        // between them is the whole point: a lock taken after the readings have
+        // been read guards nothing.
+        //
+        // `inTenant` is true because this wrapper is only ever reached from
+        // inside `g.withTenant` — a lock taken on the bare client instead would
+        // not reach it at all, and would fail on the missing method.
+        g.ops.push({ table: '$raw', op: '$executeRaw', inTenant: true, tenant: companyId });
+        // Rebuilt the way the client builds it: one `$n` placeholder per bound
+        // value, and the value never part of the statement text. Modelling that
+        // is what makes "bound, not interpolated" assertable at all — though
+        // only up to a point, because a value spliced inside quotes still
+        // leaves something that looks like a placeholder behind. The statement
+        // itself is pinned against a real server in
+        // `scripts/advisory-lock-semantics.test.mjs`, where it is executed.
+        const sql = strings.reduce((acc, part, i) => (i === 0 ? part : `${acc}$${i}${part}`), '');
+        raw.push({ sql, values });
+        return 1;
+      },
+    }));
+
   const prisma: Record<string, any> = {
-    withTenant: rollback(g.withTenant as any),
+    withTenant: rollback(openTenant as any),
     /** Mirrors `PrismaService.scoped`: join the caller's tx, else open one. */
     scoped: g.scoped,
     railWeighbridgeReading: g.guarded.railWeighbridgeReading,
@@ -82,7 +121,7 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
   const entries = () => audit.record.mock.calls.map(([e]) => e);
   const consignment = (id: string) => consignments.rows.find((r) => r.id === id)!;
   return { svc, prisma, billing, audit, readings, consignments, corridors, seedConsignment, actions, entries, consignment,
-    tenants: g.tenants, ops: g.ops };
+    tenants: g.tenants, ops: g.ops, raw };
 }
 const dto = (consignmentId: string, over: Record<string, any> = {}) => ({ consignmentId, wagonNumber: 'W1', actualTonnes: 70, ...over });
 
@@ -648,5 +687,85 @@ describe('recording a reading is one atomic decision', () => {
     ).rejects.toThrow('hold write failed');
 
     expect(h.actions()).toEqual([]);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Serialising the decision
+//
+// One transaction keeps the four steps together, but READ COMMITTED still lets
+// two operators weighing two wagons of the same consignment each derive a hold
+// from a set that excludes the other's. The second then blocks on the first's
+// row lock and, when released, overwrites the hold with its own stale decision:
+// a wagon found 5 t over the limit is cleared by a clean reading of a different
+// wagon that never saw it. The hold is what tells a train it may depart.
+//
+// What these tests pin is the CALL SITE — that the lock is taken, first, on the
+// right key, in the transaction-scoped form. The blocking itself is a property
+// of PostgreSQL and is proved where it can be observed, against a real server
+// in `scripts/advisory-lock-semantics.test.mjs`.
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('the hold decision is serialised per consignment', () => {
+  it('takes a transaction-scoped advisory lock before it reads anything', async () => {
+    const h = make();
+    const c = h.seedConsignment();
+
+    await h.svc.recordReading('A', dto(c.id), MANAGER, NOW);
+
+    expect(h.raw).toHaveLength(1);
+    const { sql } = h.raw[0];
+    // `_xact_`, not the session form. `pg_advisory_lock` survives the commit,
+    // so it would stay on the pooled connection and serialise unrelated
+    // requests for the life of the process. (The session form is not a
+    // substring of the xact form, so this negative assertion bites.)
+    expect(sql).toContain('pg_advisory_xact_lock');
+    expect(sql).not.toContain('pg_advisory_lock');
+
+    // Before every table read, not merely before the hold write: a lock taken
+    // after the readings have been read guards a snapshot that is already
+    // stale, which is the exact race it exists to close.
+    expect(h.ops[0]).toMatchObject({ table: '$raw', op: '$executeRaw', inTenant: true, tenant: 'A' });
+    expect(h.ops.filter((o) => o.table === '$raw')).toHaveLength(1);
+  });
+
+  it('keys the lock on the consignment, so two consignments never wait on each other', async () => {
+    const h = make();
+    const c1 = h.seedConsignment({ consignmentNumber: 'RAIL-1' });
+    const c2 = h.seedConsignment({ consignmentNumber: 'RAIL-2', wagons: [wagon('W1')] });
+
+    await h.svc.recordReading('A', dto(c1.id), MANAGER, NOW);
+    await h.svc.recordReading('A', dto(c2.id), MANAGER, NOW);
+
+    expect(h.raw).toHaveLength(2);
+    for (const { sql, values } of h.raw) {
+      expect(values).toHaveLength(2);
+      expect(values[0]).toBe('rail-weighbridge-hold-decision:');
+      // Bound, not interpolated: two placeholders, and neither value appears in
+      // the statement text — so a consignment id containing a quote cannot
+      // alter the SQL.
+      expect(sql).toContain('$1');
+      expect(sql).toContain('$2');
+      expect(sql).not.toContain(values[1] as string);
+      // A placeholder wrapped in quotes is not a placeholder — it is a literal
+      // `$2`, and the value is being spliced in as text. `expect(sql).toContain`
+      // alone cannot tell the two apart, so the quotes are ruled out directly.
+      expect(sql).not.toMatch(/'\s*\$\d+\s*'/);
+    }
+    expect(h.raw[0].values).toContain(c1.id);
+    expect(h.raw[1].values).toContain(c2.id);
+    // The key differs per consignment — and the namespace is bound too, so the
+    // hash does not land in the bare 64-bit space every other advisory-lock
+    // user in the database shares.
+    expect(h.raw[0].values).not.toEqual(h.raw[1].values);
+  });
+
+  it('takes no lock when there is no decision to serialise', async () => {
+    // `list` reads, and reads alone need no lock: two readers cannot disagree.
+    // Taking one anyway would serialise the weighbridge screen behind every
+    // weighing, for no correctness gained.
+    const h = make();
+    await h.svc.list('A');
+    expect(h.raw).toEqual([]);
+    expect(h.ops.filter((o) => o.table === '$raw')).toEqual([]);
   });
 });
