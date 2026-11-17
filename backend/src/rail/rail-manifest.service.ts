@@ -49,38 +49,71 @@ export class RailTrainManifestService {
     return `${typed.slice(0, 160)} [verified: ${(actor.name ?? '').slice(0, 120) || 'unknown'} <${actor.email ?? ''}> (${actor.role})]`;
   }
 
+  /**
+   * Next document number for the year.
+   *
+   * Deliberately OUTSIDE the create transaction, and that is not an oversight:
+   * counting inside it would still not see a competing insert at READ
+   * COMMITTED, so the number could collide either way. The unique index
+   * `(companyId, manifestNumber, revision)` is what actually decides, and
+   * `create` retries on P2002. What this call needs is a tenant context —
+   * a count with none matches nothing under RLS, and every tenant in the
+   * platform would be handed TM-2026-00001.
+   */
   private async nextManifestNumber(companyId: string): Promise<string> {
     const year = new Date().getFullYear();
-    const count = await this.prisma.railTrainManifest.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } });
+    const count = await this.prisma.scoped(companyId, undefined, (db) =>
+      db.railTrainManifest.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } }));
     return `TM-${year}-${String(count + 1).padStart(5, '0')}`;
   }
 
-  private async getOrThrow(companyId: string, id: string) {
-    const manifest = await this.prisma.railTrainManifest.findFirst({
-      where: { id, companyId },
-      include: { wagons: { orderBy: { position: 'asc' } } },
-    });
+  /**
+   * The manifest, or 404.
+   *
+   * `tx` is optional because this is called from eight places and they are not
+   * alike: `update` reads from inside the transaction it is about to write in,
+   * while the rest read either before a transaction opens or after one has
+   * committed. Joining the caller's transaction is what keeps a read from
+   * being a second, later snapshot — the status a caller decides on is the
+   * status it then writes against.
+   *
+   * `include: { wagons }` is safe inside a tenant context, which is not true
+   * of every include in this module: `rail_train_manifest_wagons` carries no
+   * companyId and holds no RLS policy, so it is reached only through its
+   * parent and inherits the parent's isolation. Adding a policy to that table
+   * without adding the column would empty every manifest's wagon list —
+   * silently, and in the one place a wrong wagon list is most dangerous.
+   */
+  private async getOrThrow(companyId: string, id: string, tx?: Prisma.TransactionClient) {
+    const manifest = await this.prisma.scoped(companyId, tx, (db) =>
+      db.railTrainManifest.findFirst({
+        where: { id, companyId },
+        include: { wagons: { orderBy: { position: 'asc' } } },
+      }));
     if (!manifest) throw new NotFoundException('Train manifest not found');
     return manifest;
   }
 
   private async consignmentOrThrow(companyId: string, consignmentId: string) {
-    const consignment = await this.prisma.railConsignment.findFirst({
-      where: { id: consignmentId, companyId },
-      include: { wagons: true },
-    });
+    const consignment = await this.prisma.scoped(companyId, undefined, (db) =>
+      db.railConsignment.findFirst({
+        where: { id: consignmentId, companyId },
+        include: { wagons: true },
+      }));
     if (!consignment) throw new BadRequestException('consignmentId does not belong to this tenant.');
     return consignment;
   }
 
+  /** The dangerous-goods fields of the consignment this manifest is built from. */
   private async getDgConsignment(companyId: string, consignmentId: string) {
-    return this.prisma.railConsignment.findFirst({
-      where: { id: consignmentId, companyId },
-      select: {
-        consignmentNumber: true, isDangerousGoods: true,
-        unNumber: true, imdgClass: true, placardRef: true, emergencyContact24h: true, msdsDocumentUrl: true,
-      },
-    });
+    return this.prisma.scoped(companyId, undefined, (db) =>
+      db.railConsignment.findFirst({
+        where: { id: consignmentId, companyId },
+        select: {
+          consignmentNumber: true, isDangerousGoods: true,
+          unNumber: true, imdgClass: true, placardRef: true, emergencyContact24h: true, msdsDocumentUrl: true,
+        },
+      }));
   }
 
   /** Wagon-line rows WITHOUT manifestId — nested createMany fills it in. */
@@ -174,19 +207,38 @@ export class RailTrainManifestService {
   /** Edit a DRAFT manifest's header and (optionally) its wagon lines. */
   async update(companyId: string, id: string, dto: UpdateTrainManifestDto, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const manifest = await this.getOrThrow(companyId, id);
-    if (!isManifestEditable(manifest.status)) {
-      throw new BadRequestException(`An issued manifest is immutable (this one is ${manifest.status}). Amend it to create a new revision.`);
-    }
     const { wagons, ...header } = dto;
-    await this.prisma.withTenant(companyId, async (tx) => {
-      await tx.railTrainManifest.update({
-        where: { id },
+
+    // Editability is decided and written in ONE transaction, and the write is
+    // constrained to the status that was read.
+    //
+    // Read first and write after, and a manifest issued in between is edited
+    // anyway: this caller saw DRAFT, another operator pressed ISSUE, and the
+    // header update lands on a document that is now frozen. The result is a
+    // signed manifest whose contents do not match what was signed — and the
+    // manifest is the document that travels with the consist. Every other
+    // transition in this service already goes through `transition`, which
+    // compares and sets on the status; `update` was the one that did not.
+    const manifest = await this.prisma.withTenant(companyId, async (tx) => {
+      const current = await this.getOrThrow(companyId, id, tx);
+      if (!isManifestEditable(current.status)) {
+        throw new BadRequestException(`An issued manifest is immutable (this one is ${current.status}). Amend it to create a new revision.`);
+      }
+      const { count } = await tx.railTrainManifest.updateMany({
+        where: { id, companyId, status: current.status },
+        // `updatedAt` is `@updatedAt`, which Prisma maintains on `update` but
+        // NOT on `updateMany`. Omitting it here would silently stop recording
+        // when a manifest was last edited — and the audit trail is the point
+        // of a document that gets amended.
         data: {
+          updatedAt: new Date(),
           ...Object.fromEntries(Object.entries(header).filter(([, v]) => v !== undefined)
             .map(([k, v]) => [k, (k === 'plannedDeparture' || k === 'plannedArrival') ? new Date(v as string) : v])),
         },
       });
+      if (count === 0) {
+        throw new ConflictException(`This manifest was already moved from ${current.status} by someone else.`);
+      }
       if (wagons) {
         await tx.railTrainManifestWagon.deleteMany({ where: { manifestId: id } });
         if (wagons.length) {
@@ -195,6 +247,7 @@ export class RailTrainManifestService {
           });
         }
       }
+      return current;
     });
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.MANIFEST_UPDATED, { type: RAIL_AUDIT_TARGET.TRAIN_MANIFEST, id, name: manifest.manifestNumber },
       { fields: Object.keys(dto), lines: wagons?.length ?? null });
@@ -379,15 +432,19 @@ export class RailTrainManifestService {
   // ── Reads ────────────────────────────────────────────────────────────────
 
   list(companyId: string, filters: { status?: string; consignmentId?: string } = {}) {
-    return this.prisma.railTrainManifest.findMany({
-      where: {
-        companyId,
-        ...(filters.status ? { status: filters.status as RailTrainManifestStatus } : {}),
-        ...(filters.consignmentId ? { consignmentId: filters.consignmentId } : {}),
-      },
-      orderBy: [{ manifestNumber: 'desc' }, { revision: 'desc' }],
-      include: { _count: { select: { wagons: true } } },
-    });
+    // A manifest list with no tenant context matches nothing under RLS, so the
+    // rail operator's board would come back empty rather than wrong — and an
+    // empty board is read as "no trains", not as "you are not authorised".
+    return this.prisma.withTenant(companyId, (db) =>
+      db.railTrainManifest.findMany({
+        where: {
+          companyId,
+          ...(filters.status ? { status: filters.status as RailTrainManifestStatus } : {}),
+          ...(filters.consignmentId ? { consignmentId: filters.consignmentId } : {}),
+        },
+        orderBy: [{ manifestNumber: 'desc' }, { revision: 'desc' }],
+        include: { _count: { select: { wagons: true } } },
+      }));
   }
 
   get(companyId: string, id: string) {

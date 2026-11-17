@@ -204,6 +204,22 @@ export class FakeTable {
     return this.rows.splice(i, 1)[0];
   });
 
+  /**
+   * Bulk delete. Real Prisma removes the batch as one statement and returns a
+   * count, not the rows.
+   *
+   * Modelled here rather than left to each spec because a service that reaches
+   * for it and finds nothing gets a TypeError that reads like a bug in the
+   * service — and because a spec that hand-rolls it tends to hand-roll it
+   * slightly differently, so the same call is modelled two ways in one suite.
+   */
+  deleteMany = jest.fn(async ({ where }: { where?: Row }) => {
+    const keep = this.rows.filter((r) => !matches(r, where));
+    const count = this.rows.length - keep.length;
+    this.rows = keep;
+    return { count };
+  });
+
   /** Every jest.fn on this table, to assert "nothing was touched". */
   get fns(): jest.Mock[] {
     return [this.create, this.findFirst, this.findUnique, this.findMany, this.count, this.update, this.updateMany, this.delete, this.upsert];
