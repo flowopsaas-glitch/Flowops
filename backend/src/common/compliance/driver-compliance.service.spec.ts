@@ -32,21 +32,65 @@ function makeHarness(overrides: { drivers?: Row[]; companyId?: string } = {}) {
     },
   ];
 
+  // ── Simulated RLS, in both its phases ──────────────────────────────────────
+  // `drivers` carries FORCE ROW LEVEL SECURITY in the real schema. What the
+  // policy does to a connection with no app.company_id set depends on the
+  // phase, and modelling ONLY one of them is how a suite like this lies:
+  //
+  //   rls_strict off (Phase 1, today)  -> the policy steps aside, everything
+  //                                       is visible. This is why the reads in
+  //                                       this service work at all.
+  //   rls_strict on  (Phase 2)         -> every row is refused outright.
+  //
+  // A simulation that always denied would be describing a database this
+  // codebase does not run against yet, and would fail tests that are
+  // currently correct. A simulation that never denies proves nothing about
+  // whether the service will survive the switch. So both are modelled, and
+  // `rlsStrict` is what the Phase 2 test below flips.
+  //
+  // `tenant` is null outside a context and set inside one.
+  let tenant: string | null = null;
+  let rlsStrict = false;
+
+  /** The row set visible to the current connection. */
+  const visible = () => {
+    if (tenant !== null) return drivers.filter((d) => d.companyId === tenant);
+    return rlsStrict ? [] : drivers;
+  };
+
+  const driverModel = {
+    findFirst: jest.fn(async ({ where }: any) => {
+      const found = visible().find((d) => d.id === where.id && d.companyId === where.companyId);
+      return found ? { ...found } : null;
+    }),
+    findMany: jest.fn(async ({ where }: any) =>
+      visible()
+        .filter((d) => !where.companyId || d.companyId === where.companyId)
+        .map((d) => ({ ...d })),
+    ),
+    update: jest.fn(async ({ where, data }: any) => {
+      const row = visible().find((d) => d.id === where.id);
+      // P2025 is what Prisma raises for an UPDATE that matched nothing. Under
+      // RLS that covers both "no such row" and "not your row", and the
+      // difference is deliberately not observable.
+      if (!row) throw Object.assign(new Error('Record to update not found'), { code: 'P2025' });
+      Object.assign(row, data);
+      return { ...row };
+    }),
+  };
+
   const prisma = {
-    driver: {
-      findFirst: jest.fn(async ({ where }: any) => {
-        const found = drivers.find((d) => d.id === where.id && d.companyId === where.companyId);
-        return found ? { ...found } : null;
-      }),
-      findMany: jest.fn(async ({ where }: any) =>
-        drivers.filter((d) => d.companyId === where.companyId).map((d) => ({ ...d })),
-      ),
-      update: jest.fn(async ({ where, data }: any) => {
-        const row = drivers.find((d) => d.id === where.id)!;
-        Object.assign(row, data);
-        return { ...row };
-      }),
-    },
+    // Mirrors PrismaService.withTenant: set app.company_id, run, unset.
+    withTenant: jest.fn(async (companyId: string, fn: (tx: any) => Promise<unknown>) => {
+      const previous = tenant;
+      tenant = companyId;
+      try {
+        return await fn({ driver: driverModel });
+      } finally {
+        tenant = previous;
+      }
+    }),
+    driver: driverModel,
     safetyAlert: {
       // Grouped count for a page of drivers — the only shape the service uses.
       groupBy: jest.fn(async (_args: Row) => [] as Row[]),
@@ -55,7 +99,12 @@ function makeHarness(overrides: { drivers?: Row[]; companyId?: string } = {}) {
 
   const audit = { record: jest.fn(async () => 'audit-1') };
   const svc = new DriverComplianceService(prisma as any, audit as any);
-  return { svc, prisma, audit, drivers };
+  return {
+    svc, prisma, audit, drivers,
+    contexts: () => prisma.withTenant.mock.calls.map(([id]) => id),
+    /** What `ALTER DATABASE flowops SET app.rls_strict = 'on'` will do. */
+    enableRlsStrict: () => { rlsStrict = true; },
+  };
 }
 
 describe('DriverComplianceService — tenancy', () => {
@@ -130,6 +179,69 @@ describe('DriverComplianceService.fleetReport', () => {
     });
     const report = await svc.fleetReport('co-1');
     expect(report.summary.drivers).toBe(0);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Phase 2 readiness
+//
+// `ALTER DATABASE flowops SET app.rls_strict = 'on'` is the whole point of the
+// tenant contexts: on that day, every table with FORCE ROW LEVEL SECURITY
+// starts refusing rows to any connection without app.company_id set. A service
+// that proves ownership with a read and then writes by id alone is correct
+// today and broken then — silently, in production, on a flag flip.
+//
+// These tests flip the flag in the double and assert the write still lands.
+// They are the ones that fail if the context is ever taken back out.
+// ══════════════════════════════════════════════════════════════════════════════
+describe('DriverComplianceService — under Phase 2 (app.rls_strict = on)', () => {
+  it('records compliance evidence inside the tenant context, not after one', async () => {
+    // What this fix actually changed. The write used to go back to
+    // `this.prisma` — a connection with no app.company_id — keyed on the id
+    // alone, its only protection being the equality check in `snapshot`
+    // several lines earlier. Now the write itself runs on the tenant's own
+    // connection, so Postgres re-checks ownership at the moment it matters.
+    const h = makeHarness();
+
+    await h.svc.recordEvidence('drv-1', 'co-1', { licenseExpiry: '2028-06-30' });
+
+    expect(h.contexts()).toContain('co-1');
+    expect(h.drivers.find((d) => d.id === 'drv-1')!.licenseExpiry).toEqual(new Date('2028-06-30'));
+  });
+
+  it('the write is what makes the difference, not the preceding read', async () => {
+    // Enable strict RLS and reach the write directly, bypassing the read.
+    // With the context, the tenant's own driver is updatable; without it,
+    // every row is invisible and the UPDATE matches nothing.
+    const h = makeHarness();
+    h.enableRlsStrict();
+
+    await expect(
+      h.prisma.withTenant('co-1', (tx: any) => tx.driver.update({
+        where: { id: 'drv-1' }, data: { currentKm: 42 },
+      })),
+    ).resolves.toMatchObject({ id: 'drv-1', currentKm: 42 });
+
+    // The same statement on the bare client is refused outright — which is
+    // exactly what the service used to do.
+    await expect(
+      h.prisma.driver.update({ where: { id: 'drv-1' }, data: { currentKm: 43 } }),
+    ).rejects.toMatchObject({ code: 'P2025' });
+  });
+
+  it("still cannot reach another tenant's driver, and now the database says so too", async () => {
+    // The belt-and-braces version. Before, the only thing stopping this was
+    // the equality check in `snapshot`. With the context the UPDATE is denied
+    // as well, so removing the check would not reopen it.
+    const h = makeHarness({ drivers: [
+      { id: 'drv-1', name: 'Sipho', companyId: 'co-1', isActive: true, status: 'AVAILABLE',
+        licenseExpiry: null, insuranceExpiry: null, backgroundCheckExpiry: null, nextServiceDate: null,
+        currentKm: 1, nextServiceKm: 2, complianceHold: false, complianceHoldReason: null },
+    ] });
+    h.enableRlsStrict();
+
+    await expect(h.svc.recordEvidence('drv-1', 'co-2', { licenseExpiry: '2028-06-30' }))
+      .rejects.toThrow(/not found/i);
   });
 });
 

@@ -7,6 +7,7 @@ import { BadRequestException, ConflictException, ForbiddenException, NotFoundExc
 import { UserRole } from '@prisma/client';
 import { FakeTable, snapshot } from '../../test/support/in-memory-db';
 import { RailSlotService } from './rail-slot.service';
+import { RailNetworkService } from './rail-network.service';
 import { RailActor } from './rail-audit';
 import { REQUIRED_DOCS_OPERATE, REQUIRED_DOCS_SUBMIT } from './rail-compliance';
 import { SELF_SCREENING_QUESTIONS } from './catalog/self-screening.catalog';
@@ -35,6 +36,7 @@ function make(opts: { entitled?: boolean } = {}) {
   const aiEvents = new FakeTable('ai');
   const capacity = new FakeTable('cap', { unique: [['companyId', 'corridorCode', 'validFrom']] });
   const possessions = new FakeTable('pos');
+  const networks = new FakeTable('net');
   const consignmentDelegate = {
     ...consignments,
     findFirst: jest.fn(async (args: any) => {
@@ -56,11 +58,15 @@ function make(opts: { entitled?: boolean } = {}) {
     railSlotApplication: apps, railOperatorComplianceDoc: docs, railCorridorNode: corridors, railYardSpec: yards,
     railConsignment: consignmentDelegate, aiEvent: aiEvents,
     railCorridorCapacity: capacity, railPossessionWindow: possessions,
+    // Corridors are network-scoped, and networks are tenant-owned, so the
+    // service has to resolve one before it can read the catalogue.
+    railNetwork: networks,
+    scoped: async (_companyId: string, tx: any, fn: any) => (tx ? fn(tx) : (prisma as any).withTenant(_companyId, fn)),
   };
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue(undefined) };
   const outbox = { enqueue: jest.fn().mockResolvedValue('ob1') };
-  const svc = new RailSlotService(prisma as any, billing as any, audit as any, outbox as any, cronLockStub());
+  const svc = new RailSlotService(prisma as any, billing as any, audit as any, outbox as any, cronLockStub(), new RailNetworkService(prisma as any));
 
   const seedApp = (over: Record<string, any> = {}) =>
     apps.seed({
@@ -83,7 +89,7 @@ function make(opts: { entitled?: boolean } = {}) {
       theoreticalPathsPerDay: 20, capacityFactor: 0.65, practicalPathsPerDay: 13,
       unit: 'PATHS_PER_DAY', dataStatus: 'SOURCE_PENDING', sourceRef: null, notes: null, ...over,
     });
-  return { svc, prisma, billing, audit, apps, docs, corridors, yards, consignments, wagons, aiEvents, capacity, possessions, seedApp, seedDocs, seedCapacity, answers, draftReady, actions, entries };
+  return { svc, prisma, billing, audit, apps, docs, corridors, yards, consignments, wagons, aiEvents, capacity, possessions, networks, seedApp, seedDocs, seedCapacity, answers, draftReady, actions, entries };
 }
 type H = ReturnType<typeof make>;
 const dto = (over: Record<string, any> = {}) => ({
@@ -208,6 +214,74 @@ describe('reference data', () => {
     expect(list).toHaveLength(1);
     expect(list[0]).toMatchObject({ code: 'COR-ORE', gauge: 'CAPE_1067MM', fromCatalog: false });
   });
+  it('does not offer another network’s corridors', async () => {
+    // THE CROSS-TENANT READ this file now guards.
+    //
+    // Corridors carry a networkId, not a companyId, and networks are
+    // tenant-owned — so the table is NOT the platform reference data it was
+    // taken for. `corridors()` read it as `{ isActive: true }` and nothing
+    // else, handing every operator every network's catalogue, including the
+    // gauge and axle-load limits the envelope check enforces.
+    //
+    // Tenant A has a default network; B's corridor belongs to B's network.
+    // A must not see it.
+    const h = make();
+    h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
+    h.networks.seed({ companyId: 'B', isDefault: true, name: 'B Network' });
+    const netB = h.networks.rows.find((n: any) => n.companyId === 'B');
+    h.corridors.seed({ ...VERIFIED_ORE, code: 'COR-ORE', networkId: 'net-a-mine' });
+    h.corridors.seed({ ...VERIFIED_ORE, code: 'COR-B-ONLY', name: 'B Only Line', networkId: netB.id });
+
+    const list = await h.svc.listCorridors('A');
+    expect(list.map((c: any) => c.code)).not.toContain('COR-B-ONLY');
+  });
+
+  it('serves the bootstrap catalog only while the table is empty', async () => {
+    // The guard on the fallback, and the reason it has to exist.
+    //
+    // The catalog is compiled in, so serving it can never leak a row. What it
+    // CAN do is quietly replace scoping: if the fallback fired whenever this
+    // network had no corridors, then the moment another operator seeded the
+    // table, every other tenant would lose their own empty list and gain
+    // six catalog corridors — with the gauge and axle-load limits in them.
+    // A tenant with no corridors must see none, not someone else's defaults.
+    const h = make();
+    h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
+    h.networks.seed({ companyId: 'B', isDefault: true, name: 'B Network' });
+    const netB = h.networks.rows.find((n: any) => n.companyId === 'B');
+    h.corridors.seed({ ...VERIFIED_ORE, code: 'COR-B-ONLY', networkId: netB.id });
+
+    expect(await h.svc.listCorridors('A')).toEqual([]);
+  });
+
+  it('offers corridors seeded before networks existed to everyone', async () => {
+    // The companion rule, and the reason the filter is an OR and not an
+    // equality: rows with a NULL network predate networks, and treating NULL
+    // as "not mine" would empty the catalogue for every existing tenant the
+    // moment this shipped.
+    const h = make();
+    h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
+    h.networks.seed({ companyId: 'B', isDefault: true, name: 'B Network' });
+    h.corridors.seed({ ...VERIFIED_ORE, code: 'COR-ORE' });
+
+    const forA = await h.svc.listCorridors('A');
+    expect(forA.map((c: any) => c.code)).toContain('COR-ORE');
+  });
+
+  it('rejects a corridor that exists only on another network', async () => {
+    // Same boundary, seen from the write path: `corridorOrThrow` resolves the
+    // code against what this tenant can actually book.
+    const h = make();
+    h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
+    h.networks.seed({ companyId: 'B', isDefault: true, name: 'B Network' });
+    const netB = h.networks.rows.find((n: any) => n.companyId === 'B');
+    h.corridors.seed({ ...VERIFIED_ORE, code: 'COR-B-ONLY', networkId: netB.id });
+
+    await expect(
+      h.svc.createApplication('A', dto({ corridorCode: 'COR-B-ONLY' }) as any, MANAGER),
+    ).rejects.toThrow(/Unknown corridor "COR-B-ONLY"/);
+  });
+
   it('says plainly that the data is incomplete: 0 of 11 yards, 0 of 6 verified', async () => {
     const h = make();
     const c = await h.svc.referenceCompleteness('A');

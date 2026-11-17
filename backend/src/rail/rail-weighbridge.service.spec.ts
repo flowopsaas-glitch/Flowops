@@ -8,6 +8,7 @@ import { RailDataStatus, UserRole } from '@prisma/client';
 import { FakeTable, snapshot } from '../../test/support/in-memory-db';
 import { guardTables } from '../../test/support/tenant-guard';
 import { RailWeighbridgeService } from './rail-weighbridge.service';
+import { RailNetworkService } from './rail-network.service';
 import { RAIL_AUDIT_ACTION, RailActor } from './rail-audit';
 
 const NOW = new Date('2026-10-02T10:00:00.000Z');
@@ -20,6 +21,7 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
   const readings = new FakeTable('wr', { defaults: () => ({ wagonId: null, weighbridge: null, axles: null, maxAxleLoadTonnes: null, limitSource: 'NONE', corridorCode: null, allowedTonnes: null, excessTonnes: null, note: null }) });
   const consignments = new FakeTable('con');
   const corridors = new FakeTable('cor');
+  const networks = new FakeTable('net');
   if (opts.verifiedCorridor) {
     corridors.seed({
       code: 'COR-ORE', name: 'Ore', aliases: ['Cape 2'], workbookRoutes: ['Ore'], isActive: true, maxAxleLoadTonnes: opts.verifiedCorridor.limit, dataStatus: opts.verifiedCorridor.status ?? 'VERIFIED',
@@ -33,13 +35,26 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
   // opens no context at all passes this suite as happily as a correctly scoped
   // one.
   //
-  // railCorridorNode is deliberately NOT guarded: it carries no companyId, it
-  // is platform reference data, and `corridors()` reads it outside any tenant
-  // context by design. Guarding it would break the code being proved correct.
-  const g = guardTables({
-    railWeighbridgeReading: readings as any,
-    railConsignment: consignments as any,
-  });
+  // Neither reference table is guarded: both carry no companyId, so RLS has
+  // nothing to enforce on them. They are not platform data either — each
+  // carries a networkId, and networks are tenant-owned — which is why
+  // `corridors()` now filters by network instead of reading the table whole.
+  //
+  // railNetwork is guarded, under the SHARED policy: its preset rows carry a
+  // NULL companyId and must stay readable from outside a tenant context,
+  // which is how the corridor lookup resolves a network it does not yet have.
+  const g = guardTables(
+    {
+      railWeighbridgeReading: readings as any,
+      railConsignment: consignments as any,
+      railNetwork: networks as any,
+      // Present so the transaction client carries it, but NOT guarded: it has
+      // no companyId for RLS to enforce. Its boundary is the network filter.
+      railCorridorNode: corridors as any,
+    },
+    ['railWeighbridgeReading', 'railConsignment', 'railNetwork'],
+    ['railNetwork'],
+  );
   // Rollback, modelled. Recording a reading is now one transaction, so the
   // thing that makes it one — a failed step leaving nothing behind — has to be
   // observable here or the claim is unfalsifiable. Both tables are restored if
@@ -76,7 +91,9 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
   // `pg_locks` can be read. Both halves are pinned, neither is assumed.
   const raw: { sql: string; values: unknown[] }[] = [];
   const openTenant = (companyId: string, fn: (tx: any) => Promise<unknown>) =>
-    g.withTenant(companyId, (tx: any) => fn({
+    g.withTenant(companyId, (tx: any) => {
+      depth += 1;
+      return Promise.resolve(fn({
       ...tx,
       $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
         // Recorded in `ops` alongside the table calls, because the ordering
@@ -98,7 +115,35 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
         raw.push({ sql, values });
         return 1;
       },
-    }));
+      })).finally(() => { depth -= 1; });
+    });
+
+  // ── Second connections, modelled ─────────────────────────────────────────
+  // The transaction client and the bare client are not interchangeable. A
+  // query issued on `prisma` while a `withTenant` is open runs on a DIFFERENT
+  // pool connection: a different snapshot, and under pool saturation a
+  // deadlock waiting on a lock the transaction already holds. Neither shows up
+  // in a single-threaded double, so a service can reach for the bare client
+  // mid-transaction and every assertion about tenants and ordering still
+  // passes — which is exactly what happened.
+  //
+  // What is modelled is the IDENTITY of the connection, not its failure: an
+  // escape is recorded, and the read still returns rows. Asserting `escapes`
+  // is empty is the test; pretending the read were denied would be claiming
+  // a consequence these doubles cannot actually produce.
+  let depth = 0;
+  const escapes: string[] = [];
+  const onBareClient = (table: any, name: string) =>
+    new Proxy(table, {
+      get(target: any, key) {
+        const value = target[key];
+        if (typeof value !== 'function') return typeof value === 'object' && value !== null ? value : value;
+        return (...args: unknown[]) => {
+          if (depth > 0) escapes.push(`${name}.${String(key)}`);
+          return value.apply(target, args);
+        };
+      },
+    });
 
   const prisma: Record<string, any> = {
     withTenant: rollback(openTenant as any),
@@ -106,11 +151,12 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
     scoped: g.scoped,
     railWeighbridgeReading: g.guarded.railWeighbridgeReading,
     railConsignment: g.guarded.railConsignment,
-    railCorridorNode: corridors,
+    railCorridorNode: onBareClient(corridors, 'railCorridorNode'),
+    railNetwork: onBareClient(g.guarded.railNetwork, 'railNetwork'),
   };
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
-  const svc = new RailWeighbridgeService(prisma as any, billing as any, audit as any);
+  const svc = new RailWeighbridgeService(prisma as any, billing as any, audit as any, new RailNetworkService(prisma as any));
 
   // `findFirst` of the fake ignores `include`, so the wagons live on the seeded row.
   const seedConsignment = (over: Record<string, any> = {}) => consignments.seed({
@@ -120,8 +166,8 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
   const actions = () => audit.record.mock.calls.map(([e]) => e.action);
   const entries = () => audit.record.mock.calls.map(([e]) => e);
   const consignment = (id: string) => consignments.rows.find((r) => r.id === id)!;
-  return { svc, prisma, billing, audit, readings, consignments, corridors, seedConsignment, actions, entries, consignment,
-    tenants: g.tenants, ops: g.ops, raw };
+  return { svc, prisma, billing, audit, readings, consignments, corridors, networks, seedConsignment, actions, entries, consignment,
+    tenants: g.tenants, ops: g.ops, raw, escapes };
 }
 const dto = (consignmentId: string, over: Record<string, any> = {}) => ({ consignmentId, wagonNumber: 'W1', actualTonnes: 70, ...over });
 
@@ -219,6 +265,50 @@ describe('where the limit comes from', () => {
     const over = await h.svc.recordReading('A', dto(c.id, { wagonNumber: 'W2', actualTonnes: 80.001 }) as any, MANAGER, NOW);
     expect(over.reading).toMatchObject({ status: 'OVERLOADED', excessTonnes: 0.001 });
   });
+
+  it('a limit published on another network is not this tenant’s limit', async () => {
+    // THE CROSS-TENANT READ, seen from the weighbridge.
+    //
+    // The corridor table carries a networkId, and networks are tenant-owned,
+    // so the axle-load limits it publishes belong to a network. Reading the
+    // table whole meant tenant A could be weighed against — or cleared by —
+    // a limit published on tenant B's network. A weighbridge that applies the
+    // wrong corridor's limit is worse than one with no limit: it certifies.
+    const h = make();
+    h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
+    h.networks.seed({ companyId: 'B', isDefault: true, name: 'B Network' });
+    const netB = h.networks.rows.find((n: any) => n.companyId === 'B');
+    h.corridors.seed({
+      code: 'COR-ORE', name: 'Ore', aliases: [], workbookRoutes: ['Ore'], isActive: true,
+      maxAxleLoadTonnes: 20, dataStatus: 'VERIFIED', networkId: netB.id,
+    });
+
+    const c = h.seedConsignment();
+    const out = await h.svc.recordReading('A', dto(c.id, { actualTonnes: 500 }) as any, MANAGER, NOW);
+    // 500 t would be far over a 20 t limit. B's limit must not be applied to A.
+    expect(out.reading).toMatchObject({ status: 'UNVERIFIED', limitSource: 'NONE' });
+  });
+
+  it('a limit published on this tenant’s network IS applied', async () => {
+    // The companion: scoping must not make the real limit disappear.
+    const h = make();
+    h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
+    const netA = h.networks.rows.find((n: any) => n.companyId === 'A');
+    h.corridors.seed({
+      code: 'COR-ORE', name: 'Ore', aliases: [], workbookRoutes: ['Ore'], isActive: true,
+      maxAxleLoadTonnes: 20, dataStatus: 'VERIFIED', networkId: netA.id,
+    });
+
+    const c = h.seedConsignment();
+    const out = await h.svc.recordReading('A', dto(c.id, { actualTonnes: 80.001 }) as any, MANAGER, NOW);
+    expect(out.reading).toMatchObject({ status: 'OVERLOADED', limitSource: 'CORRIDOR', maxAxleLoadTonnes: 20 });
+  });
+
+  // What an unattributed request resolves to is `scopeFor`'s rule, not this
+  // service's, and it is pinned there — on the public method that owns it —
+  // rather than here, where testing it would mean reaching past `private`.
+  // What matters here is the half this file does own: a corridor on another
+  // network is not this tenant's limit (above).
 
   it('a corridor limit that is not VERIFIED is not trusted', async () => {
     const h = make({ verifiedCorridor: { limit: 20, status: 'SOURCE_PENDING' } });
@@ -550,6 +640,13 @@ describe('tenant isolation', () => {
     expect(h.ops.filter((o) => !o.inTenant)).toEqual([]);
     expect(h.tenants.length).toBeGreaterThan(0);
     expect(h.tenants.every((t) => t === 'A')).toBe(true);
+    // And every one of them on the transaction's own connection. `recordReading`
+    // takes an advisory lock for the consignment and then reads the corridor
+    // limits it will weigh against; a corridor read on a second connection is
+    // not merely a different snapshot, it is a deadlock waiting to happen —
+    // the transaction holds the lock, and the pool has one fewer connection
+    // to serve a query that cannot return until the transaction commits.
+    expect(h.escapes).toEqual([]);
   });
 
   it("list returns none of another tenant's readings", async () => {

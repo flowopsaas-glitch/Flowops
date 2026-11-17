@@ -51,6 +51,7 @@ import {
   METHOD_SCOPE,
   IDENTITY_FIELDS,
   PLATFORM_MODELS,
+  callerTxIsTenantBound,
 } from './tenant-scope-policy.mjs';
 
 const ROOT = process.argv.includes('--root')
@@ -298,6 +299,38 @@ function declaresOrMutates(line, name) {
 }
 
 /** Identifiers in a `where` clause — the things a guarding statement could name. */
+/**
+ * Words that can appear in a resolved `where` expression but can never be the
+ * name of a value read from the database.
+ *
+ * The Prisma operators and literals were the original list. The JavaScript
+ * keywords are here because of what `guarded-by-read` actually does with this
+ * set: it looks for a preceding STATEMENT that reads with `companyId` AND
+ * mentions one of these identifiers, and reports that identifier as the thing
+ * tying the write to the tenant.
+ *
+ * A shorthand `where` resolves to its whole assignment, `const` included. So
+ * `const where = networkId ? {...} : {...}` contributed the identifier `const`
+ * — and some statement somewhere in the method almost always declares a const,
+ * so the guard matched on a keyword and reported a read-then-write chain that
+ * did not exist. The classification was true by accident.
+ *
+ * Excluding them does not weaken the rule: a keyword cannot hold a row, so a
+ * guard that only ever matched a keyword was never guarding anything.
+ */
+const NON_IDENTIFIERS = new Set([
+  // Prisma operators, modifiers and literals
+  'where', 'true', 'false', 'null', 'undefined', 'in', 'not', 'is', 'gt', 'lt',
+  'gte', 'lte', 'contains', 'startsWith', 'endsWith', 'mode', 'select', 'data',
+  'include', 'orderBy', 'take', 'skip', 'OR', 'AND', 'NOT',
+  // JavaScript: declarations, control flow, operators
+  'const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while',
+  'switch', 'case', 'break', 'continue', 'new', 'typeof', 'instanceof', 'await',
+  'async', 'class', 'extends', 'this', 'super', 'try', 'catch', 'finally',
+  'throw', 'delete', 'void', 'do', 'yield', 'export', 'default', 'import',
+  'from', 'of', 'static', 'get', 'set',
+]);
+
 function identifiersIn(whereText) {
   const text = stripStrings(whereText);
   const idents = new Set();
@@ -307,11 +340,7 @@ function identifiersIn(whereText) {
     // `id` is deliberately NOT excluded: `where: { id }` is the most common
     // shape there is, and a guard naming both id and companyId is exactly the
     // read-then-write pattern we want to accept.
-    if (/^(where|true|false|null|undefined|in|not|is|gt|lt|gte|lte|contains|startsWith|endsWith|mode|select|data|include|orderBy|take|skip|OR|AND|NOT)$/.test(
-        id,
-      )) {
-      continue;
-    }
+    if (NON_IDENTIFIERS.has(id)) continue;
     idents.add(id);
   }
   return idents;
@@ -570,6 +599,91 @@ function withTenantRanges(source) {
   return ranges;
 }
 
+/** The receiver a matched call was issued on: `db.foo.findMany` -> `db`. */
+function receiverOf(callText) {
+  const m = /^(?:this\.)?(\w+)\./.exec(callText);
+  return m ? m[1] : '';
+}
+
+/**
+ * Whether `receiver` is a transaction client HANDED TO the enclosing function,
+ * rather than one that function opened itself.
+ *
+ * `PrismaService.withTenant` is the only thing in this codebase that produces a
+ * transaction client carrying `app.company_id`. So a call made on such a
+ * parameter runs inside the caller's tenant context — however indirectly it got
+ * there.
+ *
+ * The shape this exists for is a DEFERRED WRITE: an arrow taking a transaction
+ * client is pushed onto an array, and the array is drained inside
+ * `withTenant(companyId, (tx) => Promise.all(chunk.map((w) => w(tx))))`. The
+ * call site names no model and the enclosing callback contains no query, so a
+ * scanner that only looks for calls lexically inside the withTenant block
+ * reports the write as unprotected. It is not: it is the most protected write
+ * in the file, running on the very client the context was opened on.
+ *
+ * The guards below are what keep that from being an excuse rather than a fact:
+ *
+ *  - `$transaction` disqualifies. It hands out a transaction client with NO
+ *    app.company_id set, and there are real uses of it (auth, owner, fleet
+ *    maintenance). A method that opens one could be holding either, and
+ *    guessing which would be the same over-claim in the other direction.
+ *  - THE RECEIVER MAY BE THE FALLBACK, NOT THE TRANSACTION.
+ *    `const db = tx ?? this.prisma` is everywhere in this codebase, and it is
+ *    the same trap as the helper-method form: `db` is typed a transaction
+ *    client, and on one of its two branches it is nothing of the kind. It is
+ *    `this.prisma`, on a connection with no app.company_id set.
+ *    rail-network#rungs is exactly that shape —
+ *    `tenant ? withTenant(tenant, (tx) => find(tx)) : find(this.prisma)` — and
+ *    its no-tenant branch is the one the policy entry exists to describe: with
+ *    no context, a tenant-owned network's escalation rungs are invisible and
+ *    the caller degrades silently to the built-in Transnet ladder. Calling that
+ *    branch "RLS-protected" would have erased the warning and made the report
+ *    less true than the one it replaced.
+ *    Two spellings: bound to it (`const db = ... : this.prisma`) or passed it
+ *    (`find(this.prisma)`). A receiver that can reach the bare client is not
+ *    evidence of anything, and this rule declines to judge it.
+ *  - `withTenant` must actually appear in the enclosing method. A transaction
+ *    client typed but never produced here has no tenant on it.
+ */
+function receiverIsCallerTransaction(source, receiver, methodText) {
+  if (!txClientParams(source).has(receiver)) return false;
+  // The three disqualifiers are shared with the coverage scanner, so the two
+  // reports cannot disagree about the same call. Copying them here was how the
+  // audit and the coverage number drifted apart in the first place.
+  if (!callerTxIsTenantBound(receiver, methodText)) return false;
+  return /(?:withTenant|scoped)\s*\(/.test(methodText);
+}
+
+/**
+ * A parameter that can carry the tenant context into a method.
+ *
+ * `tx`, `db`, `client`, `trx` by name — this codebase writes
+ * `const db = tx ?? this.prisma` often enough that the name alone is not
+ * sufficient — or any parameter typed as a transaction client, whatever it is
+ * called.
+ */
+const TX_PARAM = /\b(\w+)\s*\??\s*:\s*(?:Prisma\.)?TransactionClient\b/;
+const TX_NAMES = ['tx', 'db', 'trx', 'client', 'conn'];
+
+/** The parameter list of `name`'s declaration in this file, or null. */
+function declaredParams(source, name) {
+  const n = name.replace(/\$/g, '\\$');
+  const re = new RegExp(
+    `(?:^|\\n)(?: {2})?(?:private|public|protected|readonly|static|async|override|\\s)*${n}\\s*(?:<[^>]*>)?\\s*\\(([\\s\\S]*?)\\)`,
+    'g',
+  );
+  const hits = [...source.matchAll(re)];
+  return hits.length ? hits[hits.length - 1][1] : null;
+}
+
+function acceptsTransaction(source, name) {
+  const params = declaredParams(source, name);
+  if (params === null) return false;
+  if (TX_PARAM.test(params)) return true;
+  return TX_NAMES.some((t) => new RegExp(`\\b${t}\\b`).test(params));
+}
+
 /**
  * Names of methods that are INVOKED from inside a withTenant block, e.g.
  * `return this.prisma.withTenant(companyId, (tx) => this.ingestPointsIn(tx, ...))`.
@@ -578,12 +692,35 @@ function withTenantRanges(source) {
  * DEFINED elsewhere in the file, so a purely lexical range check cannot see it.
  * Without this, passing a method into withTenant — the tidiest way to reuse a
  * transaction body — reports the method's every query as unscoped.
+ *
+ * A method only inherits the caller's tenant context if it can RECEIVE it.
+ *
+ * The original rule added every method merely INVOKED from inside a withTenant
+ * block, and then treated its whole body as tenant-bound. That is true for the
+ * pattern it was written for —
+ * `withTenant(companyId, (tx) => this.ingestPointsIn(tx, ...))` — because the
+ * transaction is handed over. It is false for a helper that takes no
+ * transaction at all: `this.corridors()` inside a withTenant callback does not
+ * join that transaction, it goes back to `this.prisma`, which has no
+ * app.company_id set. The scanner reported such a query as "inside withTenant;
+ * Postgres RLS scopes it" while nothing of the kind was true, and a read of
+ * every tenant's rows stayed green.
+ *
+ * Requiring a transaction parameter is the conservative answer: a method that
+ * cannot take the transaction cannot be running inside it, whatever the call
+ * site looks like.
  */
 function tenantBoundMethods(source, ranges) {
-  const names = new Set();
+  const candidates = new Set();
   for (const [a, b] of ranges) {
     const body = source.slice(a, b);
-    for (const m of body.matchAll(/this\.([A-Za-z_$][\w$]*)\s*\(/g)) names.add(m[1]);
+    for (const m of body.matchAll(/this\.([A-Za-z_$][\w$]*)\s*\(/g)) candidates.add(m[1]);
+  }
+
+  const names = new Set();
+  for (const name of candidates) {
+    if (!acceptsTransaction(source, name)) continue;
+    names.add(name);
   }
   return names;
 }
@@ -676,11 +813,20 @@ for (const file of files) {
     let cls = null;
     let detail = '';
 
+    // The receiver, not the call site. A deferred write is passed the tenant's
+    // own transaction client, so it runs in the context however far from the
+    // withTenant block it was written.
+    const callerTxReceiver = receiverOf(match[0]);
+    const viaCallerTx = !inTenant && receiverIsCallerTransaction(source, callerTxReceiver, method.text);
+
     if (inTenant) {
       cls = 'rls-protected';
       detail = /companyId/.test(where)
         ? 'inside withTenant and the where clause also names companyId'
         : 'inside withTenant; Postgres RLS scopes it, so the where clause need not';
+    } else if (viaCallerTx) {
+      cls = 'rls-protected';
+      detail = `runs on the caller's transaction client (\`${callerTxReceiver}\`); withTenant is the only source of one, and this method opens no $transaction`;
     } else if (platformReason) {
       cls = 'platform';
       detail = platformReason;

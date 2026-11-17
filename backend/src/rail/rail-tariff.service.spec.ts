@@ -10,6 +10,7 @@ import { FakeTable, snapshot } from '../../test/support/in-memory-db';
 import { Money } from '../common/money.util';
 import { InvoicesService } from '../invoices/invoices.service';
 import { RailTariffService } from './rail-tariff.service';
+import { RailNetworkService } from './rail-network.service';
 import { RAIL_AUDIT_ACTION, RailActor } from './rail-audit';
 
 const NOW = new Date('2026-10-02T10:00:00.000Z');
@@ -47,8 +48,11 @@ function make(opts: { entitled?: boolean; schedules?: Record<string, any>[] } = 
   // exist to catch.
   //
   // Only TENANT tables are guarded. railTariffSchedule,
-  // railAncillaryServiceCatalog and railCorridorNode carry no companyId and
-  // are read outside a boundary by design: they are platform reference data.
+  // railAncillaryServiceCatalog and railCorridorNode carry no companyId, so
+  // RLS has nothing to enforce on them. They are NOT platform data — each
+  // carries a networkId, and networks are tenant-owned — which is why the
+  // services filter them by network instead of by companyId. railNetwork is a
+  // tenant table and is guarded.
   const tenants: string[] = [];
   const rlsOps: { table: string; op: string; inTenant: boolean }[] = [];
   let activeTenant: string | null = null;
@@ -99,7 +103,7 @@ function make(opts: { entitled?: boolean; schedules?: Record<string, any>[] } = 
   (prisma as any).__rlsOps = rlsOps;
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
-  const svc = new RailTariffService(prisma as any, billing as any, audit as any);
+  const svc = new RailTariffService(prisma as any, billing as any, audit as any, new RailNetworkService(prisma as any));
 
   const seedConsignment = (over: Record<string, any> = {}) => consignments.seed({
     companyId: 'A', consignmentNumber: 'RAIL-2026-00007', status: 'LOADING', clientName: 'Seriti Resources', corridor: 'Ore', plannedDeparture: new Date('2026-10-05T04:00:00Z'),
@@ -667,6 +671,39 @@ describe('tariff reference data belongs to a network', () => {
 
     const rows = await h.svc.listAncillary('A');
     expect(rows.map((r) => r.code)).toContain('ANX-LEGACY');
+  });
+
+  it("a corridor on another network is not this tenant's corridor", async () => {
+    // The tariff run resolves a corridor from the consignment's free-text
+    // `corridor` field. It used to call `corridors()` with no companyId at
+    // all, and `networkScope` answered an empty extra for an undefined
+    // tenant — so the whole table was searched, and a corridor belonging to
+    // another operator's network could be matched and priced.
+    //
+    // The network is seeded as TENANT-OWNED, not as a preset. A preset
+    // (companyId: null) is reachable with no tenant too, so `corridors()`
+    // called with an undefined companyId would resolve the same network and
+    // the missing argument would be invisible.
+    const h = make();
+    h.networks.seed({ id: 'net-a', isDefault: true, companyId: 'A' });
+    h.networks.seed({ id: 'net-preset', isDefault: true, companyId: null });
+    h.corridors.seed({ code: 'COR-ORE', name: 'Ore', aliases: ['Ore Line'], workbookRoutes: [], networkId: 'net-b', isActive: true });
+
+    const c = h.seedConsignment();
+    const out: any = await h.svc.preview('A', body(c.id) as any);
+    expect(out.corridor).toBeNull();
+  });
+
+  it("a corridor on this tenant's network IS resolved", async () => {
+    // The companion: scoping must not make the real corridor unfindable.
+    const h = make();
+    h.networks.seed({ id: 'net-a', isDefault: true, companyId: 'A' });
+    h.networks.seed({ id: 'net-preset', isDefault: true, companyId: null });
+    h.corridors.seed({ code: 'COR-ORE', name: 'Ore', aliases: ['Ore Line'], workbookRoutes: [], networkId: 'net-a', isActive: true });
+
+    const c = h.seedConsignment();
+    const out: any = await h.svc.preview('A', body(c.id) as any);
+    expect(out.corridor).toMatchObject({ code: 'COR-ORE' });
   });
 
   it("tariff schedules from another network are not priced against", async () => {

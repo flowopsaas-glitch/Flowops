@@ -177,13 +177,32 @@ export class SupportService {
     await this.assertEntitled(companyId);
     const existing = await (this.prisma as any).supportTicket.findFirst({ where: { id, companyId }, select: { id: true } });
     if (!existing) throw new NotFoundException('Ticket not found');
-    return (this.prisma as any).supportTicket.update({
-      where: { id },
-      data: {
-        ...(dto.status ? { status: dto.status } : {}),
-        ...(dto.resolution !== undefined ? { resolution: dto.resolution } : {}),
-      },
-    });
+    // The write goes inside the tenant context, not merely after a read that
+    // proved ownership. Spelled out on smart-routing#update; it matters more
+    // here. support_tickets carries a customer's own words about a problem
+    // with their freight, and the check above is the only thing standing
+    // between one tenant's ticket id and another tenant's ticket. Inside the
+    // context Postgres re-checks it on the UPDATE itself, so the id in the URL
+    // cannot reach a row this tenant does not own even if the check above is
+    // ever removed.
+    try {
+      return await this.prisma.withTenant(companyId, (tx) =>
+        (tx as any).supportTicket.update({
+          where: { id },
+          data: {
+            ...(dto.status ? { status: dto.status } : {}),
+            ...(dto.resolution !== undefined ? { resolution: dto.resolution } : {}),
+          },
+        }),
+      );
+    } catch (error) {
+      // Under RLS a row this tenant cannot see is indistinguishable from one
+      // that does not exist, and Prisma reports both as P2025. Answering
+      // "not found" is true either way; letting it through would turn a
+      // cross-tenant id into a 500 and confirm the row exists.
+      if ((error as { code?: string })?.code === 'P2025') throw new NotFoundException('Ticket not found');
+      throw error;
+    }
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────────────

@@ -11,6 +11,7 @@ import { UserRole } from '@prisma/client';
 import { FakeTable, snapshot } from '../../test/support/in-memory-db';
 import { guardTables } from '../../test/support/tenant-guard';
 import { RailPossessionService } from './rail-possession.service';
+import { RailNetworkService } from './rail-network.service';
 import { RailActor, RAIL_AUDIT_ACTION } from './rail-audit';
 
 const DAY = 86_400_000;
@@ -65,7 +66,7 @@ function make(opts: { entitled?: boolean } = {}) {
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
   const outbox = { enqueue: jest.fn().mockResolvedValue('ob1') };
-  const svc = new RailPossessionService(prisma as any, billing as any, audit as any, outbox as any, cronLockStub());
+  const svc = new RailPossessionService(prisma as any, billing as any, audit as any, outbox as any, cronLockStub(), new RailNetworkService(prisma as any));
 
   const seedWindow = (over: Record<string, any> = {}) =>
     windows.seed({

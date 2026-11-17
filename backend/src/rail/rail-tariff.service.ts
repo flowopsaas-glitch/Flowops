@@ -15,6 +15,7 @@ import {
   AncillaryLike, RAIL_TARIFF_CONSTANTS, ReadingLike, ScheduleLike, TARIFF_CONSTANT_SOURCE, TARIFF_FORMULA_VERSION, TariffLine, TariffRequest, calculateTariff, financialYearOf,
   latestReadingPerWagon,
 } from './rail-tariff.rules';
+import { RailNetworkService } from './rail-network.service';
 
 /** An Annexure 40 line as the API returns it. */
 export interface AncillaryView extends AncillaryLike {
@@ -41,6 +42,7 @@ export class RailTariffService {
     private readonly prisma: PrismaService,
     private readonly billing: BillingService,
     private readonly audit: AuditService,
+    private readonly networks: RailNetworkService,
   ) {}
 
   private async assertEntitled(companyId: string): Promise<void> {
@@ -62,33 +64,16 @@ export class RailTariffService {
    * catalogue is misconfigured, and the fallback (offer unattributed rows) is
    * the behaviour they had before networks existed.
    */
-  private async defaultNetworkId(companyId: string): Promise<string | null> {
-    try {
-      // Inside withTenant(), so RLS is active on rail_networks: a tenant sees
-      // the shared presets and their own rows and nothing else.
-      return await this.prisma.withTenant(companyId, async (tx: any) => {
-        const own = await tx.railNetwork.findFirst({ where: { isDefault: true, companyId } });
-        if (own?.id) return own.id;
-        const preset = await tx.railNetwork.findFirst({ where: { isDefault: true, companyId: null } });
-        return preset?.id ?? null;
-      });
-    } catch {
-      return null;
-    }
-  }
-
   /**
    * Restrict a reference-table read to this tenant's network.
    *
-   * Rows with a NULL network are still returned: those were seeded before
-   * networks existed, and excluding them would empty the catalogue the moment
-   * this shipped.
+   * Delegated to RailNetworkService so the four rail services cannot drift.
+   * They had drifted: this copy returned `extra` unchanged — every row in the
+   * table — when companyId was undefined, and `corridors()` below was called
+   * that way from one call site.
    */
   private async networkScope(companyId: string | undefined, extra: Record<string, unknown> = {}) {
-    const networkId = companyId ? await this.defaultNetworkId(companyId) : null;
-    return networkId
-      ? { ...extra, OR: [{ networkId }, { networkId: null }] }
-      : extra;
+    return this.networks.scopeFor(companyId, extra);
   }
 
   private async corridors(companyId?: string): Promise<CorridorIdentity[]> {
@@ -191,7 +176,7 @@ export class RailTariffService {
         financialYear = financialYearOf(consignment.plannedDeparture);
       }
 
-      const corridor = resolveCorridor(await this.corridors(), consignment.corridor);
+      const corridor = resolveCorridor(await this.corridors(companyId), consignment.corridor);
       const readings = await db.railWeighbridgeReading.findMany({ where: { companyId, consignmentId: consignment.id }, orderBy: { createdAt: 'asc' } });
       const latest = latestReadingPerWagon(readings as unknown as (ReadingLike & { wagonNumber: string; actualTonnes: number })[]);
       const latestStatus = new Map(latest.map((r) => [r.wagonNumber, r.status]));

@@ -580,11 +580,20 @@ Respond in JSON format: { healthScore, urgentItems: [{item, priority, estimatedC
     const driver = await this.prisma.driver.findFirst({ where: { id: driverId, companyId } });
     if (!driver) throw new NotFoundException('Driver not found');
 
-    return this.prisma.driver.update({
-      where: { id: driverId },
-      data: { currentKm: km },
-      select: { id: true, name: true, currentKm: true, nextServiceKm: true, nextServiceDate: true },
-    });
+    // Inside the context, not merely after a read that proved ownership.
+    // drivers carries FORCE ROW LEVEL SECURITY, so the moment Phase 2 sets
+    // rls_strict on, an UPDATE by id on a contextless connection matches zero
+    // rows and Prisma raises P2025 — an odometer entry that starts 500ing on
+    // the day isolation is actually switched on. The context is also what
+    // makes the ownership check hold at the instant of the write rather than
+    // at the instant of the read.
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.update({
+        where: { id: driverId },
+        data: { currentKm: km },
+        select: { id: true, name: true, currentKm: true, nextServiceKm: true, nextServiceDate: true },
+      }),
+    );
   }
 
   // ══════════════════════════════════════════════════════════════════════════

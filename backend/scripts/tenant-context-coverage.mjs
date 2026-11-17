@@ -61,7 +61,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLATFORM_SCOPE, METHOD_SCOPE, IDENTITY_FIELDS } from './tenant-scope-policy.mjs';
+import { PLATFORM_SCOPE, METHOD_SCOPE, IDENTITY_FIELDS, callerTxIsTenantBound } from './tenant-scope-policy.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BACKEND = join(HERE, '..');
@@ -315,12 +315,13 @@ for (const file of files) {
     const line = source.slice(0, match.index).split('\n').length;
     const inSpan = spans.some(([a, b]) => match.index >= a && match.index <= b);
     const owner = methodSpans.find(([a, b]) => match.index >= a && match.index <= b);
+    const ownMethodText = owner ? source.slice(owner[0], owner[1]) : '';
     const methodExemptReason = owner ? platformByMethod.get(`${rel}::${owner[2]}`) : undefined;
     // `this.prisma.x.op(` -> 'this.prisma'; `db.x.op(` -> 'db'.
     const receiver = match[0].startsWith('this.')
       ? 'this.prisma'
       : match[0].slice(0, match[0].indexOf('.'));
-    const viaTxParam = txClientParams.has(receiver);
+    const viaTxParam = txClientParams.has(receiver) && callerTxIsTenantBound(receiver, ownMethodText);
     // Computed once: it is used by both the branch below and its detail line.
     const identityLookup = identityOf(source, match.index);
     const txParamReason = viaTxParam
