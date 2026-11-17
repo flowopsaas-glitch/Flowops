@@ -68,6 +68,10 @@ function makePrisma() {
             ops.push('updateMany');
             return model.updateMany(args);
           }),
+          update: jest.fn(async (args: any) => {
+            ops.push('update');
+            return model.update(args);
+          }),
           findFirst: model.findFirst,
         },
       };
@@ -95,6 +99,42 @@ const seed = (prisma: any, over: any = {}) => {
   prisma.__plans.push(row);
   return row;
 };
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Editing a plan
+//
+// `update` proves ownership with a read and then wrote by id alone, on a
+// connection with no app.company_id set. Today that succeeds, because
+// rls_strict is off and the policy steps aside for a contextless connection.
+// Turn Phase 2 on and the same statement matches zero rows and Prisma raises
+// P2025 — a plan edit that starts returning 500s on the day isolation is
+// actually switched on.
+// ══════════════════════════════════════════════════════════════════════════════
+describe('SmartRoutingService — editing a plan', () => {
+  it('writes the edit inside the tenant context, not after a read that proved ownership', async () => {
+    const prisma = makePrisma();
+    const svc = build(prisma);
+    seed(prisma);
+
+    await svc.update('plan-1', COMPANY, { name: 'Afternoon run' } as any);
+
+    // The edit ran on a connection that had the tenant set on it.
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    // ...and it was issued on the transaction client, not on the bare one.
+    expect(prisma.__txLog).toEqual([['update']]);
+    expect(prisma.__plans[0].name).toBe('Afternoon run');
+  });
+
+  it('refuses an edit to a plan belonging to another tenant', async () => {
+    const prisma = makePrisma();
+    const svc = build(prisma);
+    seed(prisma, { companyId: 'other-co' });
+
+    // findOne scopes by companyId, so this never reaches the write.
+    await expect(svc.update('plan-1', COMPANY, { name: 'x' } as any)).rejects.toThrow(/not found/i);
+    expect(prisma.__tenants).toEqual([]);
+  });
+});
 
 describe('SmartRoutingService — transitions are compare-and-set', () => {
   it('loses the race cleanly when two callers activate the same draft', async () => {

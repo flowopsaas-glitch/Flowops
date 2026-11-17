@@ -85,7 +85,22 @@ export class SmartRoutingService {
       data.estimatedDistance = metrics.totalDistance;
     }
 
-    return this.prisma.routePlan.update({ where: { id }, data });
+    // Written inside the tenant context, not merely after a read that proved
+    // ownership. The two are not the same claim:
+    //
+    // `findOne` above answers "this was your plan" as of its own snapshot. The
+    // write then went back to `this.prisma` — a connection with no
+    // app.company_id set — and updated by id alone. Today that succeeds,
+    // because rls_strict is off and the policy steps aside for a contextless
+    // connection. Turn Phase 2 on and the same statement matches zero rows and
+    // Prisma raises P2025: a route plan edit that starts returning 500s on the
+    // day isolation is actually switched on.
+    //
+    // The context is also what closes the gap between the read and the write.
+    // Ownership established at one instant and applied at a later one is a
+    // claim about a row that may have changed hands in between; RLS re-checks
+    // it at the moment it matters.
+    return this.prisma.withTenant(companyId, (tx) => tx.routePlan.update({ where: { id }, data }));
   }
 
   /**

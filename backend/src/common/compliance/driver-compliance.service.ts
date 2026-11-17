@@ -382,7 +382,19 @@ export class DriverComplianceService {
       throw new BadRequestException('No compliance fields supplied');
     }
 
-    await this.prisma.driver.update({ where: { id: driverId }, data: data as any });
+    // Inside the context, not merely after the snapshot that proved
+    // ownership. drivers carries FORCE ROW LEVEL SECURITY, so with rls_strict
+    // on (Phase 2) an UPDATE by id on a contextless connection matches zero
+    // rows and Prisma raises P2025 — compliance evidence that stops being
+    // recordable on the day isolation is actually switched on.
+    //
+    // This one is worth stating plainly: a compliance hold is the record that
+    // a driver is not allowed on the road. Writing it through a connection
+    // that is not pinned to the operator who owns that driver is the wrong
+    // shape for that record, however carefully the id was checked.
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.update({ where: { id: driverId }, data: data as any }),
+    );
 
     void this.audit.record({
       action: 'driver.compliance_evidence_updated',
