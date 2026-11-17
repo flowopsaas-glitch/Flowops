@@ -17,7 +17,6 @@
     "src/live-tracking/live-tracking.service.spec.ts",
     "src/onboarding/onboarding.service.spec.ts",
     "src/order-flow/order-flow.service.spec.ts",
-    "src/rail/rail-manifest.service.spec.ts",
     "src/rail/rail-possession.service.spec.ts",
     "src/rail/rail-slot.service.spec.ts",
     "src/rail/rail-truck-window-changes.service.spec.ts",
@@ -25,5 +24,6 @@
     "src/waybills/waybill-inbox-commit.spec.ts",
     "src/waybills/waybill-patch-integrity.spec.ts",
     "src/whatsapp/whatsapp.service.spec.ts"
-  ]
+  ],
+  "note": "rail-manifest.service.spec.ts removed 2026-11-17: its double gained `scoped` when the service was converted."
 }
