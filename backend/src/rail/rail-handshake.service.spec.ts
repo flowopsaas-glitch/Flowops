@@ -36,6 +36,21 @@ function makeDb() {
   };
   const id = (p: string) => `${p}-${++db.seq}`;
 
+  /**
+   * The tenant on the connection, as Postgres sees it.
+   *
+   * `rail_networks` and `rail_escalation_rungs` are both behind
+   * `app_tenant_guard_shared`: a row is admitted when
+   * `companyId IS NULL OR companyId = app_tenant()`. Rungs carry no companyId
+   * of their own and inherit visibility from their parent network, so this is
+   * what decides whether a tenant's ladder is reachable at all — and a ladder
+   * read with no tenant on the connection finds nothing and falls back to
+   * Transnet without complaining.
+   */
+  let currentTenant: string | null = null;
+  const visibleTo = (row: Row) =>
+    row.companyId === null || row.companyId === undefined || row.companyId === currentTenant;
+
   /** Evaluate the subset of Prisma `where` the service uses. */
   const matches = (row: Row, where: Row = {}, relations: Record<string, (r: Row) => Row | undefined> = {}): boolean =>
     Object.entries(where).every(([key, cond]) => {
@@ -89,6 +104,8 @@ function makeDb() {
     // The snapshot/restore below is the part this double was built for: a
     // rolled-back tenant context must leave no partial writes standing.
     const snap = snapshot();
+    const previousTenant = currentTenant;
+    currentTenant = companyId;
     try {
       return await g.openTenant(companyId, () => fn(prisma));
     } catch (err) {
@@ -99,6 +116,8 @@ function makeDb() {
       restore(snap);
       for (const write of competingWrites) write();
       throw err;
+    } finally {
+      currentTenant = previousTenant;
     }
   };
 
@@ -124,9 +143,13 @@ function makeDb() {
     railNetwork: {
       // Honours the where-clause, including companyId. A fake that ignores it
       // would let an unscoped defaultNetwork() look correct, which is exactly
-      // the bug this suite has to be able to catch.
+      // the bug this suite has to be able to catch. It also applies the table's
+      // REAL policy from the connection, so a read with no tenant reaches only
+      // the shared presets — as Postgres would, and as the where-clause alone
+      // never would.
       findFirst: jest.fn(async ({ where }: any) => {
         const hit = db.networks.find((n: any) => {
+          if (!visibleTo(n)) return false;
           if (where?.isDefault !== undefined && !!n.isDefault !== !!where.isDefault) return false;
           if (where && 'companyId' in where && n.companyId !== where.companyId) return false;
           return true;
@@ -135,9 +158,14 @@ function makeDb() {
       }),
     },
     railEscalationRung: {
+      // Same policy, inherited through the parent network: a rung has no
+      // companyId column, so without this filter the fake would hand a tenant's
+      // ladder to a connection that could never see it, and the service would
+      // look correct here while silently falling back to Transnet in
+      // production.
       findMany: jest.fn(async ({ where }: any) =>
         db.rungs
-          .filter((r: any) => !where?.networkId || r.networkId === where.networkId)
+          .filter((r: any) => visibleTo(r) && (!where?.networkId || r.networkId === where.networkId))
           .sort((a: any, b: any) => a.afterHours - b.afterHours || a.ordinal - b.ordinal)),
     },
     railHandshakeReport: {
@@ -234,8 +262,12 @@ function makeDb() {
   // service that opens no context at all passes this suite as happily as a
   // correctly scoped one.
   //
-  // Only the TENANT tables are guarded. railNetwork and railEscalationRung
-  // carry no companyId and are read outside a boundary by design.
+  // Only the TENANT tables are guarded here. railNetwork and railEscalationRung
+  // are not — not because they are exempt, but because they are on the SHARED
+  // policy, which admits NULL-companyId rows with no context set. Their
+  // visibility is modelled in the fakes above instead, from the connection
+  // rather than from the where clause. (railNetwork does carry a companyId;
+  // it is a rung that does not, inheriting visibility from its network.)
   const g = guardTables({
     railHandshakeReport: prisma.railHandshakeReport as any,
     railHandshakeDeviation: prisma.railHandshakeDeviation as any,
@@ -1254,18 +1286,20 @@ describe('escalation follows the report\'s network, not Transnet by default', ()
     status: DeviationStatus.OPEN, escalationStage: EscalationStage.LIAISON_MANAGER_24H, ...over,
   });
 
+  /** The UK ladder: 12/36/72 hours, deliberately unlike Transnet's 24/48/96. */
+  const ukRungs = (networkId: string): Row[] => [
+    { id: 'uk-1', networkId, code: 'duty-controller', title: 'Duty Access Controller', role: 'Network Rail Duty Access Controller', afterHours: 0, ordinal: 10, isManualOnly: false, isTerminal: false, legacyStage: 'LIAISON_MANAGER_24H' },
+    { id: 'uk-2', networkId, code: 'access-manager', title: 'Access Manager', role: 'Network Rail Access Manager', afterHours: 12, ordinal: 20, isManualOnly: false, isTerminal: false, legacyStage: 'HEAD_LIAISON_48H' },
+    { id: 'uk-3', networkId, code: 'head-access', title: 'Head of Access', role: 'Network Rail Head of Access', afterHours: 36, ordinal: 30, isManualOnly: false, isTerminal: false, legacyStage: 'HEAD_NSPO_72H' },
+    { id: 'uk-4', networkId, code: 'orr-referral', title: 'Referral to ORR', role: 'Office of Rail and Road', afterHours: 72, ordinal: 40, isManualOnly: false, isTerminal: true, legacyStage: 'ROUTE_LOGISTICS_FORUM' },
+    { id: 'uk-5', networkId, code: 'regulator-dispute', title: 'Dispute with the Regulator', role: 'Office of Rail and Road', afterHours: 72, ordinal: 50, isManualOnly: true, isTerminal: true, legacyStage: 'REGULATOR_DISPUTE' },
+  ];
+
   /** Seeds a second network into the fake Prisma. `prisma` is accepted so the
    *  call sites read the same way as the rest of the file's seeding helpers. */
   function ukNetwork(db: any, _prisma: any) {
     db.networks.push({ id: UK, code: 'network-rail', name: 'Network Rail', isDefault: false, companyId: null });
-    // 12/36/72-hour ladder — deliberately unlike Transnet's 24/48/96.
-    const rungs = [
-      { id: 'uk-1', networkId: UK, code: 'duty-controller', title: 'Duty Access Controller', role: 'Network Rail Duty Access Controller', afterHours: 0, ordinal: 10, isManualOnly: false, isTerminal: false, legacyStage: 'LIAISON_MANAGER_24H' },
-      { id: 'uk-2', networkId: UK, code: 'access-manager', title: 'Access Manager', role: 'Network Rail Access Manager', afterHours: 12, ordinal: 20, isManualOnly: false, isTerminal: false, legacyStage: 'HEAD_LIAISON_48H' },
-      { id: 'uk-3', networkId: UK, code: 'head-access', title: 'Head of Access', role: 'Network Rail Head of Access', afterHours: 36, ordinal: 30, isManualOnly: false, isTerminal: false, legacyStage: 'HEAD_NSPO_72H' },
-      { id: 'uk-4', networkId: UK, code: 'orr-referral', title: 'Referral to ORR', role: 'Office of Rail and Road', afterHours: 72, ordinal: 40, isManualOnly: false, isTerminal: true, legacyStage: 'ROUTE_LOGISTICS_FORUM' },
-      { id: 'uk-5', networkId: UK, code: 'regulator-dispute', title: 'Dispute with the Regulator', role: 'Office of Rail and Road', afterHours: 72, ordinal: 50, isManualOnly: true, isTerminal: true, legacyStage: 'REGULATOR_DISPUTE' },
-    ];
+    const rungs = ukRungs(UK);
     db.rungs.push(...rungs);
     return rungs;
   }
@@ -1303,6 +1337,70 @@ describe('escalation follows the report\'s network, not Transnet by default', ()
     const rung = db.rungs.find((r: Row) => r.id === 'uk-3');
     expect(String(rung.role)).toMatch(/Network Rail/);
     expect(String(rung.role)).not.toMatch(/TRIM|Transnet|NSP&O/i);
+  });
+
+  it("climbs a ladder the tenant owns — the tenant is threaded, not just the network id", async () => {
+    /**
+     * The end-to-end version of the gap in rail-network.
+     *
+     * A network belonging to tenant A is invisible to a connection with no
+     * tenant on it, and its rungs inherit that invisibility because a rung has
+     * no companyId column of its own. So a handshake that resolves the ladder
+     * from `report.networkId` alone reads zero rows, sees nothing wrong, and
+     * escalates a UK deviation on Transnet's 24/48/96 clock — the failure this
+     * whole feature exists to prevent, with no error to notice it by.
+     *
+     * The report carries `companyId: 'A'`; the assertion is that the service
+     * uses it. 30h lands on the 12h rung here and would land on the 48h rung
+     * under the fallback, so the wrong path is distinguishable.
+     */
+    const { svc, db, prisma, seedReport, seedDeviation } = makeService();
+    db.networks.push({ id: UK, code: 'network-rail', name: 'Network Rail', isDefault: false, companyId: 'A' });
+    db.rungs.push(
+      ...ukRungs(UK).map((r: Row) => ({ ...r, companyId: 'A' })),
+    );
+
+    const rep = seedReport({ windowEnd: new Date(NOW - 30 * H), networkId: UK });
+    seedDeviation(rep.id, openDev());
+
+    await svc.getReport('A', rep.id);
+
+    expect(prisma.railHandshakeDeviation.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ escalationRungId: 'uk-2' }) }),
+    );
+  });
+
+  it("stamps the resolve-by deadline from the tenant's own ladder", async () => {
+    /**
+     * The resolve-by clock is derived from the ladder, and `getReport` runs
+     * the recomputation OUTSIDE any tenant context — it opens one only to load
+     * the report, then closes it. So a ladder resolved from `report.networkId`
+     * alone finds nothing a tenant owns and silently answers Transnet.
+     *
+     * The consequence is not a mislabelled rung. `reachedDecision` compares the
+     * current rung against the ladder's last decision-making rung; with the two
+     * ladders mixed they never match, so the item reaches the final person
+     * entitled to resolve it and no deadline is ever stamped. The item then
+     * sits on that desk with no clock on it at all, which is the failure the
+     * resolve-by field exists to prevent.
+     */
+    const { svc, db, prisma, seedReport, seedDeviation } = makeService();
+    db.networks.push({ id: UK, code: 'network-rail', name: 'Network Rail', isDefault: false, companyId: 'A' });
+    db.rungs.push(...ukRungs(UK).map((r: Row) => ({ ...r, companyId: 'A' })));
+
+    // 40h: past the 36h rung, which is the last one on this ladder that is
+    // neither manual-only nor terminal — the Head of Access, who is the final
+    // person entitled to resolve before referral.
+    const rep = seedReport({ windowEnd: new Date(NOW - 40 * H), networkId: UK });
+    seedDeviation(rep.id, openDev());
+
+    await svc.getReport('A', rep.id);
+
+    expect(prisma.railHandshakeDeviation.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ escalationRungId: 'uk-3', resolveByAt: expect.any(Date) }),
+      }),
+    );
   });
 
   it('a report with no network still gets the Transnet ladder', async () => {

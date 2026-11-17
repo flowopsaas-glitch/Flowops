@@ -154,9 +154,9 @@ export class RailHandshakeService {
   private async ladderForReport(networkId: string | null | undefined, companyId?: string | null) {
     if (!networkId) {
       const fallback = await this.networks.defaultNetwork(companyId);
-      return this.networks.ladderFor(fallback?.id ?? null);
+      return this.networks.ladderFor(fallback?.id ?? null, companyId);
     }
-    return this.networks.ladderFor(networkId);
+    return this.networks.ladderFor(networkId, companyId);
   }
 
   /**
@@ -675,7 +675,7 @@ export class RailHandshakeService {
     const elapsed = this.hoursSince(report.windowEnd);
     const ladder = await this.ladderForReport(report.networkId, report.companyId);
     const decisionRung = this.decisionRung(ladder);
-    const rung = await this.networks.rungForElapsedHours(report.networkId, elapsed);
+    const rung = await this.networks.rungForElapsedHours(report.networkId, elapsed, report.companyId);
 
     const refreshed = report.deviations.map((d) => {
       if (d.status !== DeviationStatus.OPEN) return d;
