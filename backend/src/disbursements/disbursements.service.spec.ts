@@ -366,7 +366,7 @@ describe('DisbursementsService — the stale-transition refusal reads in context
     });
 
   it('reads the current status through the tenant transaction, not the bare client', async () => {
-    const { service, prisma, rows, calls } = makeHarness();
+    const { service, rows, calls } = makeHarness();
     seedRecovered(rows);
 
     // Already RECOVERED, so a move to PAID is refused — and the refusal has to
