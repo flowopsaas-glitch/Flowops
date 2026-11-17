@@ -51,6 +51,7 @@ import {
   METHOD_SCOPE,
   IDENTITY_FIELDS,
   PLATFORM_MODELS,
+  callerTxIsTenantBound,
 } from './tenant-scope-policy.mjs';
 
 const ROOT = process.argv.includes('--root')
@@ -647,9 +648,10 @@ function receiverOf(callText) {
  */
 function receiverIsCallerTransaction(source, receiver, methodText) {
   if (!txClientParams(source).has(receiver)) return false;
-  if (/\$transaction\s*\(/.test(methodText)) return false;
-  if (new RegExp(`\\b${receiver}\\s*(?::[^=;\\n]*)?=[^;\\n]*\\bthis\\.prisma\\b`).test(methodText)) return false;
-  if (/\(\s*this\.prisma\s*[,)]/.test(methodText)) return false;
+  // The three disqualifiers are shared with the coverage scanner, so the two
+  // reports cannot disagree about the same call. Copying them here was how the
+  // audit and the coverage number drifted apart in the first place.
+  if (!callerTxIsTenantBound(receiver, methodText)) return false;
   return /(?:withTenant|scoped)\s*\(/.test(methodText);
 }
 
@@ -717,7 +719,8 @@ function tenantBoundMethods(source, ranges) {
 
   const names = new Set();
   for (const name of candidates) {
-    if (acceptsTransaction(source, name)) names.add(name);
+    if (!acceptsTransaction(source, name)) continue;
+    names.add(name);
   }
   return names;
 }

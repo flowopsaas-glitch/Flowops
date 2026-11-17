@@ -61,7 +61,7 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLATFORM_SCOPE, METHOD_SCOPE, IDENTITY_FIELDS } from './tenant-scope-policy.mjs';
+import { PLATFORM_SCOPE, METHOD_SCOPE, IDENTITY_FIELDS, callerTxIsTenantBound } from './tenant-scope-policy.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BACKEND = join(HERE, '..');
@@ -306,34 +306,6 @@ for (const file of files) {
   const txClientParams = new Set();
   for (const m of scan.matchAll(/(\w+)\s*\??\s*:\s*(?:Prisma\.)?TransactionClient\b/g)) {
     txClientParams.add(m[1]);
-  }
-
-  /**
-   * Whether a transaction-client parameter in THIS method can only have come
-   * from withTenant.
-   *
-   * The rule this qualifies says "context comes from the caller, which can only
-   * have obtained it from withTenant". That is the claim, and it has three
-   * holes — the same three tenant-scope-audit.mjs had to close, because the
-   * two scanners must agree or the coverage number and the audit report will
-   * contradict each other on the same line of code:
-   *
-   *  - `$transaction` hands out a transaction client with NO app.company_id.
-   *  - `const db = tx ?? this.prisma` is typed a transaction client and on one
-   *    of its two branches is the bare one.
-   *  - `find(this.prisma)` passes the bare one as an argument.
-   *
-   * None of the three occurs on a tenant table in the tree today, so this does
-   * not change the current number. It is here so that the first time one does,
-   * coverage reports it instead of silently counting a contextless query as
-   * protected — which is precisely the direction of error that would justify
-   * flipping Phase 2 on a number that was never true.
-   */
-  function callerTxIsTenantBound(receiver, methodText) {
-    if (/\$transaction\s*\(/.test(methodText)) return false;
-    if (new RegExp(`\\b${receiver}\\s*(?::[^=;\\n]*)?=[^;\\n]*\\bthis\\.prisma\\b`).test(methodText)) return false;
-    if (/\(\s*this\.prisma\s*[,)]/.test(methodText)) return false;
-    return true;
   }
 
   for (const match of scan.matchAll(callFor(txClientParams))) {

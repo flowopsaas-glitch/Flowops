@@ -20,6 +20,36 @@
  * `reason` is required and is printed by the scanner, so a reviewer can argue
  * with the decision rather than with a bare exception.
  */
+/**
+ * Whether a transaction-client receiver in `methodText` can only have come
+ * from `withTenant`.
+ *
+ * Both scanners answer the same question — is this call running on a
+ * connection that carries `app.company_id`? — and they must answer it the same
+ * way, or the coverage number and the audit report contradict each other on
+ * the same line of code. So the rule lives here, once, and neither scanner
+ * keeps its own copy of it.
+ *
+ * The claim it qualifies is "a Prisma.TransactionClient parameter can only
+ * have been obtained from withTenant". True in this codebase, with three
+ * holes:
+ *
+ *  - `$transaction` hands out a transaction client with NO app.company_id.
+ *  - `const db = tx ?? this.prisma` is typed a transaction client and on one
+ *    of its two branches is the bare one.
+ *  - `find(this.prisma)` passes the bare one as an argument.
+ *
+ * The last two are the same trap in two spellings, and both are in the tree:
+ * rail-network#rungs passes this.prisma on its no-tenant branch, which is the
+ * branch its policy entry exists to describe.
+ */
+export function callerTxIsTenantBound(receiver, methodText) {
+  if (/\$transaction\s*\(/.test(methodText)) return false;
+  if (new RegExp(`\\b${receiver}\\s*(?::[^=;\\n]*)?=[^;\\n]*\\bthis\\.prisma\\b`).test(methodText)) return false;
+  if (/\(\s*this\.prisma\s*[,)]/.test(methodText)) return false;
+  return true;
+}
+
 export const PLATFORM_SCOPE = [
   {
     file: 'src/owner/owner.service.ts',
