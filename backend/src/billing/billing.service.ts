@@ -1,11 +1,23 @@
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { isUniqueViolationOn } from '../common/prisma-errors';
 import { PLAN_ENTITLEMENTS, PlanId, normalizePlan } from './plan-entitlements';
 
 // Valid upgrade targets a tenant can request (must exist in PLAN_ENTITLEMENTS).
 const REQUESTABLE_PLANS: PlanId[] = [
   'professional', 'professional_10', 'professional_25', 'professional_50', 'enterprise',
 ];
+
+/**
+ * The message a tenant sees when they already have an open request — whether
+ * the pre-check caught it or the partial unique index did.
+ *
+ * One string, so the two paths cannot drift apart in wording. A tenant
+ * double-clicking the button must not be told one thing by the check and
+ * another by the database.
+ */
+const PENDING_REQUEST_MESSAGE =
+  'You already have an upgrade request awaiting approval. Please wait for it to be reviewed.';
 
 type Resource = 'waybill' | 'driver' | 'user' | 'branch';
 
@@ -299,33 +311,44 @@ export class BillingService {
     // one transaction would not fix it either — at READ COMMITTED neither can
     // see the other's uncommitted insert.
     //
-    // What closes it is a partial unique index on (company_id) WHERE
-    // status = 'PENDING', plus catching the violation here. The model has only
-    // @@index([companyId]) and @@index([status]) separately, which do nothing
-    // for this. That is a migration, tracked with the same-shaped gaps on
-    // journey stages and order_sync_logs; this change only stops both
-    // statements being unscoped.
-    const request = await this.prisma.withTenant(companyId, async (tx) => {
-      const existing = await tx.planUpgradeRequest.findFirst({
-        where: { companyId, status: 'PENDING' },
+    // What closes it is the partial unique index on ("companyId") WHERE
+    // status = 'PENDING' (migration 20261119090000_partial_unique_integrity)
+    // plus catching the violation below. The model's separate @@index entries
+    // on companyId and status did nothing for this. The check stays because it
+    // gives the common case a clean message without paying for a constraint
+    // violation; the index is what makes the answer true.
+    let request: { id: string };
+    try {
+      request = await this.prisma.withTenant(companyId, async (tx) => {
+        const existing = await tx.planUpgradeRequest.findFirst({
+          where: { companyId, status: 'PENDING' },
+        });
+        if (existing) {
+          throw new BadRequestException(PENDING_REQUEST_MESSAGE);
+        }
+        return tx.planUpgradeRequest.create({
+          data: {
+            companyId,
+            currentPlan,
+            requestedPlan: target,
+            requestedById: user?.id ?? null,
+            requestedByEmail: user?.email ?? null,
+            note: note?.trim() || null,
+            status: 'PENDING',
+          },
+        });
       });
-      if (existing) {
-        throw new BadRequestException(
-          'You already have an upgrade request awaiting approval. Please wait for it to be reviewed.',
-        );
+    } catch (error: any) {
+      // P2002 on the partial unique index means a concurrent submit won the
+      // race: the pre-check above saw no PENDING row and this insert collided
+      // with one created in between. The database has now enforced what the
+      // check could only attempt, so the caller gets the same answer the check
+      // would have given — not a 500 with a constraint name in it.
+      if (isUniqueViolationOn(error, ['companyId'])) {
+        throw new BadRequestException(PENDING_REQUEST_MESSAGE);
       }
-      return tx.planUpgradeRequest.create({
-        data: {
-          companyId,
-          currentPlan,
-          requestedPlan: target,
-          requestedById: user?.id ?? null,
-          requestedByEmail: user?.email ?? null,
-          note: note?.trim() || null,
-          status: 'PENDING',
-        },
-      });
-    });
+      throw error;
+    }
 
     // Alert the owner console (best-effort — never blocks the request).
     try {
