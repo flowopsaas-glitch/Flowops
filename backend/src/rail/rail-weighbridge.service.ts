@@ -144,11 +144,6 @@ export class RailWeighbridgeService {
       // retry — and it changes it for a read-modify-write that is the whole of
       // this one decision. The lock is local to the decision and invisible to
       // everyone else.
-      //
-      // The wait is bounded: it counts against the interactive-transaction
-      // timeout, so a second reading that cannot get the lock in time fails
-      // with a P2028 instead of waiting forever. That is the right way round —
-      // an error the operator can retry beats a hold derived from a stale set.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${WEIGHBRIDGE_HOLD_LOCK_NS} || ${dto.consignmentId}, 0))`;
 
       // 404, not 403: another tenant's consignment is invisible, as everywhere else in the rail module.

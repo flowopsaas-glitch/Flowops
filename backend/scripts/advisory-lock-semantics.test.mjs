@@ -38,7 +38,7 @@
  * CJS runtime cannot perform the dynamic ESM import PGlite needs without
  * --experimental-vm-modules.
  */
-import { test, describe, before, after } from 'node:test';
+import { test, describe, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -90,6 +90,31 @@ function lockStatement() {
 }
 
 /**
+ * Transaction bookkeeping.
+ *
+ * Every test below opens a transaction and closes it. If an assertion throws
+ * while one is still open, the next test's BEGIN fails with "there is already a
+ * transaction in progress" and a single real failure becomes a wall of noise
+ * that hides it. Tracking the state lets `afterEach` unwind it, so the report
+ * names the assertion that actually failed.
+ */
+let inTransaction = false;
+
+async function begin() {
+  await db.exec('BEGIN');
+  inTransaction = true;
+}
+
+async function end(how) {
+  await db.exec(how);
+  inTransaction = false;
+}
+
+afterEach(async () => {
+  if (inTransaction) await end('ROLLBACK');
+});
+
+/**
  * Every advisory lock currently held, as a sorted list of key identities.
  *
  * Postgres does not report a 64-bit advisory key in one column: it splits it
@@ -105,7 +130,7 @@ async function heldLocks() {
 
 /** Take the lock inside a fresh transaction, with the namespace and id bound. */
 async function takeLock(consignmentId) {
-  await db.exec('BEGIN');
+  await begin();
   await db.query(lockStatement(), [lockNamespace(), consignmentId]);
 }
 
@@ -130,7 +155,7 @@ describe('the lock statement', () => {
     assert.ok(!sql.includes('pg_advisory_lock'), `expected the xact form, not the session form: ${sql}`);
 
     await takeLock('con-abc-123');
-    await db.exec('COMMIT');
+    await end('COMMIT');
   });
 });
 
@@ -138,17 +163,17 @@ describe('a lock held for the life of the transaction', () => {
   test('is held while the transaction is open', async () => {
     await takeLock('con-abc-123');
     assert.deepEqual(await heldLocks(), [await expectedKey('con-abc-123')]);
-    await db.exec('COMMIT');
+    await end('COMMIT');
   });
 
   test('is a DIFFERENT lock per consignment, so two never wait on each other', async () => {
     await takeLock('con-abc-123');
     const one = await heldLocks();
-    await db.exec('COMMIT');
+    await end('COMMIT');
 
     await takeLock('con-other-999');
     const two = await heldLocks();
-    await db.exec('COMMIT');
+    await end('COMMIT');
 
     assert.notDeepEqual(one, two, 'two consignments hashed to the same lock key');
   });
@@ -159,7 +184,7 @@ describe('a lock held for the life of the transaction', () => {
     await db.query(lockStatement(), [lockNamespace(), 'con-abc-123']);
     const after = (await heldLocks()).length;
     assert.equal(after, before, 're-acquiring the same advisory lock grew the lock set');
-    await db.exec('COMMIT');
+    await end('COMMIT');
   });
 
   test('takes the namespace into account, not just the consignment id', async () => {
@@ -181,7 +206,7 @@ describe('released by the end of the transaction', () => {
   test('COMMIT releases it', async () => {
     await takeLock('con-abc-123');
     assert.equal((await heldLocks()).length, 1);
-    await db.exec('COMMIT');
+    await end('COMMIT');
     assert.deepEqual(await heldLocks(), [], 'the lock outlived the COMMIT');
   });
 
@@ -191,7 +216,7 @@ describe('released by the end of the transaction', () => {
     // waits for a lock nobody holds.
     await takeLock('con-abc-123');
     assert.equal((await heldLocks()).length, 1);
-    await db.exec('ROLLBACK');
+    await end('ROLLBACK');
     assert.deepEqual(await heldLocks(), [], 'the lock outlived the ROLLBACK');
   });
 
@@ -204,9 +229,9 @@ describe('released by the end of the transaction', () => {
     const sessionForm = lockStatement().replace('pg_advisory_xact_lock', 'pg_advisory_lock');
     assert.ok(sessionForm.includes('pg_advisory_lock'), 'the rewrite did not apply');
     try {
-      await db.exec('BEGIN');
+      await begin();
       await db.query(sessionForm, [lockNamespace(), 'con-abc-123']);
-      await db.exec('ROLLBACK');
+      await end('ROLLBACK');
       assert.equal(
         (await heldLocks()).length, 1,
         'the session form was released by ROLLBACK — this test no longer distinguishes it from the xact form',
