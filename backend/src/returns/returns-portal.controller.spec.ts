@@ -1,3 +1,5 @@
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ReturnsPortalController } from './returns-portal.controller';
 import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
@@ -39,6 +41,11 @@ const OTHER = 'co-2';
 
 /** A token WAYBILL already holds. `flw_` + 16 hex, as the service mints them. */
 const TOKEN = 'flw-9f3c1a7e04b2d618';
+
+/**
+ * Read out of the real schema, so this list cannot drift from the database.
+ */
+const SCHEMA = readFileSync(join(__dirname, '../../prisma/schema.prisma'), 'utf8');
 
 const WAYBILL = {
   id: 'wb-1',
@@ -527,6 +534,27 @@ describe('ReturnsPortalController — what authorises the write', () => {
 });
 
 describe('ReturnsPortalController — the token itself', () => {
+  it('relies on liveTrackingToken being globally unique — and it is', async () => {
+    // THE ASSUMPTION THE WHOLE DESIGN RESTS ON.
+    //
+    // `resolveToken` is deliberately unscoped: the token is the only way in,
+    // so there is no companyId to filter on until the read returns one. That
+    // is safe only because the token is unique across every tenant — a
+    // `findFirst` on it can match exactly one row, belonging to exactly one
+    // company.
+    //
+    // Drop the `@unique` and the same code becomes a silent cross-tenant
+    // read: two companies could mint the same token, and whichever row
+    // Postgres returned first would decide whose customer data the portal
+    // serves. Asserted here, against the schema, because nothing in a unit
+    // test with one row in it could ever notice.
+    const body = SCHEMA.slice(
+      SCHEMA.search(/^model\s+Waybill\s+\{/m),
+      SCHEMA.indexOf('\n}', SCHEMA.search(/^model\s+Waybill\s+\{/m)),
+    );
+    expect(body).toMatch(/^\s{2}liveTrackingToken\s+String\?\s+@unique\s*$/m);
+  });
+
   it('mints a token for a waybill that has none, and keeps it', async () => {
     // Rotation is the trap. `liveTrackingToken` is one column shared by the
     // live-tracking link and the return label, so re-minting on every read
