@@ -154,7 +154,18 @@ export class LiveTrackingLinkService {
 
       if (!waybill) throw new Error('Waybill not found');
 
-      // Generate unique tracking token
+      // Generate unique tracking token.
+      //
+      // NOTE, because the column is shared: this REPLACES any token already
+      // on the waybill. `liveTrackingToken` is single-slot and the returns
+      // portal reads the same column, so regenerating a tracking link for a
+      // delivered parcel invalidates the return QR and the return link that
+      // customer is already holding — silently, and with no error anywhere.
+      //
+      // That is the right behaviour for an operator deliberately reissuing a
+      // link, which is why it is not `ensureToken`. It is the wrong call if
+      // the goal is only to obtain a token, so check before reaching for this
+      // from a new caller.
       const token = this.mintToken();
 
       // Persist the token. This used to be `data: { liveTrackingToken: token } as
