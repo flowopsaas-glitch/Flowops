@@ -202,9 +202,14 @@ export class RailOccurrenceService {
 
   async startInvestigation(companyId: string, id: string, dto: OccurrenceNoteDto, actor: RailActor, now = new Date()) {
     await this.assertEntitled(companyId);
-    const o = await this.getOrThrow(companyId, id);
-    if (o.status !== 'REPORTED') throw new BadRequestException(`Only a REPORTED occurrence can move to UNDER_INVESTIGATION (this one is ${o.status}).`);
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+    // The status check is what authorises this write, so it is checked inside
+    // the context that writes — the same shape as `notify`. Read in one
+    // transaction and written in another, the check is made against a row that
+    // is no longer the row being written, and the call holds two connections
+    // to do it.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const current = await this.getOrThrow(companyId, id, tx);
+      if (current.status !== 'REPORTED') throw new BadRequestException(`Only a REPORTED occurrence can move to UNDER_INVESTIGATION (this one is ${current.status}).`);
       await claimTransition(
         () => tx.railOccurrenceReport.updateMany({
           where: { id, companyId, status: 'REPORTED' },
@@ -212,24 +217,27 @@ export class RailOccurrenceService {
         }),
         'This occurrence has already moved past REPORTED — someone else started the investigation.',
       );
-      return tx.railOccurrenceReport.findFirstOrThrow({ where: { id, companyId } });
+      // Hoisted out of the returned literal: a query call written inline
+      // inside an object literal makes the literal look like query arguments,
+      // to the key checker as much as to a reader.
+      const written = await tx.railOccurrenceReport.findFirstOrThrow({ where: { id, companyId } });
+      return { updated: written, o: current };
     });
-    await this.record(companyId, actor, RAIL_AUDIT_ACTION.OCCURRENCE_INVESTIGATION_STARTED, { type: RAIL_AUDIT_TARGET.OCCURRENCE, id, name: o.occurrenceNumber }, { note: dto.note.trim().slice(0, 500) });
-    return this.withState(updated, now);
+    await this.record(companyId, actor, RAIL_AUDIT_ACTION.OCCURRENCE_INVESTIGATION_STARTED, { type: RAIL_AUDIT_TARGET.OCCURRENCE, id, name: result.o.occurrenceNumber }, { note: dto.note.trim().slice(0, 500) });
+    return this.withState(result.updated, now);
   }
 
   async filePreliminary(companyId: string, id: string, dto: OccurrenceNoteDto, actor: RailActor, now = new Date()) {
     await this.assertEntitled(companyId);
-    const o = await this.getOrThrow(companyId, id);
-    if (o.status !== 'REPORTED' && o.status !== 'UNDER_INVESTIGATION') throw new BadRequestException(`A preliminary report cannot be filed while the occurrence is ${o.status}.`);
-    const late = !!o.preliminaryReportDueAt && now.getTime() > o.preliminaryReportDueAt.getTime();
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
-      // Re-read inside the transaction: the note is appended by concatenating
-      // what is already there, so filing against a stale copy would silently
-      // drop the other person's note. The note is part of the WHERE clause, so
-      // if it changed underneath us the claim matches nothing and we say so
-      // instead of overwriting.
-      const fresh = await tx.railOccurrenceReport.findFirstOrThrow({ where: { id, companyId } });
+    // One context: the status check authorises the write, and the re-read the
+    // append depends on has to be the row the claim is made against.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const fresh = await this.getOrThrow(companyId, id, tx);
+      if (fresh.status !== 'REPORTED' && fresh.status !== 'UNDER_INVESTIGATION') throw new BadRequestException(`A preliminary report cannot be filed while the occurrence is ${fresh.status}.`);
+      // The note is appended by concatenating what is already there, so filing
+      // against a stale copy would silently drop the other person's note. The
+      // note is part of the WHERE clause, so if it changed underneath us the
+      // claim matches nothing and we say so instead of overwriting.
       await claimTransition(
         () => tx.railOccurrenceReport.updateMany({
           where: {
@@ -245,22 +253,30 @@ export class RailOccurrenceService {
         }),
         'This occurrence changed while the preliminary report was being filed — reopen it and file again.',
       );
-      return tx.railOccurrenceReport.findFirstOrThrow({ where: { id, companyId } });
+      const written = await tx.railOccurrenceReport.findFirstOrThrow({ where: { id, companyId } });
+      return {
+        updated: written,
+        // `late` is computed from the row the claim was made against, not from
+        // a snapshot taken in an earlier transaction.
+        late: !!fresh.preliminaryReportDueAt && now.getTime() > fresh.preliminaryReportDueAt.getTime(),
+        o: fresh,
+      };
     });
-    await this.record(companyId, actor, RAIL_AUDIT_ACTION.OCCURRENCE_PRELIMINARY_FILED, { type: RAIL_AUDIT_TARGET.OCCURRENCE, id, name: o.occurrenceNumber },
-      { late, dueAt: o.preliminaryReportDueAt?.toISOString() ?? null, filedAt: now.toISOString() });
-    return this.withState(updated, now);
+    await this.record(companyId, actor, RAIL_AUDIT_ACTION.OCCURRENCE_PRELIMINARY_FILED, { type: RAIL_AUDIT_TARGET.OCCURRENCE, id, name: result.o.occurrenceNumber },
+      { late: result.late, dueAt: result.o.preliminaryReportDueAt?.toISOString() ?? null, filedAt: now.toISOString() });
+    return this.withState(result.updated, now);
   }
 
   /** Closing is a formal act — authorised representatives only. */
   async close(companyId: string, id: string, dto: OccurrenceNoteDto, actor: RailActor, now = new Date()) {
     await this.assertEntitled(companyId);
     assertSignatoryRole(actor, 'Closing an occurrence report');
-    const o = await this.getOrThrow(companyId, id);
-    if (o.status === 'CLOSED') throw new BadRequestException('This occurrence is already closed.');
-    if (!o.preliminaryReportFiledAt) throw new BadRequestException('File the preliminary report before closing the occurrence.');
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
-      const fresh = await tx.railOccurrenceReport.findFirstOrThrow({ where: { id, companyId } });
+    // Same shape as the two above: the guards authorise the write, so they are
+    // checked against the row the write is made on, inside one context.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const fresh = await this.getOrThrow(companyId, id, tx);
+      if (fresh.status === 'CLOSED') throw new BadRequestException('This occurrence is already closed.');
+      if (!fresh.preliminaryReportFiledAt) throw new BadRequestException('File the preliminary report before closing the occurrence.');
       await claimTransition(
         () => tx.railOccurrenceReport.updateMany({
           where: {
@@ -276,9 +292,10 @@ export class RailOccurrenceService {
         }),
         'This occurrence was closed by someone else, or changed while it was being closed.',
       );
-      return tx.railOccurrenceReport.findFirstOrThrow({ where: { id, companyId } });
+      const written = await tx.railOccurrenceReport.findFirstOrThrow({ where: { id, companyId } });
+      return { updated: written, o: fresh };
     });
-    await this.record(companyId, actor, RAIL_AUDIT_ACTION.OCCURRENCE_CLOSED, { type: RAIL_AUDIT_TARGET.OCCURRENCE, id, name: o.occurrenceNumber }, { note: dto.note.trim().slice(0, 500) });
-    return this.withState(updated, now);
+    await this.record(companyId, actor, RAIL_AUDIT_ACTION.OCCURRENCE_CLOSED, { type: RAIL_AUDIT_TARGET.OCCURRENCE, id, name: result.o.occurrenceNumber }, { note: dto.note.trim().slice(0, 500) });
+    return this.withState(result.updated, now);
   }
 }

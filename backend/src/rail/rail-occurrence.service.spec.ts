@@ -287,11 +287,17 @@ describe('tenant isolation of the workflow', () => {
     const o = h.seedOccurrence({ status: 'UNDER_INVESTIGATION', preliminaryReportFiledAt: atH(-1) });
     const before = snapshot(h.occurrences);
     const s = h.svc;
-    const attempts = [
-      s.notify('B', o.id, { to: 'TCO' }, MANAGER, NOW), s.startInvestigation('B', o.id, { note: 'abc' }, MANAGER, NOW),
-      s.filePreliminary('B', o.id, { note: 'abc' }, MANAGER, NOW), s.close('B', o.id, { note: 'abc' }, MANAGER, NOW),
+    // Thunks, not promises — see the note on `entitlement` above. Starting all
+    // four at once means any that rejects before the loop reaches it is an
+    // unhandled rejection, which under Node's default takes the runner down
+    // before a single result is reported.
+    const attempts: Array<() => Promise<unknown>> = [
+      () => s.notify('B', o.id, { to: 'TCO' }, MANAGER, NOW),
+      () => s.startInvestigation('B', o.id, { note: 'abc' }, MANAGER, NOW),
+      () => s.filePreliminary('B', o.id, { note: 'abc' }, MANAGER, NOW),
+      () => s.close('B', o.id, { note: 'abc' }, MANAGER, NOW),
     ];
-    for (const a of attempts) await expect(a).rejects.toBeInstanceOf(NotFoundException);
+    for (const a of attempts) await expect(a()).rejects.toBeInstanceOf(NotFoundException);
     expect(snapshot(h.occurrences)).toBe(before);
     expect(h.audit.record).not.toHaveBeenCalled();
   });
@@ -537,6 +543,24 @@ describe('RailOccurrenceService tenant isolation', () => {
     expect(ops.filter((x) => !x.inTenant)).toEqual([]);
     expect(h.tenants.length).toBeGreaterThan(0);
     expect(h.tenants.every((t) => t === 'A')).toBe(true);
+  });
+
+  it('checks the guard and makes the claim in one context, for every transition', async () => {
+    // The point of moving the status check inside the context: a guard read in
+    // one transaction and enforced in another is a guard against a row that no
+    // longer exists. Asserted on the number of contexts opened, which is the
+    // only thing that distinguishes the two shapes — both produce the same
+    // answer in every non-racing test, which is why the old shape passed.
+    for (const step of ['startInvestigation', 'filePreliminary', 'close'] as const) {
+      const h = make();
+      const o = h.seedOccurrence();
+      if (step !== 'startInvestigation') await h.svc.startInvestigation('A', o.id, { note: 'i' } as any, MANAGER, NOW);
+      if (step === 'close') await h.svc.filePreliminary('A', o.id, { note: 'p' } as any, MANAGER, NOW);
+
+      const before = h.tenants.length;
+      await (h.svc as any)[step]('A', o.id, { note: 'n' }, MANAGER, NOW);
+      expect(h.tenants.length - before).toBe(1); // one context, not two
+    }
   });
 
   it('refuses an empty tenant rather than matching every company', async () => {
