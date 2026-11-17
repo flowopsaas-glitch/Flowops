@@ -276,6 +276,194 @@ export class SampleService {
   assert.equal(finding.class, 'rls-protected');
 });
 
+// ══════════════════════════════════════════════════════════════════════════════
+// A. Declaration keywords are not identifiers
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// A shorthand where resolves to its whole assignment, `const` included. So the
+// identifier set picked up the keyword, and some statement in nearly every
+// method declares a const — which meant guarded-by-read matched on a keyword
+// and reported a read-then-write chain that did not exist.
+//
+// The guard below is a real read into `total`, but `total` is deliberately NOT
+// referenced in the where. The only identifier left in the resolved where is
+// the keyword, so the classification has to fall through.
+const KEYWORD_ONLY = `
+export class SampleService {
+  private async rows(companyId?: string) {
+    const total = await this.prisma.other.count({ where: { companyId } });
+    const where = { isActive: true };
+    return this.prisma.thing.updateMany({ where, data: { note: 'x' } });
+  }
+}
+`;
+
+test('a declaration keyword is not the identifier that guards a write', () => {
+  const finding = auditSnippet(KEYWORD_ONLY).findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the write was not found at all');
+  assert.notEqual(finding.class, 'guarded-by-read');
+});
+
+test('a real identifier in the same shape still guards the write', () => {
+  // The control. Change only the where so it references the value that came
+  // out of the scoped read; now there IS a chain, and it must be accepted.
+  const finding = auditSnippet(KEYWORD_ONLY.replace(
+    'const where = { isActive: true };',
+    'const where = { isActive: total > 0 };',
+  )).findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the write was not found at all');
+  assert.equal(finding.class, 'guarded-by-read');
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// B. A helper only inherits the caller's tenant if it can receive it
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// This is the rule that reported an unfiltered read of every operator's
+// corridors as "inside withTenant; Postgres RLS scopes it".
+const HELPER_NO_TX = `
+export class SampleService {
+  async update(id: string, companyId: string) {
+    return this.prisma.withTenant(companyId, async (tx) => {
+      return this.helper(id);
+    });
+  }
+
+  private async helper(id: string) {
+    return this.prisma.thing.update({ where: { id }, data: {} });
+  }
+}
+`;
+
+test('a helper that takes no transaction does not inherit the tenant', () => {
+  // It is CALLED from inside withTenant, but it ignores the transaction and
+  // goes back to this.prisma, which has no app.company_id set.
+  const finding = auditSnippet(HELPER_NO_TX).findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the write was not found at all');
+  assert.notEqual(finding.class, 'rls-protected');
+});
+
+test('a helper handed the transaction does inherit the tenant', () => {
+  // The control: the same helper, now taking the client it is given.
+  const finding = auditSnippet(HELPER_NO_TX.replace(
+    'return this.helper(id);',
+    'return this.helper(tx, id);',
+  ).replace(
+    'private async helper(id: string) {\n    return this.prisma.thing.update(',
+    'private async helper(tx: Prisma.TransactionClient, id: string) {\n    return tx.thing.update(',
+  )).findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the write was not found at all');
+  assert.equal(finding.class, 'rls-protected');
+});
+
+test('a transaction parameter is recognised by its type, not only by its name', () => {
+  // TX_NAMES covers tx/db/client/trx. This one is called something else, so
+  // only the type annotation identifies it — and the name list must not be the
+  // whole rule, or renaming a parameter would silently unprotect a method.
+  const finding = auditSnippet(HELPER_NO_TX.replace(
+    'return this.helper(id);',
+    'return this.helper(tx, id);',
+  ).replace(
+    'private async helper(id: string) {\n    return this.prisma.thing.update(',
+    'private async helper(unitOfWork: Prisma.TransactionClient, id: string) {\n    return unitOfWork.thing.update(',
+  )).findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the write was not found at all');
+  assert.equal(finding.class, 'rls-protected');
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// C. A deferred write runs on the caller's transaction client
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// An arrow taking a transaction client, pushed onto an array, drained later
+// inside withTenant. The call site names no model and the callback contains no
+// query, so a scanner that only looks lexically inside the block reports the
+// write as unprotected. It is the most protected write in the file.
+const DEFERRED = `
+export class SampleService {
+  async recompute(companyId: string, rows: any[]) {
+    const writes: ((db: Prisma.TransactionClient) => Promise<unknown>)[] = [];
+    for (const r of rows) {
+      writes.push((db: Prisma.TransactionClient) =>
+        db.thing.upsert({ where: { id: r.id }, create: { companyId, id: r.id }, update: {} }));
+    }
+    for (const chunk of [writes]) {
+      await this.prisma.withTenant(companyId, (tx) => Promise.all(chunk.map((w) => w(tx))));
+    }
+  }
+}
+`;
+
+test('a deferred write running on the caller transaction is protected', () => {
+  const finding = auditSnippet(DEFERRED).findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the deferred upsert was not found at all');
+  assert.equal(finding.class, 'rls-protected');
+});
+
+test('a deferred write is not protected when the method opens no tenant context', () => {
+  // The same shape, minus the context that makes it true. If the rule only
+  // looked at the type of the receiver, this would be reported as protected
+  // too, and the rule would be an excuse rather than a fact.
+  const finding = auditSnippet(DEFERRED.replace(/withTenant/g, 'inBatches')).findings.find(
+    (f) => f.model === 'thing',
+  );
+  assert.ok(finding, 'the deferred upsert was not found at all');
+  assert.notEqual(finding.class, 'rls-protected');
+});
+
+test('$transaction disqualifies: it hands out a client with no tenant on it', () => {
+  // PrismaService.withTenant is the only source of a transaction client that
+  // carries app.company_id. $transaction is not, and there are real uses of
+  // it, so a method that opens one could be holding either.
+  const finding = auditSnippet(`
+export class SampleService {
+  async recompute(companyId: string) {
+    await this.prisma.withTenant(companyId, async (tx) => tx.other.findMany({}));
+    return this.prisma.$transaction(async (db: Prisma.TransactionClient) =>
+      db.thing.upsert({ where: { id: 'x' }, create: { companyId, id: 'x' }, update: {} }));
+  }
+}
+  `).findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the upsert was not found at all');
+  assert.notEqual(finding.class, 'rls-protected');
+});
+
+test('a receiver bound to the bare client as a fallback is not evidence', () => {
+  // `const db = tx ?? this.prisma` — typed a transaction client, and on one of
+  // its two branches nothing of the kind. rail-network#rungs is this shape and
+  // its no-tenant branch is the one its policy entry exists to describe.
+  const finding = auditSnippet(`
+export class SampleService {
+  async rungs(companyId: string | null, networkId: string) {
+    const tenant = companyId && companyId.trim() !== '' ? companyId : null;
+    // The annotation is the point: db IS declared a transaction client, and
+    // this branch still hands it the bare one. A rule that trusted the
+    // declaration alone would call this read protected on both branches.
+    const db: Prisma.TransactionClient = tenant ? await this.prisma.withTenant(tenant, (t) => t) : this.prisma;
+    return db.thing.findMany({ where: { networkId } });
+  }
+}
+  `).findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the read was not found at all');
+  assert.notEqual(finding.class, 'rls-protected');
+});
+
+test('a helper handed the bare client is not protected by one that was not', () => {
+  // The other half of the rungs shape: the client is passed as an ARGUMENT,
+  // and one of the call sites passes this.prisma.
+  const finding = auditSnippet(`
+export class SampleService {
+  async rungs(companyId: string | null, networkId: string) {
+    const find = (db: Prisma.TransactionClient | PrismaService) =>
+      db.thing.findMany({ where: { networkId } });
+    return companyId ? this.prisma.withTenant(companyId, (tx) => find(tx)) : find(this.prisma);
+  }
+}
+  `).findings.find((f) => f.model === 'thing');
+  assert.ok(finding, 'the read was not found at all');
+  assert.notEqual(finding.class, 'rls-protected');
+});
+
 test('an operation AFTER the scoped block is not excused by it', () => {
   const result = auditSnippet(`
 export class SampleService {
