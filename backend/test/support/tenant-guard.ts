@@ -42,10 +42,14 @@ export interface GuardedOp {
   tenant: string | null;
   /**
    * True when the call ran through `platform()`: outside every tenant, on
-   * purpose. Kept separate from `inTenant` so a test can tell "no tenant by
-   * design" from "no tenant by mistake" — both are `inTenant: false`, and
-   * collapsing them would make a scheduled sweep indistinguishable from a
-   * missing boundary.
+   * purpose.
+   *
+   * `inTenant` answers "is this a leak?" and is TRUE here — a platform sweep
+   * is not a missing boundary. This flag is what records that the call ran
+   * with no `app.company_id` at all, which `inTenant` alone cannot say. A
+   * scheduled sweep and a request inside a tenant context would otherwise be
+   * indistinguishable in `ops`, and an aggregate assertion could not tell
+   * progress from a regression.
    */
   platform?: boolean;
 }
