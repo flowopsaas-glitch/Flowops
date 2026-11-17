@@ -6,6 +6,7 @@
 import { BadRequestException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { RailDataStatus, UserRole } from '@prisma/client';
 import { FakeTable, snapshot } from '../../test/support/in-memory-db';
+import { guardTables } from '../../test/support/tenant-guard';
 import { RailWeighbridgeService } from './rail-weighbridge.service';
 import { RAIL_AUDIT_ACTION, RailActor } from './rail-audit';
 
@@ -24,7 +25,89 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
       code: 'COR-ORE', name: 'Ore', aliases: ['Cape 2'], workbookRoutes: ['Ore'], isActive: true, maxAxleLoadTonnes: opts.verifiedCorridor.limit, dataStatus: opts.verifiedCorridor.status ?? 'VERIFIED',
     });
   }
-  const prisma = { railWeighbridgeReading: readings, railConsignment: consignments, railCorridorNode: corridors };
+  // ── Simulated RLS ────────────────────────────────────────────────────────
+  // Postgres denies every row to a connection with no app.company_id set.
+  // Modelling that is what makes a tenant boundary OBSERVABLE here at all:
+  // every read in this service already carries `companyId` in its where clause,
+  // so without the simulation the clause does all the work and a service that
+  // opens no context at all passes this suite as happily as a correctly scoped
+  // one.
+  //
+  // railCorridorNode is deliberately NOT guarded: it carries no companyId, it
+  // is platform reference data, and `corridors()` reads it outside any tenant
+  // context by design. Guarding it would break the code being proved correct.
+  const g = guardTables({
+    railWeighbridgeReading: readings as any,
+    railConsignment: consignments as any,
+  });
+  // Rollback, modelled. Recording a reading is now one transaction, so the
+  // thing that makes it one — a failed step leaving nothing behind — has to be
+  // observable here or the claim is unfalsifiable. Both tables are restored if
+  // the callback rejects, the way $transaction does.
+  const restore = (snap: string) => {
+    const [r, c] = JSON.parse(snap);
+    readings.rows.length = 0;
+    readings.rows.push(...r);
+    consignments.rows.length = 0;
+    consignments.rows.push(...c);
+  };
+  const rollback = <A extends unknown[]>(open: (...a: A) => Promise<unknown>) => async (...args: A) => {
+    const before = snapshot(readings, consignments);
+    try {
+      return await open(...args);
+    } catch (error) {
+      restore(before);
+      throw error;
+    }
+  };
+
+  // ── The advisory lock, modelled ────────────────────────────────────────────
+  // `recordReading` takes `pg_advisory_xact_lock` on the consignment before it
+  // reads anything. A double with no `$executeRaw` fails with a TypeError the
+  // first time the service asks for one, which reads like a bug in the service
+  // rather than a gap in the double; a double that HAS one and ignores it is
+  // worse, because then the lock can be deleted without a test noticing.
+  //
+  // What is modelled here is the half a mock can model honestly: that the lock
+  // is requested at all, inside the context, before any table is read, and
+  // keyed on the consignment. What is NOT modelled is the BLOCKING — that needs
+  // two connections and these doubles share one table — so it is proved against
+  // a real PostgreSQL in `scripts/advisory-lock-semantics.test.mjs`, where
+  // `pg_locks` can be read. Both halves are pinned, neither is assumed.
+  const raw: { sql: string; values: unknown[] }[] = [];
+  const openTenant = (companyId: string, fn: (tx: any) => Promise<unknown>) =>
+    g.withTenant(companyId, (tx: any) => fn({
+      ...tx,
+      $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        // Recorded in `ops` alongside the table calls, because the ordering
+        // between them is the whole point: a lock taken after the readings have
+        // been read guards nothing.
+        //
+        // `inTenant` is true because this wrapper is only ever reached from
+        // inside `g.withTenant` — a lock taken on the bare client instead would
+        // not reach it at all, and would fail on the missing method.
+        g.ops.push({ table: '$raw', op: '$executeRaw', inTenant: true, tenant: companyId });
+        // Rebuilt the way the client builds it: one `$n` placeholder per bound
+        // value, and the value never part of the statement text. Modelling that
+        // is what makes "bound, not interpolated" assertable at all — though
+        // only up to a point, because a value spliced inside quotes still
+        // leaves something that looks like a placeholder behind. The statement
+        // itself is pinned against a real server in
+        // `scripts/advisory-lock-semantics.test.mjs`, where it is executed.
+        const sql = strings.reduce((acc, part, i) => (i === 0 ? part : `${acc}$${i}${part}`), '');
+        raw.push({ sql, values });
+        return 1;
+      },
+    }));
+
+  const prisma: Record<string, any> = {
+    withTenant: rollback(openTenant as any),
+    /** Mirrors `PrismaService.scoped`: join the caller's tx, else open one. */
+    scoped: g.scoped,
+    railWeighbridgeReading: g.guarded.railWeighbridgeReading,
+    railConsignment: g.guarded.railConsignment,
+    railCorridorNode: corridors,
+  };
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
   const svc = new RailWeighbridgeService(prisma as any, billing as any, audit as any);
@@ -37,7 +120,8 @@ function make(opts: { entitled?: boolean; verifiedCorridor?: { limit: number | n
   const actions = () => audit.record.mock.calls.map(([e]) => e.action);
   const entries = () => audit.record.mock.calls.map(([e]) => e);
   const consignment = (id: string) => consignments.rows.find((r) => r.id === id)!;
-  return { svc, prisma, billing, audit, readings, consignments, corridors, seedConsignment, actions, entries, consignment };
+  return { svc, prisma, billing, audit, readings, consignments, corridors, seedConsignment, actions, entries, consignment,
+    tenants: g.tenants, ops: g.ops, raw };
 }
 const dto = (consignmentId: string, over: Record<string, any> = {}) => ({ consignmentId, wagonNumber: 'W1', actualTonnes: 70, ...over });
 
@@ -439,5 +523,249 @@ describe('the record itself', () => {
     expect(out.hold.held).toBe(true);
     expect(h.readings.rows).toHaveLength(1);
     expect(h.consignment(c.id).holdStatus).toBe('HOLD_FOR_LOAD_ADJUSTMENT');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Tenant isolation — the properties every boundary here must hold
+//
+// These do not assert on arguments; they assert on what the database would
+// have done. A service can satisfy every test above by passing the right
+// `companyId` into the right `where` clause and still be one refactor from a
+// leak — the clause is a convention, the tenant context is the mechanism.
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('tenant isolation', () => {
+  it('leaves no tenant-table query outside a context, across every method', async () => {
+    const h = make({ verifiedCorridor: { limit: 20 } });
+    const c = h.seedConsignment();
+    h.consignments.seed({ id: 'con-b', companyId: 'B', consignmentNumber: 'RAIL-B', status: 'LOADING', corridor: 'Ore', holdStatus: 'NONE', holdReason: null, holdSetAt: null, holdClearedAt: null, wagons: [] });
+
+    await h.svc.list('A', {});
+    await h.svc.recordReading('A', dto(c.id, { actualTonnes: 70 }), MANAGER, NOW);
+
+    expect(h.ops.length).toBeGreaterThan(0);
+    // Under real RLS each of these would have matched zero rows: the operator
+    // would see an empty weighbridge and no hold, which is a silent failure —
+    // no error, no audit, just a wagon nobody knows is overweight.
+    expect(h.ops.filter((o) => !o.inTenant)).toEqual([]);
+    expect(h.tenants.length).toBeGreaterThan(0);
+    expect(h.tenants.every((t) => t === 'A')).toBe(true);
+  });
+
+  it("list returns none of another tenant's readings", async () => {
+    const h = make();
+    const c = h.seedConsignment();
+    await h.svc.recordReading('A', dto(c.id, { actualTonnes: 70 }), MANAGER, NOW);
+    // A reading that carries another tenant's id straight in the row.
+    h.readings.seed({ id: 'theirs', companyId: 'B', consignmentId: c.id, wagonNumber: 'W9', actualTonnes: 999, status: 'OVER', createdAt: NOW });
+
+    const listed = await h.svc.list('A', {});
+
+    expect(listed.map((r: any) => r.id)).not.toContain('theirs');
+    expect(listed.every((r: any) => r.companyId === 'A')).toBe(true);
+  });
+
+  it("never derives a hold from another tenant's readings", async () => {
+    // The hold is computed from every reading on the consignment. If a foreign
+    // reading were visible, tenant B could put tenant A's consignment on hold —
+    // or worse, lift it — by writing rows into the same consignment id.
+    const h = make({ verifiedCorridor: { limit: 20 } });
+    const c = h.seedConsignment();
+    h.readings.seed({
+      id: 'theirs', companyId: 'B', consignmentId: c.id, wagonId: 'wag-W1', wagonNumber: 'W1',
+      actualTonnes: 500, axles: 4, maxAxleLoadTonnes: 20, allowedTonnes: 80, excessTonnes: 420,
+      status: 'OVERLOADED', limitSource: 'CORRIDOR',
+      // The hold follows the LATEST reading of each wagon, so this one has to
+      // postdate the reading under test or it never influences the decision —
+      // and the test would pass for the wrong reason.
+      createdAt: new Date(Date.now() + 86_400_000),
+    });
+
+    const out = await h.svc.recordReading('A', dto(c.id, { actualTonnes: 70 }), MANAGER, NOW);
+
+    expect(out.hold.held).toBe(false);
+    expect(h.consignment(c.id).holdStatus).toBe('NONE');
+  });
+
+  it('refuses a blank tenant rather than isolating nothing', async () => {
+    // A boundary that cannot establish a tenant must fail, never quietly
+    // proceed with isolation switched off. `withTenant('')` sets no
+    // app.company_id, which makes the RLS policy step aside and every tenant's
+    // rows visible — while the coverage audit still counts the call as
+    // protected.
+    const h = make();
+    const c = h.seedConsignment();
+
+    await expect(h.svc.list('', {})).rejects.toThrow(/non-empty companyId/);
+    await expect(h.svc.recordReading('', dto(c.id), MANAGER, NOW)).rejects.toThrow(/non-empty companyId/);
+    expect(h.tenants).toEqual([]);
+  });
+
+  it('reads corridor reference data outside the tenant context, and that is correct', async () => {
+    // railCorridorNode carries no companyId. It is platform data every tenant
+    // sees the same copy of, so it is deliberately not guarded — guarding it
+    // would make every corridor lookup return nothing.
+    const h = make({ verifiedCorridor: { limit: 20 } });
+    const c = h.seedConsignment();
+
+    const out = await h.svc.recordReading('A', dto(c.id, { actualTonnes: 70 }), MANAGER, NOW);
+
+    // 20 t × 4 axles = 80 t allowed: the corridor limit was found, so the
+    // reference read works.
+    expect(out.evaluation.allowedTonnes).toBe(80);
+    // And it was not counted as a tenant-table operation.
+    expect(h.ops.every((o) => o.table !== 'railCorridorNode')).toBe(true);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// One decision, one transaction
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('recording a reading is one atomic decision', () => {
+  it('leaves no reading behind when the hold cannot be written', async () => {
+    // The reason the four steps share a transaction. Split across separate
+    // statements the reading commits and the hold does not, leaving a
+    // consignment whose recorded weight contradicts the hold it carries — and a
+    // train may depart on the strength of it.
+    const h = make({ verifiedCorridor: { limit: 20 } });
+    const c = h.seedConsignment();
+    const before = snapshot(h.readings, h.consignments);
+    (h.prisma.railConsignment.update as jest.Mock).mockImplementationOnce(async () => {
+      throw new Error('hold write failed');
+    });
+
+    await expect(
+      h.svc.recordReading('A', dto(c.id, { actualTonnes: 90 }), MANAGER, NOW),
+    ).rejects.toThrow('hold write failed');
+
+    expect(snapshot(h.readings, h.consignments)).toBe(before);
+    expect(h.readings.rows).toHaveLength(0);
+    expect(h.consignment(c.id).holdStatus).toBe('NONE');
+  });
+
+  it('names the tenant on the hold updates, not merely the consignment id', async () => {
+    // Both writes are inside the tenant context, so RLS would scope them
+    // anyway — but a where clause that is redundant today is the one a future
+    // edit relies on when the context is gone. Named, so it can be asserted.
+    const h = make({ verifiedCorridor: { limit: 20 } });
+    const c = h.seedConsignment();
+
+    // Over the limit: sets a hold.
+    await h.svc.recordReading('A', dto(c.id, { actualTonnes: 90 }), MANAGER, NOW);
+    // Back within it: lifts the hold.
+    await h.svc.recordReading('A', dto(c.id, { actualTonnes: 70 }), MANAGER, NOW);
+
+    const calls = (h.prisma.railConsignment.update as jest.Mock).mock.calls;
+    expect(calls.length).toBe(2);
+    for (const [args] of calls) {
+      expect(args.where).toEqual({ id: c.id, companyId: 'A' });
+    }
+  });
+
+  it('writes the reading and the hold in ONE context', async () => {
+    const h = make({ verifiedCorridor: { limit: 20 } });
+    const c = h.seedConsignment();
+
+    await h.svc.recordReading('A', dto(c.id, { actualTonnes: 90 }), MANAGER, NOW);
+
+    // One context for the whole decision — not one per step.
+    expect(h.tenants).toEqual(['A']);
+  });
+
+  it('audits only once the work has committed', async () => {
+    // An audit entry written inside the transaction would be rolled back with
+    // the work it describes; one written between the reading and the hold could
+    // describe a hold that was never set.
+    const h = make({ verifiedCorridor: { limit: 20 } });
+    const c = h.seedConsignment();
+    (h.prisma.railConsignment.update as jest.Mock).mockImplementationOnce(async () => {
+      throw new Error('hold write failed');
+    });
+
+    await expect(
+      h.svc.recordReading('A', dto(c.id, { actualTonnes: 90 }), MANAGER, NOW),
+    ).rejects.toThrow('hold write failed');
+
+    expect(h.actions()).toEqual([]);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Serialising the decision
+//
+// One transaction keeps the four steps together, but READ COMMITTED still lets
+// two operators weighing two wagons of the same consignment each derive a hold
+// from a set that excludes the other's. The second then blocks on the first's
+// row lock and, when released, overwrites the hold with its own stale decision:
+// a wagon found 5 t over the limit is cleared by a clean reading of a different
+// wagon that never saw it. The hold is what tells a train it may depart.
+//
+// What these tests pin is the CALL SITE — that the lock is taken, first, on the
+// right key, in the transaction-scoped form. The blocking itself is a property
+// of PostgreSQL and is proved where it can be observed, against a real server
+// in `scripts/advisory-lock-semantics.test.mjs`.
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('the hold decision is serialised per consignment', () => {
+  it('takes a transaction-scoped advisory lock before it reads anything', async () => {
+    const h = make();
+    const c = h.seedConsignment();
+
+    await h.svc.recordReading('A', dto(c.id), MANAGER, NOW);
+
+    expect(h.raw).toHaveLength(1);
+    const { sql } = h.raw[0];
+    // `_xact_`, not the session form. `pg_advisory_lock` survives the commit,
+    // so it would stay on the pooled connection and serialise unrelated
+    // requests for the life of the process. (The session form is not a
+    // substring of the xact form, so this negative assertion bites.)
+    expect(sql).toContain('pg_advisory_xact_lock');
+    expect(sql).not.toContain('pg_advisory_lock');
+
+    // Before every table read, not merely before the hold write: a lock taken
+    // after the readings have been read guards a snapshot that is already
+    // stale, which is the exact race it exists to close.
+    expect(h.ops[0]).toMatchObject({ table: '$raw', op: '$executeRaw', inTenant: true, tenant: 'A' });
+    expect(h.ops.filter((o) => o.table === '$raw')).toHaveLength(1);
+  });
+
+  it('keys the lock on the consignment, so two consignments never wait on each other', async () => {
+    const h = make();
+    const c1 = h.seedConsignment({ consignmentNumber: 'RAIL-1' });
+    const c2 = h.seedConsignment({ consignmentNumber: 'RAIL-2', wagons: [wagon('W1')] });
+
+    await h.svc.recordReading('A', dto(c1.id), MANAGER, NOW);
+    await h.svc.recordReading('A', dto(c2.id), MANAGER, NOW);
+
+    expect(h.raw).toHaveLength(2);
+    for (const { sql, values } of h.raw) {
+      expect(values).toHaveLength(2);
+      expect(values[0]).toBe('rail-weighbridge-hold-decision:');
+      // Bound, not interpolated: two placeholders, and neither value appears in
+      // the statement text — so a consignment id containing a quote cannot
+      // alter the SQL.
+      expect(sql).toContain('$1');
+      expect(sql).toContain('$2');
+      expect(sql).not.toContain(values[1] as string);
+      // A placeholder wrapped in quotes is not a placeholder — it is a literal
+      // `$2`, and the value is being spliced in as text. `expect(sql).toContain`
+      // alone cannot tell the two apart, so the quotes are ruled out directly.
+      expect(sql).not.toMatch(/'\s*\$\d+\s*'/);
+    }
+    expect(h.raw[0].values).toContain(c1.id);
+    expect(h.raw[1].values).toContain(c2.id);
+    // The key differs per consignment — and the namespace is bound too, so the
+    // hash does not land in the bare 64-bit space every other advisory-lock
+    // user in the database shares.
+    expect(h.raw[0].values).not.toEqual(h.raw[1].values);
+  });
+
+  it('takes no lock when there is no decision to serialise', async () => {
+    // `list` reads, and reads alone need no lock: two readers cannot disagree.
+    // Taking one anyway would serialise the weighbridge screen behind every
+    // weighing, for no correctness gained.
+    const h = make();
+    await h.svc.list('A');
+    expect(h.raw).toEqual([]);
+    expect(h.ops.filter((o) => o.table === '$raw')).toEqual([]);
   });
 });
