@@ -22,6 +22,51 @@ const svc = new CarbonService({} as never);
 /** Values the driver form can create (frontend VEHICLE_TYPES). */
 const UI_VEHICLE_TYPES = ['CAR', 'VAN', 'BAKKIE', 'MOTORCYCLE', 'TRUCK', 'BICYCLE'];
 
+/**
+ * Wraps a plain model map into a Prisma double that answers on a TRANSACTION
+ * client and records which connection each operation was issued on.
+ *
+ * `withTenant` and `scoped` are both defined. A double with one and not the
+ * other is a trap: a service that adopts `scoped` throws "scoped is not a
+ * function", and where the call sits inside a try/catch the effect simply never
+ * happens and the test reports a domain bug instead of a missing stub. The
+ * repo's parity check fails the build on exactly that.
+ */
+function withContext(models: Record<string, Record<string, (...a: any[]) => any>>) {
+  const opened: string[] = [];
+  const txOps: string[] = [];
+  const bareOps: string[] = [];
+
+  const client = (sink: string[]) => {
+    const out: Record<string, any> = {};
+    for (const [model, ops] of Object.entries(models)) {
+      out[model] = {};
+      for (const [op, impl] of Object.entries(ops)) {
+        out[model][op] = (...args: any[]) => {
+          sink.push(`${model}.${op}`);
+          return impl(...args);
+        };
+      }
+    }
+    return out;
+  };
+
+  const bare = client(bareOps);
+  return {
+    ...bare,
+    withTenant: jest.fn(async (companyId: string, fn: any) => {
+      opened.push(companyId);
+      return fn(client(txOps));
+    }),
+    scoped: jest.fn(async (companyId: string, tx: any, fn: any) =>
+      tx ? fn(tx) : (opened.push(companyId), fn(client(txOps))),
+    ),
+    __opened: opened,
+    __txOps: txOps,
+    __bareOps: bareOps,
+  };
+}
+
 describe('CarbonService.calculateShipment — vehicle mapping', () => {
   it.each(UI_VEHICLE_TYPES)('maps the driver-form value %s to a real factor', (vehicleType) => {
     const result = svc.calculateShipment(100, vehicleType);
@@ -103,18 +148,18 @@ describe('CarbonService.getFleetReport — the same zero-factor trap, second cod
   });
 
   it('reports zero for a bicycle fleet', async () => {
-    const report = await new CarbonService(fleet(['BICYCLE', 'BICYCLE']) as never).getFleetReport('A');
+    const report = await new CarbonService(withContext(fleet(['BICYCLE', 'BICYCLE'])) as never).getFleetReport('A');
     expect(report.totalCo2Kg).toBe(0);
     expect(report.byVehicleType.BICYCLE.shipments).toBe(2);
   });
 
   it('labels a bicycle fleet as BICYCLE, not DEFAULT', async () => {
-    const report = await new CarbonService(fleet(['bicycle']) as never).getFleetReport('A');
+    const report = await new CarbonService(withContext(fleet(['bicycle'])) as never).getFleetReport('A');
     expect(Object.keys(report.byVehicleType)).toEqual(['BICYCLE']);
   });
 
   it('still counts a mixed fleet correctly', async () => {
-    const report = await new CarbonService(fleet(['BICYCLE', 'TRUCK']) as never).getFleetReport('A');
+    const report = await new CarbonService(withContext(fleet(['BICYCLE', 'TRUCK'])) as never).getFleetReport('A');
     expect(report.byVehicleType.BICYCLE.shipments).toBe(1);
     expect(report.byVehicleType.TRUCK_SMALL_DIESEL.shipments).toBe(1);
     expect(report.totalCo2Kg).toBeGreaterThan(0);
@@ -202,19 +247,19 @@ describe('FleetCarbonReport — one mapping, so the totals cannot disagree', () 
   });
 
   it('matches the per-shipment figure for the same vehicle', async () => {
-    const report = await new CarbonService(fleetOf(['Medium Truck']) as never).getFleetReport('A');
+    const report = await new CarbonService(withContext(fleetOf(['Medium Truck'])) as never).getFleetReport('A');
     const perShipment = svc.calculateShipment(JHB_PTA_KM, 'medium_truck');
     expect(Object.keys(report.byVehicleType)).toEqual([perShipment.vehicleType]);
     expect(report.totalCo2Kg).toBeCloseTo(perShipment.co2Kg, 2);
   });
 
   it('lists the recorded values it could not understand', async () => {
-    const report = await new CarbonService(fleetOf(['Isuzu FVR 850', 'hovercraft', 'truck']) as never).getFleetReport('A');
+    const report = await new CarbonService(withContext(fleetOf(['Isuzu FVR 850', 'hovercraft', 'truck'])) as never).getFleetReport('A');
     expect(report.unrecognisedVehicleTypes).toEqual(['Isuzu FVR 850', 'hovercraft']);
   });
 
   it('lists nothing when every driver type is understood', async () => {
-    const report = await new CarbonService(fleetOf(['bicycle', 'bakkie']) as never).getFleetReport('A');
+    const report = await new CarbonService(withContext(fleetOf(['bicycle', 'bakkie'])) as never).getFleetReport('A');
     expect(report.unrecognisedVehicleTypes).toEqual([]);
   });
 });
@@ -243,7 +288,7 @@ describe('CarbonService.getFleetReport — distance it cannot measure stays unme
   });
 
   const report = (rows: Array<{ vehicleType: string | null; hasRoute: boolean }>) =>
-    new CarbonService(waybills(rows) as never).getFleetReport('A');
+    new CarbonService(withContext(waybills(rows)) as never).getFleetReport('A');
 
   it('reports no distance and no emissions rather than assume ten kilometres', async () => {
     const measured = await report([{ vehicleType: 'truck', hasRoute: false }]);
@@ -292,5 +337,73 @@ describe('CarbonService.getFleetReport — distance it cannot measure stays unme
     expect(result.byVehicleType.TRUCK_SMALL_DIESEL.distanceKm).toBeCloseTo(
       Math.round(JHB_PTA_KM * 100) / 100, 2,
     );
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// The connection the report is read on
+//
+// Both reads used to run on `this.prisma`, which has no app.company_id set.
+// Under Phase 2 they match zero rows, so a fleet emissions report — the thing a
+// tenant is measured on — opens empty for every tenant on the day isolation is
+// switched on.
+// ══════════════════════════════════════════════════════════════════════════════
+describe('CarbonService — the report is read on the tenant’s connection', () => {
+  const waybill = (id: string, companyId: string) => ({
+    id,
+    weight: null,
+    senderLat: JHB.lat,
+    senderLng: JHB.lng,
+    recipientLat: PTA.lat,
+    recipientLng: PTA.lng,
+    createdAt: new Date('2026-11-01T08:00:00.000Z'),
+    shipments: [{ driver: { vehicleType: 'TRUCK' } }],
+    companyId,
+  });
+
+  it('getFleetReport reads inside the tenant context, and nowhere else', async () => {
+    const prisma = withContext({
+      waybill: { findMany: async () => [waybill('wb-1', 'A')] },
+    });
+
+    const report = await new CarbonService(prisma as never).getFleetReport('A');
+
+    expect(prisma.__opened).toEqual(['A']);
+    expect(prisma.__txOps).toEqual(['waybill.findMany']);
+    expect(prisma.__bareOps).toEqual([]);
+    expect(report.totalShipments).toBe(1);
+  });
+
+  it('calculateWaybill reads inside the tenant context', async () => {
+    const prisma = withContext({
+      waybill: {
+        findFirst: async ({ where }: any) =>
+          where.id === 'wb-1' && where.companyId === 'A' ? waybill('wb-1', 'A') : null,
+      },
+    });
+
+    const out = await new CarbonService(prisma as never).calculateWaybill('wb-1', 'A');
+
+    expect(prisma.__opened).toEqual(['A']);
+    expect(prisma.__txOps).toEqual(['waybill.findFirst']);
+    expect(prisma.__bareOps).toEqual([]);
+    expect(out.waybillId).toBe('wb-1');
+  });
+
+  it('cannot calculate the emissions of another tenant’s waybill', async () => {
+    // The id is enough today only because the where clause repeats companyId.
+    // Under Phase 2 the context is what decides, and this is the case where a
+    // tenant-supplied id points at someone else's row.
+    const prisma = withContext({
+      waybill: {
+        findFirst: async ({ where }: any) =>
+          where.id === 'wb-rival' && where.companyId === 'B' ? waybill('wb-rival', 'B') : null,
+      },
+    });
+
+    await expect(
+      new CarbonService(prisma as never).calculateWaybill('wb-rival', 'A'),
+    ).rejects.toThrow(/not found/i);
+    expect(prisma.__opened).toEqual(['A']);
   });
 });

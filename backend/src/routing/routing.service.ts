@@ -1,5 +1,6 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
 import { GeocodingService } from '../geocoding/geocoding.service';
@@ -80,15 +81,28 @@ export class RoutingService {
    * Compliance is enforced whenever the service is wired with the shared
    * policy (always, in the Nest app).
    */
-  private async assertDriverUsable(companyId: string, driverId: string): Promise<void> {
+  /**
+   * `tx` is the caller's transaction when it has one. The two callers below
+   * make a dispatch decision — check the driver, then plan the run — and that
+   * is one decision, not two: the driver read and the collections read belong
+   * on the same connection.
+   */
+  private async assertDriverUsable(companyId: string, driverId: string, tx?: Prisma.TransactionClient): Promise<void> {
     if (this.compliance) {
       await this.compliance.assertDispatchable(driverId, companyId);
       return;
     }
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: driverId, companyId },
-      select: { id: true },
-    });
+    // Inside the context: this is the check that decides whether a driver may
+    // be dispatched, and `drivers` carries FORCE ROW LEVEL SECURITY. Under
+    // Phase 2 a contextless read matches nothing, so every assignment would
+    // answer "driver not found" — a fleet that stops moving the day isolation
+    // is switched on.
+    const run = (db: Prisma.TransactionClient) =>
+      db.driver.findFirst({
+        where: { id: driverId, companyId },
+        select: { id: true },
+      });
+    const driver = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
     if (!driver) throw new NotFoundException('Driver not found');
   }
 
@@ -376,31 +390,42 @@ export class RoutingService {
       status: { notIn: ['CANCELLED', 'COLLECTED'] },
     };
     if (opts.collectionIds?.length) where.id = { in: opts.collectionIds };
-    if (opts.driverId) {
-      // Route creation for a driver is a dispatch decision: refuse a driver who
-      // is not dispatchable under the shared compliance policy (expired licence,
-      // insurance, background check, overdue service, hold, inactive …) instead
-      // of planning a run that operations cannot legally execute.
-      await this.assertDriverUsable(companyId, opts.driverId);
-      where.driverId = opts.driverId;
-    }
 
-    const all = await this.prisma.collection.findMany({
-      where,
-      select: { id: true, clientName: true, pickupAddress: true, pickupLat: true, pickupLng: true },
-      take: 200,
-    });
-
-    let start = opts.start ?? null;
-    if (!start && opts.driverId) {
-      const driver = await this.prisma.driver.findFirst({
-        where: { id: opts.driverId, companyId },
-        select: { lastLat: true, lastLng: true },
-      });
-      if (driver?.lastLat != null && driver?.lastLng != null) {
-        start = { lat: driver.lastLat, lng: driver.lastLng };
+    // ONE context for the driver check and the collections read. They are one
+    // dispatch decision: clearing a driver on one connection and then planning
+    // his run from another means planning against collections that may have
+    // changed hands since he was cleared. It is also one pooled connection
+    // instead of three.
+    const { all, start } = await this.prisma.withTenant(companyId, async (tx) => {
+      if (opts.driverId) {
+        // Route creation for a driver is a dispatch decision: refuse a driver
+        // who is not dispatchable under the shared compliance policy (expired
+        // licence, insurance, background check, overdue service, hold,
+        // inactive …) instead of planning a run operations cannot execute.
+        await this.assertDriverUsable(companyId, opts.driverId, tx);
+        where.driverId = opts.driverId;
       }
-    }
+
+      const rows = await tx.collection.findMany({
+        where,
+        select: { id: true, clientName: true, pickupAddress: true, pickupLat: true, pickupLng: true },
+        take: 200,
+      });
+
+      // The driver's last known position, when the caller did not name one.
+      let from = opts.start ?? null;
+      if (!from && opts.driverId) {
+        const driver = await tx.driver.findFirst({
+          where: { id: opts.driverId, companyId },
+          select: { lastLat: true, lastLng: true },
+        });
+        if (driver?.lastLat != null && driver?.lastLng != null) {
+          from = { lat: driver.lastLat, lng: driver.lastLng };
+        }
+      }
+
+      return { all: rows, start: from };
+    });
 
     const stops: Stop[] = all.map((c) => ({
       id: c.id,
@@ -435,24 +460,46 @@ export class RoutingService {
     };
     if (opts.waybillIds?.length) where.id = { in: opts.waybillIds };
 
-    // If driverId specified, filter by shipments assigned to that driver — but
-    // only after the same compliance gate every other dispatch path applies.
-    let driverFilter: any = {};
-    if (opts.driverId) {
-      await this.assertDriverUsable(companyId, opts.driverId);
-      driverFilter = { shipments: { some: { driverId: opts.driverId } } };
-    }
+    // ONE context, for the same reason as optimizeCollections: the compliance
+    // gate and the read it gates are one dispatch decision, and taking them
+    // from two connections lets the gate clear a driver against a snapshot the
+    // run is not planned from.
+    const { waybills, start: routeStart } = await this.prisma.withTenant(companyId, async (tx) => {
+      // If driverId specified, filter by shipments assigned to that driver —
+      // but only after the same compliance gate every other dispatch path
+      // applies.
+      let driverFilter: any = {};
+      if (opts.driverId) {
+        await this.assertDriverUsable(companyId, opts.driverId, tx);
+        driverFilter = { shipments: { some: { driverId: opts.driverId } } };
+      }
 
-    const waybills = await this.prisma.waybill.findMany({
-      where: { ...where, ...driverFilter },
-      select: {
-        id: true, trackingNumber: true, recipientName: true, recipientAddress: true,
-        recipientLat: true, recipientLng: true,
-        codAmount: true, totalAmount: true, riskLevel: true, riskScore: true,
-        attemptCount: true, maxAttempts: true,
-        shipments: { select: { estimatedDelivery: true }, take: 1 },
-      },
-      take: 100,
+      const rows = await tx.waybill.findMany({
+        where: { ...where, ...driverFilter },
+        select: {
+          id: true, trackingNumber: true, recipientName: true, recipientAddress: true,
+          recipientLat: true, recipientLng: true,
+          codAmount: true, totalAmount: true, riskLevel: true, riskScore: true,
+          attemptCount: true, maxAttempts: true,
+          shipments: { select: { estimatedDelivery: true }, take: 1 },
+        },
+        take: 100,
+      });
+
+      // The driver's last known position, on the same connection as the
+      // waybills it will be measured against.
+      let from = opts.start ?? null;
+      if (!from && opts.driverId) {
+        const driver = await tx.driver.findFirst({
+          where: { id: opts.driverId, companyId },
+          select: { lastLat: true, lastLng: true },
+        });
+        if (driver?.lastLat != null && driver?.lastLng != null) {
+          from = { lat: driver.lastLat, lng: driver.lastLng };
+        }
+      }
+
+      return { waybills: rows, start: from };
     });
 
     // AI Priority Scoring
@@ -487,19 +534,7 @@ export class RoutingService {
       };
     });
 
-    // Get driver position as start
-    let start = opts.start ?? null;
-    if (!start && opts.driverId) {
-      const driver = await this.prisma.driver.findFirst({
-        where: { id: opts.driverId, companyId },
-        select: { lastLat: true, lastLng: true },
-      });
-      if (driver?.lastLat != null && driver?.lastLng != null) {
-        start = { lat: driver.lastLat, lng: driver.lastLng };
-      }
-    }
-
-    const result = await this.optimize(stops, start);
+    const result = await this.optimize(stops, routeStart);
     return {
       ...result,
       skipped: Math.max(0, (opts.waybillIds?.length ?? waybills.length) - stops.length),

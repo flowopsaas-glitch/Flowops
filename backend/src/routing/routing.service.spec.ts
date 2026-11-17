@@ -97,3 +97,118 @@ function naiveLength(points: Array<{ lat: number; lng: number }>): number {
   }
   return Math.round(total * 100) / 100;
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// The driver check that gates a dispatch decision
+//
+// `assertDriverUsable` decides whether a driver may be put on a run. It read
+// `drivers` — a FORCE ROW LEVEL SECURITY table — on a connection with no
+// app.company_id set. Today that works; under Phase 2 it matches nothing, so
+// every driver-scoped optimisation would answer "driver not found" and a fleet
+// would stop being routed the day isolation is switched on.
+// ══════════════════════════════════════════════════════════════════════════════
+describe('RoutingService — the dispatch gate reads on the tenant’s connection', () => {
+  const COMPANY = 'co-1';
+
+  function makePrisma(drivers: any[]) {
+    const tenants: string[] = [];
+    /** Operations issued on the bare client, and inside a context. Distinct
+     *  clients over one row set — handing the same object back as the
+     *  transaction client makes the two indistinguishable, and a mutant that
+     *  moves an operation outside the context then survives. */
+    const bareOps: string[] = [];
+    const txOps: string[] = [];
+
+    const models = {
+      driver: {
+        findFirst: async ({ where }: any) =>
+          drivers.find((d) => d.id === where.id && d.companyId === where.companyId) ?? null,
+      },
+      collection: { findMany: async () => [] },
+      waybill: { findMany: async () => [] },
+    };
+
+    const client = (sink: string[]) => {
+      const out: any = {};
+      for (const [model, ops] of Object.entries(models)) {
+        out[model] = {};
+        for (const [op, impl] of Object.entries(ops)) {
+          out[model][op] = jest.fn(async (...args: any[]) => {
+            sink.push(`${model}.${op}`);
+            return (impl as any)(...args);
+          });
+        }
+      }
+      return out;
+    };
+
+    const prisma: any = {
+      ...client(bareOps),
+      withTenant: jest.fn(async (companyId: string, fn: any) => {
+        tenants.push(companyId);
+        return fn(client(txOps));
+      }),
+      scoped: jest.fn(async (companyId: string, tx: any, fn: any) =>
+        tx ? fn(tx) : (tenants.push(companyId), fn(client(txOps))),
+      ),
+      __tenants: tenants,
+      __bareOps: bareOps,
+      __txOps: txOps,
+    };
+    return prisma;
+  }
+
+  /** No compliance service: this is the branch that reads the driver itself. */
+  const build = (prisma: any) => new RoutingService(prisma, { get: () => undefined } as any);
+
+  it('opens a tenant context to check the driver', async () => {
+    const prisma = makePrisma([{ id: 'd-1', companyId: COMPANY }]);
+
+    const out = await build(prisma).optimizeCollections(COMPANY, { driverId: 'd-1' });
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    // The driver check ran on that connection, not on the bare client.
+    // (`collection.findMany` in this method is still bare — it is one of the
+    // unclassified routing operations, handled separately.)
+    expect(prisma.__txOps).toContain('driver.findFirst');
+    // Every read this decision needs is on that connection — including the
+    // collections, which used to be fetched separately on the bare client.
+    expect(prisma.__bareOps).toEqual([]);
+    expect(out.order).toEqual([]);
+  });
+
+  it('refuses a driver belonging to another tenant', async () => {
+    // The id in the request is not enough. Knowing it must not be enough.
+    const prisma = makePrisma([{ id: 'd-1', companyId: 'co-2' }]);
+
+    await expect(build(prisma).optimizeCollections(COMPANY, { driverId: 'd-1' })).rejects.toThrow(
+      /not found/i,
+    );
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+
+  it('optimizeDeliveries opens ONE context for the gate and the waybills it plans from', async () => {
+    // Same decision, same connection: the compliance gate clears a driver and
+    // the run is planned from the shipments read beside it. Split across two
+    // connections, the gate clears a driver against a snapshot the run is not
+    // planned from.
+    const prisma = makePrisma([{ id: 'd-1', companyId: COMPANY }]);
+
+    const out = await build(prisma).optimizeDeliveries(COMPANY, { driverId: 'd-1' });
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(prisma.__txOps).toContain('driver.findFirst');
+    expect(prisma.__txOps).toContain('waybill.findMany');
+    expect(prisma.__bareOps).toEqual([]);
+    expect(out.deliveryCount).toBe(0);
+  });
+
+  it('optimizeDeliveries refuses a driver belonging to another tenant', async () => {
+    const prisma = makePrisma([{ id: 'd-1', companyId: 'co-2' }]);
+
+    await expect(build(prisma).optimizeDeliveries(COMPANY, { driverId: 'd-1' })).rejects.toThrow(
+      /not found/i,
+    );
+    expect(prisma.__tenants).toEqual([COMPANY]);
+  });
+});

@@ -39,7 +39,14 @@ const VALID = {
 };
 
 function makeService() {
-  const prisma: any = {
+  /** Operations issued on the bare client — the ones with no tenant on them. */
+  const bareOps: string[] = [];
+  /** Operations issued inside a tenant context. */
+  const txOps: string[] = [];
+  /** Every context opened, in order. */
+  const opened: string[] = [];
+
+  const models = {
     company: {
       findUnique: jest.fn(async () => ({
         id: COMPANY,
@@ -49,6 +56,39 @@ function makeService() {
     },
     waybill: { count: jest.fn(async () => 10) },
     driver: { count: jest.fn(async () => 2) },
+  };
+
+  /**
+   * A client that records which connection each call was issued on. Both
+   * `withTenant` and `scoped` are defined: a double with one and not the other
+   * is a trap, and the repo's parity check fails the build on exactly that.
+   */
+  const client = (sink: string[]) => {
+    const out: any = {};
+    for (const [model, ops] of Object.entries(models)) {
+      out[model] = {};
+      for (const [op, impl] of Object.entries(ops)) {
+        out[model][op] = jest.fn(async (...args: any[]) => {
+          sink.push(`${model}.${op}`);
+          return (impl as any)(...args);
+        });
+      }
+    }
+    return out;
+  };
+
+  const prisma: any = {
+    ...models,
+    withTenant: jest.fn(async (companyId: string, fn: any) => {
+      opened.push(companyId);
+      return fn(client(txOps));
+    }),
+    scoped: jest.fn(async (companyId: string, tx: any, fn: any) =>
+      tx ? fn(tx) : (opened.push(companyId), fn(client(txOps))),
+    ),
+    __opened: opened,
+    __txOps: txOps,
+    __bareOps: bareOps,
   };
   const config: any = { get: jest.fn(() => 'test-key') };
   return { svc: new MarketTrendsService(prisma, config), prisma };
@@ -151,5 +191,20 @@ describe('MarketTrendsService — tenant safety', () => {
     expect(prisma.company.findUnique).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: COMPANY } }),
     );
+  });
+});
+
+describe('MarketTrendsService — the counts are read on the tenant’s connection', () => {
+  it('takes both counts from ONE context, and neither from the bare client', async () => {
+    stubGroq(VALID);
+    const { svc, prisma } = makeService();
+
+    await svc.getMarketTrends(COMPANY);
+
+    // One context, not one per count: the two numbers are halves of the same
+    // figure, and taking them from two connections lets them disagree.
+    expect(prisma.__opened).toEqual([COMPANY]);
+    expect(prisma.__txOps.sort()).toEqual(['driver.count', 'waybill.count']);
+    expect(prisma.__bareOps).toEqual([]);
   });
 });
