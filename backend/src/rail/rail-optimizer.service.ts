@@ -1,6 +1,6 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger } from '@nestjs/common';
-import { RailCapacityUnit } from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import { Prisma, RailCapacityUnit } from '@prisma/client';
+import { PrismaService, assertCompanyId } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { RailSlotService } from './rail-slot.service';
 import { evaluateCompliance } from './rail-compliance';
@@ -44,13 +44,20 @@ export class RailOptimizerService {
    *
    * Caller-supplied figures still work, but only as a FALLBACK for corridors the ledger
    * says nothing about. A stored statement always wins.
+   *
+   * The client is REQUIRED, not optional: `run` is the only caller and it
+   * always holds one, and the capacity read has to be on the same client as the
+   * four reads alongside it — see the note on `run`. An optional parameter
+   * would leave a second branch no caller reaches and no test can exercise,
+   * which is exactly where an unscoped read survives review.
    */
   private async resolveCapacity(
     companyId: string,
     now: Date,
     fallback: RunOptimizerDto['capacity'],
+    db: Prisma.TransactionClient,
   ): Promise<OptimizerCapacity[]> {
-    const statements = await this.prisma.railCorridorCapacity.findMany({
+    const statements = await db.railCorridorCapacity.findMany({
       where: { companyId },
       orderBy: [{ corridorCode: 'asc' }, { validFrom: 'desc' }],
     });
@@ -100,23 +107,50 @@ export class RailOptimizerService {
 
   async run(companyId: string, dto: RunOptimizerDto, now = new Date()): Promise<OptimizerResult> {
     await this.assertEntitled(companyId);
-    const capacity: OptimizerCapacity[] = await this.resolveCapacity(companyId, now, dto.capacity);
 
-    const [pending, allocated, possessions, docs] = await Promise.all([
-      this.prisma.railSlotApplication.findMany({
-        where: { companyId, status: { in: ['SUBMITTED', 'UNDER_ASSESSMENT', 'CAPACITY_CONFLICT'] } },
-        orderBy: { applicationNumber: 'asc' },
-      }),
-      this.prisma.railSlotApplication.findMany({
-        where: { companyId, status: 'ALLOCATED' },
-        select: { applicationNumber: true, corridorCode: true, trainsPerWeek: true },
-      }),
-      this.prisma.railPossessionWindow.findMany({
-        where: { companyId, status: { in: ['PLANNED', 'ACTIVE'] } },
-        select: { id: true, corridorCode: true, title: true, startsAt: true, endsAt: true },
-      }),
-      this.prisma.railOperatorComplianceDoc.findMany({ where: { companyId } }),
-    ]);
+    // All five reads are ONE context, and that is a correctness requirement
+    // before it is a tenant requirement.
+    //
+    // The optimizer's output is a scheduling recommendation derived from a set
+    // of facts that have to describe the same instant: what is pending, what is
+    // already allocated, what the corridor is committed to, whose documents are
+    // current. Read across five independent statements, they do not.
+    //
+    // The one that bites is the pair of reads against `railSlotApplication`.
+    // An application that moves SUBMITTED → ALLOCATED between them is counted
+    // as pending AND as already allocated, so the corridor's committed capacity
+    // is double-counted and the optimizer both proposes it again and charges
+    // its trains per week against the headroom. A possession opened after the
+    // possession read is worse: the optimizer recommends straight through a
+    // section the infrastructure manager has closed.
+    //
+    // One snapshot also means the run is reproducible — the same corridor state
+    // always yields the same proposal, which is what makes a recommendation
+    // defensible when an operator challenges why their application was deferred.
+    const { capacity, pending, allocated, possessions, docs } = await this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        const [pending, allocated, possessions, docs] = await Promise.all([
+          tx.railSlotApplication.findMany({
+            where: { companyId, status: { in: ['SUBMITTED', 'UNDER_ASSESSMENT', 'CAPACITY_CONFLICT'] } },
+            orderBy: { applicationNumber: 'asc' },
+          }),
+          tx.railSlotApplication.findMany({
+            where: { companyId, status: 'ALLOCATED' },
+            select: { applicationNumber: true, corridorCode: true, trainsPerWeek: true },
+          }),
+          tx.railPossessionWindow.findMany({
+            where: { companyId, status: { in: ['PLANNED', 'ACTIVE'] } },
+            select: { id: true, corridorCode: true, title: true, startsAt: true, endsAt: true },
+          }),
+          tx.railOperatorComplianceDoc.findMany({ where: { companyId } }),
+        ]);
+        return {
+          capacity: await this.resolveCapacity(companyId, now, dto.capacity, tx),
+          pending, allocated, possessions, docs,
+        };
+      },
+    );
 
     const input: OptimizerInput = {
       candidates: pending.map((app) => {
@@ -155,14 +189,30 @@ export class RailOptimizerService {
    */
   async apply(companyId: string, dto: ApplyOptimizerDto, actor: RailActor) {
     await this.assertEntitled(companyId);
+    // Validate the tenant ONCE, before the loop, rather than letting the
+    // per-decision try/catch below absorb it. A tenant that cannot be isolated
+    // is a caller-side fault, not a decision-level one: folded into the loop it
+    // surfaces as N unrelated "failed" outcomes, and with an empty decision list
+    // it surfaces as {applied: 0, failed: 0} — a success, reported for a tenant
+    // no isolation could be established for. Same contract as `run`: an
+    // unisolatable tenant is a hard failure.
+    assertCompanyId(companyId);
     const results: Array<{ applicationId: string; applicationNumber?: string; ok: boolean; action: string; error?: string; result?: unknown }> = [];
 
     for (const d of dto.decisions) {
       try {
-        const app = await this.prisma.railSlotApplication.findFirst({
-          where: { id: d.applicationId, companyId },
-          select: { id: true, applicationNumber: true, status: true },
-        });
+        // Scoped, and deliberately NOT wrapped around the slot-service calls
+        // below. `RailSlotService.transition` opens its own tenant context and
+        // is compare-and-set throughout; wrapping it here would nest one
+        // transaction inside another, which holds two pooled connections per
+        // decision and deadlocks once the pool is saturated. The read is
+        // scoped, the writes are the slot service's business.
+        const app = await this.prisma.withTenant(companyId, (tx) =>
+          tx.railSlotApplication.findFirst({
+            where: { id: d.applicationId, companyId },
+            select: { id: true, applicationNumber: true, status: true },
+          }),
+        );
         if (!app) throw new BadRequestException('Application not found for this tenant.');
 
         if (d.action === 'ALLOCATE') {

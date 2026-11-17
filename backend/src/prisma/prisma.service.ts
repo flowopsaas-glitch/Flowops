@@ -1,6 +1,54 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 
+/**
+ * Rejects a tenant id that cannot establish isolation.
+ *
+ * WHY IT IS EXPORTED
+ *
+ * The rule is the database's, not one method's. Callers that open a tenant
+ * context late — inside a loop, or per decision — can otherwise let this land
+ * in a catch block that turns a security precondition into an ordinary item
+ * result. Validating up front with the same guard keeps one definition of
+ * "isolatable tenant" for the whole platform, instead of a copy per module that
+ * drifts.
+ *
+ * WHY IT THROWS RATHER THAN RETURNING EMPTY
+ *
+ * Under Phase 1 an empty tenant id is TRUE for every row: the policy steps
+ * aside and the database stops isolating anything. `withTenant('', ...)` did
+ * not fail and did not warn — it silently disabled the very protection it is
+ * the only entry point for. Worse, `scripts/tenant-context-coverage.mjs`
+ * counts operations by their position inside a `withTenant(` call span, so the
+ * scanner still reported them as `contextualised`: the audit would say a path
+ * was protected on the strength of a call that established no tenant at all.
+ *
+ * That is the failure mode this guard exists to prevent: not a leak, but going
+ * blind while believing you are covered.
+ *
+ * WHY IT DOES NOT TRIM THE VALUE IT ACCEPTS
+ *
+ * `set_config` is given the id verbatim. Trimming here would set a context that
+ * no longer matches the `where: { companyId }` the caller passes to its own
+ * queries, and every row would be filtered out by RLS — a silent empty-result
+ * bug, from a "helpful" normalisation. Whitespace-only is rejected instead, so
+ * it surfaces as an error rather than as nothing. (Left untrimmed it would
+ * also fail closed, since no row equals '   ' — but an error names the problem
+ * and an empty result set does not.)
+ */
+export function assertCompanyId(companyId: string): void {
+  if (typeof companyId !== 'string' || companyId.trim() === '') {
+    // A security primitive that cannot establish the tenant must refuse to
+    // run, never proceed with isolation switched off.
+    throw new Error(
+      `withTenant requires a non-empty companyId, received ${JSON.stringify(companyId)}. ` +
+        'An empty tenant id leaves app.company_id unset, which makes the RLS policy ' +
+        "step aside — every tenant's rows become visible, and the coverage audit " +
+        'still reports the call as protected.',
+    );
+  }
+}
+
 @Injectable()
 export class PrismaService
   extends PrismaClient
@@ -63,16 +111,7 @@ export class PrismaService
     fn: (tx: Prisma.TransactionClient) => Promise<T>,
     options?: { maxWait?: number; timeout?: number },
   ): Promise<T> {
-    if (typeof companyId !== 'string' || companyId.trim() === '') {
-      // A security primitive that cannot establish the tenant must refuse to
-      // run, never proceed with isolation switched off.
-      throw new Error(
-        `withTenant requires a non-empty companyId, received ${JSON.stringify(companyId)}. ` +
-          'An empty tenant id leaves app.company_id unset, which makes the RLS policy ' +
-          'step aside — every tenant\'s rows become visible, and the coverage audit ' +
-          'still reports the call as protected.',
-      );
-    }
+    assertCompanyId(companyId);
     return this.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT set_config('app.company_id', ${companyId}, true)`;
       return fn(tx);
