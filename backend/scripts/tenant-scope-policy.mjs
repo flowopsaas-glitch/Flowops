@@ -144,6 +144,16 @@ export const PLATFORM_MODELS = [
  * id, and the entry dies (failing --check) the moment the method stops
  * producing findings.
  */
+  const SWEEP_REASON =
+    'Scheduled sweep across all tenants. NOTE: it does NOT iterate companies — it reads every due ' +
+    'row in ONE cross-tenant query and then acts row by row, attributing each audit entry to that ' +
+    "row's own companyId. That works only because app_tenant_guard admits a NULL app.company_id " +
+    '("companyId" = app_tenant() OR (app_tenant() IS NULL AND NOT rls_strict)); it stops working ' +
+    'the moment Phase 2 sets rls_strict. Making it Phase 2 safe means splitting it into one ' +
+    'platform-privileged query for the distinct companyIds followed by a per-tenant withTenant for ' +
+    'the reads and writes. Not done here: all three sweeps share this shape and it is one ' +
+    'platform-wide change, not three service-local ones.';
+
 export const METHOD_SCOPE = [
   // ── Cross-tenant cron sweeps ──────────────────────────────────────────────
   // These two read across every tenant on purpose: one vessel congestion feed
@@ -417,21 +427,26 @@ export const METHOD_SCOPE = [
       'Reads AuditLog, which has no companyId column — it is the platform-wide immutable trail, so there is no tenant column to filter on. The key is targetId = legId, and every caller resolves that leg with companyId before asking for its approvals. The boundary is enforced one call up, not here.',
   },
 
-  // ── Platform sweeps: iterate tenants, they are not inside one ────────────
+  // ── Platform sweeps: cross-tenant, and NOT Phase 2 safe ──────────────────
+  //
+  // The reason is shared (SWEEP_REASON, declared above this array) because the
+  // three sweeps share a shape. It used to read "it iterates companies", which
+  // was never true of any of them — a justification that misdescribes the code
+  // is worse than none, because the next reader trusts it and moves on.
   {
     file: 'src/rail/rail-slot.service.ts',
     method: 'runMobilisationSweep',
-    reason: 'Scheduled sweep across all tenants; it iterates companies rather than running inside one.',
+    reason: SWEEP_REASON,
   },
   {
     file: 'src/rail/rail-slot.service.ts',
     method: 'runComplianceExpirySweep',
-    reason: 'Scheduled sweep across all tenants; it iterates companies rather than running inside one.',
+    reason: SWEEP_REASON,
   },
   {
     file: 'src/rail/rail-possession.service.ts',
     method: 'runStatusSweep',
-    reason: 'Scheduled sweep across all tenants; it iterates companies rather than running inside one.',
+    reason: SWEEP_REASON,
   },
 
   // ── Public / unauthenticated surfaces: the identifier IS the secret ──────

@@ -1,7 +1,7 @@
 {
   "_why": "Bare tenant operations per module, at the time this was recorded. The invariant enforced by --check is that the TOTAL may never rise. Re-record only when coverage has genuinely improved, and say how in the commit.",
   "recorded": "2026-11-17",
-  "total": 63,
+  "total": 58,
   "byModule": {
     "auth": 1,
     "booking-portal": 1,
@@ -14,7 +14,7 @@
     "geocoding": 5,
     "market-trends": 2,
     "push": 1,
-    "rail": 8,
+    "rail": 3,
     "routing": 5,
     "sla": 4,
     "smart-routing": 5,
