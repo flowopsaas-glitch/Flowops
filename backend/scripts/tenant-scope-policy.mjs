@@ -371,6 +371,17 @@ export const METHOD_SCOPE = [
       'app_tenant_guard_shared admits NULL-companyId rows with no context set, so the presets stay reachable.',
   },
   {
+    file: 'src/rail/rail-network.service.ts',
+    method: 'roleLabel',
+    reason:
+      'Resolves a role label for one network. With a tenant it opens withTenant(companyId) and the read is counted ' +
+      'contextualised, not by this exemption. Only the no-tenant branch is exempt, and it is the same shape and the ' +
+      'same argument as rungs and defaultNetwork above: it filters `companyId: null`, so it can return nothing but the ' +
+      'shared platform presets, and there is no tenant to open a context for. The consequence of the presets being ' +
+      'unreachable is a fallback to the built-in Transnet labels, which is a degradation the caller can see, not a ' +
+      'silent wrong answer about another tenant.',
+  },
+  {
     file: 'src/rail/rail-slot.service.ts',
     method: 'yards',
     reason:

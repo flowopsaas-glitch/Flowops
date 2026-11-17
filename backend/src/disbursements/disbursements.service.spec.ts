@@ -25,7 +25,63 @@ function makeHarness(seed: any = { id: 'disb-1', companyId: COMPANY_A, status: '
 
   const tenants: string[] = [];
 
-  const prisma: any = {
+  // ── Which connection was this read issued on? ──────────────────────────────
+  // The double used to hand `prisma` back as the transaction client, so a read
+  // made inside withTenant and one made on the bare client were the same call
+  // on the same object — and no test could tell them apart. That is exactly
+  // the difference `refuseStaleTransition` depends on.
+  //
+  // Two clients are now built over one row set: `bare` (no app.company_id) and
+  // `tx` (handed out by withTenant). $transaction hands out `bare` too, which
+  // is honest: it produces a transaction with no tenant on it either.
+  const calls: { model: string; op: string; via: string }[] = [];
+  const wrapped = new Map<string, any>();
+  const instrument = (model: any, name: string, via: string) =>
+    new Proxy(model, {
+      get(target: any, key) {
+        const value = target[key];
+        if (typeof value !== 'function') return value;
+        // Cached so identity is stable: `expect(prisma.x.y).toHaveBeenCalled…`
+        // must resolve to the same object every time it is read.
+        const cacheKey = `${name}.${String(key)}.${via}`;
+        const cached = wrapped.get(cacheKey);
+        if (cached) return cached;
+        // Not a jest mock — nothing to preserve, and nothing to record on.
+        if (!value._isMockFunction) return value;
+        const record = (...args: any[]) => {
+          calls.push({ model: name, op: String(key), via });
+          return value.apply(target, args);
+        };
+        // The recording wrapper has to keep the whole mock surface, or every
+        // test that configures `prisma.invoice.findFirst.mockResolvedValue(…)`
+        // breaks and every `toHaveBeenCalledWith` matcher finds a plain
+        // function. Forwarding an explicit list got two of these wrong
+        // (`mockResolvedValue`, then `getMockName`) before it was right, so
+        // forward everything instead: methods bound to the mock underneath,
+        // getters re-pointed at it, plain values copied.
+        //
+        // `mock` is handled separately because it is a getter on the mock and
+        // has to keep returning the LIVE object — jest reads `mock.calls` off
+        // it, and the calls are recorded by the mock we delegate to.
+        for (const k of Object.getOwnPropertyNames(value)) {
+          if (k === 'mock' || k === 'length' || k === 'name' || k === 'prototype') continue;
+          const d = Object.getOwnPropertyDescriptor(value, k);
+          if (!d) continue;
+          try {
+            if (typeof d.value === 'function') (record as any)[k] = d.value.bind(value);
+            else if (d.get) Object.defineProperty(record, k, { get: () => d.get!.call(value), configurable: true });
+            else if ('value' in d) (record as any)[k] = d.value;
+          } catch {
+            // Some properties are not redefinable on a function; skip them.
+          }
+        }
+        Object.defineProperty(record, 'mock', { get: () => value.mock, configurable: true });
+        wrapped.set(cacheKey, record);
+        return record;
+      },
+    });
+
+  const models: any = {
     disbursement: {
       findFirst: jest.fn(async ({ where }: any) => rows.find((r) => matches(r, where)) ?? null),
       findMany: jest.fn(async ({ where }: any) => rows.filter((r) => matches(r, where))),
@@ -65,9 +121,18 @@ function makeHarness(seed: any = { id: 'disb-1', companyId: COMPANY_A, status: '
     invoice: { findFirst: jest.fn() },
   };
 
+  const bareClient = () =>
+    Object.fromEntries(Object.keys(models).map((k) => [k, instrument(models[k], k, 'bare')]));
+  const tenantClient = () =>
+    Object.fromEntries(Object.keys(models).map((k) => [k, instrument(models[k], k, 'tx')]));
+
+  const prisma: any = { ...bareClient(), __calls: calls };
+
   // markRecovered claims and links inside one transaction. The double hands the
-  // same client back, so the transaction is transparent to the rows it writes.
-  prisma.$transaction = jest.fn(async (fn: any) => fn(prisma));
+  // same row set back, so the transaction is transparent to the rows it writes
+  // — but the client is now a different object, tagged, so a test can see
+  // whether a read went through the transaction or around it.
+  prisma.$transaction = jest.fn(async (fn: any) => fn(bareClient()));
 
   // withTenant is what the real PrismaService uses to enter a tenant: it opens
   // a transaction AND sets app.company_id on it. The double does the second
@@ -80,7 +145,7 @@ function makeHarness(seed: any = { id: 'disb-1', companyId: COMPANY_A, status: '
       throw new Error('withTenant requires a non-empty companyId');
     }
     tenants.push(companyId);
-    return fn(prisma);
+    return fn(tenantClient());
   });
   prisma.scoped = jest.fn(async (companyId: string, txArg: any, fn: any) => {
     if (typeof companyId !== 'string' || companyId.trim() === '') {
@@ -91,7 +156,7 @@ function makeHarness(seed: any = { id: 'disb-1', companyId: COMPANY_A, status: '
   });
   prisma.__tenants = tenants;
 
-  return { service: new DisbursementsService(prisma), prisma, rows, tenants };
+  return { service: new DisbursementsService(prisma), prisma, rows, tenants, calls };
 }
 
 describe('DisbursementsService invoice integrity', () => {
@@ -279,6 +344,85 @@ describe('DisbursementsService — concurrent status changes', () => {
  * which is why these tests assert that the boundary was entered rather than
  * that the answer was correct.
  */
+// ══════════════════════════════════════════════════════════════════════════════
+// The stale-transition refusal
+//
+// `refuseStaleTransition` exists to answer one question well: this disbursement
+// is in status X, which cannot move to Y. It used to read through a client that
+// defaulted to `this.prisma`, and two of its three callers omitted the client
+// — so the read ran on a connection with no app.company_id set.
+//
+// Today that works, because rls_strict is off and the policy steps aside for a
+// contextless connection. Under Phase 2 it matches zero rows and the method
+// throws NotFoundException for a disbursement that plainly exists — replacing
+// the 409 it was written to produce with a 404 that names nothing. A caller
+// told "not found" goes looking for a record that was never lost.
+// ══════════════════════════════════════════════════════════════════════════════
+describe('DisbursementsService — the stale-transition refusal reads in context', () => {
+  const seedRecovered = (rows: any[]) =>
+    rows.push({
+      id: 'disb-stale', companyId: COMPANY_A, clientName: 'Thabo Mokoena', authority: 'SARS',
+      amount: 500, status: 'RECOVERED', invoiceId: null, recoveredAt: null, createdAt: new Date(),
+    });
+
+  it('reads the current status through the tenant transaction, not the bare client', async () => {
+    const { service, prisma, rows, calls } = makeHarness();
+    seedRecovered(rows);
+
+    // Already RECOVERED, so a move to PAID is refused — and the refusal has to
+    // read the row to name the status it actually holds.
+    await expect(service.setStatus(COMPANY_A, 'disb-stale', 'WRITTEN_OFF')).rejects.toThrow(/cannot move to/i);
+
+    const reads = calls.filter((c) => c.model === 'disbursement' && c.op === 'findFirst');
+    expect(reads.length).toBeGreaterThan(0);
+    // Every one of them on a client that came from withTenant. A read tagged
+    // 'bare' here is the bug: it works today and 404s on the Phase 2 flag flip.
+    expect(reads.every((c) => c.via === 'tx')).toBe(true);
+  });
+
+  it('cannot be called without a client — the default used to hide that', async () => {
+    // The regression, pinned at the point where it is cheapest to fix.
+    //
+    // `client` used to default to `this.prisma`. Nothing about the call sites
+    // announced that: all three compiled, all three ran, and two of them got a
+    // contextless read. Removing the default is what makes a fourth caller
+    // that forgets it a compile error rather than a silent Phase 2 breakage —
+    // so the thing worth testing is that the argument is genuinely required,
+    // not merely that the current callers happen to supply it.
+    const { service, rows } = makeHarness();
+    seedRecovered(rows);
+
+    // Deliberately omitting the client: with no default there is nothing to
+    // read through, so this fails on the missing receiver. With the default
+    // back it would quietly succeed on the bare connection and answer
+    // ConflictException instead — the difference is what this test is for.
+    await expect(
+      (service as any).refuseStaleTransition(COMPANY_A, 'disb-stale', 'WRITTEN_OFF'),
+    ).rejects.toThrow(TypeError);
+  });
+
+  it('names the status it actually holds, which a contextless read would not', async () => {
+    const { service, rows } = makeHarness();
+    seedRecovered(rows);
+
+    // The refusal is a 409 naming the real status. If the read ever goes bare
+    // and comes back empty this degrades to "not found" — true under RLS, and
+    // useless to whoever is calling.
+    await expect(service.setStatus(COMPANY_A, 'disb-stale', 'WRITTEN_OFF')).rejects.toThrow(/RECOVERED/);
+  });
+
+  it('the generic update route refuses the same way', async () => {
+    const { service, rows, calls } = makeHarness();
+    seedRecovered(rows);
+
+    await expect(service.update(COMPANY_A, 'disb-stale', { status: 'WRITTEN_OFF' })).rejects.toThrow(/cannot move to/i);
+
+    const reads = calls.filter((c) => c.model === 'disbursement' && c.op === 'findFirst');
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.every((c) => c.via === 'tx')).toBe(true);
+  });
+});
+
 describe('DisbursementsService — tenant context on every operation', () => {
   const dto = { clientName: 'Thabo Mokoena', authority: 'SARS', amount: 500 };
 

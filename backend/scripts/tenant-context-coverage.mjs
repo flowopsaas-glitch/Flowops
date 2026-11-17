@@ -308,6 +308,34 @@ for (const file of files) {
     txClientParams.add(m[1]);
   }
 
+  /**
+   * Whether a transaction-client parameter in THIS method can only have come
+   * from withTenant.
+   *
+   * The rule this qualifies says "context comes from the caller, which can only
+   * have obtained it from withTenant". That is the claim, and it has three
+   * holes — the same three tenant-scope-audit.mjs had to close, because the
+   * two scanners must agree or the coverage number and the audit report will
+   * contradict each other on the same line of code:
+   *
+   *  - `$transaction` hands out a transaction client with NO app.company_id.
+   *  - `const db = tx ?? this.prisma` is typed a transaction client and on one
+   *    of its two branches is the bare one.
+   *  - `find(this.prisma)` passes the bare one as an argument.
+   *
+   * None of the three occurs on a tenant table in the tree today, so this does
+   * not change the current number. It is here so that the first time one does,
+   * coverage reports it instead of silently counting a contextless query as
+   * protected — which is precisely the direction of error that would justify
+   * flipping Phase 2 on a number that was never true.
+   */
+  function callerTxIsTenantBound(receiver, methodText) {
+    if (/\$transaction\s*\(/.test(methodText)) return false;
+    if (new RegExp(`\\b${receiver}\\s*(?::[^=;\\n]*)?=[^;\\n]*\\bthis\\.prisma\\b`).test(methodText)) return false;
+    if (/\(\s*this\.prisma\s*[,)]/.test(methodText)) return false;
+    return true;
+  }
+
   for (const match of scan.matchAll(callFor(txClientParams))) {
     const model = match[1];
     if (!tenants.has(model)) continue; // not a tenant table: RLS does not apply
@@ -315,12 +343,13 @@ for (const file of files) {
     const line = source.slice(0, match.index).split('\n').length;
     const inSpan = spans.some(([a, b]) => match.index >= a && match.index <= b);
     const owner = methodSpans.find(([a, b]) => match.index >= a && match.index <= b);
+    const ownMethodText = owner ? source.slice(owner[0], owner[1]) : '';
     const methodExemptReason = owner ? platformByMethod.get(`${rel}::${owner[2]}`) : undefined;
     // `this.prisma.x.op(` -> 'this.prisma'; `db.x.op(` -> 'db'.
     const receiver = match[0].startsWith('this.')
       ? 'this.prisma'
       : match[0].slice(0, match[0].indexOf('.'));
-    const viaTxParam = txClientParams.has(receiver);
+    const viaTxParam = txClientParams.has(receiver) && callerTxIsTenantBound(receiver, ownMethodText);
     // Computed once: it is used by both the branch below and its detail line.
     const identityLookup = identityOf(source, match.index);
     const txParamReason = viaTxParam

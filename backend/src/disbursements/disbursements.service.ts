@@ -178,11 +178,24 @@ export class DisbursementsService {
     companyId: string,
     id: string,
     to: DisbursementStatus,
-    client: Prisma.TransactionClient | PrismaService = this.prisma,
+    client: Prisma.TransactionClient | PrismaService,
   ): Promise<never> {
     // Reads through the same client the caller wrote with, so a refusal raised
     // inside a transaction sees that transaction's view rather than a
     // different connection's.
+    //
+    // The client is REQUIRED, and it used to default to `this.prisma`. Two of
+    // the three callers omitted it, so this read ran on a connection with no
+    // app.company_id set. Today that works: rls_strict is off and the policy
+    // steps aside for a contextless connection. Under Phase 2 it matches zero
+    // rows, and the method throws NotFoundException for a disbursement that
+    // plainly exists — replacing the whole point of the method (a 409 naming
+    // the status it actually holds) with a 404 that names nothing.
+    //
+    // A default like that is a silent one: every caller compiles, every test
+    // passes, and the code is wrong on the day isolation is switched on.
+    // Requiring the argument makes the two call sites that were skipping it
+    // visible at compile time, which is where they should have been.
     const current = await client.disbursement.findFirst({
       where: { id, companyId },
       select: { id: true, status: true },
@@ -224,7 +237,9 @@ export class DisbursementsService {
     const claimed = await this.claimStatus(companyId, id, next, data);
     if (claimed) return claimed;
     if (next === null) throw new NotFoundException('Disbursement not found');
-    return this.refuseStaleTransition(companyId, id, next);
+    return this.prisma.withTenant(companyId, (tx) =>
+      this.refuseStaleTransition(companyId, id, next, tx),
+    );
   }
 
   /** Mark a disbursement recovered (client reimbursed us). */
@@ -278,7 +293,10 @@ export class DisbursementsService {
       (await this.claimStatus(companyId, id, target, {
         status: target,
         recoveredAt: recoveryStamp(target, current.status) ?? null,
-      })) ?? (await this.refuseStaleTransition(companyId, id, target))
+      })) ??
+      (await this.prisma.withTenant(companyId, (tx) =>
+        this.refuseStaleTransition(companyId, id, target, tx),
+      ))
     );
   }
 
