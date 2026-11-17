@@ -8,7 +8,7 @@
  * Run with: npm run migrations:test (or node --test scripts/migrate-rehearsal.test.mjs)
  */
 
-import { test } from 'node:test';
+import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
@@ -23,7 +23,7 @@ import {
   parseColumnDefinition,
   parseConstraintDef,
   parseIndexDef,
-  migrationSetPaths,
+  normalizePredicate,
   parseMigration,
   parsePrimaryKeyDef,
 } from './migrate-rehearsal.mjs';
@@ -125,8 +125,8 @@ test('parses enums, tables, columns, indexes and foreign keys out of a migration
   ]);
 
   assert.deepEqual(migration.indexes, [
-    { name: 'Widget_name_key', table: 'Widget', columns: ['name'], unique: true },
-    { name: 'Widget_parentId_idx', table: 'Widget', columns: ['parentId'], unique: false },
+    { name: 'Widget_name_key', table: 'Widget', columns: ['name'], unique: true, predicate: null },
+    { name: 'Widget_parentId_idx', table: 'Widget', columns: ['parentId'], unique: false, predicate: null },
   ]);
   assert.deepEqual(migration.foreignKeys, [
     {
@@ -144,7 +144,14 @@ test('parses PostgreSQL index and constraint definitions', () => {
     parseIndexDef(
       'CREATE UNIQUE INDEX "Widget_name_key" ON public."Widget" USING btree ("name")',
     ),
-    { name: 'Widget_name_key', table: 'Widget', unique: true, method: 'btree', columns: ['name'] },
+    {
+      name: 'Widget_name_key',
+      table: 'Widget',
+      unique: true,
+      method: 'btree',
+      columns: ['name'],
+      predicate: null,
+    },
   );
   assert.deepEqual(
     parseConstraintDef(
@@ -159,6 +166,106 @@ test('parses PostgreSQL index and constraint definitions', () => {
   );
   assert.deepEqual(parsePrimaryKeyDef('PRIMARY KEY ("id", "name")'), ['id', 'name']);
   assert.equal(parseIndexDef('not an index'), undefined);
+});
+
+/**
+ * Partial indexes.
+ *
+ * The schema has had none until now, so nothing exercised this path — and both
+ * directions were quietly broken. `parseIndexDef` was anchored so that `(.*)`
+ * ended at the last bracket, which swallowed `) WHERE (…)` into the column
+ * list; `parseMigration` matched per line and could see neither `IF NOT EXISTS`
+ * (the house style for every hand-written index) nor a statement wrapped onto a
+ * second line.
+ *
+ * The consequence was not a bad error message: an index the tool could not see
+ * is reported as drift, and `indexesOnlyInDb` is one of the terms that stops a
+ * migration counting as additive.
+ */
+describe('partial indexes', () => {
+  /** What `pg_indexes.indexdef` renders — casts added, identifiers unquoted. */
+  const DB_DEF =
+    'CREATE UNIQUE INDEX "order_sync_logs_integration_external_success_key" ' +
+    "ON public.\"order_sync_logs\" USING btree (\"integrationId\", \"externalOrderId\") " +
+    "WHERE ((status = 'SUCCESS'::text) AND (\"externalOrderId\" IS NOT NULL))";
+
+  /** The same index as written in prisma/migrations — wrapped, IF NOT EXISTS. */
+  const MIGRATION_DEF = `
+CREATE UNIQUE INDEX IF NOT EXISTS "order_sync_logs_integration_external_success_key"
+  ON "order_sync_logs"("integrationId", "externalOrderId")
+  WHERE "status" = 'SUCCESS' AND "externalOrderId" IS NOT NULL;
+`;
+
+  test('the predicate is not mistaken for part of the column list', () => {
+    const parsed = parseIndexDef(DB_DEF);
+    // Before the fix: ['integrationId', 'externalOrderId) WHERE (status = …'].
+    assert.deepEqual(parsed.columns, ['integrationId', 'externalOrderId']);
+    assert.equal(parsed.unique, true);
+    assert.match(parsed.predicate, /"externalOrderId" IS NOT NULL/);
+    assert.match(parsed.predicate, /status = 'SUCCESS'::text/);
+  });
+
+  test('a total index still parses, with no predicate', () => {
+    const parsed = parseIndexDef('CREATE INDEX "t_a_idx" ON public."t" USING btree ("a")');
+    assert.equal(parsed.predicate, null);
+    assert.deepEqual(parsed.columns, ['a']);
+  });
+
+  test('the database rendering and the migration spelling compare equal', () => {
+    // The whole point: pg_indexes does not echo the DDL back verbatim, so an
+    // unnormalised comparison reports drift on an index that is installed.
+    assert.equal(
+      normalizePredicate(parseIndexDef(DB_DEF).predicate),
+      normalizePredicate(parseMigration(MIGRATION_DEF).indexes[0].predicate),
+    );
+  });
+
+  test('a predicate that differs is not normalised into agreement', () => {
+    // Two partial indexes over the same columns are different constraints.
+    assert.notEqual(
+      normalizePredicate("status = 'SUCCESS'"),
+      normalizePredicate("status = 'FAILED'"),
+    );
+  });
+
+  test('parseMigration sees IF NOT EXISTS, a wrapped statement and the predicate', () => {
+    const [index] = parseMigration(MIGRATION_DEF).indexes;
+    assert.equal(index.name, 'order_sync_logs_integration_external_success_key');
+    assert.equal(index.table, 'order_sync_logs');
+    assert.deepEqual(index.columns, ['integrationId', 'externalOrderId']);
+    assert.equal(index.unique, true);
+    assert.match(index.predicate, /IS NOT NULL/);
+  });
+
+  test('a partial index is not reported as drift when the database has it', () => {
+    const migration = parseMigration(MIGRATION_DEF);
+    const comparison = compareInventory(migration, {
+      ...EMPTY_INVENTORY,
+      tables: [{ name: 'order_sync_logs', columns: [], primaryKey: undefined }],
+      indexes: [parseIndexDef(DB_DEF)],
+    });
+    assert.deepEqual(comparison.indexesOnlyInMigration, []);
+    assert.deepEqual(comparison.indexesOnlyInDb, []);
+  });
+
+  test('a partial index is reported as drift when only the predicate differs', () => {
+    // The dangerous direction: same columns, same uniqueness, different rows
+    // constrained. Keyed on columns alone this would have matched.
+    const migration = parseMigration(MIGRATION_DEF);
+    const comparison = compareInventory(migration, {
+      ...EMPTY_INVENTORY,
+      tables: [{ name: 'order_sync_logs', columns: [], primaryKey: undefined }],
+      indexes: [
+        parseIndexDef(
+          'CREATE UNIQUE INDEX "order_sync_logs_integration_external_success_key" ' +
+            'ON public."order_sync_logs" USING btree ("integrationId", "externalOrderId") ' +
+            "WHERE (status = 'FAILED'::text)",
+        ),
+      ],
+    });
+    assert.equal(comparison.indexesOnlyInMigration.length, 1);
+    assert.equal(comparison.indexesOnlyInDb.length, 1);
+  });
 });
 
 const INVENTORY_MATCHING = {
@@ -179,7 +286,7 @@ const INVENTORY_MATCHING = {
   ],
   enums: [{ name: 'Status', values: ['DRAFT', 'APPROVED'] }],
   indexes: [
-    { name: 'Widget_name_key', table: 'Widget', columns: ['name'], unique: true, method: 'btree' },
+    { name: 'Widget_name_key', table: 'Widget', columns: ['name'], unique: true, method: 'btree', predicate: null },
     { name: 'Widget_parentId_idx', table: 'Widget', columns: ['parentId'], unique: false, method: 'btree' },
     { name: 'Widget_pkey', table: 'Widget', columns: ['id'], unique: true, method: 'btree' },
   ],

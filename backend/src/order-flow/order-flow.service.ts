@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { isUniqueViolationOn } from '../common/prisma-errors';
 import {
   AutoDispatchService,
   DispatchMode,
@@ -185,24 +186,33 @@ export class OrderFlowService {
     // the read inside would not fix it either: at READ COMMITTED neither
     // transaction can see the other's uncommitted insert.
     //
-    // The only thing that closes it is a partial unique index on
-    // (integration_id, external_order_id) WHERE status = 'SUCCESS' AND
-    // external_order_id IS NOT NULL, plus catching the resulting unique
-    // violation here. `externalOrderId` is nullable, so a plain unique index
-    // would not do — Postgres allows many NULLs in one. That is a migration,
-    // tracked alongside the same-shaped gap on journey stages; this change
-    // only stops the read being unscoped.
-    const already = await this.prisma.withTenant(companyId, (tx) =>
-      tx.orderSyncLog.findFirst({
-        where: {
-          integrationId: dto.integrationId,
-          companyId,
-          externalOrderId: dto.externalOrderId,
-          status: 'SUCCESS',
-        },
-        select: { waybillId: true },
-      }),
-    );
+    // What closes it is the partial unique index on ("integrationId",
+    // "externalOrderId") WHERE status = 'SUCCESS' AND "externalOrderId" IS NOT
+    // NULL (migration 20261119090000_partial_unique_integrity), plus catching
+    // the resulting violation below. `externalOrderId` is nullable, so a plain
+    // unique index would not do — Postgres allows many NULLs in one. The
+    // pre-check stays because it answers the ordinary retry without paying for
+    // a constraint violation; the index is what makes the answer true.
+    // No external id means there is nothing to dedupe on, and the lookup must
+    // not be attempted without one. Built with `externalOrderId: undefined`,
+    // Prisma reads the field as NO filter at all — so the query would match
+    // some other order's successful ingestion and hand back that order's
+    // waybill as though it were this order's. The DTO marks the field
+    // required, but that is a promise made by the validation layer about the
+    // HTTP path, and correctness here should not rest on it.
+    const already = dto.externalOrderId
+      ? await this.prisma.withTenant(companyId, (tx) =>
+          tx.orderSyncLog.findFirst({
+            where: {
+              integrationId: dto.integrationId,
+              companyId,
+              externalOrderId: dto.externalOrderId,
+              status: 'SUCCESS',
+            },
+            select: { waybillId: true },
+          }),
+        )
+      : null;
     if (already?.waybillId) {
       this.logger.log(
         `Order ${dto.externalOrderId} already ingested as waybill ${already.waybillId}; ignoring retry`,
@@ -270,6 +280,47 @@ export class OrderFlowService {
         externalOrderId: dto.externalOrderId,
       };
     } catch (error: any) {
+      // P2002 on the partial unique index means a concurrent retry won the
+      // race: it ingested this order between our pre-check and our insert.
+      //
+      // That is not a failure. It is the idempotency the pre-check was trying
+      // to provide, delivered by the database instead — and the only way to
+      // get it, since no arrangement of reads and writes can close the gap at
+      // READ COMMITTED. Answering 400 here would make a well-behaved webhook
+      // retry forever on an order it had already successfully delivered.
+      //
+      // The winner's row is authoritative, so this reads it back rather than
+      // inventing a result: the caller gets the waybill that actually exists.
+      // No separate `dto.externalOrderId != null` guard here: identifying the
+      // constraint is the stronger test, and it fails safe. Our index requires
+      // "externalOrderId" IS NOT NULL, so no violation naming both of its
+      // columns can be raised by an order that has no external id.
+      if (isUniqueViolationOn(error, ['integrationId', 'externalOrderId'])) {
+        const winner = await this.prisma.withTenant(companyId, (tx) =>
+          tx.orderSyncLog.findFirst({
+            where: {
+              integrationId: dto.integrationId,
+              companyId,
+              externalOrderId: dto.externalOrderId,
+              status: 'SUCCESS',
+            },
+            select: { waybillId: true },
+          }),
+        );
+        if (winner?.waybillId) {
+          this.logger.log(
+            `Order ${dto.externalOrderId} lost the ingestion race to waybill ${winner.waybillId}; ` +
+              'returning the existing waybill instead of a duplicate shipment',
+          );
+          return {
+            success: true,
+            duplicate: true,
+            waybillId: winner.waybillId,
+            externalOrderId: dto.externalOrderId,
+          };
+        }
+      }
+
       const message = error?.message ?? String(error);
       await this.recordFailure(companyId, dto, message);
       throw new BadRequestException(`Order ingestion failed: ${message}`);

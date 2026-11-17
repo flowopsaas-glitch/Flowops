@@ -52,9 +52,14 @@ function makePrisma() {
         logs.push(row);
         return row;
       }),
+      // `undefined` means NO filter, exactly as Prisma treats it: a where
+      // clause built from a missing externalOrderId is not a search for rows
+      // whose externalOrderId IS NULL, it is a search across every row. A fake
+      // that compared `row[k] === undefined` would report "no match" and make
+      // the guard against that lookup look like dead code.
       findFirst: jest.fn(async ({ where }: any) => {
         const hit = logs.find((l) =>
-          Object.entries(where ?? {}).every(([k, v]) => (l as any)[k] === v),
+          Object.entries(where ?? {}).every(([k, v]) => v === undefined || (l as any)[k] === v),
         );
         return hit ?? null;
       }),
@@ -242,6 +247,171 @@ describe('OrderFlowService — ingest idempotency', () => {
     await svc.ingestOrder(COMPANY, { integrationId: 'int-2', ...ORDER });
 
     expect(prisma.__waybills).toHaveLength(2);
+  });
+});
+
+/**
+ * The race the pre-check cannot win.
+ *
+ * `ingestOrder` reads for an existing SUCCESS row and then inserts in a
+ * separate transaction. Two retries arriving together both read nothing and
+ * both insert — at READ COMMITTED neither can see the other's uncommitted
+ * row. No arrangement of application reads closes that; only the partial
+ * unique index does (migration 20261119090000_partial_unique_integrity).
+ *
+ * So these tests simulate the constraint firing, which is what happens in
+ * production from now on, and assert the caller gets the waybill that exists
+ * rather than an error it will retry forever.
+ */
+describe('OrderFlowService — a duplicate caught by the constraint, not the pre-check', () => {
+  /** A Prisma unique-violation error, as Prisma throws it. */
+  const uniqueViolation = (constraint: string) =>
+    Object.assign(new Error('Unique constraint failed'), { code: 'P2002', meta: { target: constraint } });
+
+  /**
+   * Models the lost race: the pre-check finds nothing, then the insert fails
+   * because another transaction committed the same order first — and that
+   * transaction's row is now visible, which is what the catch reads back.
+   */
+  const racingPrisma = (winnerWaybillId: string) => {
+    const prisma = makePrisma();
+    seedIntegration(prisma);
+    const create = prisma.orderSyncLog.create as unknown as jest.Mock;
+    create.mockImplementationOnce(async ({ data }: any) => {
+      // The real client writes the waybill and the log in ONE transaction, so
+      // when the log insert violates the index the waybill insert is rolled
+      // back with it. The fake has to model that: without it this suite would
+      // assert "no duplicate shipment" while holding a waybill that, in
+      // production, could never have survived.
+      prisma.__waybills.length = 0;
+      prisma.__logs.push({
+        id: 'log-winner',
+        integrationId: data.integrationId,
+        companyId: data.companyId,
+        externalOrderId: data.externalOrderId,
+        waybillId: winnerWaybillId,
+        status: 'SUCCESS',
+        createdAt: new Date(),
+      });
+      throw uniqueViolation('order_sync_logs_integrationId_externalOrderId_success_key');
+    });
+    return prisma;
+  };
+
+  it('returns the existing waybill instead of throwing, so the webhook stops retrying', async () => {
+    const prisma = racingPrisma('wb-winner');
+    const svc = build(prisma);
+
+    const res = await svc.ingestOrder(COMPANY, { integrationId: 'int-1', ...ORDER });
+
+    expect(res).toEqual({
+      success: true,
+      duplicate: true,
+      waybillId: 'wb-winner',
+      externalOrderId: 'shop-1001',
+    });
+  });
+
+  it('creates no second waybill — a duplicate here is a duplicate shipment', async () => {
+    const prisma = racingPrisma('wb-winner');
+    const svc = build(prisma);
+
+    await svc.ingestOrder(COMPANY, { integrationId: 'int-1', ...ORDER });
+
+    // The losing transaction rolled back, so nothing of ours was written.
+    expect(prisma.__waybills).toHaveLength(0);
+  });
+
+  it('records no failure log: losing a race is not a failure', async () => {
+    const prisma = racingPrisma('wb-winner');
+    const svc = build(prisma);
+
+    await svc.ingestOrder(COMPANY, { integrationId: 'int-1', ...ORDER });
+
+    const failed = prisma.__logs.filter((l: any) => l.status === 'FAILED');
+    expect(failed).toEqual([]);
+  });
+
+  it('does not treat a violation on an order with no external id as a duplicate', async () => {
+    // The partial index requires "externalOrderId" IS NOT NULL, so a P2002 on
+    // an order carrying no external id is something else entirely — and the
+    // winner lookup built from that dto has `externalOrderId: undefined`,
+    // which Prisma reads as NO filter. Left unguarded, this would find some
+    // OTHER order's successful ingestion and return its waybill as if it were
+    // this order's: a shop told its order shipped under someone else's parcel.
+    const prisma = makePrisma();
+    seedIntegration(prisma);
+    prisma.__logs.push({
+      id: 'log-other',
+      integrationId: 'int-1',
+      companyId: COMPANY,
+      externalOrderId: 'shop-9999',
+      waybillId: 'wb-someone-else',
+      status: 'SUCCESS',
+      createdAt: new Date(),
+    });
+    (prisma.orderSyncLog.create as unknown as jest.Mock).mockImplementationOnce(async () => {
+      // Waybill and log are one transaction: the failed insert takes the
+      // waybill with it.
+      prisma.__waybills.length = 0;
+      throw uniqueViolation('order_sync_logs_pkey');
+    });
+    const svc = build(prisma);
+
+    // Cast, with the reason: IngestOrderDto marks externalOrderId required, so
+    // this input is not expressible through the validated HTTP path. It IS
+    // expressible to any internal caller, which is precisely why the service
+    // guards against it instead of trusting the validation layer to have run.
+    await expect(
+      svc.ingestOrder(COMPANY, { integrationId: 'int-1', orderData: ORDER.orderData } as any),
+    ).rejects.toThrow(/Order ingestion failed/);
+    // And it must not have reported that other waybill as this order's.
+    expect(prisma.__waybills).toHaveLength(0);
+  });
+
+  it('does not claim success when the winning row cannot be read back', async () => {
+    // The violation fired but no SUCCESS row is visible — the winner rolled
+    // back, or the row was relabelled. Nothing to return, so it must fail
+    // loudly rather than report a waybill id it invented.
+    const prisma = makePrisma();
+    seedIntegration(prisma);
+    (prisma.orderSyncLog.create as unknown as jest.Mock).mockImplementationOnce(async () => {
+      throw uniqueViolation('order_sync_logs_integrationId_externalOrderId_success_key');
+    });
+    const svc = build(prisma);
+
+    await expect(
+      svc.ingestOrder(COMPANY, { integrationId: 'int-1', ...ORDER }),
+    ).rejects.toThrow(/Order ingestion failed/);
+    expect(prisma.__logs.some((l: any) => l.status === 'FAILED')).toBe(true);
+  });
+
+  it('a failure unrelated to the constraint is still recorded and rethrown', async () => {
+    // The winner row appears ONLY because another transaction committed while
+    // ours was failing — so a catch that treats any error as "duplicate" would
+    // find it and report success for an ingestion that never happened. That is
+    // the difference between idempotency and lying: the order was not ingested,
+    // and telling the store it was leaves a parcel undelivered.
+    const prisma = makePrisma();
+    seedIntegration(prisma);
+    (prisma.orderSyncLog.create as unknown as jest.Mock).mockImplementationOnce(async ({ data }: any) => {
+      prisma.__logs.push({
+        id: 'log-winner',
+        integrationId: data.integrationId,
+        companyId: data.companyId,
+        externalOrderId: data.externalOrderId,
+        waybillId: 'wb-winner',
+        status: 'SUCCESS',
+        createdAt: new Date(),
+      });
+      throw new Error('connection reset');
+    });
+    const svc = build(prisma);
+
+    await expect(
+      svc.ingestOrder(COMPANY, { integrationId: 'int-1', ...ORDER }),
+    ).rejects.toThrow(/connection reset/);
+    expect(prisma.__logs.some((l: any) => l.status === 'FAILED')).toBe(true);
   });
 });
 

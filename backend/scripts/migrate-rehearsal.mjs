@@ -150,6 +150,9 @@ export function parseColumnDefinition(name, rest) {
   return { name, type: normalizeType(remainder), notNull, default: columnDefault };
 }
 
+const INDEX_STATEMENT =
+  /CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s+ON\s+"([^"]+)"\s*\(([^)]*)\)([^;]*)/gi;
+
 export function parseMigration(sql) {
   const enums = [];
   const tables = [];
@@ -222,16 +225,9 @@ export function parseMigration(sql) {
       continue;
     }
 
-    const createIndex = /^CREATE (UNIQUE )?INDEX "([^"]+)" ON "([^"]+)"\s*\(([^)]*)\)/i.exec(line);
-    if (createIndex) {
-      indexes.push({
-        name: createIndex[2],
-        table: createIndex[3],
-        columns: splitColumns(createIndex[4]),
-        unique: Boolean(createIndex[1]),
-      });
-      continue;
-    }
+    // Indexes are NOT matched here. They are extracted from the whole file
+    // after this loop — see the note above `INDEX_STATEMENT` for why a
+    // line-anchored match cannot work.
 
     const addForeignKey =
       /^ALTER TABLE "([^"]+)" ADD CONSTRAINT "([^"]+)" FOREIGN KEY \(([^)]*)\) REFERENCES "([^"]+)"\s*\(([^)]*)\)(.*)$/i.exec(
@@ -269,6 +265,35 @@ export function parseMigration(sql) {
     else if (/^TYPE (.+)$/i.test(clause)) {
       column.type = normalizeType(/^TYPE (.+)$/i.exec(clause)[1].replace(/ USING .*$/i, ''));
     }
+  }
+
+  // Indexes, read from the whole file rather than line by line. Two shapes
+  // defeated the line-anchored match this replaces, and both are the house
+  // style for every hand-written index in prisma/migrations:
+  //
+  //   CREATE UNIQUE INDEX IF NOT EXISTS "x"  - the old regex demanded a quote
+  //   immediately after `INDEX`, so `IF NOT EXISTS` made it never match.
+  //
+  //   The statement wraps onto a second line, so no single line carries the
+  //   column list, let alone a WHERE clause.
+  //
+  // An index this tool cannot see is reported as drift on the next rehearsal,
+  // and `indexesOnlyInDb` is one of the things that stops a migration counting
+  // as additive - so the failure is not cosmetic.
+  //
+  // The last group grabs everything up to the next semicolon, which is where a
+  // partial index keeps its predicate. It cannot run past the statement
+  // because `[^;]*` stops at the first `;`.
+  for (const match of sql.matchAll(INDEX_STATEMENT)) {
+    const trailing = match[5] ?? '';
+    const where = /\bWHERE\s+(.*)$/is.exec(trailing);
+    indexes.push({
+      name: match[2],
+      table: match[3],
+      columns: splitColumns(match[4] ?? ''),
+      unique: Boolean(match[1]),
+      predicate: where ? where[1] : null,
+    });
   }
 
   return { enums, tables, indexes, foreignKeys };
@@ -342,9 +367,43 @@ export const QUERIES = {
 };
 
 /** Parse a PostgreSQL index definition into the same shape as the migration's. */
+/**
+ * Reduce a partial-index predicate to a comparable string.
+ *
+ * `pg_indexes` does not echo the DDL back verbatim: it renders the stored
+ * expression, so `WHERE "status" = 'SUCCESS'` comes out as
+ * `WHERE ((status = 'SUCCESS'::text) AND ("externalOrderId" IS NOT NULL))`
+ * — casts added, identifiers unquoted, the whole thing re-parenthesised.
+ * Compared as written, every partial index in the migration would look like
+ * drift against the database that has it.
+ *
+ * DOCUMENTED LIMIT: parentheses are dropped and parenthesization is therefore
+ * not compared. A predicate differing only in redundant brackets is treated as
+ * the same predicate, which is the direction we want — a false alarm here
+ * blocks a deploy — and it is bought with the theoretical risk of equating
+ * `a AND (b OR c)` with `a AND b OR c`. Nothing in this schema writes a
+ * predicate mixing AND with OR; if one is ever added, revisit this.
+ */
+export function normalizePredicate(predicate) {
+  if (!predicate) return null;
+  return predicate
+    .trim()
+    .replace(/::\s*[\w"]+(\s*\[\])?/g, '') // explicit casts Postgres renders
+    .replace(/"([^"]+)"/g, '$1') // quoted identifiers vs unquoted
+    .replace(/[()]/g, ' ')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
 export function parseIndexDef(indexdef) {
+  // The column list stops at the FIRST closing bracket; anything after it is
+  // the predicate. Left greedy, `.*` swallows `) WHERE (…)` into the columns,
+  // which is how a partial index used to parse as one bogus column named
+  // `externalOrderId) WHERE (status = 'SUCCESS'::text`.
   const match =
-    /^CREATE (UNIQUE )?INDEX (\S+) ON (?:(\w+)\.)?(\S+) USING (\w+) \((.*)\)$/.exec(indexdef.trim());
+    /^CREATE (UNIQUE )?INDEX (\S+) ON (?:(\w+)\.)?(\S+) USING (\w+) \((.*?)\)(?:\s+WHERE\s+(.*))?$/.exec(
+      indexdef.trim(),
+    );
   if (!match) return undefined;
   return {
     // pg_indexes.indexdef quotes both the index and the table.
@@ -353,6 +412,7 @@ export function parseIndexDef(indexdef) {
     unique: Boolean(match[1]),
     method: match[5],
     columns: splitColumns(match[6]),
+    predicate: match[7] ? match[7] : null,
   };
 }
 
@@ -525,7 +585,14 @@ export function compareInventory(migration, inventory) {
     }
   }
 
-  const indexKey = (index) => `${index.table}(${index.columns.join(',')})${index.unique ? ' unique' : ''}`;
+  // The predicate is part of an index's identity, not a detail of it. Two
+  // partial indexes over the same columns with different predicates are
+  // different constraints, and a total index over those columns is different
+  // again — keyed on columns alone, all three collapse into one entry and a
+  // real difference disappears into the match.
+  const indexKey = (index) =>
+    `${index.table}(${index.columns.join(',')})${index.unique ? ' unique' : ''}` +
+    `${index.predicate ? ` where ${normalizePredicate(index.predicate)}` : ''}`;
   const migrationIndexes = new Map(migration.indexes.map((index) => [indexKey(index), index]));
   const dbIndexes = new Map(
     inventory.indexes.filter((index) => !isLedger(index.table)).map((index) => [indexKey(index), index]),

@@ -1,0 +1,32 @@
+-- journey_stages: drop the non-unique index that duplicates the unique one.
+--
+-- The model carries both:
+--
+--   @@index([journeyId, stageNumber])
+--   @@unique([journeyId, stageNumber])
+--
+-- Two indexes over the same columns in the same order. Postgres can answer
+-- every lookup, ordering and range scan the non-unique one serves using the
+-- unique one, so the second index buys no read performance at all and is paid
+-- for on every INSERT, UPDATE and DELETE: a second B-tree to descend, a second
+-- set of WAL records, a second entry for the planner to consider.
+--
+-- On a table written per stage of every journey — a long-haul trip can carry
+-- dozens — that is pure overhead for zero benefit.
+--
+-- WHY IT IS SAFE
+--
+--   Dropping an index cannot change any query's RESULT. The worst case is a
+--   plan that was using it and now uses the unique index instead, which is the
+--   same shape of index over the same columns. It cannot become a sequential
+--   scan: an equivalent index remains.
+--
+--   It is not the index backing the unique constraint itself — that one is
+--   "journey_stages_journeyId_stageNumber_key", created by @@unique and left
+--   untouched. Only the redundant "_idx" goes.
+--
+-- This migration is paired with removing @@index([journeyId, stageNumber])
+-- from the JourneyStage model in schema.prisma, so a future `prisma migrate
+-- dev` does not re-create it.
+
+DROP INDEX IF EXISTS "journey_stages_journeyId_stageNumber_idx";

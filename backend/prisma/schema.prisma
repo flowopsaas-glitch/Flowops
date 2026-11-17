@@ -7089,7 +7089,9 @@ model JourneyStage {
   updates      JourneyUpdate[]
 
   @@index([companyId])
-  @@index([journeyId, stageNumber])
+  // The unique index below covers the same columns in the same order, so a
+  // non-unique one here would be a second B-tree to maintain on every write
+  // for no read benefit. Dropped in 20261119090100; do not re-add it.
   @@unique([journeyId, stageNumber])
   @@map("journey_stages")
 }
