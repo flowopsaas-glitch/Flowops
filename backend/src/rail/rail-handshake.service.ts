@@ -108,11 +108,21 @@ export class RailHandshakeService {
 
   // ── Helpers ──────────────────────────────────────────────────────────────
 
-  /** Tenant-scoped, year-prefixed report number: HS-2026-00042 */
-  private async nextReportNumber(companyId: string): Promise<string> {
+  /**
+   * Tenant-scoped, year-prefixed report number: HS-2026-00042.
+   *
+   * The client is REQUIRED rather than optional. `createReport` is the only
+   * caller and always holds one, so an optional parameter would leave a second
+   * branch no test can reach and no caller can exercise — which is exactly
+   * where an unscoped read survives review. The count has to run on the same
+   * client as the insert anyway: read in one transaction and inserted in
+   * another, two concurrent creates see the same count and both derive the
+   * same number.
+   */
+  private async nextReportNumber(companyId: string, db: Prisma.TransactionClient): Promise<string> {
     const year = new Date().getFullYear();
     const yearStart = new Date(year, 0, 1);
-    const count = await this.prisma.railHandshakeReport.count({
+    const count = await db.railHandshakeReport.count({
       where: { companyId, createdAt: { gte: yearStart } },
     });
     return `HS-${year}-${String(count + 1).padStart(5, '0')}`;
@@ -175,17 +185,34 @@ export class RailHandshakeService {
     return (Date.now() - d.getTime()) / 3_600_000;
   }
 
-  private async getReportOrThrow(companyId: string, reportId: string) {
-    const report = await this.prisma.railHandshakeReport.findFirst({
-      where: { id: reportId, companyId },
-      include: { deviations: { orderBy: { createdAt: 'asc' } } },
-    });
+  /**
+   * `db` lets a caller that already holds a client read through it, so the
+   * report it then writes is the report it inspected. Falls back to opening a
+   * context when called without one.
+   */
+  private async getReportOrThrow(companyId: string, reportId: string, db?: Prisma.TransactionClient) {
+    const run = (client: Prisma.TransactionClient) =>
+      client.railHandshakeReport.findFirst({
+        where: { id: reportId, companyId },
+        include: { deviations: { orderBy: { createdAt: 'asc' } } },
+      });
+    const report = db ? await run(db) : await this.prisma.withTenant(companyId, run);
     if (!report) throw new NotFoundException('Handshake report not found');
     return report;
   }
 
-  private async getDeviationOrThrow(companyId: string, reportId: string, deviationId: string) {
-    const dev = await this.prisma.railHandshakeDeviation.findFirst({
+  /**
+   * The client is REQUIRED, not optional.
+   *
+   * Every caller is a method that has already opened a context to write in,
+   * and each one needs the deviation it writes to be the deviation it
+   * inspected. An optional parameter would leave a second branch that no
+   * caller reaches and no test can exercise — which is exactly where an
+   * unscoped read survives review, and where a mutation sweep reports a
+   * boundary as proven because nothing ever ran through it.
+   */
+  private async getDeviationOrThrow(companyId: string, reportId: string, deviationId: string, db: Prisma.TransactionClient) {
+    const dev = await db.railHandshakeDeviation.findFirst({
       where: { id: deviationId, reportId, report: { companyId } },
       include: { report: { select: { status: true, reportNumber: true } } },
     });
@@ -216,8 +243,12 @@ export class RailHandshakeService {
     const windowStart = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0);
     const windowEnd = new Date(windowStart.getTime() + 24 * 3_600_000);
 
-    const reportNumber = await this.nextReportNumber(companyId);
+    // The number is allocated INSIDE the context that inserts it. Counting in
+    // one transaction and inserting in another lets two concurrent creates
+    // read the same count and derive the same report number; the loser then
+    // fails on the unique index instead of the caller ever seeing a conflict.
     const created = await this.prisma.withTenant(companyId, async (tx) => {
+      const reportNumber = await this.nextReportNumber(companyId, tx);
       const row = await tx.railHandshakeReport.create({
         data: {
           companyId,
@@ -236,14 +267,15 @@ export class RailHandshakeService {
         reportId: row.id, reportNumber, reportDate: windowStart.toISOString(),
         corridor: dto.corridor ?? null, railOperator: dto.railOperator ?? null,
       });
-      return row;
+      // The number leaves the context because the audit line below names it.
+      return { row, reportNumber };
     });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.REPORT_CREATED,
-      { type: RAIL_AUDIT_TARGET.HANDSHAKE_REPORT, id: created.id, name: reportNumber },
+      { type: RAIL_AUDIT_TARGET.HANDSHAKE_REPORT, id: created.row.id, name: created.reportNumber },
       { reportDate: windowStart.toISOString(), corridor: dto.corridor ?? null, railOperator: dto.railOperator ?? null },
     );
-    return created;
+    return created.row;
   }
 
   async listReports(
@@ -255,22 +287,26 @@ export class RailHandshakeService {
     if (filters.status) where.status = filters.status as HandshakeReportStatus;
     if (filters.corridor) where.corridor = { contains: filters.corridor, mode: 'insensitive' };
 
-    const reports = await this.prisma.railHandshakeReport.findMany({
-      where,
-      orderBy: { reportDate: 'desc' },
-      take: 100,
-      include: { _count: { select: { deviations: true } } },
+    // The reports and their per-report roll-ups are ONE context: a list whose
+    // rows come from one transaction and whose counts from another is not a
+    // snapshot of anything, and the counts ran with no tenant set at all.
+    const withCounts = await this.prisma.withTenant(companyId, async (tx) => {
+      const rows = await tx.railHandshakeReport.findMany({
+        where,
+        orderBy: { reportDate: 'desc' },
+        take: 100,
+        include: { _count: { select: { deviations: true } } },
+      });
+      // Attach lightweight roll-ups so the list is useful without N+1 fetches.
+      return Promise.all(
+        rows.map(async (r) => {
+          const openCount = await tx.railHandshakeDeviation.count({
+            where: { reportId: r.id, status: { in: [DeviationStatus.OPEN, DeviationStatus.DISPUTED] } },
+          });
+          return { ...r, openItems: openCount };
+        }),
+      );
     });
-
-    // Attach lightweight roll-ups so the list is useful without N+1 fetches.
-    const withCounts = await Promise.all(
-      reports.map(async (r) => {
-        const openCount = await this.prisma.railHandshakeDeviation.count({
-          where: { reportId: r.id, status: { in: [DeviationStatus.OPEN, DeviationStatus.DISPUTED] } },
-        });
-        return { ...r, openItems: openCount };
-      }),
-    );
     return withCounts;
   }
 
@@ -283,42 +319,52 @@ export class RailHandshakeService {
 
   async updateReport(companyId: string, reportId: string, dto: UpdateHandshakeReportDto, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const report = await this.getReportOrThrow(companyId, reportId);
-    this.assertReportStatus(
-      report.status,
-      [HandshakeReportStatus.DRAFT, HandshakeReportStatus.PENDING_TOC],
-      'Report metadata updates',
-    );
-    const updated = await this.prisma.railHandshakeReport.update({
-      where: { id: reportId },
-      data: {
-        railOperator: dto.railOperator ?? report.railOperator,
-        corridor: dto.corridor ?? report.corridor,
-        imReference: dto.imReference ?? report.imReference,
-        notes: dto.notes ?? report.notes,
-      },
-      include: { deviations: { orderBy: { createdAt: 'asc' } } },
+    // The status check authorises this write, so both are one context: a
+    // report that moved to SIGNED_OFF after the check must not still take an
+    // edit. `companyId` joins the where clause as well, so the update
+    // addresses this tenant's row by construction.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const report = await this.getReportOrThrow(companyId, reportId, tx);
+      this.assertReportStatus(
+        report.status,
+        [HandshakeReportStatus.DRAFT, HandshakeReportStatus.PENDING_TOC],
+        'Report metadata updates',
+      );
+      const updated = await tx.railHandshakeReport.update({
+        where: { id: reportId, companyId },
+        data: {
+          railOperator: dto.railOperator ?? report.railOperator,
+          corridor: dto.corridor ?? report.corridor,
+          imReference: dto.imReference ?? report.imReference,
+          notes: dto.notes ?? report.notes,
+        },
+        include: { deviations: { orderBy: { createdAt: 'asc' } } },
+      });
+      return { updated, reportNumber: report.reportNumber };
     });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.REPORT_UPDATED,
-      { type: RAIL_AUDIT_TARGET.HANDSHAKE_REPORT, id: reportId, name: report.reportNumber },
+      { type: RAIL_AUDIT_TARGET.HANDSHAKE_REPORT, id: reportId, name: result.reportNumber },
       { fields: Object.keys(dto) },
     );
-    return updated;
+    return result.updated;
   }
 
   /** IM issues the report to the TOC for review (DRAFT → PENDING_TOC). */
   async issueReport(companyId: string, reportId: string, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const report = await this.getReportOrThrow(companyId, reportId);
-    if (report.status !== HandshakeReportStatus.DRAFT) {
-      throw new BadRequestException('Only a DRAFT report can be issued for review.');
-    }
+    // The DRAFT guard authorises this write, so it is read INSIDE the context
+    // that writes. Checked above the transaction, two operators issuing the
+    // same report both passed it before either reached the compare-and-set, so
+    // the guard was doing nothing the CAS was not already doing — and the
+    // error it produced described a state that had already gone.
     const issued = await this.prisma.withTenant(companyId, async (tx) => {
-      // Compare-and-set on DRAFT. The guard above ran before this transaction
-      // opened, so two operators issuing the same report both used to pass it
-      // and both enqueue `report_issued` — subscribers saw one report issued
-      // twice. A losing caller now emits nothing.
+      const report = await this.getReportOrThrow(companyId, reportId, tx);
+      if (report.status !== HandshakeReportStatus.DRAFT) {
+        throw new BadRequestException('Only a DRAFT report can be issued for review.');
+      }
+      // Compare-and-set on DRAFT, so a second operator issuing the same report
+      // enqueues nothing rather than emitting `report_issued` twice.
       const { count } = await tx.railHandshakeReport.updateMany({
         where: { id: reportId, companyId, status: HandshakeReportStatus.DRAFT },
         data: { status: HandshakeReportStatus.PENDING_TOC },
@@ -335,14 +381,17 @@ export class RailHandshakeService {
         reportId, reportNumber: report.reportNumber,
         from: report.status, to: HandshakeReportStatus.PENDING_TOC,
       });
-      return row;
+      // `reportNumber`, `from` and the deviation count leave the context
+      // because the audit line below reports on the row as it was issued and
+      // cannot read any of them from inside.
+      return { row, reportNumber: report.reportNumber, from: report.status, deviations: report.deviations.length };
     });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.REPORT_ISSUED,
-      { type: RAIL_AUDIT_TARGET.HANDSHAKE_REPORT, id: reportId, name: report.reportNumber },
-      { from: report.status, to: HandshakeReportStatus.PENDING_TOC, deviations: report.deviations.length },
+      { type: RAIL_AUDIT_TARGET.HANDSHAKE_REPORT, id: reportId, name: issued.reportNumber },
+      { from: issued.from, to: HandshakeReportStatus.PENDING_TOC, deviations: issued.deviations },
     );
-    return issued;
+    return issued.row;
   }
 
   /**
@@ -354,27 +403,36 @@ export class RailHandshakeService {
   async signOff(companyId: string, reportId: string, dto: SignOffReportDto, actor: RailActor) {
     await this.assertEntitled(companyId);
     this.assertSignatory(actor, 'Signing off a handshake report');
-    const report = await this.getReportOrThrow(companyId, reportId);
-    if (report.status === HandshakeReportStatus.CLOSED) {
-      throw new BadRequestException('Report is already closed.');
-    }
-
-    const anyDisputed = report.deviations.some((d) => d.status === DeviationStatus.DISPUTED);
-    const anyUnresolved = report.deviations.some(
-      (d) => d.status === DeviationStatus.OPEN || d.status === DeviationStatus.LOGGED,
-    );
-    const status = anyDisputed
-      ? HandshakeReportStatus.DISPUTED
-      : anyUnresolved
-        ? HandshakeReportStatus.SIGNED_OFF
-        : HandshakeReportStatus.CLOSED;
-
-    // Bind the server-verified identity to whatever the signer typed.
-    const signedOffBy = this.buildVerifiedSignatory(dto.signedOffBy, actor);
-
+    // Signature is a one-way door, so everything that decides the outcome —
+    // the read, the CLOSED guard and the status derivation — happens INSIDE the
+    // context that writes it. Decided in one transaction and written in
+    // another, a deviation resolved after the read still signs the report off
+    // as DISPUTED, which is a compliance record asserting something untrue.
     const signed = await this.prisma.withTenant(companyId, async (tx) => {
+      const report = await this.getReportOrThrow(companyId, reportId, tx);
+      if (report.status === HandshakeReportStatus.CLOSED) {
+        throw new BadRequestException('Report is already closed.');
+      }
+
+      const anyDisputed = report.deviations.some((d) => d.status === DeviationStatus.DISPUTED);
+      const anyUnresolved = report.deviations.some(
+        (d) => d.status === DeviationStatus.OPEN || d.status === DeviationStatus.LOGGED,
+      );
+      const status = anyDisputed
+        ? HandshakeReportStatus.DISPUTED
+        : anyUnresolved
+          ? HandshakeReportStatus.SIGNED_OFF
+          : HandshakeReportStatus.CLOSED;
+
+      // Bind the server-verified identity to whatever the signer typed.
+      const signedOffBy = this.buildVerifiedSignatory(dto.signedOffBy, actor);
+
+      // `companyId` joins the where clause, not just the surrounding context.
+      // The context is what makes this query possible at all; the clause is
+      // what keeps it honest if the context is ever refactored away — the same
+      // belt-and-braces every other write in this service now carries.
       const row = await tx.railHandshakeReport.update({
-        where: { id: reportId },
+        where: { id: reportId, companyId },
         data: { status, signedOffAt: new Date(), signedOffBy },
         include: { deviations: { orderBy: { createdAt: 'asc' } } },
       });
@@ -382,43 +440,57 @@ export class RailHandshakeService {
         reportId, reportNumber: report.reportNumber,
         from: report.status, to: status, signedOffBy,
       });
-      return row;
+      return {
+        row,
+        reportNumber: report.reportNumber,
+        from: report.status,
+        status,
+        signedOffBy,
+        // Counted on the row the signature was decided against, not on a
+        // second read that could disagree with it.
+        openItems: report.deviations.filter((d) => d.status === DeviationStatus.OPEN || d.status === DeviationStatus.LOGGED).length,
+        disputedItems: report.deviations.filter((d) => d.status === DeviationStatus.DISPUTED).length,
+      };
     });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.REPORT_SIGNED_OFF,
-      { type: RAIL_AUDIT_TARGET.HANDSHAKE_REPORT, id: reportId, name: report.reportNumber },
+      { type: RAIL_AUDIT_TARGET.HANDSHAKE_REPORT, id: reportId, name: signed.reportNumber },
       {
-        from: report.status,
-        to: status,
-        signedOffBy,
-        openItems: report.deviations.filter((d) => d.status === DeviationStatus.OPEN || d.status === DeviationStatus.LOGGED).length,
-        disputedItems: report.deviations.filter((d) => d.status === DeviationStatus.DISPUTED).length,
+        from: signed.from,
+        to: signed.status,
+        signedOffBy: signed.signedOffBy,
+        openItems: signed.openItems,
+        disputedItems: signed.disputedItems,
       },
     );
-    return signed;
+    return signed.row;
   }
 
   // ── Deviations ───────────────────────────────────────────────────────────
 
   async logDeviation(companyId: string, reportId: string, dto: LogDeviationDto, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const report = await this.getReportOrThrow(companyId, reportId);
-    this.assertReportStatus(
-      report.status,
-      [HandshakeReportStatus.DRAFT, HandshakeReportStatus.PENDING_TOC],
-      'Adding deviations',
-    );
-
-    // If a consignmentId is supplied, verify it belongs to this tenant.
-    if (dto.consignmentId) {
-      const owned = await this.prisma.railConsignment.findFirst({
-        where: { id: dto.consignmentId, companyId },
-        select: { id: true },
-      });
-      if (!owned) throw new BadRequestException('consignmentId does not belong to this tenant.');
-    }
-
+    // The report read, the status check and the consignment check are what
+    // authorise this insert, so all three run in the same context as it. Read
+    // separately, a report signed off — or a consignment transferred to another
+    // operator — after the check still gets a deviation written against it.
     const deviation = await this.prisma.withTenant(companyId, async (tx) => {
+      const report = await this.getReportOrThrow(companyId, reportId, tx);
+      this.assertReportStatus(
+        report.status,
+        [HandshakeReportStatus.DRAFT, HandshakeReportStatus.PENDING_TOC],
+        'Adding deviations',
+      );
+
+      // If a consignmentId is supplied, verify it belongs to this tenant.
+      if (dto.consignmentId) {
+        const owned = await tx.railConsignment.findFirst({
+          where: { id: dto.consignmentId, companyId },
+          select: { id: true },
+        });
+        if (!owned) throw new BadRequestException('consignmentId does not belong to this tenant.');
+      }
+
       const row = await tx.railHandshakeDeviation.create({
         data: {
           reportId,
@@ -441,54 +513,64 @@ export class RailHandshakeService {
         trainSlotRef: dto.trainSlotRef, category: dto.category ?? 'OTHER',
         responsibleParty: dto.responsibleParty ?? 'UNDETERMINED', delayMinutes: dto.delayMinutes ?? null,
       });
-      return row;
+      // `reportNumber` leaves the context because the audit line below names
+      // the report the deviation was logged against.
+      return { row, reportNumber: report.reportNumber };
     });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.DEVIATION_LOGGED,
-      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviation.id, name: dto.trainSlotRef },
+      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviation.row.id, name: dto.trainSlotRef },
       {
-        reportId, reportNumber: report.reportNumber, category: dto.category ?? 'OTHER',
+        reportId, reportNumber: deviation.reportNumber, category: dto.category ?? 'OTHER',
         responsibleParty: dto.responsibleParty ?? 'UNDETERMINED', delayMinutes: dto.delayMinutes ?? null,
         costZar: dto.costZar ?? null, consignmentId: dto.consignmentId ?? null,
       },
     );
-    return deviation;
+    return deviation.row;
   }
 
   async updateDeviation(
     companyId: string, reportId: string, deviationId: string, dto: UpdateDeviationDto, actor: RailActor,
   ) {
     await this.assertEntitled(companyId);
-    const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId);
-    this.assertReportStatus(
-      dev.report.status,
-      [HandshakeReportStatus.DRAFT, HandshakeReportStatus.PENDING_TOC],
-      'Editing deviations',
-    );
-    if (dev.status !== DeviationStatus.LOGGED) {
-      throw new BadRequestException('Only an unreviewed deviation can be edited.');
-    }
-    const updated = await this.prisma.railHandshakeDeviation.update({
-      where: { id: deviationId },
-      data: {
-        ...(dto.category ? { category: dto.category } : {}),
-        ...(dto.reason !== undefined ? { reason: dto.reason } : {}),
-        ...(dto.rootCause !== undefined ? { rootCause: dto.rootCause } : {}),
-        ...(dto.location !== undefined ? { location: dto.location } : {}),
-        ...(dto.occurredAt ? { occurredAt: new Date(dto.occurredAt) } : {}),
-        ...(dto.delayMinutes !== undefined ? { delayMinutes: dto.delayMinutes } : {}),
-        ...(dto.responsibleParty ? { responsibleParty: dto.responsibleParty } : {}),
-        ...(dto.slotImpact ? { slotImpact: dto.slotImpact } : {}),
-        ...(dto.costZar !== undefined ? { costZar: dto.costZar } : {}),
-        ...(dto.costRecovered !== undefined ? { costRecovered: dto.costRecovered } : {}),
-      },
+    // The status checks are what authorise this write, so they are made inside
+    // the context that writes: a deviation reviewed — or a report signed off —
+    // after the check must not still take an edit. `reportId` joins the where
+    // clause as well, so the update addresses this tenant's row by
+    // construction rather than by id alone.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId, tx);
+      this.assertReportStatus(
+        dev.report.status,
+        [HandshakeReportStatus.DRAFT, HandshakeReportStatus.PENDING_TOC],
+        'Editing deviations',
+      );
+      if (dev.status !== DeviationStatus.LOGGED) {
+        throw new BadRequestException('Only an unreviewed deviation can be edited.');
+      }
+      const written = await tx.railHandshakeDeviation.update({
+        where: { id: deviationId, reportId },
+        data: {
+          ...(dto.category ? { category: dto.category } : {}),
+          ...(dto.reason !== undefined ? { reason: dto.reason } : {}),
+          ...(dto.rootCause !== undefined ? { rootCause: dto.rootCause } : {}),
+          ...(dto.location !== undefined ? { location: dto.location } : {}),
+          ...(dto.occurredAt ? { occurredAt: new Date(dto.occurredAt) } : {}),
+          ...(dto.delayMinutes !== undefined ? { delayMinutes: dto.delayMinutes } : {}),
+          ...(dto.responsibleParty ? { responsibleParty: dto.responsibleParty } : {}),
+          ...(dto.slotImpact ? { slotImpact: dto.slotImpact } : {}),
+          ...(dto.costZar !== undefined ? { costZar: dto.costZar } : {}),
+          ...(dto.costRecovered !== undefined ? { costRecovered: dto.costRecovered } : {}),
+        },
+      });
+      return { written, trainSlotRef: dev.trainSlotRef };
     });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.DEVIATION_UPDATED,
-      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: dev.trainSlotRef },
+      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: result.trainSlotRef },
       { reportId, fields: Object.keys(dto) },
     );
-    return updated;
+    return result.written;
   }
 
   /**
@@ -500,18 +582,26 @@ export class RailHandshakeService {
     companyId: string, reportId: string, deviationId: string, dto: ReviewDeviationDto, actor: RailActor,
   ) {
     await this.assertEntitled(companyId);
-    const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId);
-    this.assertReportStatus(dev.report.status, [HandshakeReportStatus.PENDING_TOC], 'Reviewing deviations');
-    if (dev.status !== DeviationStatus.LOGGED) {
-      throw new BadRequestException('Only a logged deviation can be reviewed.');
-    }
+    // The guards authorise the write, so they are made INSIDE the context that
+    // writes — in both branches, since either can be taken. Checked above the
+    // transaction, they were enforced against a row the compare-and-set never
+    // saw, and a deviation reviewed after the check still got reviewed again.
+    const guard = async (tx: Prisma.TransactionClient) => {
+      const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId, tx);
+      this.assertReportStatus(dev.report.status, [HandshakeReportStatus.PENDING_TOC], 'Reviewing deviations');
+      if (dev.status !== DeviationStatus.LOGGED) {
+        throw new BadRequestException('Only a logged deviation can be reviewed.');
+      }
+      return dev;
+    };
 
     if (dto.agree) {
       const agreed = await this.prisma.withTenant(companyId, async (tx) => {
-        // Compare-and-set on LOGGED, the status the guard above was checked
-        // against. Two reviewers hitting Agree and Disagree at once used to
-        // both write and both publish `deviation_reviewed` — subscribers saw
-        // the same item come back AGREED *and* DISPUTED.
+        const dev = await guard(tx);
+        // Compare-and-set on LOGGED, the status the guard was checked against.
+        // Two reviewers hitting Agree and Disagree at once used to both write
+        // and both publish `deviation_reviewed` — subscribers saw the same item
+        // come back AGREED *and* DISPUTED.
         const { count } = await tx.railHandshakeDeviation.updateMany({
           where: { id: deviationId, reportId, status: DeviationStatus.LOGGED },
           data: { status: DeviationStatus.AGREED, escalationStage: EscalationStage.NONE, disputeReason: null },
@@ -526,20 +616,21 @@ export class RailHandshakeService {
           reportId, reportNumber: dev.report.reportNumber, deviationId, trainSlotRef: dev.trainSlotRef,
           outcome: 'AGREED',
         });
-        return row;
+        return { row, trainSlotRef: dev.trainSlotRef };
       });
       await this.record(
         companyId, actor, RAIL_AUDIT_ACTION.DEVIATION_AGREED,
-        { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: dev.trainSlotRef },
+        { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: agreed.trainSlotRef },
         { reportId },
       );
-      return agreed;
+      return agreed.row;
     }
 
     if (!dto.disputeReason || !dto.disputeReason.trim()) {
       throw new BadRequestException('A dispute reason is required to flag an item as OPEN.');
     }
     const flagged = await this.prisma.withTenant(companyId, async (tx) => {
+      const dev = await guard(tx);
       const { count } = await tx.railHandshakeDeviation.updateMany({
         where: { id: deviationId, reportId, status: DeviationStatus.LOGGED },
         data: {
@@ -559,14 +650,14 @@ export class RailHandshakeService {
         reportId, reportNumber: dev.report.reportNumber, deviationId, trainSlotRef: dev.trainSlotRef,
         outcome: 'DISPUTED', disputeReason: dto.disputeReason.trim().slice(0, 500),
       });
-      return row;
+      return { row, trainSlotRef: dev.trainSlotRef };
     });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.DEVIATION_FLAGGED_OPEN,
-      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: dev.trainSlotRef },
+      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: flagged.trainSlotRef },
       { reportId, disputeReason: dto.disputeReason.trim().slice(0, 500), escalationStage: EscalationStage.LIAISON_MANAGER_24H },
     );
-    return flagged;
+    return flagged.row;
   }
 
   /**
@@ -611,15 +702,21 @@ export class RailHandshakeService {
         const resolveByAt =
           reachedDecision && !d.resolveByAt ? this.resolveByFor(report.windowEnd) : d.resolveByAt;
         updates.push(
-          this.prisma.railHandshakeDeviation.update({
-            where: { id: d.id },
-            data: {
-              escalationRungId: rung.id,
-              escalationStage: stage,
-              escalatedAt: new Date(),
-              ...(reachedDecision && !d.resolveByAt ? { resolveByAt } : {}),
-            },
-          }),
+          // The write carries a tenant context and names the report, not just
+          // the id. This helper is reachable from `getReport`, which opens no
+          // context of its own, so an unscoped write here is a cross-tenant
+          // write on the most-read path in the service.
+          this.prisma.withTenant(report.companyId, (tx) =>
+            tx.railHandshakeDeviation.update({
+              where: { id: d.id, reportId: report.id },
+              data: {
+                escalationRungId: rung.id,
+                escalationStage: stage,
+                escalatedAt: new Date(),
+                ...(reachedDecision && !d.resolveByAt ? { resolveByAt } : {}),
+              },
+            }),
+          ),
         );
         // The ladder moves with the clock, not with a person — so the audit
         // trail attributes it to the system and records exactly when it moved.
@@ -672,10 +769,15 @@ export class RailHandshakeService {
   /** Escalate all OPEN items across all open reports for the tenant (manual). */
   async runEscalation(companyId: string, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const reports = await this.prisma.railHandshakeReport.findMany({
-      where: { companyId, status: { in: RailHandshakeService.ACTIVE_REPORT_STATUSES } },
-      include: { deviations: true },
-    });
+    // Read inside a context so the sweep cannot see another operator's open
+    // reports, and so every report it acts on was current at the moment it
+    // acted.
+    const reports = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railHandshakeReport.findMany({
+        where: { companyId, status: { in: RailHandshakeService.ACTIVE_REPORT_STATUSES } },
+        include: { deviations: true },
+      }),
+    );
     const moved = await this.escalateReports(reports);
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.ESCALATION_RUN,
@@ -717,18 +819,22 @@ export class RailHandshakeService {
   ) {
     await this.assertEntitled(companyId);
     this.assertSignatory(actor, 'Resolving a handshake deviation');
-    const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId);
-    this.assertReportStatus(
-      dev.report.status,
-      [HandshakeReportStatus.PENDING_TOC, HandshakeReportStatus.SIGNED_OFF],
-      'Resolving deviations',
-    );
-    if (dev.status !== DeviationStatus.OPEN) {
-      throw new BadRequestException('Only an OPEN deviation can be resolved.');
-    }
+    // The guards authorise this write, so they are made inside the context
+    // that writes: a deviation resolved by another operator after the check
+    // must not still be resolved here — the trail would credit two people with
+    // one resolution.
     const resolved = await this.prisma.withTenant(companyId, async (tx) => {
-      // Compare-and-set on OPEN, the status the guard above was checked
-      // against, and the first tenant context this path has had. Two operators
+      const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId, tx);
+      this.assertReportStatus(
+        dev.report.status,
+        [HandshakeReportStatus.PENDING_TOC, HandshakeReportStatus.SIGNED_OFF],
+        'Resolving deviations',
+      );
+      if (dev.status !== DeviationStatus.OPEN) {
+        throw new BadRequestException('Only an OPEN deviation can be resolved.');
+      }
+      // Compare-and-set on OPEN, the status the guard was checked against.
+      // Two operators
       // resolving the same item used to both write and both record an audit
       // entry — the trail then credited two people with one resolution.
       const { count } = await tx.railHandshakeDeviation.updateMany({
@@ -748,17 +854,23 @@ export class RailHandshakeService {
           'This item was already resolved or disputed by someone else.',
         );
       }
-      return tx.railHandshakeDeviation.findFirstOrThrow({ where: { id: deviationId, reportId } });
+      return {
+        updated: await tx.railHandshakeDeviation.findFirstOrThrow({ where: { id: deviationId, reportId } }),
+        // Leaves the context because the audit line below names the row and
+        // reports the recovery state the resolution was made against.
+        trainSlotRef: dev.trainSlotRef,
+        costRecovered: dev.costRecovered,
+      };
     });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.DEVIATION_RESOLVED,
-      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: dev.trainSlotRef },
+      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: resolved.trainSlotRef },
       {
         reportId, resolutionNote: dto.resolutionNote ? dto.resolutionNote.slice(0, 500) : null,
-        responsibleParty: dto.responsibleParty ?? null, costRecovered: dto.costRecovered ?? dev.costRecovered,
+        responsibleParty: dto.responsibleParty ?? null, costRecovered: dto.costRecovered ?? resolved.costRecovered,
       },
     );
-    return resolved;
+    return resolved.updated;
   }
 
   /**
@@ -768,19 +880,6 @@ export class RailHandshakeService {
   async lodgeDispute(companyId: string, reportId: string, deviationId: string, actor: RailActor) {
     await this.assertEntitled(companyId);
     this.assertSignatory(actor, 'Lodging a dispute with the Regulator');
-    const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId);
-    this.assertReportStatus(
-      dev.report.status,
-      [HandshakeReportStatus.PENDING_TOC, HandshakeReportStatus.SIGNED_OFF, HandshakeReportStatus.DISPUTED],
-      'Lodging disputes',
-    );
-    if (dev.status !== DeviationStatus.OPEN) {
-      throw new BadRequestException('Only an OPEN (red-flagged) item can be lodged as a dispute.');
-    }
-    const regulatorStages = [EscalationStage.ROUTE_LOGISTICS_FORUM, EscalationStage.REGULATOR_DISPUTE];
-    if (!regulatorStages.some((stage) => stage === dev.escalationStage)) {
-      throw new BadRequestException('A dispute can only be lodged after the item reaches the Route Logistics Forum stage.');
-    }
     // The deviation and its parent report move together, or not at all.
     //
     // These were two separate statements with no enclosing transaction. Losing
@@ -789,10 +888,29 @@ export class RailHandshakeService {
     // disagrees with itself. Annexure 28 is a compliance record; the report
     // status is what gets read at audit, so the two must never diverge.
     //
-    // Both writes are compare-and-set on the state the guards above were
-    // checked against, so a second operator lodging the same dispute is refused
-    // rather than writing over the first.
-    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+    // The guards live INSIDE the context, not above it. A guard checked against
+    // a row read in an earlier transaction is checking a state that no longer
+    // exists by the time the write runs; the compare-and-set below is what
+    // enforces it, so the read it compares against has to be the same read.
+    //
+    // Both writes are compare-and-set on the state the guards were checked
+    // against, so a second operator lodging the same dispute is refused rather
+    // than writing over the first.
+    const { updated, dev } = await this.prisma.withTenant(companyId, async (tx) => {
+      const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId, tx);
+      this.assertReportStatus(
+        dev.report.status,
+        [HandshakeReportStatus.PENDING_TOC, HandshakeReportStatus.SIGNED_OFF, HandshakeReportStatus.DISPUTED],
+        'Lodging disputes',
+      );
+      if (dev.status !== DeviationStatus.OPEN) {
+        throw new BadRequestException('Only an OPEN (red-flagged) item can be lodged as a dispute.');
+      }
+      const regulatorStages = [EscalationStage.ROUTE_LOGISTICS_FORUM, EscalationStage.REGULATOR_DISPUTE];
+      if (!regulatorStages.some((stage) => stage === dev.escalationStage)) {
+        throw new BadRequestException('A dispute can only be lodged after the item reaches the Route Logistics Forum stage.');
+      }
+
       const devCount = await tx.railHandshakeDeviation.updateMany({
         where: { id: deviationId, reportId, status: DeviationStatus.OPEN },
         data: { status: DeviationStatus.DISPUTED, escalationStage: EscalationStage.REGULATOR_DISPUTE },
@@ -813,7 +931,12 @@ export class RailHandshakeService {
         );
       }
 
-      return tx.railHandshakeDeviation.findFirstOrThrow({ where: { id: deviationId, reportId } });
+      return {
+        updated: await tx.railHandshakeDeviation.findFirstOrThrow({ where: { id: deviationId, reportId } }),
+        // Carried out for the audit line: the stage at lodging is what the
+        // record says was escalated, and it has to be the row the guards read.
+        dev,
+      };
     });
 
     await this.record(
@@ -826,20 +949,26 @@ export class RailHandshakeService {
 
   async removeDeviation(companyId: string, reportId: string, deviationId: string, actor: RailActor) {
     await this.assertEntitled(companyId);
-    const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId);
-    this.assertReportStatus(
-      dev.report.status,
-      [HandshakeReportStatus.DRAFT, HandshakeReportStatus.PENDING_TOC],
-      'Deleting deviations',
-    );
-    if (dev.status !== DeviationStatus.LOGGED) {
-      throw new BadRequestException('Only an unreviewed deviation can be deleted.');
-    }
-    await this.prisma.railHandshakeDeviation.delete({ where: { id: deviationId } });
+    // Same authorisation as the edit above: the checks that permit the delete
+    // run inside the context that performs it, and the where clause names the
+    // report rather than the id alone.
+    const removed = await this.prisma.withTenant(companyId, async (tx) => {
+      const dev = await this.getDeviationOrThrow(companyId, reportId, deviationId, tx);
+      this.assertReportStatus(
+        dev.report.status,
+        [HandshakeReportStatus.DRAFT, HandshakeReportStatus.PENDING_TOC],
+        'Deleting deviations',
+      );
+      if (dev.status !== DeviationStatus.LOGGED) {
+        throw new BadRequestException('Only an unreviewed deviation can be deleted.');
+      }
+      await tx.railHandshakeDeviation.delete({ where: { id: deviationId, reportId } });
+      return dev;
+    });
     await this.record(
       companyId, actor, RAIL_AUDIT_ACTION.DEVIATION_REMOVED,
-      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: dev.trainSlotRef },
-      { reportId, category: dev.category, reason: dev.reason.slice(0, 200) },
+      { type: RAIL_AUDIT_TARGET.HANDSHAKE_DEVIATION, id: deviationId, name: removed.trainSlotRef },
+      { reportId, category: removed.category, reason: removed.reason.slice(0, 200) },
     );
     return { deleted: true };
   }
@@ -850,46 +979,54 @@ export class RailHandshakeService {
   async overview(companyId: string) {
     await this.assertEntitled(companyId);
 
-    const [reports, openItems, disputes] = await Promise.all([
-      this.prisma.railHandshakeReport.count({ where: { companyId } }),
-      this.prisma.railHandshakeDeviation.count({
-        where: { report: { companyId }, status: DeviationStatus.OPEN },
-      }),
-      this.prisma.railHandshakeDeviation.count({
-        where: { report: { companyId }, status: DeviationStatus.DISPUTED },
-      }),
-    ]);
+    // The dashboard is ONE context. Six numbers sampled in different
+    // transactions — or one of them with no tenant set at all — do not describe
+    // the same platform state, and a KPI panel whose figures disagree with each
+    // other is worse than one that is simply slow.
+    const kpis = await this.prisma.withTenant(companyId, async (tx) => {
+      const [reports, openItems, disputes] = await Promise.all([
+        tx.railHandshakeReport.count({ where: { companyId } }),
+        tx.railHandshakeDeviation.count({
+          where: { report: { companyId }, status: DeviationStatus.OPEN },
+        }),
+        tx.railHandshakeDeviation.count({
+          where: { report: { companyId }, status: DeviationStatus.DISPUTED },
+        }),
+      ]);
 
-    // Deviations grouped by responsible party (who's causing our pain).
-    const byParty = await this.prisma.railHandshakeDeviation.groupBy({
-      by: ['responsibleParty'],
-      where: { report: { companyId } },
-      _count: { _all: true },
-      _sum: { delayMinutes: true, costZar: true },
-    });
+      // Deviations grouped by responsible party (who's causing our pain).
+      const byParty = await tx.railHandshakeDeviation.groupBy({
+        by: ['responsibleParty'],
+        where: { report: { companyId } },
+        _count: { _all: true },
+        _sum: { delayMinutes: true, costZar: true },
+      });
 
-    // Cost exposure: unrecovered rand on items where the IM/another party is at fault.
-    const exposure = await this.prisma.railHandshakeDeviation.aggregate({
-      where: {
-        report: { companyId },
-        costRecovered: false,
-        responsibleParty: { in: ['IM', 'ANOTHER_TOC', 'EXTERNAL'] as any },
-      },
-      _sum: { costZar: true },
-    });
+      // Cost exposure: unrecovered rand where the IM/another party is at fault.
+      const exposure = await tx.railHandshakeDeviation.aggregate({
+        where: {
+          report: { companyId },
+          costRecovered: false,
+          responsibleParty: { in: ['IM', 'ANOTHER_TOC', 'EXTERNAL'] as any },
+        },
+        _sum: { costZar: true },
+      });
 
-    // Items sitting at the Regulator stage or overdue.
-    const atRegulator = await this.prisma.railHandshakeDeviation.count({
-      where: { report: { companyId }, escalationStage: EscalationStage.REGULATOR_DISPUTE },
+      // Items sitting at the Regulator stage or overdue.
+      const atRegulator = await tx.railHandshakeDeviation.count({
+        where: { report: { companyId }, escalationStage: EscalationStage.REGULATOR_DISPUTE },
+      });
+
+      return { reports, openItems, disputes, byParty, exposure, atRegulator };
     });
 
     return {
-      totalReports: reports,
-      openItems,
-      disputes,
-      atRegulator,
-      recoverableExposureZar: exposure._sum.costZar ?? 0,
-      byResponsibleParty: byParty.map((p) => ({
+      totalReports: kpis.reports,
+      openItems: kpis.openItems,
+      disputes: kpis.disputes,
+      atRegulator: kpis.atRegulator,
+      recoverableExposureZar: kpis.exposure._sum.costZar ?? 0,
+      byResponsibleParty: kpis.byParty.map((p) => ({
         responsibleParty: p.responsibleParty,
         count: p._count._all,
         totalDelayMinutes: p._sum.delayMinutes ?? 0,

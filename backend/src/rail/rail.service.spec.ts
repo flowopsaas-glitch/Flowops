@@ -322,16 +322,20 @@ describe('tenant isolation', () => {
     const l = seedLeg(c.id);
     const before = JSON.stringify([db.consignments, db.wagons, db.legs, db.events]);
 
-    const attempts = [
-      svc.update('B', c.id, { commodity: 'Hijacked' }, MANAGER),
-      svc.cancel('B', c.id, MANAGER),
-      svc.advanceStatus('B', c.id, 'DEPARTED', MANAGER),
-      svc.addWagon('B', c.id, { wagonNumber: 'EVIL-1' }, MANAGER),
-      svc.removeWagon('B', c.id, w.id, MANAGER),
-      svc.addLeg('B', c.id, { sequence: 9, mode: 'ROAD' as any }, MANAGER),
-      svc.advanceLeg('B', c.id, l.id, 'COMPLETED', MANAGER),
+    // Thunks, not promises. Starting all seven at once means whichever rejects
+    // second is an unhandled rejection, and under Node's default that kills the
+    // runner before a single result is reported — the suite then looks like it
+    // found nothing rather than like it found seven failures.
+    const attempts: Array<() => Promise<unknown>> = [
+      () => svc.update('B', c.id, { commodity: 'Hijacked' }, MANAGER),
+      () => svc.cancel('B', c.id, MANAGER),
+      () => svc.advanceStatus('B', c.id, 'DEPARTED', MANAGER),
+      () => svc.addWagon('B', c.id, { wagonNumber: 'EVIL-1' }, MANAGER),
+      () => svc.removeWagon('B', c.id, w.id, MANAGER),
+      () => svc.addLeg('B', c.id, { sequence: 9, mode: 'ROAD' as any }, MANAGER),
+      () => svc.advanceLeg('B', c.id, l.id, 'COMPLETED', MANAGER),
     ];
-    for (const attempt of attempts) await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+    for (const attempt of attempts) await expect(attempt()).rejects.toBeInstanceOf(NotFoundException);
 
     expect(JSON.stringify([db.consignments, db.wagons, db.legs, db.events])).toBe(before);
     expect(audit.record).not.toHaveBeenCalled();

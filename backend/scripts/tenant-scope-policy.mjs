@@ -433,11 +433,6 @@ export const METHOD_SCOPE = [
     method: 'runStatusSweep',
     reason: 'Scheduled sweep across all tenants; it iterates companies rather than running inside one.',
   },
-  {
-    file: 'src/rail/rail-handshake.service.ts',
-    method: 'withRefreshedEscalation',
-    reason: 'Internal helper operating on a deviation the caller resolved inside its own company.',
-  },
 
   // ── Public / unauthenticated surfaces: the identifier IS the secret ──────
   {
