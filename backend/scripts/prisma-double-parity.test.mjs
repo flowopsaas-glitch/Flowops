@@ -81,11 +81,27 @@ const LIFECYCLE = new Set([
  * level, so a nested function or an object method inside one of these bodies
  * is not mistaken for a class member. `private` members are skipped: they are
  * not part of the surface a service can call.
+ *
+ * WHY IT STARTS AT THE CLASS DECLARATION
+ *
+ * Indent level alone is not ownership. A module-level helper exported beside
+ * the class indents its body to two spaces as well, and an `if (` on the first
+ * line of that body matches the pattern below exactly as a method would — the
+ * scanner then demanded the integration harness implement a primitive called
+ * `if`. Slicing to the class body makes the rule "declared on the class",
+ * which is what the comment above always claimed, and means a helper can be
+ * extracted out of the class without this guard inventing a method named after
+ * a keyword.
  */
 function serviceMethods(source) {
+  const start = source.search(/^export class PrismaService/m);
+  assert.notEqual(start, -1, `no \`export class PrismaService\` found in ${SERVICE}`);
+  // The class runs to the end of the file; slicing from its declaration is what
+  // keeps module-level functions out of the scan.
+  const body = source.slice(start);
   const out = [];
   const re = /^ {2}(private |protected |public )?(?:async )?([A-Za-z_$][\w$]*)\s*[(<]/gm;
-  for (const m of source.matchAll(re)) {
+  for (const m of body.matchAll(re)) {
     const modifier = (m[1] ?? '').trim();
     const name = m[2];
     // Not part of what a service can call: `warnIfRlsIsInert` and friends are
