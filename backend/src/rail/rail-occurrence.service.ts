@@ -56,12 +56,21 @@ export class RailOccurrenceService {
     await this.assertEntitled(companyId);
     const where: Prisma.RailOccurrenceReportWhereInput = { companyId };
     if (filters.status) where.status = filters.status as RailOccurrenceStatus;
-    const rows = await this.prisma.railOccurrenceReport.findMany({ where, orderBy: { occurredAt: 'desc' }, take: 200 });
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railOccurrenceReport.findMany({ where, orderBy: { occurredAt: 'desc' }, take: 200 }),
+    );
     return rows.map((o) => this.withState(o, now));
   }
 
-  private async getOrThrow(companyId: string, id: string) {
-    const o = await this.prisma.railOccurrenceReport.findFirst({ where: { id, companyId } });
+  /**
+   * `db` lets a caller that already holds a client read through it, so the
+   * report it then writes is the report it inspected. Falls back to opening a
+   * context when called without one.
+   */
+  private async getOrThrow(companyId: string, id: string, db?: Prisma.TransactionClient) {
+    const run = (client: Prisma.TransactionClient) =>
+      client.railOccurrenceReport.findFirst({ where: { id, companyId } });
+    const o = db ? await run(db) : await this.prisma.withTenant(companyId, run);
     if (!o) throw new NotFoundException('Occurrence report not found');
     return o;
   }
@@ -71,9 +80,15 @@ export class RailOccurrenceService {
     return this.withState(await this.getOrThrow(companyId, id));
   }
 
-  private async nextNumber(companyId: string): Promise<string> {
+  /**
+   * The client is REQUIRED rather than optional. `create` is the only caller
+   * and always holds one, so an optional parameter would leave a second
+   * branch no test can reach and no caller can exercise — which is exactly
+   * where an unscoped read survives review.
+   */
+  private async nextNumber(companyId: string, db: Prisma.TransactionClient): Promise<string> {
     const year = new Date().getFullYear();
-    const count = await this.prisma.railOccurrenceReport.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } });
+    const count = await db.railOccurrenceReport.count({ where: { companyId, createdAt: { gte: new Date(year, 0, 1) } } });
     return `OR-${year}-${String(count + 1).padStart(5, '0')}`;
   }
 
@@ -83,31 +98,42 @@ export class RailOccurrenceService {
     if (Number.isNaN(occurredAt.getTime())) throw new BadRequestException('occurredAt must be a valid date.');
     if (occurredAt.getTime() > now.getTime() + 5 * 60_000) throw new BadRequestException('occurredAt cannot be in the future.');
 
-    if (dto.consignmentId && !(await this.prisma.railConsignment.findFirst({ where: { id: dto.consignmentId, companyId }, select: { id: true } }))) {
-      throw new BadRequestException('consignmentId does not belong to this tenant.');
-    }
-    if (dto.handshakeReportId) {
-      const report = await this.prisma.railHandshakeReport.findFirst({ where: { id: dto.handshakeReportId, companyId }, select: { id: true, status: true } });
-      if (!report) throw new BadRequestException('handshakeReportId does not belong to this tenant.');
-      if (report.status !== 'DRAFT' && report.status !== 'PENDING_TOC') throw new BadRequestException(`A deviation cannot be logged while the handshake report is ${report.status}.`);
-    }
-
+    // The consignment and handshake checks are what authorise this insert, so
+    // they run in the same context as it. Checked first and a consignment
+    // transferred in between still gets an occurrence referencing it.
+    //
+    // The P2002 retry is OUTSIDE that context deliberately: PostgreSQL aborts
+    // a transaction at the first error, so after a collision on
+    // `occurrenceNumber` the transaction is unusable and the next attempt has
+    // to be a new one, not another statement in the old.
     let created: Awaited<ReturnType<typeof this.prisma.railOccurrenceReport.create>> | null = null;
     for (let attempt = 0; attempt < 3 && !created; attempt += 1) {
-      const occurrenceNumber = await this.nextNumber(companyId);
       try {
-        created = await this.prisma.railOccurrenceReport.create({
-          data: {
-            companyId, occurrenceNumber, type: dto.type, level: dto.level, status: 'REPORTED', corridorCode: dto.corridorCode ?? null, location: dto.location ?? null,
-            trainSlotRef: dto.trainSlotRef ?? null, consignmentId: dto.consignmentId ?? null, occurredAt, description: dto.description.trim(),
-            responsibleParty: dto.responsibleParty ?? 'UNDETERMINED', fatalities: !!dto.fatalities,
-            // a hazmat spill is by definition a hazmat occurrence — the caller cannot un-flag it
-            hazmatInvolved: dto.type === 'HAZMAT_SPILL' ? true : !!dto.hazmatInvolved,
-            preliminaryReportDueAt: new Date(occurredAt.getTime() + PRELIMINARY_REPORT_HOURS * HOUR),
-            createdById: actor.id, createdByEmail: actor.email,
-          },
+        created = await this.prisma.withTenant(companyId, async (tx) => {
+          if (dto.consignmentId && !(await tx.railConsignment.findFirst({ where: { id: dto.consignmentId, companyId }, select: { id: true } }))) {
+            throw new BadRequestException('consignmentId does not belong to this tenant.');
+          }
+          if (dto.handshakeReportId) {
+            const report = await tx.railHandshakeReport.findFirst({ where: { id: dto.handshakeReportId, companyId }, select: { id: true, status: true } });
+            if (!report) throw new BadRequestException('handshakeReportId does not belong to this tenant.');
+            if (report.status !== 'DRAFT' && report.status !== 'PENDING_TOC') throw new BadRequestException(`A deviation cannot be logged while the handshake report is ${report.status}.`);
+          }
+          const occurrenceNumber = await this.nextNumber(companyId, tx);
+          return tx.railOccurrenceReport.create({
+            data: {
+              companyId, occurrenceNumber, type: dto.type, level: dto.level, status: 'REPORTED', corridorCode: dto.corridorCode ?? null, location: dto.location ?? null,
+              trainSlotRef: dto.trainSlotRef ?? null, consignmentId: dto.consignmentId ?? null, occurredAt, description: dto.description.trim(),
+              responsibleParty: dto.responsibleParty ?? 'UNDETERMINED', fatalities: !!dto.fatalities,
+              // a hazmat spill is by definition a hazmat occurrence — the caller cannot un-flag it
+              hazmatInvolved: dto.type === 'HAZMAT_SPILL' ? true : !!dto.hazmatInvolved,
+              preliminaryReportDueAt: new Date(occurredAt.getTime() + PRELIMINARY_REPORT_HOURS * HOUR),
+              createdById: actor.id, createdByEmail: actor.email,
+            },
+          });
         });
       } catch (err: any) {
+        // P2002 on the unique occurrenceNumber: another request took that
+        // number between the count and the insert.
         if (err?.code !== 'P2002' || attempt === 2) throw err;
       }
     }
@@ -135,7 +161,12 @@ export class RailOccurrenceService {
       fatalities: !!dto.fatalities, hazmatInvolved: occ.hazmatInvolved, preliminaryReportDueAt: occ.preliminaryReportDueAt?.toISOString() ?? null,
     });
     if (deviationId || auditLogId) {
-      occ = await this.prisma.railOccurrenceReport.update({ where: { id: occ.id }, data: { deviationId, auditLogId } });
+      // `companyId` is in the where clause as well as the context, so this
+      // addresses THIS tenant's row by construction and cannot be pointed at
+      // another operator's occurrence.
+      occ = await this.prisma.withTenant(companyId, (tx) =>
+        tx.railOccurrenceReport.update({ where: { id: occ.id, companyId }, data: { deviationId, auditLogId } }),
+      );
     }
     return this.withState(occ, now);
   }
@@ -143,17 +174,30 @@ export class RailOccurrenceService {
   /** Record that the TCO (immediately, R-015.1) or the Regulator was told. */
   async notify(companyId: string, id: string, dto: NotifyOccurrenceDto, actor: RailActor, now = new Date()) {
     await this.assertEntitled(companyId);
-    const o = await this.getOrThrow(companyId, id);
-    if (o.status === 'CLOSED') throw new BadRequestException('A closed occurrence cannot be updated.');
-    const at = dto.at ? new Date(dto.at) : now;
-    if (Number.isNaN(at.getTime())) throw new BadRequestException('at must be a valid date.');
-    if (at.getTime() > now.getTime() + 5 * 60_000) throw new BadRequestException('A notification time cannot be in the future.');
-    const field = dto.to === 'TCO' ? 'reportedToTcoAt' : 'reportedToRsrAt';
-    if (o[field]) throw new BadRequestException(`The ${dto.to} has already been recorded as notified.`);
-    const updated = await this.prisma.railOccurrenceReport.update({ where: { id }, data: { [field]: at } });
+    // The CLOSED check and the "already notified" check are what authorise
+    // this write, so they belong in the same context as it: an occurrence
+    // closed after the check must not still take a notification, and two
+    // controllers reporting the same notification must not both write.
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      const current = await this.getOrThrow(companyId, id, tx);
+      if (current.status === 'CLOSED') throw new BadRequestException('A closed occurrence cannot be updated.');
+      const at = dto.at ? new Date(dto.at) : now;
+      if (Number.isNaN(at.getTime())) throw new BadRequestException('at must be a valid date.');
+      if (at.getTime() > now.getTime() + 5 * 60_000) throw new BadRequestException('A notification time cannot be in the future.');
+      const field = dto.to === 'TCO' ? 'reportedToTcoAt' : 'reportedToRsrAt';
+      if (current[field]) throw new BadRequestException(`The ${dto.to} has already been recorded as notified.`);
+      // `companyId` is in the where clause as well as the context, so this
+      // addresses THIS tenant's row by construction.
+      const written = await tx.railOccurrenceReport.update({ where: { id, companyId }, data: { [field]: at } });
+      // `at` and the prior row leave the context because the audit line below
+      // reports when the notification was recorded and how long after the
+      // event, and cannot read either from inside.
+      return { o: current, updated: written, at };
+    });
+    const o = result.o;
     await this.record(companyId, actor, RAIL_AUDIT_ACTION.OCCURRENCE_NOTIFIED, { type: RAIL_AUDIT_TARGET.OCCURRENCE, id, name: o.occurrenceNumber },
-      { to: dto.to, at: at.toISOString(), minutesAfterOccurrence: Math.round((at.getTime() - o.occurredAt.getTime()) / 60_000) });
-    return this.withState(updated, now);
+      { to: dto.to, at: result.at.toISOString(), minutesAfterOccurrence: Math.round((result.at.getTime() - o.occurredAt.getTime()) / 60_000) });
+    return this.withState(result.updated, now);
   }
 
   async startInvestigation(companyId: string, id: string, dto: OccurrenceNoteDto, actor: RailActor, now = new Date()) {
