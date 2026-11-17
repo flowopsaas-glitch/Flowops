@@ -17,7 +17,6 @@
     "src/live-tracking/live-tracking.service.spec.ts",
     "src/onboarding/onboarding.service.spec.ts",
     "src/order-flow/order-flow.service.spec.ts",
-    "src/rail/rail-handshake.service.spec.ts",
     "src/rail/rail-manifest.service.spec.ts",
     "src/rail/rail-possession.service.spec.ts",
     "src/rail/rail-slot.service.spec.ts",

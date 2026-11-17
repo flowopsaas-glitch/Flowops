@@ -17,6 +17,7 @@ import { RailNetworkService } from './rail-network.service';
 import { RailActor } from './rail-audit';
 import { RAIL_AUDIT_ACTION } from './rail-audit';
 import { RAIL_SIGNATORY_ROLES } from './rail-roles';
+import { guardTables } from '../../test/support/tenant-guard';
 
 const H = 3_600_000;
 const NOW = new Date('2026-10-02T12:00:00.000Z').getTime();
@@ -81,19 +82,42 @@ function makeDb() {
     db.deviations = snap.deviations;
     db.consignments = snap.consignments;
   };
-  const runInTenant = async (_companyId: string, fn: any, _opts?: any) => {
+  const runInTenant = async (companyId: string, fn: any, _opts?: any) => {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      throw new Error('withTenant requires a non-empty companyId');
+    }
+    // The snapshot/restore below is the part this double was built for: a
+    // rolled-back tenant context must leave no partial writes standing.
     const snap = snapshot();
     try {
-      return await fn(prisma);
+      return await g.openTenant(companyId, () => fn(prisma));
     } catch (err) {
+      // Roll back ours, then put back what the other operator committed: a
+      // rollback is scoped to its own transaction, not to the table. Without
+      // this, the assertion that proves our write vanished also "proves"
+      // theirs did, which is not what Postgres does.
       restore(snap);
+      for (const write of competingWrites) write();
       throw err;
     }
   };
 
   const prisma = {
-    $transaction: async (fn: any) => runInTenant('', fn),
     withTenant: async (companyId: string, fn: any, opts?: any) => runInTenant(companyId, fn, opts),
+    /**
+     * Mirrors `PrismaService.scoped`: join the caller's transaction when one is
+     * handed in, otherwise open one.
+     *
+     * It sits next to `withTenant` on purpose. A double that defines one
+     * without the other is a trap — a service that adopts `scoped` throws
+     * "scoped is not a function", and where the call sits inside a try/catch
+     * it does not even throw: the effect simply never happens and the test
+     * reports a domain bug instead of a missing stub. The repo's double-parity
+     * check fails the build on exactly that.
+     *
+     * `g` is still being constructed here, so this defers to it lazily.
+     */
+    scoped: (companyId: string, tx: any, fn: any) => g.scoped(companyId, tx, fn),
     // No networks or rungs seeded: the resolver falls back to the Transnet
     // ladder, which is the behaviour every test below was written against.
     // Seeding them here is how a test opts into another network's ladder.
@@ -203,6 +227,24 @@ function makeDb() {
     },
   };
 
+  // ── Simulated RLS ────────────────────────────────────────────────────────
+  // Postgres denies every row to a connection with no app.company_id set.
+  // Modelling that is what makes a tenant boundary OBSERVABLE here at all:
+  // without it the `companyId` in each where clause does all the work, and a
+  // service that opens no context at all passes this suite as happily as a
+  // correctly scoped one.
+  //
+  // Only the TENANT tables are guarded. railNetwork and railEscalationRung
+  // carry no companyId and are read outside a boundary by design.
+  const g = guardTables({
+    railHandshakeReport: prisma.railHandshakeReport as any,
+    railHandshakeDeviation: prisma.railHandshakeDeviation as any,
+    railConsignment: prisma.railConsignment as any,
+  });
+  (prisma as any).railHandshakeReport = g.guarded.railHandshakeReport;
+  (prisma as any).railHandshakeDeviation = g.guarded.railHandshakeDeviation;
+  (prisma as any).railConsignment = g.guarded.railConsignment;
+
   const seedReport = (over: Row = {}) => {
     const row = {
       id: id('rep'), companyId: 'A', reportNumber: `HS-2026-0000${db.seq}`, status: 'PENDING_TOC',
@@ -225,11 +267,28 @@ function makeDb() {
     db.deviations.push(row);
     return row;
   };
-  return { db, prisma, seedReport, seedDeviation, seedNetwork: (n: any) => { db.networks.push(n); return n; }, seedRung: (r: any) => { db.rungs.push(r); return r; } };
+  return {
+    db, prisma, seedReport, seedDeviation,
+    seedNetwork: (n: any) => { db.networks.push(n); return n; },
+    seedRung: (r: any) => { db.rungs.push(r); return r; },
+    ops: g.ops, tenants: g.tenants, bypass: g.bypass,
+  };
 }
 
+/**
+ * Writes made by a SECOND operator, in their own transaction, which therefore
+ * COMMITS even when the transaction under test rolls back.
+ *
+ * The rollback model in this file snapshots and restores the whole fake
+ * database, which is too blunt: the point of "the other operator got there
+ * first" is precisely that their write survives and ours does not. Without
+ * re-applying it after the restore, a correct rollback is indistinguishable
+ * from one that rolled back the wrong transaction.
+ */
+let competingWrites: (() => void)[] = [];
+
 function makeService(opts: { entitled?: boolean } = {}) {
-  const { db, prisma, seedReport, seedDeviation } = makeDb();
+  const { db, prisma, seedReport, seedDeviation, ops, tenants, bypass } = makeDb();
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue(undefined) };
   const outbox = { enqueue: jest.fn().mockResolvedValue('ob1') };
@@ -242,14 +301,43 @@ function makeService(opts: { entitled?: boolean } = {}) {
     prisma as any, billing as any, audit as any, outbox as any, networks,
     cronLockStub(),
   );
-  return { svc, db, prisma, billing, audit, outbox, networks, seedReport, seedDeviation };
+  return { svc, db, prisma, billing, audit, outbox, networks, seedReport, seedDeviation, ops, tenants, bypass };
 }
+
+/**
+ * Races a second operator's write in AFTER the service has read the row its
+ * guards check, and before it writes.
+ *
+ * The hook has to be the read, not `withTenant`. Every guarded method now
+ * reads the deviation and runs its guards INSIDE the tenant context, so a race
+ * installed on `withTenant` lands before the read — the guards then see the
+ * mutated row and refuse with a `BadRequestException`, which proves nothing
+ * about the compare-and-set the method is supposed to be relying on.
+ *
+ * The guard hands out ONE cached jest.fn per operation and keeps returning it,
+ * so assigning over `prisma.railHandshakeDeviation.findFirst` is quietly
+ * ignored — the service still holds the cached spy and the race never fires.
+ * Re-implementing that same spy is what actually takes effect.
+ */
+const raceAfterRead = (prisma: any, mutate: () => void, model = 'railHandshakeDeviation') => {
+  const spy = prisma[model].findFirst as jest.Mock;
+  const real = spy.getMockImplementation()!;
+  spy.mockImplementation(async (...args: any[]) => {
+    const row = await real(...args);
+    mutate();
+    return row;
+  });
+  // Their write is in its own transaction, so it commits regardless of what
+  // happens to the one under test.
+  competingWrites.push(mutate);
+};
 
 /** The `AuditService.record` calls, as plain entries. */
 const auditEntries = (audit: { record: jest.Mock }) => audit.record.mock.calls.map(([e]) => e);
 const auditActions = (audit: { record: jest.Mock }) => auditEntries(audit).map((e) => e.action);
 
 beforeEach(() => {
+  competingWrites = [];
   jest.spyOn(Date, 'now').mockReturnValue(NOW);
 });
 afterEach(() => {
@@ -365,7 +453,10 @@ const codeFor = (stage: string): string => ({
       // The 96h resolve-by is stamped only when the item lands on the NSP&O rung.
       const stampedDeadline = expected === EscalationStage.HEAD_NSPO_72H ? { resolveByAt: expect.any(Date) } : {};
       expect(prisma.railHandshakeDeviation.update).toHaveBeenCalledWith({
-        where: { id: dev.id },
+        // `reportId` is part of the where clause now, not just the id: an
+        // escalation write addresses the row by the report it belongs to as
+        // well, so a stray id cannot be pointed at another tenant's deviation.
+        where: { id: dev.id, reportId: rep.id },
         data: {
           // The rung is written alongside the stage projection: the rung is
           // what the ladder is keyed on, the stage kept for existing queries.
@@ -492,10 +583,8 @@ describe('lodgeDispute — the Regulator rung', () => {
 
       // The report moved on AFTER the guards passed — the window this fix
       // closes. Mutating before the call would only prove the pre-guard works.
-      const original = prisma.withTenant;
-      jest.spyOn(prisma, 'withTenant').mockImplementation(async (c: string, fn: any) => {
+      raceAfterRead(prisma, () => {
         db.reports.find((r: any) => r.id === rep.id)!.status = HandshakeReportStatus.CLOSED;
-        return original(c, fn);
       });
 
       await expect(svc.lodgeDispute('A', rep.id, dev.id, MANAGER)).rejects.toThrow(ConflictException);
@@ -514,10 +603,8 @@ describe('lodgeDispute — the Regulator rung', () => {
       const { svc, rep, dev, db, audit, prisma } = setup(EscalationStage.ROUTE_LOGISTICS_FORUM);
 
       // Someone else got there first, after our guards passed.
-      const original = prisma.withTenant;
-      jest.spyOn(prisma, 'withTenant').mockImplementation(async (c: string, fn: any) => {
+      raceAfterRead(prisma, () => {
         db.deviations.find((d: any) => d.id === dev.id)!.status = DeviationStatus.DISPUTED;
-        return original(c, fn);
       });
 
       await expect(svc.lodgeDispute('A', rep.id, dev.id, MANAGER)).rejects.toThrow(ConflictException);
@@ -707,19 +794,24 @@ describe('tenant isolation', () => {
     const dev = seedDeviation(rep.id, { status: DeviationStatus.OPEN, escalationStage: EscalationStage.ROUTE_LOGISTICS_FORUM });
     const before = JSON.stringify([db.reports, db.deviations]);
 
-    const attempts: Array<[string, Promise<unknown>]> = [
-      ['updateReport', svc.updateReport('B', rep.id, { notes: 'x' }, MANAGER)],
-      ['issueReport', svc.issueReport('B', rep.id, MANAGER)],
-      ['signOff', svc.signOff('B', rep.id, { signedOffBy: 'X' }, MANAGER)],
-      ['logDeviation', svc.logDeviation('B', rep.id, { trainSlotRef: 'T', reason: 'r' }, MANAGER)],
-      ['updateDeviation', svc.updateDeviation('B', rep.id, dev.id, { reason: 'x' }, MANAGER)],
-      ['reviewDeviation', svc.reviewDeviation('B', rep.id, dev.id, { agree: true }, MANAGER)],
-      ['resolveDeviation', svc.resolveDeviation('B', rep.id, dev.id, {}, MANAGER)],
-      ['lodgeDispute', svc.lodgeDispute('B', rep.id, dev.id, MANAGER)],
-      ['removeDeviation', svc.removeDeviation('B', rep.id, dev.id, MANAGER)],
+    // Thunks, not promises. Building all nine up front starts them all at
+    // once, and any that rejects before the loop reaches it is an unhandled
+    // rejection — which under Node's default takes the whole runner down
+    // before a single result is reported. A spec that can hard-crash the
+    // runner is one that can hide the failures it exists to catch.
+    const attempts: Array<[string, () => Promise<unknown>]> = [
+      ['updateReport', () => svc.updateReport('B', rep.id, { notes: 'x' }, MANAGER)],
+      ['issueReport', () => svc.issueReport('B', rep.id, MANAGER)],
+      ['signOff', () => svc.signOff('B', rep.id, { signedOffBy: 'X' }, MANAGER)],
+      ['logDeviation', () => svc.logDeviation('B', rep.id, { trainSlotRef: 'T', reason: 'r' }, MANAGER)],
+      ['updateDeviation', () => svc.updateDeviation('B', rep.id, dev.id, { reason: 'x' }, MANAGER)],
+      ['reviewDeviation', () => svc.reviewDeviation('B', rep.id, dev.id, { agree: true }, MANAGER)],
+      ['resolveDeviation', () => svc.resolveDeviation('B', rep.id, dev.id, {}, MANAGER)],
+      ['lodgeDispute', () => svc.lodgeDispute('B', rep.id, dev.id, MANAGER)],
+      ['removeDeviation', () => svc.removeDeviation('B', rep.id, dev.id, MANAGER)],
     ];
     for (const [name, attempt] of attempts) {
-      await expect(attempt).rejects.toBeInstanceOf(NotFoundException);
+      await expect(attempt()).rejects.toBeInstanceOf(NotFoundException);
       void name;
     }
     expect(JSON.stringify([db.reports, db.deviations])).toBe(before); // nothing changed
@@ -804,7 +896,15 @@ describe('rail entitlement gate', () => {
     }
     expect(billing.hasFeature).toHaveBeenCalledTimes(calls.length);
     expect(billing.hasFeature).toHaveBeenCalledWith('A', 'rail');
-    for (const table of Object.values(prisma)) {
+    // The MODEL tables, named explicitly. Walking `Object.values(prisma)`
+    // now also walks `withTenant` and `scoped`, and a jest.fn's own
+    // enumerable properties include `_isMockFunction` — a boolean, which
+    // `toHaveBeenCalled` then chokes on. Naming the tables is also just what
+    // this assertion means: no tenant table was touched.
+    for (const table of [
+      prisma.railHandshakeReport, prisma.railHandshakeDeviation,
+      prisma.railConsignment, prisma.railNetwork, prisma.railEscalationRung,
+    ]) {
       for (const fn of Object.values(table)) expect(fn).not.toHaveBeenCalled();
     }
     expect(audit.record).not.toHaveBeenCalled();
@@ -945,6 +1045,35 @@ describe('handshake lifecycle — guards and audit trail', () => {
     expect(auditActions(audit)).toEqual(['deviation_resolved']);
   });
 
+  // These two address the row by its report as well as its id. The read above
+  // them already pins the same pair, so today either alone would do — which is
+  // exactly why they are asserted directly rather than left to inference: a
+  // redundant guard is one refactor from being the only guard, and a guard no
+  // test names is a guard that can be deleted without anything noticing.
+  it('the edit addresses the row by its report, not by the id alone', async () => {
+    const { svc, prisma, seedReport, seedDeviation } = makeService();
+    const rep = seedReport({ status: HandshakeReportStatus.DRAFT });
+    const dev = seedDeviation(rep.id, { status: DeviationStatus.LOGGED });
+
+    await svc.updateDeviation('A', rep.id, dev.id, { reason: 'corrected' }, MANAGER);
+
+    expect(prisma.railHandshakeDeviation.update).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: dev.id, reportId: rep.id } }),
+    );
+  });
+
+  it('the delete addresses the row by its report, not by the id alone', async () => {
+    const { svc, prisma, seedReport, seedDeviation } = makeService();
+    const rep = seedReport({ status: HandshakeReportStatus.DRAFT });
+    const dev = seedDeviation(rep.id, { status: DeviationStatus.LOGGED });
+
+    await svc.removeDeviation('A', rep.id, dev.id, MANAGER);
+
+    expect(prisma.railHandshakeDeviation.delete).toHaveBeenCalledWith(
+      { where: { id: dev.id, reportId: rep.id } },
+    );
+  });
+
   it('removing a deviation audits what was removed', async () => {
     const { svc, audit, db, seedReport, seedDeviation } = makeService();
     const rep = seedReport({ status: HandshakeReportStatus.DRAFT });
@@ -996,11 +1125,11 @@ describe('a status is only written where it is still true', () => {
     it('emits no event when another operator issued it first', async () => {
       const { svc, rep, db, outbox, prisma } = draft();
       // Someone else issued it after our guard passed.
-      const original = prisma.withTenant;
-      jest.spyOn(prisma, 'withTenant').mockImplementation(async (c: string, fn: any) => {
+      // issueReport reads the report, not the deviation, so the race sits on
+      // the report's read — it fires after the DRAFT guard has run.
+      raceAfterRead(prisma, () => {
         db.reports.find((r: any) => r.id === rep.id)!.status = HandshakeReportStatus.PENDING_TOC;
-        return original(c, fn);
-      });
+      }, 'railHandshakeReport');
 
       await expect(svc.issueReport('A', rep.id, MANAGER)).rejects.toThrow(ConflictException);
       jest.restoreAllMocks();
@@ -1035,10 +1164,8 @@ describe('a status is only written where it is still true', () => {
 
     it('refuses when another operator resolved it first', async () => {
       const { svc, rep, dev, db, audit, prisma } = open();
-      const original = prisma.withTenant;
-      jest.spyOn(prisma, 'withTenant').mockImplementation(async (c: string, fn: any) => {
+      raceAfterRead(prisma, () => {
         db.deviations.find((d: any) => d.id === dev.id)!.status = DeviationStatus.RESOLVED;
-        return original(c, fn);
       });
 
       await expect(
@@ -1072,10 +1199,8 @@ describe('a status is only written where it is still true', () => {
       const { svc, rep, dev, db, outbox, prisma } = logged();
 
       // The other reviewer's decision lands after our guard passed.
-      const original = prisma.withTenant;
-      jest.spyOn(prisma, 'withTenant').mockImplementation(async (c: string, fn: any) => {
+      raceAfterRead(prisma, () => {
         db.deviations.find((d: any) => d.id === dev.id)!.status = DeviationStatus.AGREED;
-        return original(c, fn);
       });
 
       await expect(
@@ -1195,5 +1320,153 @@ describe('escalation follows the report\'s network, not Transnet by default', ()
         data: expect.objectContaining({ escalationStage: EscalationStage.HEAD_LIAISON_48H }),
       }),
     );
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Tenant isolation — the properties every boundary in this service must hold
+//
+// These three are the aggregate version of the scoping work above. They do not
+// assert on arguments; they assert on what the database would have done. A
+// service can satisfy every per-method test in this file by passing the right
+// `companyId` into the right `where` clause and still be one refactor away from
+// a leak — the clause is a convention, the tenant context is the mechanism.
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('tenant isolation — every scoped method', () => {
+  it('leaves no tenant-table query outside a context, across every method', async () => {
+    const { svc, seedReport, seedDeviation, ops, tenants } = makeService();
+    const rep = seedReport({ status: HandshakeReportStatus.PENDING_TOC });
+    const dev = seedDeviation(rep.id, { status: DeviationStatus.OPEN, escalationStage: EscalationStage.ROUTE_LOGISTICS_FORUM });
+    const logged = seedDeviation(rep.id, { status: DeviationStatus.LOGGED });
+
+    await svc.createReport('A', { railOperator: 'TRIM' } as any, MANAGER);
+    await svc.listReports('A');
+    await svc.getReport('A', rep.id);
+    await svc.updateReport('A', rep.id, { notes: 'n' } as any, MANAGER);
+    await svc.logDeviation('A', rep.id, { reason: 'late' } as any, MANAGER);
+    await svc.updateDeviation('A', rep.id, logged.id, { reason: 'later' } as any, MANAGER);
+    await svc.runEscalation('A', MANAGER);
+    await svc.overview('A');
+    await svc.resolveDeviation('A', rep.id, dev.id, { resolutionNote: 'done' }, MANAGER);
+
+    expect(ops.length).toBeGreaterThan(0);
+    // Not a single guarded op ran with app.company_id unset. Under real RLS
+    // each of these would have matched zero rows or been refused outright,
+    // which is the failure this asserts is impossible.
+    expect(ops.filter((o) => !o.inTenant)).toEqual([]);
+    expect(tenants.length).toBeGreaterThan(0);
+    expect(tenants.every((t) => t === 'A')).toBe(true);
+  });
+
+  it('refuses an empty tenant rather than matching every company', async () => {
+    // A boundary that cannot establish a tenant must fail, never quietly
+    // proceed with isolation switched off. `withTenant('')` sets no
+    // app.company_id, which makes the RLS policy step aside and every tenant's
+    // rows visible — while the coverage audit still counts the call as
+    // protected.
+    const { svc, seedReport, tenants } = makeService();
+    const rep = seedReport();
+
+    await expect(svc.createReport('', {} as any, MANAGER)).rejects.toThrow(/non-empty companyId/);
+    await expect(svc.listReports('')).rejects.toThrow(/non-empty companyId/);
+    await expect(svc.getReport('', rep.id)).rejects.toThrow(/non-empty companyId/);
+    await expect(svc.overview('')).rejects.toThrow(/non-empty companyId/);
+    await expect(svc.runEscalation('', MANAGER)).rejects.toThrow(/non-empty companyId/);
+    expect(tenants).toEqual([]);
+  });
+
+  it("will not read another tenant's handshake through a scoped method", async () => {
+    // Behaviour, not argument-matching: tenant B's report really is invisible
+    // to tenant A's calls, because the context denies it at the row level
+    // rather than the filter happening to exclude it.
+    const { svc, seedReport, seedDeviation, db } = makeService();
+    const theirs = seedReport({ companyId: 'B', status: HandshakeReportStatus.PENDING_TOC });
+    const theirDev = seedDeviation(theirs.id, { status: DeviationStatus.OPEN });
+
+    await expect(svc.getReport('A', theirs.id)).rejects.toThrow(NotFoundException);
+    await expect(svc.updateReport('A', theirs.id, { notes: 'x' } as any, MANAGER))
+      .rejects.toThrow(NotFoundException);
+    await expect(svc.logDeviation('A', theirs.id, { reason: 'x' } as any, MANAGER))
+      .rejects.toThrow(NotFoundException);
+    await expect(svc.resolveDeviation('A', theirs.id, theirDev.id, {}, MANAGER))
+      .rejects.toThrow(NotFoundException);
+
+    // Their rows are untouched, and tenant A's list never contained them.
+    expect(db.reports.find((r: any) => r.id === theirs.id)!.notes).toBeNull();
+    expect(await svc.listReports('A')).toEqual([]);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// The hourly escalation sweep
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('the hourly escalation sweep', () => {
+  /**
+   * The sweep runs as the platform, not as a tenant: it has to find every
+   * operator's overdue report, so its identifying read deliberately spans
+   * companies. That is the one read in this service allowed outside a context,
+   * and the guard is bypassed for it explicitly rather than left unguarded — so
+   * the exemption is visible here instead of being an invisible hole.
+   *
+   * What must NOT be exempt is anything after the read: each report's
+   * escalation is written inside that report's own tenant context (see
+   * `withRefreshedEscalation`), so the sweep cannot write across a boundary
+   * even though it can see across one. These tests pin both halves.
+   */
+  const openItem = (over: Row = {}) => ({
+    status: DeviationStatus.OPEN, escalationStage: EscalationStage.LIAISON_MANAGER_24H, ...over,
+  });
+
+  const sweep = (svc: any, prisma: any, bypass: any) =>
+    bypass('railHandshakeReport', 'findMany', () => svc.scheduledEscalationSweep());
+
+  it('advances overdue items for every operator, not just one', async () => {
+    const { svc, db, prisma, bypass, seedReport, seedDeviation } = makeService();
+    const ours = seedReport({ companyId: 'A', windowEnd: new Date(NOW - 90 * H) });
+    const theirs = seedReport({ companyId: 'B', windowEnd: new Date(NOW - 90 * H) });
+    seedDeviation(ours.id, openItem());
+    seedDeviation(theirs.id, openItem());
+
+    await sweep(svc, prisma, bypass);
+
+    // Both tenants' ladders advanced — a sweep that only saw tenant A would
+    // silently stop escalating B's disputes, and B would discover it at audit.
+    for (const rep of [ours, theirs]) {
+      const row = db.deviations.find((d: any) => d.reportId === rep.id)!;
+      expect(row.escalationStage).not.toBe(EscalationStage.LIAISON_MANAGER_24H);
+    }
+  });
+
+  it("writes each report inside that report's own tenant context", async () => {
+    const { svc, prisma, bypass, tenants, seedReport, seedDeviation } = makeService();
+    const ours = seedReport({ companyId: 'A', windowEnd: new Date(NOW - 90 * H) });
+    const theirs = seedReport({ companyId: 'B', windowEnd: new Date(NOW - 90 * H) });
+    seedDeviation(ours.id, openItem());
+    seedDeviation(theirs.id, openItem());
+
+    await sweep(svc, prisma, bypass);
+
+    // The sweep may read across tenants, but it never writes across them:
+    // every context it opened was a real tenant's, named by the report.
+    expect(tenants.length).toBeGreaterThan(0);
+    expect(new Set(tenants).has('A')).toBe(true);
+    expect(new Set(tenants).has('B')).toBe(true);
+    expect(tenants.every((t) => t === 'A' || t === 'B')).toBe(true);
+  });
+
+  it('swallows its own failure rather than killing the cron', async () => {
+    const { svc, prisma, bypass, seedReport, seedDeviation } = makeService();
+    const rep = seedReport({ windowEnd: new Date(NOW - 90 * H) });
+    seedDeviation(rep.id, openItem());
+
+    // Re-implement the guard's CACHED spy — assigning over the property is
+    // quietly ignored, which would leave this test asserting that a sweep with
+    // nothing to do does not throw. It has to have work to fail at.
+    const spy = prisma.railHandshakeDeviation.update as jest.Mock;
+    spy.mockImplementation(async (): Promise<any> => { throw new Error('db down'); });
+
+    // A cron that dies on the first tenant's failure stops escalating for
+    // everyone behind them, so the failure is logged and the run continues.
+    await expect(sweep(svc, prisma, bypass)).resolves.toBeUndefined();
   });
 });
