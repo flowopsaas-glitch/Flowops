@@ -28,6 +28,26 @@ function columnsOf(model: string): Set<string> {
 
 const WAYBILL_COLUMNS = columnsOf('Waybill');
 
+/**
+ * Honour `select` the way Prisma does.
+ *
+ * A double that always returns the whole row cannot tell a missing `select`
+ * field from a present one, so `resolveToken` could hand out columns the
+ * caller never asked for — including the token itself, which is the one value
+ * in this table that must not travel further than it has to.
+ */
+function pickRow(row: any, select: Record<string, unknown> | undefined): any {
+  if (!select) return row;
+  const out: any = {};
+  for (const key of Object.keys(select)) {
+    if (!WAYBILL_COLUMNS.has(key)) {
+      throw new Error(`Unknown field '${key}' for select statement on model Waybill.`);
+    }
+    out[key] = (row as any)[key];
+  }
+  return out;
+}
+
 function makeHarness(waybill: any = {}) {
   const row = {
     id: 'wb-1',
@@ -52,14 +72,45 @@ function makeHarness(waybill: any = {}) {
       ),
     },
     waybill: {
-      findFirst: jest.fn(async ({ where }: any) => {
+      findFirst: jest.fn(async function (this: unknown, ...arguments_: any[]) {
+        const { where } = arguments_[0] ?? {};
         for (const [key, value] of Object.entries(where ?? {})) {
           if (!WAYBILL_COLUMNS.has(key)) {
             throw new Error(`Unknown argument '${key}'. Available options are marked with ?.`);
           }
+          // Prisma drops `undefined` from a where clause entirely; a real
+          // database would then match ANY row. Refuse it here so a caller
+          // that tries to look a row up with no key gets an answer that
+          // cannot be mistaken for "found".
+          if (value === undefined) {
+            throw new Error(`Argument '${key}' must not be undefined`);
+          }
           if ((row as any)[key] !== value) return null;
         }
-        return row;
+        return pickRow(row, (arguments_ as any)?.[0]?.select);
+      }),
+      // The compare-and-swap behind `ensureToken`. `liveTrackingToken: null`
+      // is a real predicate here, not the "no filter" an undefined field
+      // would mean — without that distinction the concurrency test below
+      // cannot tell a safe mint from a stomping one.
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        for (const [key, value] of Object.entries(where ?? {})) {
+          if (!WAYBILL_COLUMNS.has(key)) {
+            throw new Error(`Unknown argument '${key}'. Available options are marked with ?.`);
+          }
+          if (key === 'liveTrackingToken' && value === null) {
+            if (row.liveTrackingToken != null) return { count: 0 };
+            continue;
+          }
+          if ((row as any)[key] !== value) return { count: 0 };
+        }
+        for (const key of Object.keys(data)) {
+          if (!WAYBILL_COLUMNS.has(key)) {
+            throw new Error(`Unknown argument '${key}'. Available options are marked with ?.`);
+          }
+        }
+        Object.assign(row, data);
+        return { count: 1 };
       }),
       update: jest.fn(async ({ where, data }: any) => {
         if (where.id !== row.id) throw new Error('record not found');
@@ -175,5 +226,115 @@ describe('LiveTrackingLinkService', () => {
       expect.objectContaining({ where: expect.objectContaining({ companyId: 'cmp-a' }) }),
     );
     expect(prisma.withTenant).toHaveBeenCalledWith('cmp-a', expect.any(Function));
+  });
+  it('mints a token for a waybill that has none', async () => {
+    const { service, row } = makeHarness();
+
+    const token = await service.ensureToken('cmp-a', 'wb-1');
+
+    expect(token).toMatch(/^flw_[0-9a-f]{16}$/);
+    expect(row.liveTrackingToken).toBe(token);
+  });
+
+  it('never re-mints a token that already exists', async () => {
+    // The rotation trap. `liveTrackingToken` is one column serving two
+    // artefacts — the live-tracking link and the return label — so rotating
+    // it to reprint a return label would break the tracking URL already sent
+    // to that customer. `generateLink` rotates deliberately; this must not.
+    const { service } = makeHarness();
+
+    const first = await service.ensureToken('cmp-a', 'wb-1');
+    const second = await service.ensureToken('cmp-a', 'wb-1');
+
+    expect(second).toBe(first);
+  });
+
+  it('agrees with generateLink about what a token looks like', async () => {
+    // Two callers minting their own would drift, and the return portal
+    // depends on both producing something `resolveToken` can read back.
+    const { service } = makeHarness();
+
+    const ensured = await service.ensureToken('cmp-a', 'wb-1');
+    const { token } = await service.generateLink('cmp-a', 'wb-1', {});
+
+    expect(ensured).toMatch(/^flw_[0-9a-f]{16}$/);
+    expect(token).toMatch(/^flw_[0-9a-f]{16}$/);
+  });
+
+  it('converges on one token when two callers mint at once', async () => {
+    // Both read "no token" and both try to write. The loser's update matches
+    // no row — it is a compare-and-swap — so it re-reads and returns the
+    // winner's token rather than its own. Without that, whichever QR code
+    // was printed first would resolve to nothing forever.
+    const { service, row, prisma } = makeHarness();
+
+    const [a, b] = await Promise.all([
+      service.ensureToken('cmp-a', 'wb-1'),
+      service.ensureToken('cmp-a', 'wb-1'),
+    ]);
+
+    expect(a).toBe(b);
+    expect(row.liveTrackingToken).toBe(a);
+    expect(prisma.waybill.updateMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('mints inside the tenant it was told, and refuses an empty one', async () => {
+    const { service, prisma } = makeHarness();
+
+    await service.ensureToken('cmp-a', 'wb-1');
+
+    expect(prisma.withTenant).toHaveBeenCalledWith('cmp-a', expect.any(Function));
+    await expect(service.ensureToken('   ', 'wb-1')).rejects.toThrow(/non-empty companyId/);
+  });
+
+  it('joins a caller transaction instead of nesting one', async () => {
+    // `withTenant` opens a real interactive transaction and Prisma pins it to
+    // one pooled connection, so nesting holds two connections for one request
+    // and deadlocks under load. Every caller that mints is already inside a
+    // transaction, so `ensureToken` must reuse it.
+    const { service, prisma } = makeHarness();
+    const tx = { waybill: prisma.waybill };
+
+    await service.ensureToken('cmp-a', 'wb-1', tx as any);
+
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+    expect(prisma.scoped).toHaveBeenCalledWith('cmp-a', tx, expect.any(Function));
+  });
+
+  it('returns nothing for a waybill in another tenant', async () => {
+    const { service } = makeHarness();
+
+    expect(await service.ensureToken('cmp-b', 'wb-1')).toBeNull();
+  });
+
+  it('refuses to resolve an absent token rather than matching any row', async () => {
+    // Prisma reads `where: { liveTrackingToken: undefined }` as NO FILTER, so
+    // a caller that forgot the token would be handed an arbitrary waybill —
+    // permission over a parcel they never named. `resolveToken` is the gate
+    // on a public write, so it has to fail closed.
+    const { service, prisma } = makeHarness();
+
+    for (const token of [undefined as any, null as any, '', '   ']) {
+      expect(await service.resolveToken(token)).toBeNull();
+    }
+    expect(prisma.waybill.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('resolves a token to the row that owns it, and names its tenant', async () => {
+    // Unscoped by construction — the token is the only way in — so what makes
+    // it safe is that it is looked up globally and is unique. It returns the
+    // tenant as an ANSWER, which is what lets the caller open a context.
+    const { service } = makeHarness();
+    const token = await service.ensureToken('cmp-a', 'wb-1');
+
+    const resolved = await service.resolveToken(token!);
+
+    expect(resolved).toEqual({
+      id: 'wb-1',
+      companyId: 'cmp-a',
+      trackingNumber: 'TRK-1',
+      status: 'PENDING',
+      recipientName: 'Recipient One',
+    });
   });
 });

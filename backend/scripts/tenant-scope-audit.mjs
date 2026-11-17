@@ -521,16 +521,33 @@ const reviewedByMethod = new Map(
 );
 
 /**
- * Character ranges covered by `withTenant(companyId, (tx) => { ... })` blocks.
+ * Character ranges covered by `withTenant(companyId, (tx) => { ... })` and
+ * `scoped(companyId, tx, (db) => { ... })` blocks.
  *
  * Inside one of these, app.company_id is set and Postgres RLS enforces the
  * tenant boundary even when the where clause omits companyId. That is a
  * stronger guarantee than an application filter, so the scanner must recognise
  * it rather than falling through to the weaker heuristics.
+ *
+ * WHY `scoped` COUNTS — AND WHY IT MATTERED THAT IT DIDN'T
+ *
+ * `scoped` is the tenant primitive for a helper that may or may not already be
+ * inside a transaction: it joins the caller's `tx` when there is one and opens
+ * a `withTenant` when there is not. Either way app.company_id is set, so its
+ * body is in a tenant context by construction.
+ *
+ * Recognising only `withTenant` did not flag those operations as unsafe — it
+ * skipped them. They carry an explicit `companyId` in the where clause, so the
+ * `already scoped: nothing to decide` short-circuit discarded them before any
+ * classification ran. The audit stayed green and the operations went
+ * uncounted, which is the failure mode this file exists to prevent: not a
+ * wrong answer, but no answer at all. `scoped` is the recommended pattern for
+ * exactly the shared helpers this audit is most interested in, so the blind
+ * spot was widening as more code adopted it.
  */
 function withTenantRanges(source) {
   const ranges = [];
-  const re = /\bwithTenant\s*\(/g;
+  const re = /\b(?:withTenant|scoped)\s*\(/g;
   let m;
   while ((m = re.exec(source)) !== null) {
     const open = source.indexOf('(', m.index);
