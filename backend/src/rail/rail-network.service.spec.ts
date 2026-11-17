@@ -620,3 +620,113 @@ describe('RailNetworkService — a tenant-owned ladder is reachable only inside 
     expect((await svc.ladderFor('net-transnet', 'A')).map((r) => r.code)).toEqual(['liaison-manager']);
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('RailNetworkService — scopeFor confines a reference-table read to one network', () => {
+  /**
+   * `scopeFor` builds the WHERE fragment that every rail reference read is
+   * filtered by: corridors, cancellation codes, the ancillary catalogue. Those
+   * tables carry a `networkId` and no `companyId`, so nothing about the query
+   * itself looks tenant-scoped — which is exactly why four services each grew
+   * a private `corridors()` that filtered on `{ isActive: true }` alone and
+   * handed every operator every operator's network, limits included.
+   *
+   * Two directions are pinned here, and the second is the one that matters:
+   *
+   *  - with a tenant: that tenant's default network plus the unattributed
+   *    rows, and never another tenant's network;
+   *  - with no tenant: the shared presets, and NOTHING ELSE.
+   *
+   * The second is a fail-closed rule about an argument every production caller
+   * currently supplies, which is precisely why it needs a test of its own: the
+   * argument is optional, so the branch is one deleted `companyId` away from
+   * being taken. An omitted tenant that resolved to "no filter" would be worse
+   * than the leak it replaced — one unattributed call anywhere would list
+   * every operator's corridors.
+   */
+  const preset = { id: 'net-preset', companyId: null, isDefault: true };
+  const mine = { id: 'net-mine', companyId: 'A', isDefault: true };
+  const theirs = { id: 'net-theirs', companyId: 'B', isDefault: true };
+
+  /** What the returned fragment actually selects, over a row carrying only a networkId. */
+  const selects = (where: any, row: { networkId: string | null }): boolean => {
+    if ('networkId' in where) return row.networkId === where.networkId;
+    if (Array.isArray(where.OR)) return where.OR.some((clause: any) => selects(clause, row));
+    return false;
+  };
+
+  it("a tenant's scope is their own default network plus the unattributed rows", async () => {
+    const { svc } = await buildWith([], [preset, mine, theirs]);
+    expect(await svc.scopeFor('A', { isActive: true })).toEqual({
+      isActive: true,
+      OR: [{ networkId: 'net-mine' }, { networkId: null }],
+    });
+  });
+
+  it("never names another tenant's network", async () => {
+    // The leak, written down: B's network id inside A's scope lets A read every
+    // corridor B has published, with the gauge and axle-load limits in them.
+    const { svc } = await buildWith([], [preset, mine, theirs]);
+    const where: any = await svc.scopeFor('A');
+    expect(JSON.stringify(where)).not.toContain('net-theirs');
+    expect(selects(where, { networkId: 'net-theirs' })).toBe(false);
+    expect(selects(where, { networkId: 'net-mine' })).toBe(true);
+  });
+
+  it('with no tenant the scope is the presets only — never every network', async () => {
+    // THE FAIL-CLOSED RULE. Both networks are tenant-owned and there are no
+    // presets, so an absent tenant must select nothing at all rather than
+    // everything. This is the branch that was previously tested from
+    // rail-weighbridge by reaching past `private`; it belongs to the method
+    // that owns the decision, which is public.
+    const { svc } = await buildWith([], [mine, theirs]);
+    const where: any = await svc.scopeFor(undefined, { isActive: true });
+    expect(where).toEqual({ isActive: true, networkId: null });
+    expect(selects(where, { networkId: 'net-mine' })).toBe(false);
+    expect(selects(where, { networkId: 'net-theirs' })).toBe(false);
+    expect(selects(where, { networkId: null })).toBe(true);
+  });
+
+  it('a blank tenant takes the same branch as no tenant', async () => {
+    const { svc } = await buildWith([], [mine]);
+    expect(await svc.scopeFor('   ', {})).toEqual({ networkId: null });
+  });
+
+  it('a tenant with no network of their own is scoped to the shared preset, not to nothing', async () => {
+    // The OR is not decoration. Rows seeded before networks existed carry a
+    // NULL network; treating NULL as "not mine" would empty the catalogue for
+    // every tenant the day this shipped.
+    const { svc } = await buildWith([], [preset, theirs]);
+    const where: any = await svc.scopeFor('A');
+    expect(selects(where, { networkId: 'net-preset' })).toBe(true);
+    expect(selects(where, { networkId: 'net-theirs' })).toBe(false);
+  });
+
+  it('reads through the caller’s transaction when given one, and opens no second context', async () => {
+    // The weighbridge issues this read while holding an advisory lock on the
+    // consignment. A second connection here is not merely a second snapshot —
+    // it is a lock held while another transaction waits on the rows it wants.
+    const { svc, prisma } = await buildWith([], [mine]);
+    const txFake = {
+      railNetwork: {
+        findFirst: jest.fn(async ({ where }: any) => (where.companyId === 'A' ? mine : null)),
+      },
+    };
+    const where = await svc.scopeFor('A', { isActive: true }, txFake as any);
+    expect(where).toEqual({ isActive: true, OR: [{ networkId: 'net-mine' }, { networkId: null }] });
+    expect(txFake.railNetwork.findFirst).toHaveBeenCalled();
+    // The bare client and the harness transaction share one mock, so this is
+    // the assertion that the read did NOT go back to the pool.
+    expect(prisma.railNetwork.findFirst).not.toHaveBeenCalled();
+    expect(prisma.opened).toEqual([]);
+  });
+
+  it('the extra filters a caller passes survive the scoping', async () => {
+    const { svc } = await buildWith([], [mine]);
+    expect(await svc.scopeFor('A', { isActive: true, dataStatus: 'VERIFIED' })).toEqual({
+      isActive: true,
+      dataStatus: 'VERIFIED',
+      OR: [{ networkId: 'net-mine' }, { networkId: null }],
+    });
+  });
+});

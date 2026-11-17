@@ -304,25 +304,11 @@ describe('where the limit comes from', () => {
     expect(out.reading).toMatchObject({ status: 'OVERLOADED', limitSource: 'CORRIDOR', maxAxleLoadTonnes: 20 });
   });
 
-  it("an unattributed corridor request sees no tenant-owned network's corridors", async () => {
-    // The guard that made `guarded-by-read` legible in the first place.
-    //
-    // `corridors(companyId?)` tolerates an omitted tenant — it never asks who
-    // is calling. If an omitted tenant meant "no filter at all", that would
-    // be worse than the leak it was meant to close: one unattributed call
-    // anywhere would list every operator's network. So an absent tenant
-    // resolves to absent presets, and a tenant-OWNED network is not a preset.
-    //
-    // Both networks are seeded as tenant-owned; there are no presets. The
-    // answer has to be empty however the method is called.
-    const h = make();
-    h.networks.seed({ id: 'net-a', isDefault: true, companyId: 'A' });
-    h.networks.seed({ id: 'net-b', isDefault: true, companyId: 'B' });
-    h.corridors.seed({ code: 'COR-A', name: 'A only', aliases: [], workbookRoutes: [], networkId: 'net-a', isActive: true, dataStatus: 'VERIFIED' as const, maxGrossTonnes: 20 });
-
-    expect(await h.svc.corridors()).toEqual([]);
-    expect(await h.svc.corridors(undefined)).toEqual([]);
-  });
+  // What an unattributed request resolves to is `scopeFor`'s rule, not this
+  // service's, and it is pinned there — on the public method that owns it —
+  // rather than here, where testing it would mean reaching past `private`.
+  // What matters here is the half this file does own: a corridor on another
+  // network is not this tenant's limit (above).
 
   it('a corridor limit that is not VERIFIED is not trusted', async () => {
     const h = make({ verifiedCorridor: { limit: 20, status: 'SOURCE_PENDING' } });
