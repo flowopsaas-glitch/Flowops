@@ -40,6 +40,14 @@ export interface GuardedOp {
   op: string;
   inTenant: boolean;
   tenant: string | null;
+  /**
+   * True when the call ran through `platform()`: outside every tenant, on
+   * purpose. Kept separate from `inTenant` so a test can tell "no tenant by
+   * design" from "no tenant by mistake" — both are `inTenant: false`, and
+   * collapsing them would make a scheduled sweep indistinguishable from a
+   * missing boundary.
+   */
+  platform?: boolean;
 }
 
 /** Reads answer empty; writes are refused outright. */
@@ -149,6 +157,8 @@ export function guardTables(
   const tenants: string[] = [];
   let activeTenant: string | null = null;
   let bypassTarget: { table: string; op: string } | null = null;
+  /** Depth of the enclosing `platform()` call, if any. */
+  let platformDepth = 0;
 
   const guarded: Record<string, Record<string, any>> = { ...models };
   for (const label of only ?? Object.keys(models)) {
@@ -172,8 +182,20 @@ export function guardTables(
         const spy = jest.fn(async (...args: any[]) => {
           const privileged =
             bypassTarget !== null && bypassTarget.table === label && bypassTarget.op === prop;
-          const open = privileged || activeTenant !== null;
-          ops.push({ table: label, op: prop, inTenant: open, tenant: activeTenant });
+          const onPlatform = platformDepth > 0;
+          const open = privileged || onPlatform || activeTenant !== null;
+          ops.push({
+            table: label, op: prop,
+            // `inTenant` answers "is this a leak?" — a tenant context was
+            // open, or the call was deliberately privileged. It is NOT a
+            // statement about whether app.company_id was set: a bypassed
+            // pre-tenant lookup and a platform sweep both run without one, and
+            // both are legitimate. `platform` marks the sweep so it can be
+            // told apart from a request.
+            inTenant: activeTenant !== null || privileged || onPlatform,
+            tenant: activeTenant,
+            ...(onPlatform ? { platform: true } : {}),
+          });
           if (!open) {
             // A shared-policy table admits NULL-companyId rows with no context
             // set, and nothing else. Denying it entirely would be the STRICT
@@ -256,8 +278,35 @@ export function guardTables(
     }
   };
 
+  /**
+   * Run `fn` with the guard lifted for every table: the platform paths.
+   *
+   * A scheduled sweep is not a missing boundary. It runs with no tenant
+   * because it runs across all of them, one row's `companyId` at a time, and
+   * today's policy lets a NULL `app.company_id` through: `app_tenant_guard` is
+   * `"companyId" = app_tenant() OR (app_tenant() IS NULL AND NOT rls_strict)`.
+   *
+   * `guardTables` models the strict target — no tenant matches nothing — which
+   * is the right model for everything a request does and the wrong one for a
+   * sweep. Without this helper a sweep can only be tested by leaving its
+   * tables unguarded, which would take the simulation away from every other
+   * test in the same file.
+   *
+   * `bypass` is narrower and stays narrower: it is for a pre-tenant lookup
+   * that resolves the company, and it is scoped to one (table, op) so it
+   * cannot quietly exempt anything else. A sweep needs the whole table.
+   */
+  const platform = async <T>(fn: () => Promise<T> | T): Promise<T> => {
+    platformDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      platformDepth -= 1;
+    }
+  };
+
   return {
     prisma: { ...guarded, withTenant, scoped },
-    guarded, withTenant, scoped, tenants, ops, openTenant, bypass,
+    guarded, withTenant, scoped, tenants, ops, openTenant, bypass, platform,
   };
 }

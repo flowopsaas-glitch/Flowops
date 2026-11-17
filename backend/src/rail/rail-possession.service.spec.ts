@@ -9,6 +9,7 @@ import { cronLockStub } from '../testing/cron-lock-double';
 import { BadRequestException, ConflictException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { FakeTable, snapshot } from '../../test/support/in-memory-db';
+import { guardTables } from '../../test/support/tenant-guard';
 import { RailPossessionService } from './rail-possession.service';
 import { RailActor, RAIL_AUDIT_ACTION } from './rail-audit';
 
@@ -25,10 +26,41 @@ function make(opts: { entitled?: boolean } = {}) {
   const consignments = new FakeTable('con');
   const corridors = new FakeTable('cor');
   const aiEvents = new FakeTable('ai');
+  const networks = new FakeTable('net');
+
+  // ── Simulated RLS ────────────────────────────────────────────────────────
+  // Postgres denies every row to a connection with no app.company_id set.
+  // Modelling that is what makes a tenant boundary OBSERVABLE here at all:
+  // every read in this service already carries `companyId` in its where clause,
+  // so without the simulation the clause does all the work and a service that
+  // opens no context at all passes this suite as happily as a correctly scoped
+  // one.
+  //
+  // railCorridorNode is deliberately NOT guarded: it carries no companyId, it
+  // is platform reference data, and it is read outside any tenant context by
+  // design. Guarding it would break the code being proved correct.
+  //
+  // railNetwork IS guarded, and with the SHARED policy: its preset rows carry a
+  // NULL companyId and must stay readable by every tenant.
+  const g = guardTables(
+    {
+      railPossessionWindow: windows as any, railConsignment: consignments as any,
+      aiEvent: aiEvents as any, railNetwork: networks as any, railCorridorNode: corridors as any,
+    },
+    ['railPossessionWindow', 'railConsignment', 'aiEvent', 'railNetwork'],
+    ['railNetwork'],
+  );
+
   const prisma = {
     $transaction: async (fn: any) => fn(prisma),
-    withTenant: async (_companyId: string, fn: any, _opts?: any) => fn(prisma),
-    railPossessionWindow: windows, railConsignment: consignments, railCorridorNode: corridors, aiEvent: aiEvents,
+    withTenant: g.withTenant as any,
+    /** Mirrors `PrismaService.scoped`: join the caller's tx, else open one. */
+    scoped: g.scoped,
+    railPossessionWindow: g.guarded.railPossessionWindow,
+    railConsignment: g.guarded.railConsignment,
+    railCorridorNode: g.guarded.railCorridorNode,
+    aiEvent: g.guarded.aiEvent,
+    railNetwork: g.guarded.railNetwork,
   };
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
   const audit = { record: jest.fn().mockResolvedValue('audit-1') };
@@ -47,7 +79,8 @@ function make(opts: { entitled?: boolean } = {}) {
     });
   const actions = () => audit.record.mock.calls.map(([e]) => e.action);
   const entries = () => audit.record.mock.calls.map(([e]) => e);
-  return { svc, prisma, billing, audit, windows, consignments, corridors, aiEvents, seedWindow, seedCon, actions, entries };
+  return { svc, prisma, billing, audit, windows, consignments, corridors, aiEvents, networks, seedWindow, seedCon, actions, entries,
+    tenants: g.tenants, ops: g.ops, platform: g.platform };
 }
 
 const body = (over: Record<string, any> = {}) => ({
@@ -88,11 +121,15 @@ describe('a possession window only moves from the state it was read in', () => {
     const w = seedWindow({ status: 'PLANNED' });
     const outbox = (svc as any).outbox;
 
-    // Another operator completed the window after our guard passed.
-    const original = prisma.withTenant;
-    jest.spyOn(prisma, 'withTenant').mockImplementation(async (c: string, fn: any) => {
+    // Another operator completed the window AFTER our guard read it, which is
+    // the window that matters. Flipping the status before the read would only
+    // exercise the pre-existing status guard, not the compare-and-set.
+    const findFirst = prisma.railPossessionWindow.findFirst as jest.Mock;
+    const read = findFirst.getMockImplementation()!;
+    findFirst.mockImplementationOnce(async (args: any) => {
+      const seen = await read(args);
       windows.rows.find((r: any) => r.id === w.id)!.status = 'COMPLETED';
-      return original(c, fn);
+      return seen;
     });
 
     await expect(svc.cancel('A', w.id, MANAGER)).rejects.toThrow(ConflictException);
@@ -425,7 +462,7 @@ describe('runStatusSweep (hourly, platform-wide)', () => {
     const cancelled = h.seedWindow({ title: 'cancelled', status: 'CANCELLED', startsAt: atH(-1), endsAt: atH(5) });
     const stillOn = h.seedWindow({ title: 'still on', status: 'ACTIVE', startsAt: atH(-1), endsAt: atH(5) });
 
-    const out = await h.svc.runStatusSweep(NOW);
+    const out = await h.platform(() => h.svc.runStatusSweep(NOW));
     expect(out).toEqual({ activated: 1, completed: 2 });
     const status = (id: string) => h.windows.rows.find((r) => r.id === id)!.status;
     expect([status(starting.id), status(over.id), status(missed.id), status(future.id), status(cancelled.id), status(stillOn.id)])
@@ -437,7 +474,7 @@ describe('runStatusSweep (hourly, platform-wide)', () => {
     const h = make();
     h.seedWindow({ companyId: 'A', status: 'PLANNED', startsAt: atH(-1), endsAt: atH(5) });
     h.seedWindow({ companyId: 'B', status: 'PLANNED', startsAt: atH(-1), endsAt: atH(5) });
-    await h.svc.runStatusSweep(NOW);
+    await h.platform(() => h.svc.runStatusSweep(NOW));
     expect(h.entries()).toHaveLength(2);
     for (const e of h.entries()) expect(e).toMatchObject({ actorType: 'system', actorId: null, actorEmail: null });
     expect(h.entries().map((e) => e.metadata.companyId).sort()).toEqual(['A', 'B']);
@@ -448,10 +485,10 @@ describe('runStatusSweep (hourly, platform-wide)', () => {
     const h = make();
     h.seedWindow({ status: 'PLANNED', startsAt: atH(-1), endsAt: atH(5) });
     h.seedWindow({ status: 'ACTIVE', startsAt: atH(-10), endsAt: atH(-1) });
-    await h.svc.runStatusSweep(NOW);
+    await h.platform(() => h.svc.runStatusSweep(NOW));
     h.audit.record.mockClear();
     const before = snapshot(h.windows);
-    expect(await h.svc.runStatusSweep(NOW)).toEqual({ activated: 0, completed: 0 });
+    expect(await h.platform(() => h.svc.runStatusSweep(NOW))).toEqual({ activated: 0, completed: 0 });
     expect(snapshot(h.windows)).toBe(before);
     expect(h.audit.record).not.toHaveBeenCalled();
   });
@@ -472,7 +509,7 @@ describe('runStatusSweep (hourly, platform-wide)', () => {
       return rows;
     }) as any;
 
-    const out = await h.svc.runStatusSweep(NOW);
+    const out = await h.platform(() => h.svc.runStatusSweep(NOW));
 
     expect(out).toEqual({ activated: 0, completed: 0 });
     expect(h.windows.rows.find((r: any) => r.id === w.id)!.status).toBe('CANCELLED');
@@ -484,7 +521,7 @@ describe('runStatusSweep (hourly, platform-wide)', () => {
     const h = make();
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     h.windows.findMany.mockRejectedValueOnce(new Error('db down'));
-    await expect(h.svc.scheduledSweep()).resolves.toBeUndefined();
+    await expect(h.platform(() => h.svc.scheduledSweep())).resolves.toBeUndefined();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('Possession status sweep failed'));
   });
 });
@@ -506,18 +543,12 @@ describe('corridors belong to a network', () => {
   const TRANSNET = 'net-transnet';
   const UK = 'net-uk';
 
-  function withNetworks(h: any, networks: Array<Record<string, unknown>>) {
-    h.prisma.railNetwork = {
-      findFirst: jest.fn(async ({ where }: any) => {
-        const hit = networks.find((n) => {
-          if (where?.id && n.id !== where.id) return false;
-          if (where?.isDefault !== undefined && !!n.isDefault !== !!where.isDefault) return false;
-          if (where && 'companyId' in where && n.companyId !== where.companyId) return false;
-          return true;
-        });
-        return hit ?? null;
-      }),
-    };
+  function withNetworks(h: any, rows: Array<Record<string, unknown>>) {
+    // Seeded into the guarded table rather than assigned onto `prisma`: a raw
+    // delegate bolted on after `make()` would never be seen by the guard, so
+    // these three tests would quietly run without the isolation the rest of
+    // the file is asserted against.
+    for (const row of rows) h.networks.seed(row);
     return h;
   }
 
@@ -562,5 +593,118 @@ describe('corridors belong to a network', () => {
       startsAt: at(11).toISOString(), endsAt: at(13).toISOString(),
     } as any, MANAGER, NOW);
     expect(created).toBeDefined();
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Tenant isolation — the properties every boundary here must hold
+//
+// These do not assert on arguments; they assert on what the database would
+// have done. A service can satisfy every test above by passing the right
+// `companyId` into the right `where` clause and still be one refactor from a
+// leak — the clause is a convention, the tenant context is the mechanism.
+// ═══════════════════════════════════════════════════════════════════════════════
+describe('tenant isolation', () => {
+  it('leaves no tenant-table query outside a context, across every method', async () => {
+    const h = make();
+    const w = h.seedWindow({ status: 'PLANNED' });
+    h.seedCon();
+
+    await h.svc.list('A', {});
+    await h.svc.conflicts('A', undefined, NOW);
+    await h.svc.create('A', body() as any, MANAGER, NOW);
+    await h.svc.cancel('A', w.id, MANAGER);
+
+    expect(h.ops.length).toBeGreaterThan(0);
+    // Under real RLS each of these would have matched zero rows: an empty
+    // possession board, which is read as "no engineering work booked" rather
+    // than as "you are not authorised".
+    expect(h.ops.filter((o) => !o.inTenant && !o.platform)).toEqual([]);
+    expect(h.tenants.every((t) => t === 'A')).toBe(true);
+  });
+
+  it('raises the conflict alarm inside the tenant, not on the bare role', async () => {
+    // The AiEvent is best-effort, so a failure never loses the possession —
+    // but "best-effort" describes the failure, not the tenant. The row carries
+    // this tenant's companyId, and an insert with no app.company_id set is
+    // refused outright by RLS: the alarm would simply never appear.
+    const h = make();
+    h.seedWindow({ kind: 'AD_HOC_EMERGENCY', status: 'PLANNED', startsAt: at(1), endsAt: at(2) });
+    h.seedCon({ plannedDeparture: at(1), plannedArrival: at(2) });
+
+    await h.svc.create('A', body({ kind: 'AD_HOC_EMERGENCY', startsAt: at(1).toISOString(), endsAt: at(2).toISOString() }) as any, MANAGER, NOW);
+
+    const alarm = h.ops.filter((o) => o.table === 'aiEvent');
+    expect(alarm.length).toBeGreaterThan(0);
+    expect(alarm.every((o) => o.inTenant && o.tenant === 'A')).toBe(true);
+    expect(h.aiEvents.rows.every((r: any) => r.companyId === 'A')).toBe(true);
+  });
+
+  it('resolves corridors inside the scan’s transaction, not in a second one', async () => {
+    // The corridor lookup needs the tenant's default network, and that lookup
+    // used to open a context of its own. Called from inside a scan it would
+    // then hold two pooled connections, and once the pool is saturated it
+    // deadlocks waiting for the second one the outer transaction still holds.
+    const h = make();
+    h.seedWindow({ status: 'PLANNED' });
+    h.seedCon();
+
+    await h.svc.conflicts('A', undefined, NOW);
+
+    expect(h.tenants).toEqual(['A']);
+  });
+
+  it('records the sweep as a platform operation, not as a missing boundary', async () => {
+    // A scheduled sweep runs across every tenant and is exempt by design. It
+    // must not be counted as a leak — but it must also be distinguishable from
+    // a correctly scoped call, or the exemption hides a real regression.
+    const h = make();
+    h.seedWindow({ status: 'PLANNED', startsAt: atH(-1), endsAt: atH(5) });
+
+    const out = await h.platform(() => h.svc.runStatusSweep(NOW));
+
+    expect(out.activated).toBe(1);
+    expect(h.ops.some((o) => o.platform)).toBe(true);
+    // Every operation the sweep performed is accounted for as platform; none
+    // of them is sitting in the "no tenant, no reason" bucket.
+    expect(h.ops.filter((o) => !o.inTenant && !o.platform)).toEqual([]);
+  });
+
+  it("list returns none of another tenant's windows", async () => {
+    const h = make();
+    h.seedWindow({ companyId: 'A', title: 'mine' });
+    h.seedWindow({ companyId: 'B', title: 'theirs' });
+
+    const rows: any[] = await h.svc.list('A');
+    expect(rows.map((r) => r.title)).toEqual(['mine']);
+  });
+
+  it('decides and writes a status change in one transaction, not two', async () => {
+    // Counted after the call. A guard read that ran outside the write would
+    // need two contexts for one decision — two connections, two snapshots, and
+    // under pool saturation a deadlock waiting for the second connection the
+    // first is still holding.
+    const h = make();
+    const w = h.seedWindow({ status: 'PLANNED' });
+
+    await h.svc.cancel('A', w.id, MANAGER);
+
+    expect(h.tenants).toEqual(['A']);
+  });
+
+  it('names the tenant on the sweep’s write, even though the sweep runs across all of them', async () => {
+    // Asserted on the ARGUMENTS because no behaviour depends on it today: the
+    // id is globally unique, so `where: { id }` would find the same row. It is
+    // named anyway because a sweep rewritten to run inside one tenant, or an
+    // id ever reused across tenants, turns a bare `where: { id }` into a write
+    // into somebody else's safety boundary — and a clause nothing asserts is a
+    // clause a refactor drops.
+    const h = make();
+    const w = h.seedWindow({ status: 'PLANNED', startsAt: atH(-1), endsAt: atH(5) });
+
+    await h.platform(() => h.svc.runStatusSweep(NOW));
+
+    const call = (h.prisma.railPossessionWindow.updateMany as jest.Mock).mock.calls[0][0];
+    expect(call.where).toEqual({ id: w.id, companyId: 'A', status: 'PLANNED' });
   });
 });
