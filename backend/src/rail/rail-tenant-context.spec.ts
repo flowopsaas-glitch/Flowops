@@ -29,11 +29,44 @@ describe('tenant-context rollout — rail services', () => {
     expect(files.length).toBeGreaterThanOrEqual(8);
   });
 
-  it('has no context-free $transaction left in rail services', () => {
+  /**
+   * A `$transaction` with no tenant context is a legitimate thing to need and a
+   * dangerous thing to add by accident, so it is permitted only where the code
+   * says out loud why there is no tenant.
+   *
+   * The case that forced this: a shared rail timetable is a platform row
+   * (`companyId` IS NULL) published by the owner surface for every entitled
+   * tenant. There is no company in an owner request to scope by, and naming one
+   * is worse than naming none — the shared policy hides NULL rows from a
+   * context that names a tenant, so the row would be invisible to the query
+   * writing it. That transaction is context-free on purpose.
+   *
+   * A blanket ban would force either a fake tenant or a broken feature. So the
+   * check is not "no $transaction" but "no UNMARKED $transaction": the marker
+   * has to be on the line that opens it, where whoever adds the next one has to
+   * read it.
+   */
+  const PLATFORM_TRANSACTION = 'PLATFORM TRANSACTION: no tenant exists';
+
+  it('has no UNMARKED context-free $transaction left in rail services', () => {
     const offenders = files
       .filter(({ src }) => /this\.prisma\.\$transaction/.test(src))
+      .filter(({ src }) => !src.includes(PLATFORM_TRANSACTION))
       .map(({ file }) => file);
     expect(offenders).toEqual([]);
+  });
+
+  it('marks every platform transaction with the reason there is no tenant', () => {
+    // The marker is only worth having if it sits next to the call it explains.
+    for (const { src } of files) {
+      const lines = src.split('\n');
+      lines.forEach((line, i) => {
+        if (!/this\.prisma\.\$transaction/.test(line)) return;
+        const near = lines.slice(Math.max(0, i - 3), i + 2).join('\n');
+        // expect() takes a single argument in this repo — no message overload.
+        expect(near.includes(PLATFORM_TRANSACTION)).toBe(true);
+      });
+    }
   });
 
   it('every rail service that writes through a transaction uses withTenant', () => {

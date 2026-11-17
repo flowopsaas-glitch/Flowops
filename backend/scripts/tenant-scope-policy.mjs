@@ -518,4 +518,33 @@ export const METHOD_SCOPE = [
     reason:
       'Unauthenticated by design: this is the customer\'s return-tracking page, reached from a link in their confirmation message. The return id is a cuid and IS the authorisation — there is no companyId to filter on before the row is read. The method performs no further database reads after it (the waybill tracking number and company branding come from the include), so there is nothing downstream left to scope.',
   },
+
+  // ── Platform-owned rows: no tenant exists to scope by ───────────────────
+  // Shared rail timetables are published by the owner surface for every
+  // entitled tenant to read, and they carry companyId NULL. There is no tenant
+  // for these two methods to be scoped to — the owner console has no company in
+  // the request — and inventing one is worse than omitting it: naming a tenant
+  // hides NULL rows from the shared policy, so the row would be invisible to
+  // the very query writing it.
+  //
+  // LIMITATION, STATED: persistImport serves BOTH paths. Its tenant callers do
+  // open a withTenant, through runInScope; only the owner call runs unscoped. A
+  // per-method exemption is the finest grain this list offers, so it cannot
+  // express that split — which means the ratchet is blind here and would not
+  // catch a future removal of the tenant path's context. That guarantee is
+  // carried by rail-timetable.service.spec.ts instead, which asserts the tenant
+  // path opens exactly one context and that another tenant's import is
+  // invisible. Do not treat this exemption as "reviewed, no context needed".
+  {
+    file: 'src/rail/rail-timetable.service.ts',
+    method: 'persistImport',
+    reason:
+      'Writes either a tenant import (scoped, via runInScope -> withTenant) or a shared platform import (companyId NULL, no tenant exists). Static classification cannot distinguish the two call paths, so the tenant path is pinned by tests rather than by this list.',
+  },
+  {
+    file: 'src/rail/rail-timetable.service.ts',
+    method: 'listSharedImports',
+    reason:
+      'Owner console, behind OwnerAuthGuard: lists the platform\'s shared timetables, which are exactly the rows with companyId NULL. There is no tenant in the request to scope by, and the shared policy exposes these rows with no context set — including once Phase 2 turns rls_strict on.',
+  },
 ];

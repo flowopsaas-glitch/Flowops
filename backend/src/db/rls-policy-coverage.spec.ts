@@ -47,6 +47,16 @@ const SHARED_ROW_POLICY_TABLES = new Set([
   // tenant-defined ones are guarded. Weak by design: a tenant can see the
   // preset ladder catalogue, never another tenant's own networks.
   'rail_networks',
+
+  // Shared Transnet timetables. An import published through the owner endpoint
+  // carries companyId NULL and is meant to be read by every entitled tenant; a
+  // tenant import carries that tenant's id. The strict clause
+  // (`"companyId" = app_tenant()`) matches NULL for neither, so under it these
+  // rows are invisible the instant a context is set — and invisible to
+  // everybody once Phase 2 turns rls_strict on, since the no-context fallback
+  // closes too. See 20261118090000_rail_schedule_shared_rows.
+  'rail_schedule_imports',
+  'rail_schedule_rows',
 ]);
 
 const PARENT_DELEGATED_POLICY_TABLES = new Set([
@@ -58,6 +68,23 @@ const PARENT_DELEGATED_POLICY_TABLES = new Set([
 
 /** The shared-row clause: shared rows visible to all, own rows visible to owner. */
 const SHARED_GUARD_SHAPE = 'app_tenant_guard_shared("companyId")';
+
+/**
+ * The CREATE POLICY statement currently in force for `table`.
+ *
+ * A migration chain can redefine a policy: `DROP POLICY` followed by a fresh
+ * `CREATE POLICY` in a later migration replaces the original.
+ * `rlsMigrationSql` concatenates every migration in order, so the FIRST match
+ * is the historical one and the LAST is the one the database actually enforces
+ * — which is the only one a coverage check should be judging. Matching the
+ * first would let a table keep passing on the policy it was born with, long
+ * after a later migration had changed what it enforces.
+ */
+function policyBlock(sql: string, table: string): string | null {
+  const re = new RegExp(`CREATE POLICY "tenant_isolation" ON "${table}"[\\s\\S]{0,400}?;`, 'g');
+  const blocks = [...sql.matchAll(re)].map((m) => m[0]);
+  return blocks.length ? blocks[blocks.length - 1] : null;
+}
 
 function rlsMigrationSql(): string {
   // The RLS migration defines the helpers and the bulk of the policies.
@@ -142,13 +169,11 @@ describe('RLS tenant isolation — policy coverage', () => {
     const withCheck = new RegExp(`WITH CHECK \\(${SHARED_GUARD_SHAPE.replace(/[()"]/g, '\\$&')}\\)`);
 
     for (const table of SHARED_ROW_POLICY_TABLES) {
-      const block = sql.match(
-        new RegExp(`CREATE POLICY "tenant_isolation" ON "${table}"[\\s\\S]{0,400}?;`),
-      );
+      const block = policyBlock(sql, table);
       // expect() takes a single argument in this repo — no message overload.
       expect(block).not.toBeNull();
-      expect(using.test(block![0])).toBe(true);
-      expect(withCheck.test(block![0])).toBe(true);
+      expect(using.test(block!)).toBe(true);
+      expect(withCheck.test(block!)).toBe(true);
     }
 
     // No table outside the allowlist may use the variant.
@@ -171,6 +196,31 @@ describe('RLS tenant isolation — policy coverage', () => {
     expect(appTenantGuardShared(null, null, 'on')).toBe(true);
     // ...but it still refuses another tenant's row with no session.
     expect(appTenantGuardShared('A', null, 'on')).toBe(false);
+  });
+
+  it('keeps the shared timetable readable by a tenant — the reason these tables are allowlisted', () => {
+    // A shared Transnet import carries companyId NULL. Under the PLAIN guard a
+    // tenant sees nothing: `NULL = 'co-1'` is NULL, not TRUE, so the row is
+    // filtered out the moment a context is set. That is not a hypothetical —
+    // it is what made the timetable reads sit outside a context at all, and it
+    // is why they could not simply be wrapped.
+    //
+    // It also decides whether the feature survives Phase 2: with no context
+    // and rls_strict on, the plain guard matches nothing either, so every
+    // shared timetable would vanish with a 200 and no error.
+    expect(appTenantGuard(null, 'co-1', 'on')).toBe(false);
+    expect(appTenantGuard(null, 'co-1', 'off')).toBe(false);
+    expect(appTenantGuard(null, null, 'on')).toBe(false);
+
+    // The shared guard keeps it readable in all three, and still refuses
+    // another tenant's import.
+    expect(appTenantGuardShared(null, 'co-1', 'on')).toBe(true);
+    expect(appTenantGuardShared(null, null, 'on')).toBe(true);
+    expect(appTenantGuardShared('co-other', 'co-1', 'on')).toBe(false);
+
+    // And the tables really are on that clause, not merely listed.
+    expect(SHARED_ROW_POLICY_TABLES.has('rail_schedule_imports')).toBe(true);
+    expect(SHARED_ROW_POLICY_TABLES.has('rail_schedule_rows')).toBe(true);
   });
 
   it('pins the shared-row guard against the plain guard, so the difference stays visible', () => {

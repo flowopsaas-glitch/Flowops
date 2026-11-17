@@ -42,6 +42,40 @@ export class RailTimetableService {
     return this.persistImport(null, 'shared-transnet', actorId, 'owner', file);
   }
 
+  /**
+   * Run `fn` in the context that owns the rows being touched.
+   *
+   * A tenant import carries that tenant's companyId and runs inside that
+   * tenant's context. A shared import is a platform row: `companyId` is NULL,
+   * there is no tenant to name, and naming one is not neutral. Under the
+   * shared policy a NULL row is visible with no context set and hidden from a
+   * context that names a tenant, so opening a tenant context here would hide
+   * the row from the very query writing it — which is how a shared timetable
+   * gets published and then reads back as nothing.
+   *
+   * The owner path therefore runs in a plain transaction, which is what "this
+   * row belongs to the platform" means.
+   *
+   * Passing a null companyId straight to `withTenant` is not the alternative:
+   * it rejects the value, and it is right to. A context that establishes no
+   * tenant is the failure mode that guard exists to prevent. The distinction
+   * here is that there is genuinely no tenant, so no context is opened at all
+   * rather than an empty one wearing the shape of a real one.
+   */
+  private runInScope<T>(
+    companyId: string | null,
+    fn: (db: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    const options = { maxWait: 10_000, timeout: 180_000 };
+    if (companyId === null) {
+      // PLATFORM TRANSACTION: no tenant exists for a shared import — the row
+      // belongs to the platform, and the shared policy hides NULL rows from any
+      // context that names a tenant. See the comment on this method.
+      return this.prisma.$transaction(fn, options);
+    }
+    return this.prisma.withTenant(companyId, fn, options);
+  }
+
   private async persistImport(
     companyId: string | null,
     scopeKey: string,
@@ -66,20 +100,28 @@ export class RailTimetableService {
     }
 
     const sourceHash = createHash('sha256').update(file.buffer).digest('hex');
-    // Scope the dedupe to the same companyId the create below writes. scopeKey is
-    // already the companyId for the tenant path (or the literal 'shared-transnet'
-    // for the owner path), but filtering on the column as well means a tenant can
-    // never collide with — or be blocked by — another tenant's import of the same
-    // file, and it is the column RLS actually reads.
-    const existing = await this.prisma.railScheduleImport.findFirst({
-      where: { scopeKey, sourceHash, companyId },
-      select: { id: true },
-    });
-    if (existing) throw new ConflictException('This timetable file has already been published or imported');
-
     let scheduleImport;
     try {
-      scheduleImport = await this.prisma.withTenant(companyId, async (tx) => {
+      // The dedupe read and the write share ONE context rather than the read
+      // running loose beforehand. Two reasons: the read is scoped for the
+      // tenant path instead of relying on its where clause alone, and checking
+      // the hash in the same transaction that inserts it closes the gap where
+      // a second upload of the same file lands between the check and the
+      // insert. The P2002 catch below was already the backstop for that race;
+      // this removes the race instead of only surviving it.
+      scheduleImport = await this.runInScope(companyId, async (tx) => {
+        // Scope the dedupe to the same companyId the create below writes. scopeKey
+        // is already the companyId for the tenant path (or the literal
+        // 'shared-transnet' for the owner path), but filtering on the column as
+        // well means a tenant can never collide with — or be blocked by —
+        // another tenant's import of the same file, and it is the column RLS
+        // actually reads.
+        const existing = await tx.railScheduleImport.findFirst({
+          where: { scopeKey, sourceHash, companyId },
+          select: { id: true },
+        });
+        if (existing) throw new ConflictException('This timetable file has already been published or imported');
+
         const created = await tx.railScheduleImport.create({
           data: {
             companyId,
@@ -103,7 +145,7 @@ export class RailTimetableService {
         }
         await tx.railScheduleImport.update({ where: { id: created.id }, data: { rowCount } });
         return { ...created, rowCount };
-      }, { maxWait: 10_000, timeout: 180_000 });
+      });
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -126,6 +168,19 @@ export class RailTimetableService {
     return scheduleImport;
   }
 
+  /**
+   * Owner-facing listing of the platform's shared timetables.
+   *
+   * Reads rows the platform owns (`companyId IS NULL`), so there is no tenant
+   * to scope by: this is the owner console, reached behind OwnerAuthGuard with
+   * no company in the request. The shared policy exposes exactly these rows
+   * with no context set, and keeps exposing them once Phase 2 turns rls_strict
+   * on — which the plain guard would not, since with no context and strict on
+   * it matches nothing at all.
+   *
+   * Deliberately NOT wrapped in withTenant. There is no tenant here, and the
+   * scanner exemption for this method records that rather than hiding it.
+   */
   async listSharedImports() {
     return this.prisma.railScheduleImport.findMany({
       where: { companyId: null },
@@ -142,21 +197,33 @@ export class RailTimetableService {
     });
   }
 
+  /**
+   * A tenant's own imports plus the platform's shared ones.
+   *
+   * Two populations in one query, and the tenant context has to be able to see
+   * both: `companyId = null` rows are the shared timetables every entitled
+   * tenant may read. That is only true because these tables sit on the shared
+   * policy — under the plain guard a NULL row matches no branch once a tenant
+   * is set, and every shared timetable would drop out of this listing the
+   * moment it was scoped.
+   */
   async listImports(companyId: string) {
     await this.assertEntitled(companyId);
-    return this.prisma.railScheduleImport.findMany({
-      where: { OR: [{ companyId }, { companyId: null }] },
-      orderBy: { importedAt: 'desc' },
-      take: 100,
-      select: {
-        id: true,
-        sourceName: true,
-        rowCount: true,
-        importedBy: true,
-        importedAt: true,
-        companyId: true,
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.railScheduleImport.findMany({
+        where: { OR: [{ companyId }, { companyId: null }] },
+        orderBy: { importedAt: 'desc' },
+        take: 100,
+        select: {
+          id: true,
+          sourceName: true,
+          rowCount: true,
+          importedBy: true,
+          importedAt: true,
+          companyId: true,
+        },
+      }),
+    );
   }
 
   async listRows(
@@ -165,49 +232,58 @@ export class RailTimetableService {
     filters: { origin?: string; train?: string; corridor?: string; q?: string; page?: string; limit?: string },
   ) {
     await this.assertEntitled(companyId);
-    const scheduleImport = await this.prisma.railScheduleImport.findFirst({
-      where: { id: importId, OR: [{ companyId }, { companyId: null }] },
-      select: { id: true, companyId: true },
-    });
-    if (!scheduleImport) throw new NotFoundException('Timetable import not found');
-
-    const page = this.parsePositiveInteger(filters.page, 1, 'page');
-    const limit = this.parsePositiveInteger(filters.limit, 100, 'limit');
-    if (limit > 500) throw new BadRequestException('limit cannot exceed 500');
+    // Before anything else: with no tenant there is no row visibility to
+    // establish, and an empty companyId would otherwise match the shared rows
+    // through `OR: [{ companyId: '' }, { companyId: null }]`. Fail closed
+    // rather than letting a blank tenant read the platform's timetables.
     if (!companyId) {
       throw new ForbiddenException('A tenant company is required to access timetable rows');
     }
-    const where: Prisma.RailScheduleRowWhereInput = {
-      importId,
-      // Tenant uploads are visible only to their owner; shared imports are
-      // visible to every entitled tenant and retain companyId = null.
-      companyId: scheduleImport.companyId,
-    };
-    if (filters.origin) where.origin = { equals: filters.origin, mode: 'insensitive' };
-    if (filters.train) where.train = filters.train;
-    if (filters.corridor) where.corridor = { equals: filters.corridor, mode: 'insensitive' };
-    if (filters.q) {
-      where.AND = [{
-        OR: [
-          { origin: { contains: filters.q, mode: 'insensitive' } },
-          { train: { contains: filters.q, mode: 'insensitive' } },
-          { corridor: { contains: filters.q, mode: 'insensitive' } },
-          { station: { contains: filters.q, mode: 'insensitive' } },
-          { destination: { contains: filters.q, mode: 'insensitive' } },
-        ],
-      }];
-    }
+    const page = this.parsePositiveInteger(filters.page, 1, 'page');
+    const limit = this.parsePositiveInteger(filters.limit, 100, 'limit');
+    if (limit > 500) throw new BadRequestException('limit cannot exceed 500');
 
-    const [data, total] = await Promise.all([
-      this.prisma.railScheduleRow.findMany({
-        where,
-        orderBy: { sourceRow: 'asc' },
-        skip: (page - 1) * limit,
-        take: limit,
-      }),
-      this.prisma.railScheduleRow.count({ where }),
-    ]);
-    return { data, total, page, limit };
+    // One context for the import lookup and the row read, so the import cannot
+    // be withdrawn between authorising against it and reading its rows.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const scheduleImport = await tx.railScheduleImport.findFirst({
+        where: { id: importId, OR: [{ companyId }, { companyId: null }] },
+        select: { id: true, companyId: true },
+      });
+      if (!scheduleImport) throw new NotFoundException('Timetable import not found');
+
+      const where: Prisma.RailScheduleRowWhereInput = {
+        importId,
+        // Tenant uploads are visible only to their owner; shared imports are
+        // visible to every entitled tenant and retain companyId = null.
+        companyId: scheduleImport.companyId,
+      };
+      if (filters.origin) where.origin = { equals: filters.origin, mode: 'insensitive' };
+      if (filters.train) where.train = filters.train;
+      if (filters.corridor) where.corridor = { equals: filters.corridor, mode: 'insensitive' };
+      if (filters.q) {
+        where.AND = [{
+          OR: [
+            { origin: { contains: filters.q, mode: 'insensitive' } },
+            { train: { contains: filters.q, mode: 'insensitive' } },
+            { corridor: { contains: filters.q, mode: 'insensitive' } },
+            { station: { contains: filters.q, mode: 'insensitive' } },
+            { destination: { contains: filters.q, mode: 'insensitive' } },
+          ],
+        }];
+      }
+
+      const [data, total] = await Promise.all([
+        tx.railScheduleRow.findMany({
+          where,
+          orderBy: { sourceRow: 'asc' },
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+        tx.railScheduleRow.count({ where }),
+      ]);
+      return { data, total, page, limit };
+    });
   }
 
   private parsePositiveInteger(value: string | undefined, defaultValue: number, name: string): number {

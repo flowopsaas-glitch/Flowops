@@ -20,7 +20,6 @@
     "src/rail/rail-manifest.service.spec.ts",
     "src/rail/rail-possession.service.spec.ts",
     "src/rail/rail-slot.service.spec.ts",
-    "src/rail/rail-timetable.service.spec.ts",
     "src/rail/rail-truck-window-changes.service.spec.ts",
     "src/smart-routing/smart-routing.service.spec.ts",
     "src/waybills/waybill-inbox-commit.spec.ts",

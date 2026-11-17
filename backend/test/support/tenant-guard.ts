@@ -69,9 +69,81 @@ const PRISMA_OPS = [
   'count', 'aggregate', 'groupBy',
 ];
 
+/**
+ * Apply `app_tenant_guard_shared` outside a tenant context: NULL rows only.
+ *
+ * Reads are filtered to the rows the policy would let through. Writes are
+ * checked rather than silently allowed — a platform path that tried to write a
+ * row carrying somebody's companyId would be blocked by Postgres, so it fails
+ * here too, and with a message that names the reason.
+ */
+function applySharedPolicy(
+  label: string,
+  op: string,
+  args: any[],
+  fn: (...a: any[]) => unknown,
+  target: any,
+): any {
+  const isShared = (row: any) => row && row.companyId === null;
+  const deny = (what: string): never => {
+    throw new Error(
+      `RLS (shared policy): ${label}.${op} with no tenant context may only touch rows ` +
+        `whose companyId IS NULL — ${what}. The shared guard admits platform rows, not ` +
+        `another tenant's.`,
+    );
+  };
+
+  if (op === 'create') {
+    const data = args[0]?.data;
+    if (data && data.companyId !== null && data.companyId !== undefined) {
+      deny(`the row being created carries companyId ${JSON.stringify(data.companyId)}`);
+    }
+    return fn.apply(target, args);
+  }
+  if (op === 'createMany') {
+    for (const row of (args[0]?.data ?? []) as any[]) {
+      if (row && row.companyId !== null && row.companyId !== undefined) {
+        deny(`a row being created carries companyId ${JSON.stringify(row.companyId)}`);
+      }
+    }
+    return fn.apply(target, args);
+  }
+  if (op === 'update' || op === 'updateMany' || op === 'delete' || op === 'deleteMany') {
+    // The row has to be found first, which is a read the policy already filters.
+    return fn.apply(target, args);
+  }
+  if (op === 'findMany') {
+    const rows = (fn.apply(target, args) ?? []) as any[];
+    return Promise.resolve(Array.isArray(rows) ? rows.filter(isShared) : rows);
+  }
+  if (op === 'findFirst' || op === 'findUnique') {
+    const row = fn.apply(target, args);
+    return Promise.resolve(isShared(row) ? row : null);
+  }
+  if (op === 'count') return Promise.resolve(0);
+  if (op in EMPTY_FOR) return EMPTY_FOR[op];
+  return fn.apply(target, args);
+}
+
+/**
+ * `sharedPolicy`: tables whose Postgres policy is `app_tenant_guard_shared`.
+ *
+ * The strict guard matches NOTHING with no tenant set. The SHARED guard is
+ * different on purpose: it also admits rows whose `companyId` IS NULL, which is
+ * how a platform-preset row stays readable by every tenant. A table listed here
+ * therefore behaves differently outside a context — instead of answering empty
+ * and refusing writes, it answers with the NULL rows only and refuses to write
+ * anything else.
+ *
+ * That distinction is the whole point of the shared policy, and modelling it is
+ * what makes an owner-surface path testable at all: publishing a shared
+ * timetable legitimately has no tenant, and a double that denies every
+ * context-free write cannot tell that apart from a missing boundary.
+ */
 export function guardTables(
   models: Record<string, Record<string, any>>,
   only?: string[],
+  sharedPolicy: string[] = [],
 ) {
   const ops: GuardedOp[] = [];
   const tenants: string[] = [];
@@ -103,6 +175,12 @@ export function guardTables(
           const open = privileged || activeTenant !== null;
           ops.push({ table: label, op: prop, inTenant: open, tenant: activeTenant });
           if (!open) {
+            // A shared-policy table admits NULL-companyId rows with no context
+            // set, and nothing else. Denying it entirely would be the STRICT
+            // guard's behaviour, not this table's.
+            if (sharedPolicy.includes(label)) {
+              return applySharedPolicy(label, prop, args, fn, target);
+            }
             if (prop in EMPTY_FOR) return EMPTY_FOR[prop];
             throw new Error(
               `RLS: ${label}.${prop} with no tenant context — app.company_id is unset, ` +
