@@ -39,14 +39,16 @@
 -- writes exactly that — and it is not reachable from the tenant path, which
 -- passes the authenticated companyId and never null.
 
-ALTER TABLE "rail_schedule_imports" DROP POLICY IF EXISTS "tenant_isolation";
+-- DROP POLICY is a standalone statement: ALTER TABLE has no DROP POLICY
+-- action, so `ALTER TABLE ... DROP POLICY IF EXISTS` is a syntax error.
+DROP POLICY IF EXISTS "tenant_isolation" ON "rail_schedule_imports";
 CREATE POLICY "tenant_isolation" ON "rail_schedule_imports"
   USING (app_tenant_guard_shared("companyId"))
   WITH CHECK (app_tenant_guard_shared("companyId"));
 
 -- Rows inherit their import's visibility: a shared import's rows carry NULL,
 -- a tenant import's rows carry that tenant. Same clause, same consequence.
-ALTER TABLE "rail_schedule_rows" DROP POLICY IF EXISTS "tenant_isolation";
+DROP POLICY IF EXISTS "tenant_isolation" ON "rail_schedule_rows";
 CREATE POLICY "tenant_isolation" ON "rail_schedule_rows"
   USING (app_tenant_guard_shared("companyId"))
   WITH CHECK (app_tenant_guard_shared("companyId"));
