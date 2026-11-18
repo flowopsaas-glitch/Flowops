@@ -45,7 +45,7 @@ export class EsgService {
   }
 
   async computeForCompany(companyId: string, period?: string, tx?: Prisma.TransactionClient) {
-    const targetPeriod = period ?? this.currentPeriod();
+    const targetPeriod = period?.trim() ? period.trim() : this.currentPeriod();
     const { start, end } = this.periodRange(targetPeriod);
 
     // ONE tenant context (or the caller's `tx` when invoked from `getReport`):
@@ -146,7 +146,7 @@ export class EsgService {
   }
 
   async getReport(companyId: string, period?: string) {
-    const targetPeriod = period ?? this.currentPeriod();
+    const targetPeriod = period?.trim() ? period.trim() : this.currentPeriod();
     this.parsePeriod(targetPeriod);
     // ONE tenant context for the lookup and any on-demand compute/upsert.
     return this.prisma.withTenant(companyId, async (tx) => {

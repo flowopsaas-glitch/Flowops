@@ -263,6 +263,13 @@ describe('EsgService — period arithmetic', () => {
     expect(h.prisma.__opened).toEqual([]);
     expect(h.prisma.__bareOps).toEqual([]);
   });
+
+  it('falls back to the current period when period query param is an empty string', async () => {
+    const h = makeHarness();
+    const out: any = await h.svc.getReport(COMPANY, '');
+    expect(out.period).toMatch(/^\d{4}-(0[1-9]|1[0-2])$/);
+    expect(h.prisma.__opened).toEqual([COMPANY]);
+  });
 });
 
 describe('EsgService — tenant-context isolation', () => {

@@ -406,6 +406,23 @@ describe('FleetMaintenanceService — tenant isolation & fleet maintenance seman
     expect(h.rows).toHaveLength(1);
   });
 
+  it('deleteService maps concurrent P2025 deletion races to NotFoundException instead of 500', async () => {
+    const h = makeHarness();
+    const own = await h.service.logService(COMPANY, request() as any);
+    const origWithTenant = h.prisma.withTenant;
+    h.prisma.withTenant = jest.fn(async (cid: string, fn: any) =>
+      origWithTenant(cid, (tx: any) => {
+        tx.vehicleService.delete = jest.fn(async () => {
+          throw Object.assign(new Error('Record to delete does not exist.'), { code: 'P2025' });
+        });
+        return fn(tx);
+      }),
+    );
+
+    await expect(h.service.deleteService(COMPANY, own.id)).rejects.toThrow(NotFoundException);
+    expect(h.drivers[0].nextServiceKm).toBe(11200);
+  });
+
   it('getFleetHealth reads active drivers + monthly spend inside ONE withTenant and classifies 0km & exact-threshold vehicles', async () => {
     const h = makeHarness();
     h.drivers[0].currentKm = 0;

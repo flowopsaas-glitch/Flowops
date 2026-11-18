@@ -190,7 +190,13 @@ export class FleetMaintenanceService {
         where: { id: serviceId, driver: { companyId } },
       });
       if (!service) throw new NotFoundException('Service record not found');
-      const deleted = await tx.vehicleService.delete({ where: { id: serviceId } });
+      let deleted;
+      try {
+        deleted = await tx.vehicleService.delete({ where: { id: serviceId } });
+      } catch (err: any) {
+        if (err?.code === 'P2025') throw new NotFoundException('Service record not found');
+        throw err;
+      }
       await this.updateDriverNextService(companyId, service.driverId, tx);
       return deleted;
     });
@@ -269,21 +275,27 @@ export class FleetMaintenanceService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async runPredictiveAnalysis(companyId: string) {
-    return this.prisma.withTenant(companyId, async (tx) => {
-      const drivers = await tx.driver.findMany({
-        where: { companyId, isActive: true },
-        include: { services: { orderBy: { servicedAt: 'desc' }, take: 10 } },
-      });
+    return this.prisma.withTenant(
+      companyId,
+      async (tx) => {
+        const drivers = await tx.driver.findMany({
+          where: { companyId, isActive: true },
+          include: { services: { orderBy: { servicedAt: 'desc' }, take: 10 } },
+        });
 
-      const predictions: any[] = [];
+        const predictions: any[] = [];
 
-      for (const driver of drivers) {
-        const prediction = await this.predictForDriver(companyId, driver, tx);
-        predictions.push(prediction);
-      }
+        for (const driver of drivers) {
+          const prediction = await this.predictForDriver(companyId, driver, tx);
+          predictions.push(prediction);
+        }
 
-      return predictions;
-    });
+        return predictions;
+      },
+      // Larger fleets can emit dozens of per-service updates sequentially in one tx;
+      // exceed Prisma's default 5s interactive-transaction cap cleanly.
+      { timeout: 30_000 },
+    );
   }
 
   private async predictForDriver(companyId: string, driver: any, tx: Prisma.TransactionClient) {
