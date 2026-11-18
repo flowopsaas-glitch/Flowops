@@ -1,6 +1,7 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { createHash } from 'crypto';
+import { Prisma } from '@prisma/client';
 import { LogServiceDto } from './dto/log-service.dto';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
@@ -89,11 +90,6 @@ export class FleetMaintenanceService {
       throw new BadRequestException('A valid service type is required');
     }
 
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: dto.driverId, companyId },
-    });
-    if (!driver) throw new NotFoundException('Driver not found');
-
     const fingerprint = this.serviceRequestFingerprint(dto);
     const uniqueWhere = { driverId_idempotencyKey: { driverId: dto.driverId, idempotencyKey: dto.idempotencyKey } };
     const returnExisting = (existing: any) => {
@@ -105,7 +101,16 @@ export class FleetMaintenanceService {
     };
 
     try {
-      return await this.prisma.$transaction(async (tx: any) => {
+      // ONE `withTenant` transaction covers ownership verification, idempotency
+      // replay, service write, monotonic odometer bump, and next-service
+      // recalculation so `drivers` (`FORCE ROW LEVEL SECURITY`) sees
+      // `app.company_id` throughout and retries cannot leave partial state.
+      return await this.prisma.withTenant(companyId, async (tx) => {
+        const driver = await tx.driver.findFirst({
+          where: { id: dto.driverId, companyId },
+        });
+        if (!driver) throw new NotFoundException('Driver not found');
+
         const existing = returnExisting(await tx.vehicleService.findUnique({ where: uniqueWhere }));
         if (existing) return existing;
 
@@ -141,13 +146,15 @@ export class FleetMaintenanceService {
         // Prediction uses database-only history and writes. Keep it in this
         // transaction so the service row, odometer, and next-service fields
         // commit together; retries cannot leave partial maintenance state.
-        await this.predictNextService(dto.driverId, dto.serviceType, service.id, tx);
-        await this.updateDriverNextService(dto.driverId, tx);
+        await this.predictNextService(companyId, dto.driverId, dto.serviceType, service.id, tx);
+        await this.updateDriverNextService(companyId, dto.driverId, tx);
         return tx.vehicleService.findUnique({ where: { id: service.id } });
       });
     } catch (error: any) {
       if (error?.code === 'P2002') {
-        const existing = await this.prisma.vehicleService.findUnique({ where: uniqueWhere });
+        const existing = await this.prisma.withTenant(companyId, (tx) =>
+          tx.vehicleService.findUnique({ where: uniqueWhere }),
+        );
         const replay = returnExisting(existing);
         if (replay) return replay;
       }
@@ -156,29 +163,37 @@ export class FleetMaintenanceService {
   }
 
   async getServiceHistory(companyId: string, driverId?: string) {
-    const where: any = {};
-    if (driverId) {
-      const driver = await this.prisma.driver.findFirst({ where: { id: driverId, companyId } });
-      if (!driver) throw new NotFoundException('Driver not found');
-      where.driverId = driverId;
-    } else {
-      where.driver = { companyId };
-    }
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const where: any = {};
+      if (driverId) {
+        const driver = await tx.driver.findFirst({ where: { id: driverId, companyId } });
+        if (!driver) throw new NotFoundException('Driver not found');
+        where.driverId = driverId;
+      } else {
+        where.driver = { companyId };
+      }
 
-    return this.prisma.vehicleService.findMany({
-      where,
-      include: { driver: { select: { id: true, name: true, vehicleType: true, vehicleReg: true, currentKm: true } } },
-      orderBy: { servicedAt: 'desc' },
-      take: 200,
+      return tx.vehicleService.findMany({
+        where,
+        include: { driver: { select: { id: true, name: true, vehicleType: true, vehicleReg: true, currentKm: true } } },
+        orderBy: { servicedAt: 'desc' },
+        take: 200,
+      });
     });
   }
 
   async deleteService(companyId: string, serviceId: string) {
-    const service = await this.prisma.vehicleService.findFirst({
-      where: { id: serviceId, driver: { companyId } },
+    // Joins `drivers` (`FORCE ROW LEVEL SECURITY`); keep ownership check,
+    // deletion, and driver next-service recalculation atomic in `withTenant`.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const service = await tx.vehicleService.findFirst({
+        where: { id: serviceId, driver: { companyId } },
+      });
+      if (!service) throw new NotFoundException('Service record not found');
+      const deleted = await tx.vehicleService.delete({ where: { id: serviceId } });
+      await this.updateDriverNextService(companyId, service.driverId, tx);
+      return deleted;
     });
-    if (!service) throw new NotFoundException('Service record not found');
-    return this.prisma.vehicleService.delete({ where: { id: serviceId } });
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -186,27 +201,37 @@ export class FleetMaintenanceService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async getFleetHealth(companyId: string) {
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true },
-      select: {
-        id: true, name: true, vehicleType: true, vehicleReg: true,
-        currentKm: true, nextServiceKm: true, nextServiceDate: true, vehicleNotes: true,
-        services: { orderBy: { servicedAt: 'desc' }, take: 3 },
-      },
+    const now = new Date();
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+
+    const { drivers, costAgg } = await this.prisma.withTenant(companyId, async (tx) => {
+      const drivers = await tx.driver.findMany({
+        where: { companyId, isActive: true },
+        select: {
+          id: true, name: true, vehicleType: true, vehicleReg: true,
+          currentKm: true, nextServiceKm: true, nextServiceDate: true, vehicleNotes: true,
+          services: { orderBy: { servicedAt: 'desc' }, take: 3 },
+        },
+      });
+      const costAgg = await tx.vehicleService.aggregate({
+        where: { driver: { companyId }, servicedAt: { gte: monthStart } },
+        _sum: { cost: true },
+      });
+      return { drivers, costAgg };
     });
 
-    const now = new Date();
     const vehicles = drivers.map((d) => {
-      const kmOverdue = d.currentKm && d.nextServiceKm ? d.currentKm - d.nextServiceKm : null;
+      const kmOverdue =
+        d.currentKm != null && d.nextServiceKm != null ? d.currentKm - d.nextServiceKm : null;
       const daysOverdue = d.nextServiceDate
         ? Math.floor((now.getTime() - new Date(d.nextServiceDate).getTime()) / 86_400_000)
         : null;
 
       let status: 'OK' | 'DUE_SOON' | 'OVERDUE' | 'CRITICAL' | 'UNKNOWN' = 'UNKNOWN';
-      if (!d.nextServiceKm && !d.nextServiceDate) status = 'UNKNOWN';
-      else if ((kmOverdue && kmOverdue > 5000) || (daysOverdue && daysOverdue > 30)) status = 'CRITICAL';
-      else if ((kmOverdue && kmOverdue > 0) || (daysOverdue && daysOverdue > 0)) status = 'OVERDUE';
-      else if ((kmOverdue && kmOverdue > -2000) || (daysOverdue && daysOverdue > -14)) status = 'DUE_SOON';
+      if (d.nextServiceKm == null && d.nextServiceDate == null) status = 'UNKNOWN';
+      else if ((kmOverdue !== null && kmOverdue > 5000) || (daysOverdue !== null && daysOverdue > 30)) status = 'CRITICAL';
+      else if ((kmOverdue !== null && kmOverdue >= 0) || (daysOverdue !== null && daysOverdue >= 0)) status = 'OVERDUE';
+      else if ((kmOverdue !== null && kmOverdue > -2000) || (daysOverdue !== null && daysOverdue > -14)) status = 'DUE_SOON';
       else status = 'OK';
 
       return {
@@ -233,16 +258,8 @@ export class FleetMaintenanceService {
       overdue: vehicles.filter((v) => v.status === 'OVERDUE').length,
       critical: vehicles.filter((v) => v.status === 'CRITICAL').length,
       unknown: vehicles.filter((v) => v.status === 'UNKNOWN').length,
-      totalMaintenanceCostThisMonth: 0,
+      totalMaintenanceCostThisMonth: costAgg._sum.cost || 0,
     };
-
-    // Monthly cost
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const costAgg = await this.prisma.vehicleService.aggregate({
-      where: { driver: { companyId }, servicedAt: { gte: monthStart } },
-      _sum: { cost: true },
-    });
-    summary.totalMaintenanceCostThisMonth = costAgg._sum.cost || 0;
 
     return { vehicles, summary, generatedAt: now.toISOString() };
   }
@@ -252,192 +269,220 @@ export class FleetMaintenanceService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async runPredictiveAnalysis(companyId: string) {
-    const drivers = await this.prisma.driver.findMany({
-      where: { companyId, isActive: true },
-      include: { services: { orderBy: { servicedAt: 'desc' }, take: 10 } },
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const drivers = await tx.driver.findMany({
+        where: { companyId, isActive: true },
+        include: { services: { orderBy: { servicedAt: 'desc' }, take: 10 } },
+      });
+
+      const predictions: any[] = [];
+
+      for (const driver of drivers) {
+        const prediction = await this.predictForDriver(companyId, driver, tx);
+        predictions.push(prediction);
+      }
+
+      return predictions;
     });
-
-    const predictions: any[] = [];
-
-    for (const driver of drivers) {
-      const prediction = await this.predictForDriver(driver);
-      predictions.push(prediction);
-    }
-
-    return predictions;
   }
 
-  private async predictForDriver(driver: any) {
-    const services = driver.services || [];
-    const currentKm = driver.currentKm || 0;
-    const now = new Date();
+  private async predictForDriver(companyId: string, driver: any, tx: Prisma.TransactionClient) {
+    return this.prisma.scoped(companyId, tx, async (db) => {
+      const services = driver.services || [];
+      const currentKm = driver.currentKm || 0;
+      const now = new Date();
 
-    // Group services by type to find patterns
-    const serviceGroups: Record<string, any[]> = {};
-    for (const s of services) {
-      if (!serviceGroups[s.serviceType]) serviceGroups[s.serviceType] = [];
-      serviceGroups[s.serviceType].push(s);
-    }
+      // Group services by type to find patterns
+      const serviceGroups: Record<string, any[]> = {};
+      for (const s of services) {
+        if (!serviceGroups[s.serviceType]) serviceGroups[s.serviceType] = [];
+        serviceGroups[s.serviceType].push(s);
+      }
 
-    const predictions: any[] = [];
+      const predictions: any[] = [];
 
-    for (const [type, records] of Object.entries(serviceGroups)) {
-      if (records.length < 1) continue;
+      for (const [type, records] of Object.entries(serviceGroups)) {
+        if (records.length < 1) continue;
 
-      // Calculate average interval between services
-      let avgKmInterval: number | null = null;
-      let avgDayInterval: number | null = null;
+        // Calculate average interval between services
+        let avgKmInterval: number | null = null;
+        let avgDayInterval: number | null = null;
 
-      if (records.length >= 2) {
+        if (records.length >= 2) {
+          const kmIntervals: number[] = [];
+          const dayIntervals: number[] = [];
+          for (let i = 0; i < records.length - 1; i++) {
+            if (records[i].kmAtService != null && records[i + 1].kmAtService != null) {
+              const deltaKm = records[i].kmAtService - records[i + 1].kmAtService;
+              if (deltaKm > 0) kmIntervals.push(deltaKm);
+            }
+            const days = (new Date(records[i].servicedAt).getTime() - new Date(records[i + 1].servicedAt).getTime()) / 86_400_000;
+            if (days > 0) dayIntervals.push(days);
+          }
+          if (kmIntervals.length > 0) avgKmInterval = Math.round(kmIntervals.reduce((a, b) => a + b, 0) / kmIntervals.length);
+          if (dayIntervals.length > 0) avgDayInterval = Math.round(dayIntervals.reduce((a, b) => a + b, 0) / dayIntervals.length);
+        }
+
+        // Fall back to standard intervals if not enough data
+        const stdInterval = SERVICE_INTERVALS[type] || { km: 15000, days: 180 };
+        const kmInterval = avgKmInterval || stdInterval.km;
+        const dayInterval = avgDayInterval || stdInterval.days;
+
+        const lastService = records[0];
+        const lastKm = lastService.kmAtService || 0;
+        const lastDate = new Date(lastService.servicedAt);
+
+        // Predict next due
+        const nextDueKm = lastKm + kmInterval;
+        const nextDueDate = new Date(lastDate.getTime() + dayInterval * 86_400_000);
+
+        // Calculate urgency
+        const kmRemaining = nextDueKm - currentKm;
+        const daysRemaining = Math.floor((nextDueDate.getTime() - now.getTime()) / 86_400_000);
+
+        let riskLevel = 'LOW';
+        let confidence = 0.7;
+
+        if (kmRemaining < 0 || daysRemaining < 0) { riskLevel = 'CRITICAL'; confidence = 0.95; }
+        else if (kmRemaining < 2000 || daysRemaining < 14) { riskLevel = 'HIGH'; confidence = 0.85; }
+        else if (kmRemaining < 5000 || daysRemaining < 30) { riskLevel = 'MEDIUM'; confidence = 0.75; }
+
+        // Higher confidence with more data points
+        if (records.length >= 3) confidence = Math.min(confidence + 0.1, 0.98);
+        if (records.length >= 5) confidence = Math.min(confidence + 0.05, 0.99);
+
+        predictions.push({
+          driverId: driver.id,
+          driverName: driver.name,
+          vehicleReg: driver.vehicleReg,
+          serviceType: type,
+          lastServiceDate: lastDate,
+          lastServiceKm: lastKm,
+          predictedNextKm: nextDueKm,
+          predictedNextDate: nextDueDate,
+          kmRemaining,
+          daysRemaining,
+          riskLevel,
+          confidence,
+          basedOnRecords: records.length,
+          avgKmInterval: kmInterval,
+          avgDayInterval: dayInterval,
+        });
+
+        // Update the service record with AI prediction
+        await db.vehicleService.update({
+          where: { id: lastService.id },
+          data: {
+            aiPredictedNextKm: nextDueKm,
+            aiPredictedNextDate: nextDueDate,
+            aiConfidence: confidence,
+            aiRiskLevel: riskLevel,
+          },
+        });
+      }
+
+      // Update driver's overall next service (earliest due)
+      if (predictions.length > 0) {
+        const earliest = predictions.sort((a, b) => a.daysRemaining - b.daysRemaining)[0];
+        await db.driver.update({
+          where: { id: driver.id },
+          data: {
+            nextServiceKm: earliest.predictedNextKm,
+            nextServiceDate: earliest.predictedNextDate,
+          },
+        });
+      }
+
+      return { driverId: driver.id, driverName: driver.name, predictions };
+    });
+  }
+
+  /** AI-powered single service prediction after logging a new service */
+  private async predictNextService(
+    companyId: string,
+    driverId: string,
+    serviceType: string,
+    serviceId: string,
+    tx: Prisma.TransactionClient,
+  ) {
+    return this.prisma.scoped(companyId, tx, async (db) => {
+      const history = await db.vehicleService.findMany({
+        where: { driverId, serviceType },
+        orderBy: [{ servicedAt: 'desc' }, { createdAt: 'desc' }],
+        take: 10,
+      });
+
+      if (history.length < 1) return;
+
+      const stdInterval = SERVICE_INTERVALS[serviceType] || { km: 15000, days: 180 };
+      let avgKmInterval = stdInterval.km;
+      let avgDayInterval = stdInterval.days;
+
+      if (history.length >= 2) {
         const kmIntervals: number[] = [];
         const dayIntervals: number[] = [];
-        for (let i = 0; i < records.length - 1; i++) {
-          if (records[i].kmAtService && records[i + 1].kmAtService) {
-            kmIntervals.push(records[i].kmAtService - records[i + 1].kmAtService);
+        for (let i = 0; i < history.length - 1; i++) {
+          if (history[i].kmAtService != null && history[i + 1].kmAtService != null) {
+            const deltaKm = history[i].kmAtService! - history[i + 1].kmAtService!;
+            if (deltaKm > 0) kmIntervals.push(deltaKm);
           }
-          const days = (new Date(records[i].servicedAt).getTime() - new Date(records[i + 1].servicedAt).getTime()) / 86_400_000;
-          dayIntervals.push(Math.abs(days));
+          const days = (new Date(history[i].servicedAt).getTime() - new Date(history[i + 1].servicedAt).getTime()) / 86_400_000;
+          if (days > 0) dayIntervals.push(days);
         }
         if (kmIntervals.length > 0) avgKmInterval = Math.round(kmIntervals.reduce((a, b) => a + b, 0) / kmIntervals.length);
         if (dayIntervals.length > 0) avgDayInterval = Math.round(dayIntervals.reduce((a, b) => a + b, 0) / dayIntervals.length);
       }
 
-      // Fall back to standard intervals if not enough data
-      const stdInterval = SERVICE_INTERVALS[type] || { km: 15000, days: 180 };
-      const kmInterval = avgKmInterval || stdInterval.km;
-      const dayInterval = avgDayInterval || stdInterval.days;
+      const latest = history[0];
+      const nextKm = (latest.kmAtService || 0) + avgKmInterval;
+      const nextDate = new Date(new Date(latest.servicedAt).getTime() + avgDayInterval * 86_400_000);
+      const confidence = Math.min(0.6 + history.length * 0.05, 0.98);
 
-      const lastService = records[0];
-      const lastKm = lastService.kmAtService || 0;
-      const lastDate = new Date(lastService.servicedAt);
-
-      // Predict next due
-      const nextDueKm = lastKm + kmInterval;
-      const nextDueDate = new Date(lastDate.getTime() + dayInterval * 86_400_000);
-
-      // Calculate urgency
-      const kmRemaining = nextDueKm - currentKm;
-      const daysRemaining = Math.floor((nextDueDate.getTime() - now.getTime()) / 86_400_000);
-
-      let riskLevel = 'LOW';
-      let confidence = 0.7;
-
-      if (kmRemaining < 0 || daysRemaining < 0) { riskLevel = 'CRITICAL'; confidence = 0.95; }
-      else if (kmRemaining < 2000 || daysRemaining < 14) { riskLevel = 'HIGH'; confidence = 0.85; }
-      else if (kmRemaining < 5000 || daysRemaining < 30) { riskLevel = 'MEDIUM'; confidence = 0.75; }
-
-      // Higher confidence with more data points
-      if (records.length >= 3) confidence = Math.min(confidence + 0.1, 0.98);
-      if (records.length >= 5) confidence = Math.min(confidence + 0.05, 0.99);
-
-      predictions.push({
-        driverId: driver.id,
-        driverName: driver.name,
-        vehicleReg: driver.vehicleReg,
-        serviceType: type,
-        lastServiceDate: lastDate,
-        lastServiceKm: lastKm,
-        predictedNextKm: nextDueKm,
-        predictedNextDate: nextDueDate,
-        kmRemaining,
-        daysRemaining,
-        riskLevel,
-        confidence,
-        basedOnRecords: records.length,
-        avgKmInterval: kmInterval,
-        avgDayInterval: dayInterval,
-      });
-
-      // Update the service record with AI prediction
-      await this.prisma.vehicleService.update({
-        where: { id: lastService.id },
+      await db.vehicleService.update({
+        where: { id: serviceId },
         data: {
-          aiPredictedNextKm: nextDueKm,
-          aiPredictedNextDate: nextDueDate,
+          aiPredictedNextKm: nextKm,
+          aiPredictedNextDate: nextDate,
           aiConfidence: confidence,
-          aiRiskLevel: riskLevel,
+          aiRiskLevel: 'LOW',
+          aiNotes: `Next ${serviceType} predicted at ${nextKm} km or ${nextDate.toLocaleDateString('en-ZA')} (based on ${history.length} records, avg interval: ${avgKmInterval} km / ${avgDayInterval} days)`,
         },
       });
-    }
-
-    // Update driver's overall next service (earliest due)
-    if (predictions.length > 0) {
-      const earliest = predictions.sort((a, b) => a.daysRemaining - b.daysRemaining)[0];
-      await this.prisma.driver.update({
-        where: { id: driver.id },
-        data: {
-          nextServiceKm: earliest.predictedNextKm,
-          nextServiceDate: earliest.predictedNextDate,
-        },
-      });
-    }
-
-    return { driverId: driver.id, driverName: driver.name, predictions };
-  }
-
-  /** AI-powered single service prediction after logging a new service */
-  private async predictNextService(driverId: string, serviceType: string, serviceId: string, db: any = this.prisma) {
-    const history = await db.vehicleService.findMany({
-      where: { driverId, serviceType },
-      orderBy: [{ servicedAt: 'desc' }, { createdAt: 'desc' }],
-      take: 10,
-    });
-
-    if (history.length < 1) return;
-
-    const stdInterval = SERVICE_INTERVALS[serviceType] || { km: 15000, days: 180 };
-    let avgKmInterval = stdInterval.km;
-    let avgDayInterval = stdInterval.days;
-
-    if (history.length >= 2) {
-      const kmIntervals: number[] = [];
-      const dayIntervals: number[] = [];
-      for (let i = 0; i < history.length - 1; i++) {
-        if (history[i].kmAtService && history[i + 1].kmAtService) {
-          kmIntervals.push(history[i].kmAtService! - history[i + 1].kmAtService!);
-        }
-        const days = Math.abs(new Date(history[i].servicedAt).getTime() - new Date(history[i + 1].servicedAt).getTime()) / 86_400_000;
-        dayIntervals.push(days);
-      }
-      if (kmIntervals.length > 0) avgKmInterval = Math.round(kmIntervals.reduce((a, b) => a + b, 0) / kmIntervals.length);
-      if (dayIntervals.length > 0) avgDayInterval = Math.round(dayIntervals.reduce((a, b) => a + b, 0) / dayIntervals.length);
-    }
-
-    const latest = history[0];
-    const nextKm = (latest.kmAtService || 0) + avgKmInterval;
-    const nextDate = new Date(latest.servicedAt.getTime() + avgDayInterval * 86_400_000);
-    const confidence = Math.min(0.6 + history.length * 0.05, 0.98);
-
-    await db.vehicleService.update({
-      where: { id: serviceId },
-      data: {
-        aiPredictedNextKm: nextKm,
-        aiPredictedNextDate: nextDate,
-        aiConfidence: confidence,
-        aiRiskLevel: 'LOW',
-        aiNotes: `Next ${serviceType} predicted at ${nextKm} km or ${nextDate.toLocaleDateString('en-ZA')} (based on ${history.length} records, avg interval: ${avgKmInterval} km / ${avgDayInterval} days)`,
-      },
     });
   }
 
   /** Update driver's nextServiceKm/nextServiceDate from latest predictions */
-  private async updateDriverNextService(driverId: string, db: any = this.prisma) {
-    const latestPredictions = await db.vehicleService.findMany({
-      where: { driverId, aiPredictedNextDate: { not: null } },
-      orderBy: { aiPredictedNextDate: 'asc' },
-      take: 1,
-    });
-
-    if (latestPredictions.length > 0) {
-      const p = latestPredictions[0];
-      await db.driver.update({
-        where: { id: driverId },
-        data: {
-          nextServiceKm: p.aiPredictedNextKm,
-          nextServiceDate: p.aiPredictedNextDate,
-        },
+  private async updateDriverNextService(
+    companyId: string,
+    driverId: string,
+    tx: Prisma.TransactionClient,
+  ) {
+    return this.prisma.scoped(companyId, tx, async (db) => {
+      const latestPredictions = await db.vehicleService.findMany({
+        where: { driverId, aiPredictedNextDate: { not: null } },
+        orderBy: { aiPredictedNextDate: 'asc' },
+        take: 1,
       });
-    }
+
+      if (latestPredictions.length > 0) {
+        const p = latestPredictions[0];
+        await db.driver.update({
+          where: { id: driverId },
+          data: {
+            nextServiceKm: p.aiPredictedNextKm,
+            nextServiceDate: p.aiPredictedNextDate,
+          },
+        });
+      } else {
+        await db.driver.update({
+          where: { id: driverId },
+          data: {
+            nextServiceKm: null,
+            nextServiceDate: null,
+          },
+        });
+      }
+    });
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -445,10 +490,14 @@ export class FleetMaintenanceService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async getAiMaintenanceAdvice(companyId: string, driverId: string) {
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: driverId, companyId },
-      include: { services: { orderBy: { servicedAt: 'desc' }, take: 20 } },
-    });
+    // Release the tenant transaction before calling Groq over HTTP so remote
+    // LLM latency or failures never pin a pooled Postgres connection.
+    const driver = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findFirst({
+        where: { id: driverId, companyId },
+        include: { services: { orderBy: { servicedAt: 'desc' }, take: 20 } },
+      }),
+    );
     if (!driver) throw new NotFoundException('Driver not found');
 
     const apiKey = this.config.get<string>('GROQ_API_KEY');
@@ -577,23 +626,22 @@ Respond in JSON format: { healthScore, urgentItems: [{item, priority, estimatedC
   // ══════════════════════════════════════════════════════════════════════════
 
   async updateOdometer(companyId: string, driverId: string, km: number) {
-    const driver = await this.prisma.driver.findFirst({ where: { id: driverId, companyId } });
-    if (!driver) throw new NotFoundException('Driver not found');
+    if (typeof km !== 'number' || !Number.isInteger(km) || km < 0 || km > 2_000_000) {
+      throw new BadRequestException('Odometer reading km must be an integer between 0 and 2000000');
+    }
 
-    // Inside the context, not merely after a read that proved ownership.
-    // drivers carries FORCE ROW LEVEL SECURITY, so the moment Phase 2 sets
-    // rls_strict on, an UPDATE by id on a contextless connection matches zero
-    // rows and Prisma raises P2025 — an odometer entry that starts 500ing on
-    // the day isolation is actually switched on. The context is also what
-    // makes the ownership check hold at the instant of the write rather than
-    // at the instant of the read.
-    return this.prisma.withTenant(companyId, (tx) =>
-      tx.driver.update({
+    // Both the ownership read and the update run inside ONE `withTenant`
+    // transaction (`drivers` carries FORCE ROW LEVEL SECURITY).
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const driver = await tx.driver.findFirst({ where: { id: driverId, companyId } });
+      if (!driver) throw new NotFoundException('Driver not found');
+
+      return tx.driver.update({
         where: { id: driverId },
         data: { currentKm: km },
         select: { id: true, name: true, currentKm: true, nextServiceKm: true, nextServiceDate: true },
-      }),
-    );
+      });
+    });
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -606,33 +654,39 @@ Respond in JSON format: { healthScore, urgentItems: [{item, priority, estimatedC
     const lastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
     const last6 = new Date(now.getFullYear(), now.getMonth() - 6, 1);
 
-    const [thisMonthCost, lastMonthCost, last6Cost, byType, byDriver] = await Promise.all([
-      this.prisma.vehicleService.aggregate({
-        where: { driver: { companyId }, servicedAt: { gte: thisMonth } },
-        _sum: { cost: true }, _count: { _all: true },
-      }),
-      this.prisma.vehicleService.aggregate({
-        where: { driver: { companyId }, servicedAt: { gte: lastMonth, lt: thisMonth } },
-        _sum: { cost: true }, _count: { _all: true },
-      }),
-      this.prisma.vehicleService.aggregate({
-        where: { driver: { companyId }, servicedAt: { gte: last6 } },
-        _sum: { cost: true }, _count: { _all: true },
-      }),
-      this.prisma.vehicleService.groupBy({
-        by: ['serviceType'],
-        where: { driver: { companyId }, servicedAt: { gte: last6 } },
-        _sum: { cost: true }, _count: { _all: true },
-        orderBy: { _sum: { cost: 'desc' } },
-      }),
-      this.prisma.vehicleService.groupBy({
-        by: ['driverId'],
-        where: { driver: { companyId }, servicedAt: { gte: last6 } },
-        _sum: { cost: true }, _count: { _all: true },
-        orderBy: { _sum: { cost: 'desc' } },
-        take: 10,
-      }),
-    ]);
+    // One `withTenant` context keeps the five aggregations on a single pooled
+    // connection (`vehicle_services` joins `drivers` which enforces FORCE RLS).
+    const [thisMonthCost, lastMonthCost, last6Cost, byType, byDriver] = await this.prisma.withTenant(
+      companyId,
+      (tx) =>
+        Promise.all([
+          tx.vehicleService.aggregate({
+            where: { driver: { companyId }, servicedAt: { gte: thisMonth } },
+            _sum: { cost: true }, _count: { _all: true },
+          }),
+          tx.vehicleService.aggregate({
+            where: { driver: { companyId }, servicedAt: { gte: lastMonth, lt: thisMonth } },
+            _sum: { cost: true }, _count: { _all: true },
+          }),
+          tx.vehicleService.aggregate({
+            where: { driver: { companyId }, servicedAt: { gte: last6 } },
+            _sum: { cost: true }, _count: { _all: true },
+          }),
+          tx.vehicleService.groupBy({
+            by: ['serviceType'],
+            where: { driver: { companyId }, servicedAt: { gte: last6 } },
+            _sum: { cost: true }, _count: { _all: true },
+            orderBy: { _sum: { cost: 'desc' } },
+          }),
+          tx.vehicleService.groupBy({
+            by: ['driverId'],
+            where: { driver: { companyId }, servicedAt: { gte: last6 } },
+            _sum: { cost: true }, _count: { _all: true },
+            orderBy: { _sum: { cost: 'desc' } },
+            take: 10,
+          }),
+        ]),
+    );
 
     return {
       thisMonth: { cost: thisMonthCost._sum.cost || 0, services: thisMonthCost._count._all },

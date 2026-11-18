@@ -1,24 +1,13 @@
 import { cronLockStub } from '../testing/cron-lock-double';
+import { BadRequestException } from '@nestjs/common';
 import { EsgService } from './esg.service';
 
 /**
  * ESG — carbon reporting.
  *
- * Two defects in the same five lines, both about a value that is legitimately
- * zero being treated as absent:
- *
- *   1. EMISSION_FACTORS.truck (0.29) was declared and never read. Trucks were
- *      bucketed as diesel — correctly — but then charged the van's factor
- *      (0.21), so every figure a truck fleet produced was ~28% light.
- *      Under-reporting is the direction that matters in an emissions report.
- *
- *   2. `weightedFactor || 0.18` could not tell an absent fleet from an
- *      all-electric one. Both compute to 0; only the first should fall back.
- *      EMISSION_FACTORS.electric is declared as zero tailpipe, so an EV fleet
- *      reporting 0.18 kg/km contradicted the table it was computed from.
- *
- * Everything here was already tenant-scoped correctly, including the cron's
- * walk over active companies.
+ * Covers emission-factor math, zero-tailpipe EV fleets, period validation,
+ * and single-context tenant isolation (`withTenant` / `scoped`) across
+ * `carbon_reports`, `waybills`, and `drivers` (all FORCE ROW LEVEL SECURITY).
  */
 
 const COMPANY = 'co-1';
@@ -28,8 +17,11 @@ function makeHarness() {
   const drivers: any[] = [];
   const waybills: any[] = [];
   const reports: any[] = [];
+  const opened: string[] = [];
+  const txLog: string[][] = [];
+  const bareOps: string[] = [];
 
-  const prisma: any = {
+  const models = {
     company: { findMany: jest.fn(async () => [{ id: COMPANY }, { id: VICTIM }]) },
 
     waybill: {
@@ -76,10 +68,43 @@ function makeHarness() {
         return { ...row };
       }),
     },
+  };
 
+  /** Distinct bare vs scoped clients over the same arrays so bare queries cannot impersonate tx calls. */
+  const client = (sink: string[]) => {
+    const out: any = {};
+    for (const [model, ops] of Object.entries(models)) {
+      out[model] = {};
+      for (const [op, impl] of Object.entries(ops)) {
+        out[model][op] = jest.fn(async (...args: any[]) => {
+          sink.push(`${model}.${op}`);
+          return (impl as any)(...args);
+        });
+      }
+    }
+    return out;
+  };
+
+  const prisma: any = {
+    ...client(bareOps),
+    withTenant: jest.fn(async (companyId: string, fn: any) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      opened.push(companyId);
+      const ops: string[] = [];
+      txLog.push(ops);
+      return fn(client(ops));
+    }),
+    scoped: jest.fn(async (companyId: string, tx: any, fn: any) =>
+      tx ? fn(tx) : prisma.withTenant(companyId, fn),
+    ),
     __drivers: drivers,
     __waybills: waybills,
     __reports: reports,
+    __opened: opened,
+    __txLog: txLog,
+    __bareOps: bareOps,
   };
 
   return { prisma, svc: new EsgService(prisma, cronLockStub()) };
@@ -229,5 +254,88 @@ describe('EsgService — period arithmetic', () => {
     const out: any = await h.svc.getTrends(COMPANY);
     expect(out).toHaveLength(6);
     expect(out.every((p: any) => typeof p.period === 'string')).toBe(true);
+  });
+
+  it('rejects malformed period query values with BadRequestException instead of Invalid Date', async () => {
+    const h = makeHarness();
+    await expect(h.svc.getReport(COMPANY, '2026-13')).rejects.toThrow(BadRequestException);
+    await expect(h.svc.computeForCompany(COMPANY, 'not-a-period')).rejects.toThrow(BadRequestException);
+    expect(h.prisma.__opened).toEqual([]);
+    expect(h.prisma.__bareOps).toEqual([]);
+  });
+});
+
+describe('EsgService — tenant-context isolation', () => {
+  it('computeForCompany runs all four tenant queries inside ONE context', async () => {
+    const h = makeHarness();
+    seedDriver(h, 'Van');
+    seedDelivered(h, 2);
+
+    await h.svc.computeForCompany(COMPANY, '2026-11');
+
+    expect(h.prisma.__opened).toEqual([COMPANY]);
+    expect(h.prisma.__txLog).toEqual([
+      ['waybill.count', 'driver.groupBy', 'carbonReport.findUnique', 'carbonReport.upsert'],
+    ]);
+    expect(h.prisma.__bareOps).toEqual([]);
+  });
+
+  it('computeForCompany reuses a caller tx instead of opening a nested context', async () => {
+    const h = makeHarness();
+    seedDriver(h, 'Van');
+    seedDelivered(h, 2);
+
+    await h.prisma.withTenant(COMPANY, (tx: any) => h.svc.computeForCompany(COMPANY, '2026-11', tx));
+
+    expect(h.prisma.__opened).toEqual([COMPANY]);
+    expect(h.prisma.__txLog).toHaveLength(1);
+    expect(h.prisma.__bareOps).toEqual([]);
+  });
+
+  it('getReport reads cached reports inside ONE tenant context', async () => {
+    const h = makeHarness();
+    h.prisma.__reports.push({ companyId: COMPANY, period: '2026-11', totalCo2Kg: 42 });
+
+    const out: any = await h.svc.getReport(COMPANY, '2026-11');
+
+    expect(out.totalCo2Kg).toBe(42);
+    expect(h.prisma.__opened).toEqual([COMPANY]);
+    expect(h.prisma.__txLog).toEqual([['carbonReport.findUnique']]);
+    expect(h.prisma.__bareOps).toEqual([]);
+  });
+
+  it('getReport shares ONE context across miss lookup and on-demand computation', async () => {
+    const h = makeHarness();
+    seedDriver(h, 'Van');
+    seedDelivered(h, 2);
+
+    await h.svc.getReport(COMPANY, '2026-11');
+
+    expect(h.prisma.__opened).toEqual([COMPANY]);
+    expect(h.prisma.__txLog).toEqual([
+      [
+        'carbonReport.findUnique',
+        'waybill.count',
+        'driver.groupBy',
+        'carbonReport.findUnique',
+        'carbonReport.upsert',
+      ],
+    ]);
+    expect(h.prisma.__bareOps).toEqual([]);
+  });
+
+  it('getTrends reads carbon reports inside withTenant and isolates other companies', async () => {
+    const h = makeHarness();
+    const now = new Date();
+    const current = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    h.prisma.__reports.push({ companyId: VICTIM, period: current, totalCo2Kg: 999, totalDeliveries: 50, co2PerDelivery: 20 });
+    h.prisma.__reports.push({ companyId: COMPANY, period: current, totalCo2Kg: 12, totalDeliveries: 1, co2PerDelivery: 12 });
+
+    const out: any = await h.svc.getTrends(COMPANY);
+
+    expect(h.prisma.__opened).toEqual([COMPANY]);
+    expect(h.prisma.__txLog).toEqual([['carbonReport.findMany']]);
+    expect(h.prisma.__bareOps).toEqual([]);
+    expect(out[out.length - 1].totalCo2Kg).toBe(12);
   });
 });
