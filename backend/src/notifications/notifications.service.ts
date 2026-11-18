@@ -196,7 +196,7 @@ export class NotificationsService {
 
     // 0) Webhook event for tenant integrations — via the transactional outbox
     // so the event survives a crash between here and delivery.
-    void this.outbox.enqueue(this.prisma, waybill.companyId, 'waybill.status_changed', {
+    void this.outbox.enqueue(undefined, waybill.companyId, 'waybill.status_changed', {
       trackingNumber: waybill.trackingNumber,
       status: waybill.status,
       trackUrl,
@@ -752,7 +752,7 @@ export class NotificationsService {
         : '';
 
     // Webhook event for tenant integrations — via the transactional outbox.
-    void this.outbox.enqueue(this.prisma, ret.companyId, 'return.status_changed', {
+    void this.outbox.enqueue(undefined, ret.companyId, 'return.status_changed', {
       rmaNumber: ret.rmaNumber,
       trackingNumber: ret.trackingNumber,
       status: ret.status,

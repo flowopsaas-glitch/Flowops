@@ -1,0 +1,275 @@
+import 'reflect-metadata';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { CustomerPortalController } from './customer-portal.controller';
+
+const CO_A = 'co-a';
+const CO_B = 'co-b';
+
+function makeHarness(seed: {
+  companies?: any[];
+  waybills?: any[];
+  invoices?: any[];
+  collections?: any[];
+} = {}) {
+  const companies = (seed.companies ?? [{ id: CO_A, name: 'Acme', country: 'ZA', isActive: true }]).map(
+    (c) => ({ ...c }),
+  );
+  const waybills = (seed.waybills ?? []).map((w) => ({ ...w }));
+  const invoices = (seed.invoices ?? []).map((inv) => ({ ...inv }));
+  const collections = (seed.collections ?? []).map((col) => ({ ...col }));
+
+  let activeTenant: string | null = null;
+  let rlsStrict = false;
+  let inTx = false;
+  const bareOps: string[] = [];
+  const txOps: string[] = [];
+  const tenantsOpened: string[] = [];
+  const events: string[] = [];
+
+  const canSee = (rowCompanyId: string, bare: boolean) => {
+    if (bare) return !rlsStrict;
+    return activeTenant !== null && rowCompanyId === activeTenant;
+  };
+
+  const matchStr = (actual: any, filter: any) => {
+    if (filter === undefined) return true;
+    if (typeof filter === 'string') return actual === filter;
+    if (filter && typeof filter === 'object' && 'equals' in filter) {
+      if (filter.mode === 'insensitive') {
+        return String(actual ?? '').toLowerCase() === String(filter.equals).toLowerCase();
+      }
+      return actual === filter.equals;
+    }
+    if (filter && typeof filter === 'object' && 'contains' in filter) {
+      return String(actual ?? '').includes(String(filter.contains));
+    }
+    return true;
+  };
+
+  const buildClient = (bare: boolean) => {
+    const sink = bare ? bareOps : txOps;
+    return {
+      company: {
+        findUnique: jest.fn(async ({ where }: any) => {
+          sink.push('company.findUnique');
+          return companies.find((c) => c.id === where?.id) ?? null;
+        }),
+      },
+      waybill: {
+        findMany: jest.fn(async ({ where }: any = {}) => {
+          sink.push('waybill.findMany');
+          return waybills.filter((w) => {
+            if (!canSee(w.companyId, bare)) return false;
+            if (where?.companyId && w.companyId !== where.companyId) return false;
+            if (where?.trackingNumber && w.trackingNumber !== where.trackingNumber) return false;
+            if (where?.OR) {
+              return where.OR.some((clause: any) =>
+                Object.entries(clause).every(([k, v]) => matchStr(w[k], v)),
+              );
+            }
+            return true;
+          });
+        }),
+      },
+      invoice: {
+        findMany: jest.fn(async ({ where }: any = {}) => {
+          sink.push('invoice.findMany');
+          return invoices.filter((inv) => {
+            if (!canSee(inv.companyId, bare)) return false;
+            if (where?.companyId && inv.companyId !== where.companyId) return false;
+            return matchStr(inv.clientEmail, where?.clientEmail);
+          });
+        }),
+      },
+      collection: {
+        create: jest.fn(async ({ data }: any) => {
+          sink.push('collection.create');
+          if (!canSee(data.companyId, bare)) {
+            throw new Error('RLS policy violated on collection.create');
+          }
+          const row = { id: `col-${collections.length + 1}`, ...data };
+          collections.push(row);
+          return { ...row };
+        }),
+      },
+    };
+  };
+
+  const prisma: any = {
+    ...buildClient(true),
+    withTenant: jest.fn(async (companyId: string, fn: (tx: any) => Promise<any>) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      if (inTx) throw new Error('nested withTenant forbidden');
+      tenantsOpened.push(companyId);
+      const prev = activeTenant;
+      activeTenant = companyId;
+      inTx = true;
+      events.push(`tx:enter:${companyId}`);
+      try {
+        return await fn(buildClient(false));
+      } finally {
+        events.push(`tx:exit:${companyId}`);
+        inTx = false;
+        activeTenant = prev;
+      }
+    }),
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: (db: any) => Promise<any>) => {
+      if (txArg) return fn(txArg);
+      return prisma.withTenant(companyId, fn);
+    }),
+  };
+
+  const geo = {
+    geocode: jest.fn(async () => {
+      events.push(`geo:inTx=${inTx}`);
+      return { lat: -26.2041, lng: 28.0473 };
+    }),
+  };
+
+  const controller = new CustomerPortalController(prisma, geo as any);
+  return {
+    controller,
+    prisma,
+    geo,
+    collections,
+    bareOps,
+    txOps,
+    tenantsOpened,
+    events,
+    enableRlsStrict: () => {
+      rlsStrict = true;
+    },
+  };
+}
+
+describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
+  it('reads waybills inside withTenant under Phase 2 strict RLS and isolates tenants', async () => {
+    const h = makeHarness({
+      waybills: [
+        { id: 'w1', companyId: CO_A, trackingNumber: 'FO-100', recipientEmail: 'a@x.com' },
+        { id: 'w2', companyId: CO_B, trackingNumber: 'FO-200', recipientEmail: 'a@x.com' },
+      ],
+    });
+    h.enableRlsStrict();
+
+    const res = await h.controller.trackShipments(CO_A, undefined, 'a@x.com');
+
+    expect(res.count).toBe(1);
+    expect(res.waybills[0].id).toBe('w1');
+    expect(h.bareOps).toEqual([]);
+    expect(h.txOps).toEqual(['waybill.findMany']);
+    expect(h.tenantsOpened).toEqual([CO_A]);
+  });
+
+  it('never hits DB for whitespace-only phone filters or blank companyId', async () => {
+    const h = makeHarness({
+      waybills: [{ id: 'w1', companyId: CO_A, senderPhone: '082', recipientPhone: '082' }],
+    });
+    h.enableRlsStrict();
+
+    const emptyPhone = await h.controller.trackShipments(CO_A, '   ');
+    expect(emptyPhone.waybills).toEqual([]);
+    expect(h.tenantsOpened).toEqual([]);
+
+    await expect(h.controller.trackShipments('   ', undefined, 'a@x.com')).rejects.toThrow(
+      NotFoundException,
+    );
+    expect(h.tenantsOpened).toEqual([]);
+  });
+
+  it('reads invoices inside withTenant with exact insensitive email match only', async () => {
+    const h = makeHarness({
+      invoices: [
+        { id: 'i1', companyId: CO_A, clientEmail: 'Client@Example.com' },
+        { id: 'i2', companyId: CO_A, clientEmail: 'other@example.com' },
+        { id: 'i3', companyId: CO_B, clientEmail: 'Client@Example.com' },
+      ],
+    });
+    h.enableRlsStrict();
+
+    const invalid = await h.controller.getInvoices(CO_A, 'invalid-no-at');
+    expect(invalid.invoices).toEqual([]);
+    expect(h.tenantsOpened).toEqual([]);
+
+    const res = await h.controller.getInvoices(CO_A, 'client@example.com');
+    expect(res.count).toBe(1);
+    expect(res.invoices[0].id).toBe('i1');
+    expect(h.bareOps).toEqual([]);
+    expect(h.txOps).toEqual(['invoice.findMany']);
+  });
+
+  it('geocodes outside withTenant and creates the pickup collection inside withTenant', async () => {
+    const h = makeHarness();
+    h.enableRlsStrict();
+
+    const res = await h.controller.bookPickup(` ${CO_A} `, {
+      clientName: ' Jane ',
+      clientPhone: '0821234567',
+      clientEmail: ' jane@x.com ',
+      pickupAddress: '10 Main Rd, Sandton',
+      recipientName: 'Bob',
+      recipientPhone: '0831234567',
+      recipientAddress: '20 Oak Ave, Pretoria',
+      notes: 'Ring bell',
+    });
+
+    expect(res.success).toBe(true);
+    expect(h.bareOps).toEqual(['company.findUnique']);
+    expect(h.txOps).toEqual(['collection.create']);
+    expect(h.tenantsOpened).toEqual([CO_A]);
+    expect(h.events).toEqual(['geo:inTx=false', `tx:enter:${CO_A}`, `tx:exit:${CO_A}`]);
+    expect(h.collections[0].companyId).toBe(CO_A);
+    expect(h.collections[0].pickupLat).toBe(-26.2041);
+  });
+
+  it('rejects suspended companies and blank required pickup fields before touching collections', async () => {
+    const h = makeHarness({
+      companies: [{ id: CO_A, name: 'Suspended', country: 'ZA', isActive: false }],
+    });
+    h.enableRlsStrict();
+
+    await expect(
+      h.controller.bookPickup(CO_A, {
+        clientName: '   ',
+        clientPhone: '082',
+        pickupAddress: '1 Main',
+        recipientName: 'Bob',
+        recipientPhone: '083',
+        recipientAddress: '2 Oak',
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      h.controller.bookPickup(CO_A, {
+        clientName: 'Jane',
+        clientPhone: '0821234567',
+        pickupAddress: '1 Main',
+        recipientName: 'Bob',
+        recipientPhone: '0831234567',
+        recipientAddress: '2 Oak',
+      }),
+    ).rejects.toThrow(NotFoundException);
+    expect(h.collections).toHaveLength(0);
+    expect(h.tenantsOpened).toEqual([]);
+  });
+
+  it('rate-limits public lookup and booking routes via @Throttle', () => {
+    const trackLimit = Reflect.getMetadata(
+      'THROTTLER:LIMITdefault',
+      CustomerPortalController.prototype.trackShipments,
+    );
+    const invLimit = Reflect.getMetadata(
+      'THROTTLER:LIMITdefault',
+      CustomerPortalController.prototype.getInvoices,
+    );
+    const bookLimit = Reflect.getMetadata(
+      'THROTTLER:LIMITdefault',
+      CustomerPortalController.prototype.bookPickup,
+    );
+    expect(trackLimit).toBeLessThanOrEqual(20);
+    expect(invLimit).toBeLessThanOrEqual(20);
+    expect(bookLimit).toBeLessThanOrEqual(10);
+  });
+});

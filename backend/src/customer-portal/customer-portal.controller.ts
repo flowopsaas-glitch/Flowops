@@ -1,5 +1,6 @@
-import { Controller, Get, Post, Body, Param, Query, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Controller, Get, Post, Body, Param, Query, NotFoundException } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { PrismaService } from '../prisma/prisma.service';
 import { GeocodingService } from '../geocoding/geocoding.service';
 import { Public } from '../common/decorators/public.decorator';
@@ -19,14 +20,22 @@ export class CustomerPortalController {
     private readonly geo: GeocodingService,
   ) {}
 
+  private requireCompanyId(companyId: string): string {
+    const trimmed = typeof companyId === 'string' ? companyId.trim() : '';
+    if (!trimmed) throw new NotFoundException('Company not found');
+    return trimmed;
+  }
+
   /**
    * GET /portal/:companyId/branding
    * Returns public branding info for the portal header.
    */
   @Get(':companyId/branding')
+  @Throttle({ default: { limit: 60, ttl: 60_000 } })
   async getBranding(@Param('companyId') companyId: string) {
+    const id = this.requireCompanyId(companyId);
     const company = await this.prisma.company.findUnique({
-      where: { id: companyId },
+      where: { id },
       select: {
         id: true, name: true, tradingName: true, brandName: true,
         logoUrl: true, primaryColor: true, portalPrimaryColor: true,
@@ -51,12 +60,14 @@ export class CustomerPortalController {
    * Returns all waybills for a given client (by phone or email match on sender fields).
    */
   @Get(':companyId/track')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   async trackShipments(
     @Param('companyId') companyId: string,
     @Query('phone') phone?: string,
     @Query('email') email?: string,
     @Query('tracking') tracking?: string,
   ) {
+    const id = this.requireCompanyId(companyId);
     if (!phone && !email && !tracking) {
       return { waybills: [], message: 'Provide phone, email, or tracking number to search.' };
     }
@@ -65,7 +76,7 @@ export class CustomerPortalController {
     // tenant's shipment data. buildWaybillTrackWhere returns null when the
     // caller supplied no usable filter (a whitespace-only phone used to
     // normalise to `contains: ''` and match every row in the tenant).
-    const where = buildWaybillTrackWhere(companyId, { phone, email, tracking });
+    const where = buildWaybillTrackWhere(id, { phone, email, tracking });
     if (!where) {
       return {
         waybills: [],
@@ -74,18 +85,20 @@ export class CustomerPortalController {
       };
     }
 
-    const waybills = await this.prisma.waybill.findMany({
-      where,
-      select: {
-        id: true, trackingNumber: true, status: true,
-        senderName: true, senderAddress: true,
-        recipientName: true, recipientAddress: true,
-        weight: true, description: true, codAmount: true,
-        podDeliveredAt: true, createdAt: true, updatedAt: true,
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 50,
-    });
+    const waybills = await this.prisma.withTenant(id, (tx) =>
+      tx.waybill.findMany({
+        where,
+        select: {
+          id: true, trackingNumber: true, status: true,
+          senderName: true, senderAddress: true,
+          recipientName: true, recipientAddress: true,
+          weight: true, description: true, codAmount: true,
+          podDeliveredAt: true, createdAt: true, updatedAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }),
+    );
 
     return { waybills, count: waybills.length };
   }
@@ -95,10 +108,12 @@ export class CustomerPortalController {
    * Returns invoices for a given client.
    */
   @Get(':companyId/invoices')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   async getInvoices(
     @Param('companyId') companyId: string,
     @Query('email') email?: string,
   ) {
+    const id = this.requireCompanyId(companyId);
     // Security: this is a PUBLIC endpoint. It must require an EXACT client
     // email match — never a free-text `clientName contains` search, which let
     // anyone enumerate a tenant's invoices (e.g. ?clientName=a returned every
@@ -110,17 +125,19 @@ export class CustomerPortalController {
       return { invoices: [], count: 0, message: 'Provide the exact client email to view invoices.' };
     }
 
-    const invoices = await this.prisma.invoice.findMany({
-      where: { companyId, clientEmail: { equals: trimmed, mode: 'insensitive' } },
-      select: {
-        id: true, invoiceNumber: true, status: true,
-        clientName: true, clientEmail: true,
-        subtotal: true, tax: true, total: true,
-        dueDate: true, paidAt: true, sentAt: true, createdAt: true,
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 30,
-    });
+    const invoices = await this.prisma.withTenant(id, (tx) =>
+      tx.invoice.findMany({
+        where: { companyId: id, clientEmail: { equals: trimmed, mode: 'insensitive' } },
+        select: {
+          id: true, invoiceNumber: true, status: true,
+          clientName: true, clientEmail: true,
+          subtotal: true, tax: true, total: true,
+          dueDate: true, paidAt: true, sentAt: true, createdAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      }),
+    );
 
     return { invoices, count: invoices.length };
   }
@@ -130,6 +147,7 @@ export class CustomerPortalController {
    * Client books a new collection/pickup request.
    */
   @Post(':companyId/book-pickup')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   async bookPickup(
     @Param('companyId') companyId: string,
     @Body() body: {
@@ -143,34 +161,50 @@ export class CustomerPortalController {
       notes?: string;
     },
   ) {
-    // Verify company exists
-    const company = await this.prisma.company.findUnique({
-      where: { id: companyId },
-      select: { id: true, country: true },
-    });
-    if (!company) throw new NotFoundException('Company not found');
-
-    // Geocode pickup address
-    let pickupLat: number | undefined;
-    let pickupLng: number | undefined;
-    if (body.pickupAddress) {
-      const point = await this.geo.geocode(body.pickupAddress, company.country ?? undefined);
-      if (point) { pickupLat = point.lat; pickupLng = point.lng; }
+    const id = this.requireCompanyId(companyId);
+    const clientName = typeof body?.clientName === 'string' ? body.clientName.trim() : '';
+    const clientPhone = typeof body?.clientPhone === 'string' ? body.clientPhone.trim() : '';
+    const pickupAddress = typeof body?.pickupAddress === 'string' ? body.pickupAddress.trim() : '';
+    const recipientName = typeof body?.recipientName === 'string' ? body.recipientName.trim() : '';
+    const recipientPhone = typeof body?.recipientPhone === 'string' ? body.recipientPhone.trim() : '';
+    const recipientAddress = typeof body?.recipientAddress === 'string' ? body.recipientAddress.trim() : '';
+    if (!clientName || !clientPhone || !pickupAddress || !recipientName || !recipientPhone || !recipientAddress) {
+      throw new BadRequestException('Client, pickup address, and recipient details are required.');
     }
 
-    // Create collection
-    const collection = await this.prisma.collection.create({
-      data: {
-        companyId,
-        clientName: body.clientName,
-        clientPhone: body.clientPhone,
-        clientEmail: body.clientEmail,
-        pickupAddress: body.pickupAddress,
-        notes: body.notes ? `[Portal] ${body.notes}\nRecipient: ${body.recipientName} (${body.recipientPhone}) at ${body.recipientAddress}` : `[Portal] Recipient: ${body.recipientName} (${body.recipientPhone}) at ${body.recipientAddress}`,
-        pickupLat,
-        pickupLng,
-      },
+    // Verify company exists and is active
+    const company = await this.prisma.company.findUnique({
+      where: { id },
+      select: { id: true, isActive: true, country: true },
     });
+    if (!company || company.isActive === false) throw new NotFoundException('Company not found');
+
+    // Geocode pickup address strictly outside DB transaction / withTenant
+    let pickupLat: number | undefined;
+    let pickupLng: number | undefined;
+    const point = await this.geo.geocode(pickupAddress, company.country ?? undefined);
+    if (point) { pickupLat = point.lat; pickupLng = point.lng; }
+
+    const trimmedEmail = typeof body?.clientEmail === 'string' ? body.clientEmail.trim() || undefined : undefined;
+    const trimmedNotes = typeof body?.notes === 'string' ? body.notes.trim() : '';
+
+    // Create collection inside tenant RLS scope
+    const collection = await this.prisma.withTenant(id, (tx) =>
+      tx.collection.create({
+        data: {
+          companyId: id,
+          clientName,
+          clientPhone,
+          clientEmail: trimmedEmail,
+          pickupAddress,
+          notes: trimmedNotes
+            ? `[Portal] ${trimmedNotes}\nRecipient: ${recipientName} (${recipientPhone}) at ${recipientAddress}`
+            : `[Portal] Recipient: ${recipientName} (${recipientPhone}) at ${recipientAddress}`,
+          pickupLat,
+          pickupLng,
+        },
+      }),
+    );
 
     return {
       success: true,

@@ -6,28 +6,95 @@ import { PrismaService } from '../prisma/prisma.service';
 import { WebhooksService } from './webhooks.service';
 
 function makePrisma() {
-  const prisma: any = {
-    outboxEvent: {
-      create:   jest.fn().mockResolvedValue({ id: 'ob1' }),
-      findMany: jest.fn().mockResolvedValue([]),
-      update:   jest.fn().mockResolvedValue({ id: 'ob1' }),
-      // Claims succeed by default. A test that wants to prove the claim is
-      // load-bearing overrides this to { count: 0 } — "another worker got
-      // there first" — and asserts nothing was dispatched.
-      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-    },
+  let activeTenant: string | null = null;
+  let rlsStrict = false;
+  let inTx = false;
+  const bareOps: string[] = [];
+  const txOps: string[] = [];
+  const tenantsOpened: string[] = [];
+  const events: string[] = [];
+
+  const createImpl = jest.fn().mockResolvedValue({ id: 'ob1' });
+  const findManyImpl = jest.fn().mockResolvedValue([]);
+  const updateImpl = jest.fn().mockResolvedValue({ id: 'ob1' });
+  const updateManyImpl = jest.fn().mockResolvedValue({ count: 1 });
+
+  const buildClient = (bare: boolean) => {
+    const sink = bare ? bareOps : txOps;
+    return {
+      outboxEvent: {
+        create: jest.fn(async (args: any) => {
+          sink.push('outboxEvent.create');
+          if (bare && rlsStrict) throw new Error('RLS policy violated on outboxEvent.create');
+          return createImpl(args);
+        }),
+        findMany: jest.fn(async (args: any) => {
+          sink.push('outboxEvent.findMany');
+          return findManyImpl(args);
+        }),
+        update: jest.fn(async (args: any) => {
+          sink.push('outboxEvent.update');
+          if (bare && rlsStrict) throw new Error('RLS policy violated on outboxEvent.update');
+          return updateImpl(args);
+        }),
+        updateMany: jest.fn(async (args: any) => {
+          sink.push('outboxEvent.updateMany');
+          if (bare && rlsStrict) return { count: 0 };
+          return updateManyImpl(args);
+        }),
+      },
+    };
   };
-  // The claim runs inside withTenant so RLS sees the tenant. In the double,
-  // just hand the callback the same delegates — the important part is that the
-  // real code goes through withTenant at all, which tenant-context-coverage
-  // checks against the tree.
-  // tx is the client, not a delegate: the callback does tx.outboxEvent.updateMany.
-  prisma.withTenant = jest.fn((_companyId: string, fn: any) => fn(prisma));
-  return prisma as unknown as PrismaService;
+
+  const bareClient = buildClient(true);
+  const prisma: any = {
+    ...bareClient,
+    __bareOps: bareOps,
+    __txOps: txOps,
+    __tenants: tenantsOpened,
+    __events: events,
+    __inTx: () => inTx,
+    __enableRlsStrict: () => {
+      rlsStrict = true;
+    },
+    __mocks: {
+      create: createImpl,
+      findMany: findManyImpl,
+      update: updateImpl,
+      updateMany: updateManyImpl,
+    },
+    withTenant: jest.fn(async (companyId: string, fn: any) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
+      if (inTx) throw new Error('nested withTenant forbidden');
+      tenantsOpened.push(companyId);
+      const prev = activeTenant;
+      activeTenant = companyId;
+      inTx = true;
+      events.push(`tx:enter:${companyId}`);
+      try {
+        return await fn(buildClient(false));
+      } finally {
+        events.push(`tx:exit:${companyId}`);
+        inTx = false;
+        activeTenant = prev;
+      }
+    }),
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
+      if (txArg) return fn(txArg);
+      return prisma.withTenant(companyId, fn);
+    }),
+  };
+  return prisma as unknown as PrismaService & typeof prisma;
 }
 
-function makeWebhooks() {
-  return { dispatch: jest.fn().mockResolvedValue(undefined) } as unknown as WebhooksService;
+function makeWebhooks(eventsSink?: string[], isInTx?: () => boolean) {
+  return {
+    dispatch: jest.fn(async () => {
+      if (eventsSink && isInTx) eventsSink.push(`dispatch:inTx=${isInTx()}`);
+    }),
+  } as unknown as WebhooksService;
 }
 
 describe('OutboxService', () => {
@@ -37,7 +104,7 @@ describe('OutboxService', () => {
 
   beforeEach(async () => {
     prisma = makePrisma();
-    webhooks = makeWebhooks();
+    webhooks = makeWebhooks(prisma.__events, prisma.__inTx);
     const module = await Test.createTestingModule({
       providers: [
         OutboxService,
@@ -68,10 +135,14 @@ describe('OutboxService', () => {
   });
 
   describe('enqueue', () => {
-    it('writes the event with the JSON-serialised payload', async () => {
-      const id = await svc.enqueue(prisma as unknown as OutboxWriter, 'c1', 'rail.slot.allocated', { applicationNumber: 'SA-2026-00042' });
+    it('writes the event inside withTenant when called without a transaction client', async () => {
+      prisma.__enableRlsStrict();
+      const id = await svc.enqueue(undefined, 'c1', 'rail.slot.allocated', { applicationNumber: 'SA-2026-00042' });
       expect(id).toBe('ob1');
-      expect(prisma.outboxEvent.create).toHaveBeenCalledWith({
+      expect(prisma.__bareOps).toEqual([]);
+      expect(prisma.__txOps).toEqual(['outboxEvent.create']);
+      expect(prisma.__tenants).toEqual(['c1']);
+      expect(prisma.__mocks.create).toHaveBeenCalledWith({
         data: {
           companyId: 'c1',
           event: 'rail.slot.allocated',
@@ -81,79 +152,105 @@ describe('OutboxService', () => {
       });
     });
 
-    it('works with a transaction client (same shape as the Prisma service)', async () => {
+    it('still opens withTenant if a legacy caller accidentally passes the root Prisma service', async () => {
+      prisma.__enableRlsStrict();
+      const id = await svc.enqueue(prisma as unknown as OutboxWriter, 'c1', 'rail.slot.allocated', {});
+      expect(id).toBe('ob1');
+      expect(prisma.__bareOps).toEqual([]);
+      expect(prisma.__txOps).toEqual(['outboxEvent.create']);
+      expect(prisma.__tenants).toEqual(['c1']);
+    });
+
+    it('reuses a caller transaction client without opening a nested withTenant', async () => {
       const tx = { outboxEvent: { create: jest.fn().mockResolvedValue({ id: 'tx1' }) } };
       const id = await svc.enqueue(tx as unknown as OutboxWriter, 'c1', 'rail.slot.created', {});
       expect(id).toBe('tx1');
+      expect(prisma.__tenants).toEqual([]);
+      expect(tx.outboxEvent.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns null and refuses empty companyId even when given a transaction client', async () => {
+      const tx = { outboxEvent: { create: jest.fn().mockResolvedValue({ id: 'tx-bad' }) } };
+      const id = await svc.enqueue(tx as unknown as OutboxWriter, '   ', 'rail.slot.created', {});
+      expect(id).toBeNull();
+      expect(prisma.__tenants).toEqual([]);
+      expect(tx.outboxEvent.create).not.toHaveBeenCalled();
+      expect(prisma.__mocks.create).not.toHaveBeenCalled();
     });
 
     it('returns null and never throws when the insert fails', async () => {
-      (prisma.outboxEvent.create as jest.Mock).mockRejectedValueOnce(new Error('db down'));
-      const id = await svc.enqueue(prisma as unknown as OutboxWriter, 'c1', 'rail.slot.created', {});
+      prisma.__mocks.create.mockRejectedValueOnce(new Error('db down'));
+      const id = await svc.enqueue(undefined, 'c1', 'rail.slot.created', {});
       expect(id).toBeNull();
     });
   });
 
   describe('drain', () => {
-    it('dispatches due events and marks them PROCESSED', async () => {
-      (prisma.outboxEvent.findMany as jest.Mock).mockResolvedValueOnce([
+    it('claims, dispatches outside tx, and marks PROCESSED inside withTenant under Phase 2', async () => {
+      prisma.__enableRlsStrict();
+      prisma.__mocks.findMany.mockResolvedValueOnce([
         { id: 'ob1', companyId: 'c1', event: 'rail.slot.allocated', payload: '{"a":1}', attempts: 0 },
       ]);
       await svc.drain();
       expect(webhooks.dispatch).toHaveBeenCalledWith('c1', 'rail.slot.allocated', { a: 1 });
-      expect(prisma.outboxEvent.update).toHaveBeenCalledWith({
-        where: { id: 'ob1' },
+      expect(prisma.__bareOps).toEqual(['outboxEvent.findMany']);
+      expect(prisma.__txOps).toEqual(['outboxEvent.updateMany', 'outboxEvent.updateMany']);
+      expect(prisma.__tenants).toEqual(['c1', 'c1']);
+      expect(prisma.__events).toContain('dispatch:inTx=false');
+      expect(prisma.__mocks.updateMany).toHaveBeenLastCalledWith({
+        where: { id: 'ob1', companyId: 'c1' },
         data: expect.objectContaining({ status: 'PROCESSED', attempts: 1 }),
       });
     });
 
-    it('schedules a back-off retry when dispatch throws', async () => {
-      (prisma.outboxEvent.findMany as jest.Mock).mockResolvedValueOnce([
+    it('schedules a back-off retry inside withTenant when dispatch throws', async () => {
+      prisma.__enableRlsStrict();
+      prisma.__mocks.findMany.mockResolvedValueOnce([
         { id: 'ob2', companyId: 'c1', event: 'rail.slot.rejected', payload: '{}', attempts: 0 },
       ]);
       (webhooks.dispatch as jest.Mock).mockRejectedValueOnce(new Error('boom'));
       await svc.drain();
-      expect(prisma.outboxEvent.update).toHaveBeenCalledWith({
-        where: { id: 'ob2' },
+      expect(prisma.__bareOps).toEqual(['outboxEvent.findMany']);
+      expect(prisma.__txOps).toEqual(['outboxEvent.updateMany', 'outboxEvent.updateMany']);
+      expect(prisma.__mocks.updateMany).toHaveBeenLastCalledWith({
+        where: { id: 'ob2', companyId: 'c1' },
         data: expect.objectContaining({ status: 'RETRYING', attempts: 1, lastError: 'boom' }),
       });
     });
 
-    it('marks the event EXHAUSTED after 5 attempts', async () => {
-      (prisma.outboxEvent.findMany as jest.Mock).mockResolvedValueOnce([
+    it('marks the event EXHAUSTED inside withTenant after 5 attempts', async () => {
+      prisma.__enableRlsStrict();
+      prisma.__mocks.findMany.mockResolvedValueOnce([
         { id: 'ob3', companyId: 'c1', event: 'rail.slot.rejected', payload: '{}', attempts: 4 },
       ]);
       (webhooks.dispatch as jest.Mock).mockRejectedValueOnce(new Error('dead'));
       await svc.drain();
-      expect(prisma.outboxEvent.update).toHaveBeenCalledWith({
-        where: { id: 'ob3' },
+      expect(prisma.__mocks.updateMany).toHaveBeenLastCalledWith({
+        where: { id: 'ob3', companyId: 'c1' },
         data: expect.objectContaining({ status: 'EXHAUSTED', attempts: 5 }),
       });
     });
 
     it('does not dispatch an event another worker has already claimed', async () => {
-      (prisma.outboxEvent.findMany as jest.Mock).mockResolvedValueOnce([
+      prisma.__mocks.findMany.mockResolvedValueOnce([
         { id: 'ob9', companyId: 'c1', event: 'rail.slot.allocated', payload: '{"a":1}', attempts: 0 },
       ]);
-      // The claim is compare-and-set on the attempts we read. Losing it means
-      // another instance owns this row and is already POSTing it — dispatching
-      // here would deliver the same webhook twice.
-      (prisma.outboxEvent.updateMany as jest.Mock).mockResolvedValueOnce({ count: 0 });
+      prisma.__mocks.updateMany.mockResolvedValueOnce({ count: 0 });
 
       await svc.drain();
 
       expect(webhooks.dispatch).not.toHaveBeenCalled();
-      expect(prisma.outboxEvent.update).not.toHaveBeenCalled();
+      expect(prisma.__mocks.updateMany).toHaveBeenCalledTimes(1);
     });
 
     it('does nothing when no events are due', async () => {
       await svc.drain();
       expect(webhooks.dispatch).not.toHaveBeenCalled();
-      expect(prisma.outboxEvent.update).not.toHaveBeenCalled();
+      expect(prisma.__mocks.updateMany).not.toHaveBeenCalled();
     });
 
     it('survives a lookup failure without throwing', async () => {
-      (prisma.outboxEvent.findMany as jest.Mock).mockRejectedValueOnce(new Error('db gone'));
+      prisma.__mocks.findMany.mockRejectedValueOnce(new Error('db gone'));
       await expect(svc.drain()).resolves.toBeUndefined();
     });
   });

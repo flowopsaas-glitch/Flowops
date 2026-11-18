@@ -536,6 +536,11 @@ export const METHOD_SCOPE = [
     method: 'runStatusSweep',
     reason: SWEEP_REASON,
   },
+  {
+    file: 'src/webhooks/outbox.service.ts',
+    method: 'drain',
+    reason: SWEEP_REASON,
+  },
 
   // ── Public / unauthenticated surfaces: the identifier IS the secret ──────
   {
