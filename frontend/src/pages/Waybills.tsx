@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useToast } from "../components/toast-context";
 import { printWaybillLabel } from "../lib/labelPrint";
@@ -81,9 +81,13 @@ function totals(parcels: ParcelLine[]) {
 
 // --- Sub-Components (The missing pieces) ---
 
-const Field = ({ label, children }: { label: string, children: React.ReactNode }) => (
+const Field = ({ label, htmlFor, children }: { label: string; htmlFor?: string; children: React.ReactNode }) => (
   <div className="space-y-1.5">
-    <label className="text-[11px] font-bold uppercase tracking-wider text-white/50">{label}</label>
+    {htmlFor ? (
+      <label htmlFor={htmlFor} className="block text-[11px] font-bold uppercase tracking-wider text-white/50">{label}</label>
+    ) : (
+      <div className="text-[11px] font-bold uppercase tracking-wider text-white/50">{label}</div>
+    )}
     {children}
   </div>
 );
@@ -162,6 +166,15 @@ export default function Waybills() {
   const [lastSaved, setLastSaved] = useState<{ id: string; trackingNumber: string } | null>(null);
   const [isPrinting, setIsPrinting] = useState(false);
   const [customCharge, setCustomCharge] = useState<string>("");
+  const [contractQuote, setContractQuote] = useState<{
+    status: "idle" | "loading" | "matched" | "no-match" | "unavailable";
+    price: number | null;
+    rateCardId: string | null;
+    rateCardName: string | null;
+    currency: string | null;
+    breakdown?: { base: number; perKg: number };
+  }>({ status: "idle", price: null, rateCardId: null, rateCardName: null, currency: null });
+  const quoteSeqRef = useRef(0);
   const [draft, setDraft] = useState<WaybillDraft>(() => ({
     waybillNo: `WB-${Math.floor(100000 + Math.random() * 900000)}`,
     orderDate: todayISO(),
@@ -178,6 +191,75 @@ export default function Waybills() {
 
   const t = useMemo(() => totals(draft.parcels), [draft.parcels]);
 
+  // Automatic contract / lane tariff calculation via POST /rate-cards/calculate.
+  // Debounced and sequence-guarded so out-of-order responses never clobber newer inputs.
+  useEffect(() => {
+    const hasLookupInputs =
+      draft.clientContractCode.trim().length > 0 ||
+      draft.senderCity.trim().length > 0 ||
+      draft.receiverCity.trim().length > 0 ||
+      step === "BILLING";
+    if (!hasLookupInputs) return;
+
+    const seq = ++quoteSeqRef.current;
+    const timer = window.setTimeout(async () => {
+      setContractQuote((prev) => ({ ...prev, status: "loading" }));
+      try {
+        const res = await api.post("/rate-cards/calculate", {
+          weight: Number(t.chargeKg.toFixed(3)),
+          fromZone: draft.senderCity.trim() || undefined,
+          toZone: draft.receiverCity.trim() || undefined,
+          contractCode: draft.clientContractCode.trim() || undefined,
+        });
+        if (seq !== quoteSeqRef.current) return;
+        const body = (res?.data ?? res) as {
+          price?: number;
+          rateCardId?: string | null;
+          rateCardName?: string | null;
+          currency?: string | null;
+          breakdown?: { base: number; perKg: number };
+        };
+        if (body?.rateCardId) {
+          setContractQuote({
+            status: "matched",
+            price: nnum(body.price),
+            rateCardId: body.rateCardId,
+            rateCardName: body.rateCardName ?? body.rateCardId,
+            currency: body.currency ?? null,
+            breakdown: body.breakdown,
+          });
+        } else {
+          setContractQuote({
+            status: "no-match",
+            price: null,
+            rateCardId: null,
+            rateCardName: null,
+            currency: null,
+          });
+        }
+      } catch {
+        if (seq !== quoteSeqRef.current) return;
+        setContractQuote({
+          status: "unavailable",
+          price: null,
+          rateCardId: null,
+          rateCardName: null,
+          currency: null,
+        });
+      }
+    }, 180);
+
+    return () => window.clearTimeout(timer);
+  }, [draft.clientContractCode, draft.senderCity, draft.receiverCity, t.chargeKg, step]);
+
+  const standardEstimate = useMemo(() => Number((t.chargeKg * 15.5).toFixed(2)), [t.chargeKg]);
+  const quotedCharge = contractQuote.status === "matched" && contractQuote.price != null
+    ? contractQuote.price
+    : standardEstimate;
+  const parsedOverride = customCharge.trim() !== "" ? Number(customCharge) : NaN;
+  const hasValidOverride = Number.isFinite(parsedOverride) && parsedOverride >= 0;
+  const effectiveCharge = hasValidOverride ? parsedOverride : quotedCharge;
+
   // Logic for UI handling
   function set<K extends keyof WaybillDraft>(key: K, value: WaybillDraft[K]) { setDraft(d => ({ ...d, [key]: value })); }
   function setParcel(id: string, patch: Partial<ParcelLine>) {
@@ -188,6 +270,11 @@ export default function Waybills() {
 
   // ── Save Draft → POST /waybills ──────────────────────────────────────────
   async function saveDraft() {
+    if (draft.paymentType === "COD" && draft.codAmount <= 0) {
+      showToast("Enter a positive COD amount before saving a Cash on Delivery waybill.", "error");
+      setStep("DETAILS");
+      return;
+    }
     if (!draft.senderName.trim() || !draft.receiverName.trim()) {
       showToast("Please fill in Sender and Receiver names before saving.", "error");
       setStep("PARTIES");
@@ -198,9 +285,7 @@ export default function Waybills() {
       // Map UI field names to the backend Waybill schema (CreateWaybillDto)
       const senderAddress = [draft.senderAddress1, draft.senderCity].filter(Boolean).join(", ");
       const recipientAddress = [draft.receiverAddress1, draft.receiverCity].filter(Boolean).join(", ");
-      const parsedOverride = customCharge.trim() !== "" ? Number(customCharge) : NaN;
-      const estimatedCharge = parseFloat((t.chargeKg * 15.5).toFixed(2));
-      const totalAmount = Number.isFinite(parsedOverride) && parsedOverride >= 0 ? parsedOverride : estimatedCharge;
+      const totalAmount = effectiveCharge;
 
       const dimsSummary = draft.parcels
         .map((p) => `${Math.max(1, Math.floor(nnum(p.qty)))}x(${nnum(p.lengthCm)}x${nnum(p.widthCm)}x${nnum(p.heightCm)}cm)`)
@@ -342,11 +427,11 @@ export default function Waybills() {
         {/* Dynamic Content */}
         {step === "DETAILS" && (
            <div className={cn(glassCard(), "p-6 grid md:grid-cols-3 gap-6")}>
-              <Field label="Waybill Number"><input className={glassInput()} value={draft.waybillNo} onChange={e => set("waybillNo", e.target.value)}/></Field>
-              <Field label="Order Date"><input type="date" className={glassInput()} value={draft.orderDate} onChange={e => set("orderDate", e.target.value)}/></Field>
-              <Field label="Service Level">
-                <select className={glassSelect()} value={draft.serviceLevel} onChange={e => set("serviceLevel", e.target.value as WaybillDraft["serviceLevel"])}>
-                  <option>Next Day</option><option>Same Day</option><option>Economy</option>
+              <Field label="Waybill Number" htmlFor="wb-number"><input id="wb-number" className={glassInput()} value={draft.waybillNo} onChange={e => set("waybillNo", e.target.value)}/></Field>
+              <Field label="Order Date" htmlFor="wb-order-date"><input id="wb-order-date" type="date" className={glassInput()} value={draft.orderDate} onChange={e => set("orderDate", e.target.value)}/></Field>
+              <Field label="Service Level" htmlFor="wb-service-level">
+                <select id="wb-service-level" className={glassSelect()} value={draft.serviceLevel} onChange={e => set("serviceLevel", e.target.value as WaybillDraft["serviceLevel"])}>
+                  <option>Next Day</option><option>Same Day</option><option>Economy</option><option>International</option>
                 </select>
               </Field>
               <Field label="Payment Type">
@@ -356,16 +441,16 @@ export default function Waybills() {
                 </div>
               </Field>
               {draft.paymentType === "COD" && (
-                <Field label={`COD Amount (${currencySym()})`}>
-                  <input type="number" className={glassInput()} placeholder="e.g. 3499.00" value={draft.codAmount || ""} onChange={e => set("codAmount", nnum(e.target.value))}/>
+                <Field label={`COD Amount (${currencySym()})`} htmlFor="wb-cod-amount">
+                  <input id="wb-cod-amount" type="number" min="0" step="0.01" className={glassInput()} placeholder="e.g. 3499.00" value={draft.codAmount || ""} onChange={e => set("codAmount", nnum(e.target.value))}/>
                 </Field>
               )}
               <Field label="Payer Account"><div className="flex gap-2">
                 <PillButton text="Sender" active={draft.chargeSide === "SENDER"} onClick={() => set("chargeSide", "SENDER")}/>
                 <PillButton text="Receiver" active={draft.chargeSide === "RECEIVER"} onClick={() => set("chargeSide", "RECEIVER")}/>
               </div></Field>
-              <Field label="Client Contract Code (optional)"><input className={glassInput()} placeholder="Leave blank if no contract" value={draft.clientContractCode} onChange={e => set("clientContractCode", e.target.value.toUpperCase())}/></Field>
-              <Field label="Ref Number"><input className={glassInput()} placeholder="Your internal reference" value={draft.reference} onChange={e => set("reference", e.target.value)}/></Field>
+              <Field label="Client Contract Code (optional)" htmlFor="wb-contract-code"><input id="wb-contract-code" className={glassInput()} placeholder="Rate card name / contract code" value={draft.clientContractCode} onChange={e => set("clientContractCode", e.target.value.toUpperCase())}/></Field>
+              <Field label="Ref Number" htmlFor="wb-reference"><input id="wb-reference" className={glassInput()} placeholder="Your internal reference" value={draft.reference} onChange={e => set("reference", e.target.value)}/></Field>
            </div>
         )}
 
@@ -416,17 +501,45 @@ export default function Waybills() {
                 <div className="flex justify-between text-sm text-white/60"><span>Actual Weight</span><span>{t.actualKg.toFixed(2)} kg</span></div>
                 <div className="flex justify-between text-sm text-white/60"><span>Volumetric Weight</span><span>{t.volKg.toFixed(2)} kg</span></div>
                 <div className="flex justify-between text-sm text-white/60"><span>Chargeable Weight (higher of actual/vol)</span><span className="font-bold text-white">{t.chargeKg.toFixed(2)} kg</span></div>
+                {contractQuote.status === "matched" && (
+                  <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 px-3.5 py-2.5 text-xs text-emerald-200 flex items-center justify-between gap-2">
+                    <span>
+                      Contract Tariff Applied: <strong className="text-white">{contractQuote.rateCardName}</strong>
+                      {contractQuote.breakdown ? ` (Base ${moneyZAR(contractQuote.breakdown.base)} + ${moneyZAR(contractQuote.breakdown.perKg)} weight)` : ""}
+                    </span>
+                    <span className="font-bold">{moneyZAR(contractQuote.price)}</span>
+                  </div>
+                )}
+                {contractQuote.status === "loading" && (
+                  <div className="text-xs text-sky-300/80">Checking contracted rate cards…</div>
+                )}
+                {contractQuote.status === "no-match" && draft.clientContractCode.trim() && (
+                  <div className="rounded-xl border border-amber-400/20 bg-amber-400/10 px-3.5 py-2 text-xs text-amber-200">
+                    No active rate card matched contract &ldquo;{draft.clientContractCode.trim()}&rdquo; for {t.chargeKg.toFixed(2)} kg — using standard {moneyZAR(15.5)}/kg estimate.
+                  </div>
+                )}
                 <div className="border-t border-white/10 pt-3 flex justify-between items-center text-xl font-black text-sky-400">
-                  <span>Delivery Charge {customCharge.trim() !== "" ? "(Contract / Custom)" : "(Est. Tariff)"}</span>
-                  <span>{moneyZAR(customCharge.trim() !== "" && Number.isFinite(Number(customCharge)) ? Number(customCharge) : t.chargeKg * 15.5)}</span>
+                  <span>
+                    Delivery Charge{" "}
+                    {hasValidOverride
+                      ? "(Custom Override)"
+                      : contractQuote.status === "matched"
+                        ? "(Contract Tariff)"
+                        : "(Est. Tariff)"}
+                  </span>
+                  <span>{moneyZAR(effectiveCharge)}</span>
                 </div>
-                <Field label={`Override Delivery Charge (${currencySym()}) — leave blank for standard ${moneyZAR(15.5)}/kg estimate`}>
+                <Field
+                  label={`Override Delivery Charge (${currencySym()}) — leave blank for ${contractQuote.status === "matched" ? "contract quote" : `standard ${moneyZAR(15.5)}/kg estimate`}`}
+                  htmlFor="wb-custom-charge"
+                >
                   <input
+                    id="wb-custom-charge"
                     type="number"
                     min="0"
                     step="0.01"
                     className={glassInput()}
-                    placeholder={(t.chargeKg * 15.5).toFixed(2)}
+                    placeholder={quotedCharge.toFixed(2)}
                     value={customCharge}
                     onChange={(e) => setCustomCharge(e.target.value)}
                   />
@@ -436,8 +549,8 @@ export default function Waybills() {
                 )}
               </div>
               <div className="mt-4">
-                <Field label="Notes / Special Instructions">
-                  <input className={glassInput()} placeholder="e.g. Call before delivery, fragile, gate code 1234" value={draft.notes} onChange={e => set("notes", e.target.value)}/>
+                <Field label="Notes / Special Instructions" htmlFor="wb-notes">
+                  <input id="wb-notes" className={glassInput()} placeholder="e.g. Call before delivery, fragile, gate code 1234" value={draft.notes} onChange={e => set("notes", e.target.value)}/>
                 </Field>
               </div>
             </div>

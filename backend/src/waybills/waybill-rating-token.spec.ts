@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import * as fs from 'fs';
 import * as path from 'path';
-import { NotFoundException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { WaybillStatus } from '@prisma/client';
 import { WaybillsService } from './waybills.service';
 
@@ -80,6 +80,25 @@ describe('Waybill rating token is not served on row-shaped responses', () => {
 
     findFirst.mockResolvedValue(null);
     await expect(svc.findOne('wb-1', 'other-co')).rejects.toThrow(NotFoundException);
+  });
+
+  it('findOne: DRIVER role is restricted to waybills assigned to their driver record', async () => {
+    const prisma = makePrisma({
+      findFirst: jest.fn().mockResolvedValue(
+        waybillRow({ shipments: [{ id: 's-1', driverId: 'drv-1' }] }),
+      ),
+    });
+    prisma.driver = { findFirst: jest.fn().mockResolvedValue({ id: 'drv-1' }) };
+    const svc = makeService({ prisma });
+
+    const own: any = await svc.findOne('wb-1', 'co-1', { userId: 'usr-drv-1', role: 'DRIVER' });
+    expect(own.id).toBe('wb-1');
+    expect(own).not.toHaveProperty('ratingToken');
+
+    prisma.driver.findFirst.mockResolvedValueOnce({ id: 'drv-other' });
+    await expect(
+      svc.findOne('wb-1', 'co-1', { userId: 'usr-drv-other', role: 'DRIVER' }),
+    ).rejects.toThrow(ForbiddenException);
   });
 
   it('findMyDeliveries: the driver-facing active list carries no rating token', async () => {

@@ -6,6 +6,7 @@
 
 import axios from 'axios';
 import { clearDriverCaches } from './offlineDB';
+import { setDriverCurrency } from './currency';
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api/v1';
 const TOKEN_KEY = 'flowops.driver.token';
@@ -22,6 +23,7 @@ export type Driver = {
   status?: string;
   companyId: string;
   companyName?: string;
+  currency?: string;
 };
 
 export function getToken(): string | null {
@@ -45,6 +47,7 @@ export function clearSession(): void {
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(REFRESH_KEY);
   localStorage.removeItem(DRIVER_KEY);
+  setDriverCurrency(null);
   void clearDriverCaches();
 }
 
@@ -66,6 +69,7 @@ export async function login(phone: string, pin: string): Promise<Driver> {
   if (body.refresh_token) localStorage.setItem(REFRESH_KEY, body.refresh_token);
   else localStorage.removeItem(REFRESH_KEY);
   localStorage.setItem(DRIVER_KEY, JSON.stringify(driver));
+  if (driver.currency) setDriverCurrency(driver.currency);
   return driver;
 }
 
@@ -93,5 +97,6 @@ export async function fetchMe(): Promise<Driver> {
   });
   const driver = unwrap<Driver>(res.data);
   localStorage.setItem(DRIVER_KEY, JSON.stringify(driver));
+  if (driver.currency) setDriverCurrency(driver.currency);
   return driver;
 }

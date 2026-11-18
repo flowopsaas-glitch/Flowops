@@ -197,6 +197,44 @@ describe('RateCardsService — the weight band', () => {
 
     expect(out.rateCardId).toEqual('a');
   });
+
+  it('prefers exact lane card over blanket national card (case-insensitive)', async () => {
+    const h = makeHarness();
+    seedCard(h, { id: 'national', name: 'National Standard', fromZone: null, toZone: null, basePrice: 100, pricePerKg: 10 });
+    seedCard(h, { id: 'corridor', name: 'JNB-CPT Express', fromZone: 'JNB', toZone: 'CPT', basePrice: 250, pricePerKg: 12 });
+
+    const out: any = await h.svc.calculate(COMPANY, { fromZone: 'jnb', toZone: 'cpt', weight: 5 });
+
+    expect(out.rateCardId).toEqual('corridor');
+    expect(out.rateCardName).toEqual('JNB-CPT Express');
+    expect(out.price).toEqual(310);
+  });
+
+  it('falls back to blanket national card when lane does not have a dedicated corridor card', async () => {
+    const h = makeHarness();
+    seedCard(h, { id: 'national', name: 'National Standard', fromZone: null, toZone: null, basePrice: 100, pricePerKg: 10, currency: 'USD' });
+    seedCard(h, { id: 'other-lane', name: 'DBN-PLZ', fromZone: 'DBN', toZone: 'PLZ', basePrice: 500, pricePerKg: 25 });
+
+    const out: any = await h.svc.calculate(COMPANY, { fromZone: 'JNB', toZone: 'CPT', weight: 5 });
+
+    expect(out.rateCardId).toEqual('national');
+    expect(out.currency).toEqual('USD');
+    expect(out.price).toEqual(150);
+  });
+
+  it('filters strictly to contractCode when provided', async () => {
+    const h = makeHarness();
+    seedCard(h, { id: 'std', name: 'Standard', basePrice: 50, pricePerKg: 5 });
+    seedCard(h, { id: 'vip', name: 'ACME-VIP', basePrice: 120, pricePerKg: 8 });
+
+    const matched: any = await h.svc.calculate(COMPANY, { contractCode: 'acme-vip', weight: 10 });
+    expect(matched.rateCardId).toEqual('vip');
+    expect(matched.price).toEqual(200);
+
+    const missed: any = await h.svc.calculate(COMPANY, { contractCode: 'NONEXISTENT', weight: 10 });
+    expect(missed.rateCardId).toBeNull();
+    expect(missed.price).toEqual(0);
+  });
 });
 
 describe('RateCardsService — the weight argument', () => {

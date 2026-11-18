@@ -64,6 +64,7 @@ export class DriverAuthGuard implements CanActivate {
     const driver = await this.prisma.withTenant(companyId, (tx) =>
       tx.driver.findFirst({
         where: { id: payload.sub, companyId, isActive: true },
+        include: { company: { select: { name: true, currency: true } } },
       }),
     );
     if (!driver) throw new UnauthorizedException('Driver account not found or inactive');

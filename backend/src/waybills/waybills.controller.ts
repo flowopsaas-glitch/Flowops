@@ -179,11 +179,11 @@ export class WaybillsController {
   @Roles(
     UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER,
     UserRole.DISPATCH, UserRole.WAREHOUSE, UserRole.AGENT,
-    UserRole.USER,
+    UserRole.USER, UserRole.DRIVER,
   )
   @Get('waybills/:id')
   findOne(@Param('id') id: string, @CurrentUser() u: any) {
-    return this.svc.findOne(id, u.companyId);
+    return this.svc.findOne(id, u.companyId, { userId: u.id, role: u.role });
   }
 
   @Roles(
@@ -251,7 +251,7 @@ export class WaybillsController {
 
   @Roles(
     UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER,
-    UserRole.DISPATCH, UserRole.WAREHOUSE,
+    UserRole.DISPATCH, UserRole.WAREHOUSE, UserRole.DRIVER,
   )
   @Post('waybills/:id/deliver')
   @UseInterceptors(uploadConcurrency, FileInterceptor('photo', {
@@ -264,7 +264,7 @@ export class WaybillsController {
     @Body() body: RecordDeliveryDto,
     @UploadedFile() photo?: Express.Multer.File,
   ) {
-    return this.svc.recordDelivery(id, u.companyId, body, photo);
+    return this.svc.recordDelivery(id, u.companyId, body, photo, { userId: u.id, role: u.role });
   }
 
   @Roles(

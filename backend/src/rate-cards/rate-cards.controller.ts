@@ -10,6 +10,10 @@ const RATE_CARD_READ_ROLES = [
   UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER,
   UserRole.VIEWER,
 ];
+const RATE_CARD_QUOTE_ROLES = [
+  ...RATE_CARD_READ_ROLES,
+  UserRole.DISPATCH, UserRole.AGENT,
+];
 
 
 @ApiTags('Rate Cards')
@@ -31,6 +35,7 @@ export class RateCardsController {
     return this.svc.create(u.companyId, body);
   }
 
+  @Roles(...RATE_CARD_QUOTE_ROLES)
   @Post('calculate')
   calculate(@CurrentUser() u: any, @Body() body: CalculateRateDto) {
     return this.svc.calculate(u.companyId, body);

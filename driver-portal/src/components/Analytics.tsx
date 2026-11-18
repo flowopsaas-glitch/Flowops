@@ -1,22 +1,11 @@
 import { useMemo } from 'react';
 import { TrendingUp, DollarSign, CheckCircle2, Package } from 'lucide-react';
+import { formatDriverMoney } from '../services/currency';
 
 type Job = Record<string, any> & { id: string; status: string };
 
 function formatCodAmount(amount: number): string {
-  const code =
-    (typeof window !== 'undefined' && (window as unknown as { __FLOWOPS_CURRENCY__?: string }).__FLOWOPS_CURRENCY__) ||
-    (typeof localStorage !== 'undefined' && localStorage.getItem('flowops_currency')) ||
-    'ZAR';
-  try {
-    return new Intl.NumberFormat(undefined, {
-      style: 'currency',
-      currency: code,
-      maximumFractionDigits: 0,
-    }).format(amount);
-  } catch {
-    return `${code} ${amount.toFixed(0)}`;
-  }
+  return formatDriverMoney(amount, 0);
 }
 
 export default function Analytics({ jobs }: { jobs: Job[] }) {

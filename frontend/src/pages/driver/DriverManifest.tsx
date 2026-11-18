@@ -8,9 +8,23 @@ import { useToast } from "../../components/toast-context";
 import SignatureCanvas from 'react-signature-canvas';
 import BarcodeScanner from '../../components/BarcodeScanner';
 import { compressPodPhoto, queuePod, registerPodAutoSync } from '../../lib/offlinePod';
+import { errorMessageOf } from '../../components/patterns/errorMessage';
 import LanguageSwitcher from '../../components/LanguageSwitcher';
 import '../../i18n';
 const tenantCurrency = () => window.__FLOWOPS_CURRENCY__ ?? 'ZAR';
+
+/**
+ * True only for offline / transport failures or 5xx outages where retrying
+ * from the offline queue can succeed later. Any 4xx client rejection (400/403/
+ * 404/409/422) must surface immediately so the driver can fix the issue
+ * rather than sending a permanently rejected POD into localStorage.
+ */
+function isTransientNetworkOrServerError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const e = err as { response?: { status?: number }; status?: number } | null | undefined;
+  const status = e?.response?.status ?? e?.status;
+  return status == null || status >= 500;
+}
 
 type ManifestJob = {
   quantity?: number;
@@ -144,6 +158,10 @@ export default function DriverManifest() {
       showToast(`Confirm COD collection (${formatMoney(Number(job.codAmount) || 0, tenantCurrency())}) before handover.`, "error");
       return;
     }
+    if (!recipientName.trim()) {
+      showToast("Enter who received the parcel.", "error");
+      return;
+    }
     if (sigPad.current?.isEmpty()) {
       showToast(t('signature_required'), "error");
       return;
@@ -162,7 +180,7 @@ export default function DriverManifest() {
         waybillId: String(id),
         waybillNumber,
         signatureDataUrl,
-        recipient: recipientName.trim() || undefined,
+        recipient: recipientName.trim(),
         photoDataUrl: photoDataUrl ?? undefined,
         scannedCodes: scannedCodes.length ? scannedCodes : undefined,
       });
@@ -181,7 +199,7 @@ export default function DriverManifest() {
     // driver took one) travels as the `photo` file. Both are stored distinctly.
     const formData = new FormData();
     formData.append('signatureBase64', signatureDataUrl);
-    if (recipientName.trim()) formData.append('recipient', recipientName.trim());
+    formData.append('recipient', recipientName.trim());
     if (scannedCodes.length) formData.append('scannedCodes', JSON.stringify(scannedCodes));
     if (photoDataUrl) {
       const [meta, b64] = photoDataUrl.split(',');
@@ -196,23 +214,28 @@ export default function DriverManifest() {
       await api.post(`/waybills/${id}/deliver`, formData);
       showToast(t('delivery_confirmed'), "success");
       navigate('/driver/portal');
-    } catch {
-      // Network/other failure → queue offline instead of losing the POD.
-      const queued = queuePod({
-        waybillId: String(id),
-        waybillNumber,
-        signatureDataUrl,
-        recipient: recipientName.trim() || undefined,
-        photoDataUrl: photoDataUrl ?? undefined,
-        scannedCodes: scannedCodes.length ? scannedCodes : undefined,
-      });
-      showToast(
-        queued.photoDroppedForQuota
-          ? `${t('saved_offline_sync')} (photo skipped to save device storage)`
-          : t('saved_offline_sync'),
-        "success",
-      );
-      navigate('/driver/portal');
+    } catch (err) {
+      if (isTransientNetworkOrServerError(err)) {
+        // Network/5xx failure → queue offline instead of losing the POD.
+        const queued = queuePod({
+          waybillId: String(id),
+          waybillNumber,
+          signatureDataUrl,
+          recipient: recipientName.trim(),
+          photoDataUrl: photoDataUrl ?? undefined,
+          scannedCodes: scannedCodes.length ? scannedCodes : undefined,
+        });
+        showToast(
+          queued.photoDroppedForQuota
+            ? `${t('saved_offline_sync')} (photo skipped to save device storage)`
+            : t('saved_offline_sync'),
+          "success",
+        );
+        navigate('/driver/portal');
+      } else {
+        // 4xx validation / conflict / custody rejection → show inline immediately.
+        showToast(errorMessageOf(err), "error");
+      }
     } finally {
       setSubmitting(false);
     }
@@ -356,6 +379,8 @@ export default function DriverManifest() {
                {t('proof_of_delivery')}
              </h2>
              <button
+               type="button"
+               aria-label="Close signature overlay"
                onClick={() => setShowSig(false)}
                className="p-3 bg-white/5 rounded-full text-white"
              >
@@ -364,12 +389,29 @@ export default function DriverManifest() {
           </div>
 
           {/* Recipient name */}
-          <input
-            value={recipientName}
-            onChange={(e) => setRecipientName(e.target.value)}
-            placeholder="Received by (name)"
-            className="mb-4 w-full rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-white placeholder-white/30 outline-none focus:border-sky-500/50"
-          />
+          <div className="mb-4 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label htmlFor="pod-recipient-input" className="text-[11px] font-black uppercase tracking-widest text-white/45">
+                Received by
+              </label>
+              {job.recipientName && !recipientName.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setRecipientName(job.recipientName ?? '')}
+                  className="text-[11px] font-bold text-sky-400 hover:underline"
+                >
+                  Use {job.recipientName}
+                </button>
+              )}
+            </div>
+            <input
+              id="pod-recipient-input"
+              value={recipientName}
+              onChange={(e) => setRecipientName(e.target.value)}
+              placeholder="Received by (name)"
+              className="w-full rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-white placeholder-white/30 outline-none focus:border-sky-500/50"
+            />
+          </div>
 
           {/* Delivery photo capture */}
           <input

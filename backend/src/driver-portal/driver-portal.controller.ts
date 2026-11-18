@@ -75,6 +75,8 @@ export class DriverPortalController {
       id: d.id, driverId: d.id, name: d.name, phone: d.phone,
       vehicleType: d.vehicleType, vehicleReg: d.vehicleReg,
       status: d.status, companyId: d.companyId,
+      companyName: d.company?.name,
+      currency: d.company?.currency ?? 'ZAR',
     };
   }
 

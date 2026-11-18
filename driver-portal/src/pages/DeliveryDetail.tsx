@@ -4,6 +4,7 @@ import SignatureCanvas from 'react-signature-canvas';
 import { ArrowLeft, MapPin, Phone, Package, PenLine, Eraser, CheckCircle2, User, Navigation as NavIcon } from 'lucide-react';
 import api from '../services/api';
 import { cacheJobs, getCachedJobs, queueMutation } from '../services/offlineDB';
+import { formatDriverMoney } from '../services/currency';
 import PhotoCapture from '../components/PhotoCapture';
 
 /**
@@ -131,8 +132,9 @@ export default function DeliveryDetail() {
   const submitPod = async () => {
     setError('');
     if (!recipientName.trim()) { setError('Enter who received the parcel.'); return; }
+    const codDisplay = formatDriverMoney(job.codAmount);
     if (requiresCodConfirm && !codConfirmed) {
-      setError(`Confirm you collected R${Number(job.codAmount).toFixed(2)} (${codMethod}) before completing delivery.`);
+      setError(`Confirm you collected ${codDisplay} (${codMethod}) before completing delivery.`);
       return;
     }
     setSaving(true);
@@ -140,7 +142,7 @@ export default function DeliveryDetail() {
       ? sigRef.current.toDataURL('image/png')
       : undefined;
     const codNote = requiresCodConfirm
-      ? `COD collected (${codMethod}: R${Number(job.codAmount).toFixed(2)})`
+      ? `COD collected (${codMethod}: ${codDisplay})`
       : '';
     const mergedNotes = [codNote, notes.trim()].filter(Boolean).join(' · ') || undefined;
     const payload = {
@@ -239,7 +241,7 @@ export default function DeliveryDetail() {
           )}
           {Number(job.codAmount) > 0 && (
             <div className="mt-1 inline-block text-sm font-bold text-red-300 bg-red-500/15 border border-red-500/30 rounded-lg px-3 py-1">
-              Collect COD: R{Number(job.codAmount).toFixed(2)}
+              Collect COD: {formatDriverMoney(job.codAmount)}
             </div>
           )}
           {address && (
@@ -278,7 +280,7 @@ export default function DeliveryDetail() {
               <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold uppercase tracking-wider text-red-200">Cash on Delivery Required</span>
-                  <span className="text-sm font-black text-red-200">R{Number(job.codAmount).toFixed(2)}</span>
+                  <span className="text-sm font-black text-red-200">{formatDriverMoney(job.codAmount)}</span>
                 </div>
                 <div className="flex gap-1.5">
                   {(['CASH', 'DIGITAL', 'EFT'] as const).map((m) => (
@@ -301,7 +303,7 @@ export default function DeliveryDetail() {
                     onChange={(e) => setCodConfirmed(e.target.checked)}
                     className="mt-0.5 rounded border-red-400"
                   />
-                  <span>I have collected R{Number(job.codAmount).toFixed(2)} via {codMethod} from the recipient.</span>
+                  <span>I have collected {formatDriverMoney(job.codAmount)} via {codMethod} from the recipient.</span>
                 </label>
               </div>
             )}
