@@ -229,7 +229,7 @@ describe('Logistics full-stack HTTP E2E (AppModule + PostgreSQL 16 + RLS split)'
         companyId: companyA.id,
       },
     });
-    await adminDb.prisma.user.create({
+    const driverUserA2 = await adminDb.prisma.user.create({
       data: {
         email: 'driver-a2@alpha.test',
         passwordHash: pwHash,
@@ -278,6 +278,7 @@ describe('Logistics full-stack HTTP E2E (AppModule + PostgreSQL 16 + RLS split)'
         status: 'AVAILABLE',
         isActive: true,
         driverPin: pinHash,
+        userId: driverUserA2.id,
         companyId: companyA.id,
         currentKm: 15_000,
         nextServiceKm: 45_000,
@@ -287,6 +288,7 @@ describe('Logistics full-stack HTTP E2E (AppModule + PostgreSQL 16 + RLS split)'
         backgroundCheckExpiry: nextYear,
       },
     });
+    expect(driverA2.id).not.toBe(driverA1.id);
     await adminDb.prisma.driver.create({
       data: {
         name: 'Grace BetaDriver',

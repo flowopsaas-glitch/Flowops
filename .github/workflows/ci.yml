@@ -611,7 +611,39 @@ jobs:
           retention-days: 14
 
       - name: E2E tests
-        run: npm run test:e2e --if-present
+        id: e2e-tests
+        shell: bash
+        run: |
+          set +e
+          npm run test:e2e -- --json --outputFile e2e-report.json 2>&1 | tee e2e-tests.log
+          status=${PIPESTATUS[0]}
+          node scripts/ci-test-summary.mjs e2e-report.json e2e
+          summary_status=$?
+          if [ "$status" -ne 0 ]; then
+            node scripts/ci-annotate-failures.mjs e2e-report.json "E2E suite" "ci/e2e-log"
+            exit "$status"
+          fi
+          exit "$summary_status"
+
+      - name: Publish E2E failure log
+        if: failure() && steps.e2e-tests.outcome == 'failure'
+        working-directory: ${{ github.workspace }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f backend/e2e-tests.log ]; then
+            echo "No E2E log was written - nothing to publish."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --detach
+          git checkout -B ci/e2e-log
+          mkdir -p ci/logs
+          cp backend/e2e-tests.log ci/logs/e2e-tests.log
+          git add -f ci/logs/e2e-tests.log
+          git commit -m "chore(ci): e2e failure log from ${GITHUB_SHA}"
+          git push --force origin ci/e2e-log
 
       # The database-backed integration suite runs against the database the
       # migrations above built — no `db push`, so an incomplete migration fails
@@ -625,6 +657,7 @@ jobs:
       # as annotations (see scripts/ci-annotate-failures.mjs) and as the raw
       # log on the ci/integration-log scratch branch.
       - name: Integration tests (PostgreSQL)
+        id: integration-tests
         shell: bash
         run: |
           set +e
@@ -639,7 +672,7 @@ jobs:
           exit "$summary_status"
 
       - name: Publish integration failure log
-        if: failure()
+        if: failure() && steps.integration-tests.outcome == 'failure'
         working-directory: ${{ github.workspace }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -830,6 +863,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [detect, frontend, backend]
     if: needs.detect.outputs.has_backend == 'true'
+    permissions:
+      contents: write # only to publish live E2E failure logs to a scratch branch
 
     services:
       postgres:
@@ -945,7 +980,43 @@ jobs:
           done
           curl -fsS http://127.0.0.1:3000/health >/dev/null
 
-          (cd frontend && npx playwright test --config=playwright.live.config.ts)
+          set +e
+          (cd frontend && npx playwright test --config=playwright.live.config.ts) 2>&1 | tee backend/fullstack-playwright.log
+          pw_status=${PIPESTATUS[0]}
+          set -e
+          if [ "$pw_status" -ne 0 ]; then
+            node -e '
+              const fs = require("fs");
+              const esc = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+              const tail = (p) => fs.existsSync(p) ? fs.readFileSync(p, "utf8").trim().split("\n").slice(-25).join("\n") : "";
+              const pw = tail("backend/fullstack-playwright.log");
+              const be = tail("backend/fullstack-backend.log");
+              if (pw) console.log("::error::" + esc("Playwright live E2E failed (ci/fullstack-e2e-log):\n" + pw));
+              if (be) console.log("::error::" + esc("Live backend log tail:\n" + be));
+            '
+            exit "$pw_status"
+          fi
+
+      - name: Publish fullstack E2E failure log
+        if: failure()
+        working-directory: ${{ github.workspace }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f backend/fullstack-backend.log ] && [ ! -f backend/fullstack-playwright.log ]; then
+            echo "No live E2E logs were written - nothing to publish."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --detach
+          git checkout -B ci/fullstack-e2e-log
+          mkdir -p ci/logs
+          [ -f backend/fullstack-backend.log ] && cp backend/fullstack-backend.log ci/logs/fullstack-backend.log || true
+          [ -f backend/fullstack-playwright.log ] && cp backend/fullstack-playwright.log ci/logs/fullstack-playwright.log || true
+          git add -f ci/logs/
+          git commit -m "chore(ci): fullstack E2E failure log from ${GITHUB_SHA}"
+          git push --force origin ci/fullstack-e2e-log
 
       - name: Upload live E2E logs and Playwright report
         if: always()
@@ -954,6 +1025,7 @@ jobs:
           name: fullstack-e2e-artifacts
           path: |
             backend/fullstack-backend.log
+            backend/fullstack-playwright.log
             frontend/playwright-report/
             frontend/test-results/
           retention-days: 7
