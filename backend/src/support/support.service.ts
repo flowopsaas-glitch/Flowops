@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
@@ -148,53 +148,63 @@ export class SupportService {
   // ── Escalation → persisted ticket ──────────────────────────────────────────
   async createTicket(companyId: string, user: any, dto: CreateTicketDto) {
     await this.assertEntitled(companyId);
-    const ticket = await (this.prisma as any).supportTicket.create({
-      data: {
-        companyId,
-        subject: dto.subject.slice(0, 160),
-        message: dto.message,
-        priority: dto.priority || 'normal',
-        category: dto.category || null,
-        raisedById: user?.id || null,
-        raisedByName: user?.name || user?.email || null,
-        transcript: dto.transcript ?? null,
-        aiSummary: dto.aiSummary || null,
-        status: 'OPEN',
-      },
-    });
+    const subject = (dto.subject ?? '').trim();
+    const message = (dto.message ?? '').trim();
+    if (!subject || !message) {
+      throw new BadRequestException('Ticket subject and message are required');
+    }
+    // Keep entitlement check outside `withTenant`; wrap the insert so
+    // `support_tickets` (`FORCE ROW LEVEL SECURITY` WITH CHECK) sees `app.company_id`.
+    const ticket = await this.prisma.withTenant(companyId, (tx) =>
+      tx.supportTicket.create({
+        data: {
+          companyId,
+          subject: subject.slice(0, 160),
+          message,
+          priority: dto.priority || 'normal',
+          category: dto.category || null,
+          raisedById: user?.id || null,
+          raisedByName: user?.name || user?.email || null,
+          transcript: dto.transcript ?? null,
+          aiSummary: dto.aiSummary || null,
+          status: 'OPEN',
+        },
+      }),
+    );
     this.logger.log(`📨 Support ticket ${ticket.id} opened for company ${companyId}`);
     return ticket;
   }
 
   async listTickets(companyId: string, status?: string) {
     await this.assertEntitled(companyId);
+    const normalizedStatus = status?.trim() ? status.trim().toUpperCase() : undefined;
+    if (normalizedStatus && !['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED'].includes(normalizedStatus)) {
+      throw new BadRequestException('status must be one of OPEN, IN_PROGRESS, RESOLVED, CLOSED');
+    }
     const where: any = { companyId };
-    if (status) where.status = status;
-    return (this.prisma as any).supportTicket.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 });
+    if (normalizedStatus) where.status = normalizedStatus;
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.supportTicket.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 }),
+    );
   }
 
   async updateTicket(companyId: string, id: string, dto: UpdateTicketDto) {
     await this.assertEntitled(companyId);
-    const existing = await (this.prisma as any).supportTicket.findFirst({ where: { id, companyId }, select: { id: true } });
-    if (!existing) throw new NotFoundException('Ticket not found');
-    // The write goes inside the tenant context, not merely after a read that
-    // proved ownership. Spelled out on smart-routing#update; it matters more
-    // here. support_tickets carries a customer's own words about a problem
-    // with their freight, and the check above is the only thing standing
-    // between one tenant's ticket id and another tenant's ticket. Inside the
-    // context Postgres re-checks it on the UPDATE itself, so the id in the URL
-    // cannot reach a row this tenant does not own even if the check above is
-    // ever removed.
+    // Keep both the ownership check and the update inside ONE `withTenant`
+    // transaction so `support_tickets` (`FORCE ROW LEVEL SECURITY`) checks
+    // `app.company_id` on both statements without TOCTOU drift.
     try {
-      return await this.prisma.withTenant(companyId, (tx) =>
-        (tx as any).supportTicket.update({
+      return await this.prisma.withTenant(companyId, async (tx) => {
+        const existing = await tx.supportTicket.findFirst({ where: { id, companyId }, select: { id: true } });
+        if (!existing) throw new NotFoundException('Ticket not found');
+        return tx.supportTicket.update({
           where: { id },
           data: {
             ...(dto.status ? { status: dto.status } : {}),
             ...(dto.resolution !== undefined ? { resolution: dto.resolution } : {}),
           },
-        }),
-      );
+        });
+      });
     } catch (error) {
       // Under RLS a row this tenant cannot see is indistinguishable from one
       // that does not exist, and Prisma reports both as P2025. Answering
