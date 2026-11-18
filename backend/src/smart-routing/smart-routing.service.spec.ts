@@ -108,6 +108,10 @@ function makePrisma() {
       txLog.push(ops);
       return fn(client(ops));
     }),
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
+      if (txArg) return fn(txArg);
+      return prisma.withTenant(companyId, fn);
+    }),
     __plans: plans,
     __tenants: tenants,
     __txLog: txLog,
@@ -180,6 +184,20 @@ describe('SmartRoutingService — the plan list is read inside the tenant contex
     seed(prisma);
 
     await build(prisma).findOne('plan-1', COMPANY);
+
+    expect(prisma.__tenants).toEqual([COMPANY]);
+    expect(prisma.__txLog).toEqual([['findFirst']]);
+    expect(prisma.__bareOps).toEqual([]);
+  });
+
+  it('findOne reuses the caller transaction without opening a second context', async () => {
+    const prisma = makePrisma();
+    seed(prisma);
+
+    await prisma.withTenant(COMPANY, async (tx: any) => {
+      const plan = await build(prisma).findOne('plan-1', COMPANY, tx);
+      expect(plan.id).toBe('plan-1');
+    });
 
     expect(prisma.__tenants).toEqual([COMPANY]);
     expect(prisma.__txLog).toEqual([['findFirst']]);

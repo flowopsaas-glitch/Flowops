@@ -77,8 +77,10 @@ function makeService() {
     return out;
   };
 
+  const bare = client(bareOps);
+
   const prisma: any = {
-    ...models,
+    ...bare,
     withTenant: jest.fn(async (companyId: string, fn: any) => {
       opened.push(companyId);
       return fn(client(txOps));
@@ -201,10 +203,10 @@ describe('MarketTrendsService — the counts are read on the tenant’s connecti
 
     await svc.getMarketTrends(COMPANY);
 
-    // One context, not one per count: the two numbers are halves of the same
-    // figure, and taking them from two connections lets them disagree.
+    // One context, not one per count: both tenant-scoped counts ran inside
+    // `withTenant`, while only the platform `company` lookup touched bare.
     expect(prisma.__opened).toEqual([COMPANY]);
     expect(prisma.__txOps.sort()).toEqual(['driver.count', 'waybill.count']);
-    expect(prisma.__bareOps).toEqual([]);
+    expect(prisma.__bareOps).toEqual(['company.findUnique']);
   });
 });

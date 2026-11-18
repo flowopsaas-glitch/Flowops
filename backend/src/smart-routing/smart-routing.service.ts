@@ -75,19 +75,19 @@ export class SmartRoutingService {
    * connection and writing on another.
    */
   async findOne(id: string, companyId: string, tx?: Prisma.TransactionClient) {
-    const run = (db: Prisma.TransactionClient) => db.routePlan.findFirst({ where: { id, companyId } });
-    const plan = tx ? await run(tx) : await this.prisma.withTenant(companyId, run);
+    const plan = await this.prisma.scoped(companyId, tx, (db) =>
+      db.routePlan.findFirst({ where: { id, companyId } }),
+    );
     if (!plan) throw new NotFoundException('Route plan not found');
     return plan;
   }
 
   async update(id: string, companyId: string, dto: UpdateRoutePlanDto) {
-    // ONE context for the ownership check and the write. The review of #591
-    // noted these were two connections: `findOne` proved "this was your plan"
-    // at one instant and the UPDATE was re-checked at a later one. Folding them
-    // together closes that window and halves the connections — the read and the
-    // write now see the same snapshot, and RLS re-checks ownership on the
-    // UPDATE either way.
+    // ONE tenant context / transaction for the ownership check and the write.
+    // The review of #591 noted these were two connections: `findOne` proved
+    // ownership in one transaction and the UPDATE was re-checked in a second.
+    // Folding them together halves the connections and lets RLS re-check
+    // ownership at UPDATE time inside the same transaction.
     return this.prisma.withTenant(companyId, async (tx) => {
       // Deliberately discarding the row: this is an existence and ownership
       // check, and `findOne` throws 404 when the id is not this tenant's.

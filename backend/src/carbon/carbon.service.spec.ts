@@ -362,8 +362,11 @@ describe('CarbonService — the report is read on the tenant’s connection', ()
   });
 
   it('getFleetReport reads inside the tenant context, and nowhere else', async () => {
+    const rows = [waybill('wb-1', 'A'), waybill('wb-2', 'B')];
     const prisma = withContext({
-      waybill: { findMany: async () => [waybill('wb-1', 'A')] },
+      waybill: {
+        findMany: async ({ where }: any) => rows.filter((r) => r.companyId === where?.companyId),
+      },
     });
 
     const report = await new CarbonService(prisma as never).getFleetReport('A');

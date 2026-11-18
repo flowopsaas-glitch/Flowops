@@ -56,11 +56,10 @@ export class MarketTrendsService {
       select: { name: true, plan: true, city: true, country: true },
     });
 
-    // ONE context for both counts. They are the two halves of one number —
-    // this tenant's share of the market — and taking them from two connections
-    // lets them disagree: a waybill committed between the two would be counted
-    // in one and not the other. Under Phase 2 both would return zero anyway,
-    // because a contextless connection matches no rows.
+    // ONE tenant context for both counts so they share `app.company_id` and a
+    // single pooled connection instead of opening two contexts (dispatched
+    // concurrently on that connection). Under Phase 2 both would return zero on
+    // a contextless connection anyway.
     const [waybillCount, driverCount] = await this.prisma.withTenant(companyId, (tx) =>
       Promise.all([
         tx.waybill.count({ where: { companyId } }),
