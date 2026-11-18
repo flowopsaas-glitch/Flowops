@@ -97,7 +97,7 @@ describe('request identity carries no credentials', () => {
               sink.push('user.findFirst');
               return findImpl(args, bare);
             }),
-            update: jest.fn(async (args: any) => {
+            update: jest.fn(async (_args: any) => {
               sink.push('user.update');
               return row;
             }),

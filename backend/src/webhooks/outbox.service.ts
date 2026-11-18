@@ -76,7 +76,7 @@ export class OutboxService {
         Boolean(db) &&
         db !== (this.prisma as unknown) &&
         typeof (db as { withTenant?: unknown }).withTenant !== 'function';
-      const txArg = isTxClient ? (db as Prisma.TransactionClient) : undefined;
+      const txArg = isTxClient ? (db as unknown as Prisma.TransactionClient) : undefined;
       const row = await this.prisma.scoped(companyId, txArg, (client) =>
         client.outboxEvent.create({
           data: {
