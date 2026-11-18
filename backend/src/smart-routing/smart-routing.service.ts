@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { claimTransition } from '../common/state-transition';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateRoutePlanDto, UpdateRoutePlanDto } from './dto/smart-routing.dto';
@@ -22,24 +23,29 @@ export class SmartRoutingService {
     const optimizedStops = await this.optimizeStopOrder(dto.stops);
     const metrics = this.calculateRouteMetrics(optimizedStops);
 
-    const plan = await this.prisma.routePlan.create({
-      data: {
-        companyId,
-        name: dto.name || `Route ${new Date().toLocaleDateString()}`,
-        status: 'DRAFT',
-        vehicleId: dto.vehicleId,
-        driverId: dto.driverId,
-        stops: optimizedStops as any,
-        totalStops: dto.stops.length,
-        routeCoordinates: optimizedStops.map((s: any) => ({ lat: s.lat, lng: s.lng })) as any,
-        estimatedTime: metrics.totalTime,
-        estimatedDistance: metrics.totalDistance,
-        scheduledDate: dto.scheduledDate ? new Date(dto.scheduledDate) : null,
-        vehicleCapacity: dto.vehicleCapacity,
-      },
-    });
-
-    return plan;
+    // Inside the context from the start. A create writes the companyId into the
+    // row, so it cannot read or write another tenant's data — but it lands on a
+    // connection with no app.company_id set, and under Phase 2 the INSERT is
+    // checked against the tenant policy like every other statement. A context
+    // that is opened for the write and not for the read is the same context.
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.routePlan.create({
+        data: {
+          companyId,
+          name: dto.name || `Route ${new Date().toLocaleDateString()}`,
+          status: 'DRAFT',
+          vehicleId: dto.vehicleId,
+          driverId: dto.driverId,
+          stops: optimizedStops as any,
+          totalStops: dto.stops.length,
+          routeCoordinates: optimizedStops.map((s: any) => ({ lat: s.lat, lng: s.lng })) as any,
+          estimatedTime: metrics.totalTime,
+          estimatedDistance: metrics.totalDistance,
+          scheduledDate: dto.scheduledDate ? new Date(dto.scheduledDate) : null,
+          vehicleCapacity: dto.vehicleCapacity,
+        },
+      }),
+    );
   }
 
   async findAll(companyId: string, query?: { status?: string; driverId?: string; date?: string }) {
@@ -54,53 +60,59 @@ export class SmartRoutingService {
       };
     }
 
-    return this.prisma.routePlan.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.routePlan.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
   }
 
-  async findOne(id: string, companyId: string) {
-    const plan = await this.prisma.routePlan.findFirst({ where: { id, companyId } });
+  /**
+   * `tx` is the caller's transaction when it has one. The lifecycle methods
+   * below read the plan, decide, and then write — three steps of one decision —
+   * so they open ONE context and hand it here rather than reading on one
+   * connection and writing on another.
+   */
+  async findOne(id: string, companyId: string, tx?: Prisma.TransactionClient) {
+    const plan = await this.prisma.scoped(companyId, tx, (db) =>
+      db.routePlan.findFirst({ where: { id, companyId } }),
+    );
     if (!plan) throw new NotFoundException('Route plan not found');
     return plan;
   }
 
   async update(id: string, companyId: string, dto: UpdateRoutePlanDto) {
-    await this.findOne(id, companyId);
+    // ONE tenant context / transaction for the ownership check and the write.
+    // The review of #591 noted these were two connections: `findOne` proved
+    // ownership in one transaction and the UPDATE was re-checked in a second.
+    // Folding them together halves the connections and lets RLS re-check
+    // ownership at UPDATE time inside the same transaction.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      // Deliberately discarding the row: this is an existence and ownership
+      // check, and `findOne` throws 404 when the id is not this tenant's.
+      await this.findOne(id, companyId, tx);
 
-    const data: any = {};
-    if (dto.name) data.name = dto.name;
-    if (dto.vehicleId) data.vehicleId = dto.vehicleId;
-    if (dto.driverId) data.driverId = dto.driverId;
-    if (dto.status) data.status = dto.status;
+      const data: any = {};
+      if (dto.name) data.name = dto.name;
+      if (dto.vehicleId) data.vehicleId = dto.vehicleId;
+      if (dto.driverId) data.driverId = dto.driverId;
+      if (dto.status) data.status = dto.status;
 
-    if (dto.stops) {
-      const optimizedStops = await this.optimizeStopOrder(dto.stops);
-      const metrics = this.calculateRouteMetrics(optimizedStops);
-      data.stops = optimizedStops as any;
-      data.totalStops = dto.stops.length;
-      data.routeCoordinates = optimizedStops.map((s: any) => ({ lat: s.lat, lng: s.lng })) as any;
-      data.estimatedTime = metrics.totalTime;
-      data.estimatedDistance = metrics.totalDistance;
-    }
+      // Pure arithmetic — no query and no network. Safe to run inside the
+      // transaction, and cheaper than a second round trip.
+      if (dto.stops) {
+        const optimizedStops = await this.optimizeStopOrder(dto.stops);
+        const metrics = this.calculateRouteMetrics(optimizedStops);
+        data.stops = optimizedStops as any;
+        data.totalStops = dto.stops.length;
+        data.routeCoordinates = optimizedStops.map((s: any) => ({ lat: s.lat, lng: s.lng })) as any;
+        data.estimatedTime = metrics.totalTime;
+        data.estimatedDistance = metrics.totalDistance;
+      }
 
-    // Written inside the tenant context, not merely after a read that proved
-    // ownership. The two are not the same claim:
-    //
-    // `findOne` above answers "this was your plan" as of its own snapshot. The
-    // write then went back to `this.prisma` — a connection with no
-    // app.company_id set — and updated by id alone. Today that succeeds,
-    // because rls_strict is off and the policy steps aside for a contextless
-    // connection. Turn Phase 2 on and the same statement matches zero rows and
-    // Prisma raises P2025: a route plan edit that starts returning 500s on the
-    // day isolation is actually switched on.
-    //
-    // The context is also what closes the gap between the read and the write.
-    // Ownership established at one instant and applied at a later one is a
-    // claim about a row that may have changed hands in between; RLS re-checks
-    // it at the moment it matters.
-    return this.prisma.withTenant(companyId, (tx) => tx.routePlan.update({ where: { id }, data }));
+      return tx.routePlan.update({ where: { id }, data });
+    });
   }
 
   /**
@@ -116,75 +128,81 @@ export class SmartRoutingService {
    * See src/common/state-transition.ts.
    */
   async activatePlan(id: string, companyId: string) {
-    const plan = await this.findOne(id, companyId);
-    if (plan.status !== 'DRAFT') {
-      throw new BadRequestException('Only draft plans can be activated');
-    }
-    const startTime = new Date();
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+    // Read, decide and write on ONE connection. Split across two, the status
+    // check is a claim about one snapshot and the compare-and-set below is a
+    // claim about a different one — the plan could change status between them,
+    // and the guard would be racing a state it had already left behind.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const plan = await this.findOne(id, companyId, tx);
+      if (plan.status !== 'DRAFT') {
+        throw new BadRequestException('Only draft plans can be activated');
+      }
+      const startTime = new Date();
+      await claimTransition(
         () =>
           tx.routePlan.updateMany({
             where: { id, companyId, status: 'DRAFT' },
             data: { status: 'ACTIVE', startTime },
           }),
         'Plan was activated by someone else.',
-      ),
-    );
-    return this.findOne(id, companyId);
+      );
+      return this.findOne(id, companyId, tx);
+    });
   }
 
   async completePlan(id: string, companyId: string) {
-    const plan = await this.findOne(id, companyId);
-    if (plan.status !== 'ACTIVE') {
-      throw new BadRequestException('Only active plans can be completed');
-    }
-    const startTime = plan.startTime || plan.createdAt;
-    const actualTime = (Date.now() - startTime.getTime()) / 60000; // minutes
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const plan = await this.findOne(id, companyId, tx);
+      if (plan.status !== 'ACTIVE') {
+        throw new BadRequestException('Only active plans can be completed');
+      }
+      const startTime = plan.startTime || plan.createdAt;
+      const actualTime = (Date.now() - startTime.getTime()) / 60000; // minutes
 
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+      await claimTransition(
         () =>
           tx.routePlan.updateMany({
             where: { id, companyId, status: 'ACTIVE' },
             data: { status: 'COMPLETED', endTime: new Date(), actualTime },
           }),
         'Plan was completed by someone else.',
-      ),
-    );
-    return { ...plan, status: 'COMPLETED', endTime: new Date(), actualTime };
+      );
+      return { ...plan, status: 'COMPLETED', endTime: new Date(), actualTime };
+    });
   }
 
   async cancelPlan(id: string, companyId: string) {
-    const plan = await this.findOne(id, companyId);
-    if (plan.status === 'COMPLETED') {
-      throw new BadRequestException('Cannot cancel a completed plan');
-    }
-    await this.prisma.withTenant(companyId, (tx) =>
-      claimTransition(
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const plan = await this.findOne(id, companyId, tx);
+      if (plan.status === 'COMPLETED') {
+        throw new BadRequestException('Cannot cancel a completed plan');
+      }
+      await claimTransition(
         () =>
           tx.routePlan.updateMany({
             where: { id, companyId, status: { not: 'COMPLETED' } },
             data: { status: 'CANCELLED' },
           }),
         'Plan was cancelled by someone else.',
-      ),
-    );
-    return { ...plan, status: 'CANCELLED' };
+      );
+      return { ...plan, status: 'CANCELLED' };
+    });
   }
 
   async getSchedule(companyId: string, date: string) {
     const targetDate = new Date(date);
-    return this.prisma.routePlan.findMany({
-      where: {
-        companyId,
-        scheduledDate: {
-          gte: new Date(targetDate.setHours(0, 0, 0, 0)),
-          lt: new Date(targetDate.setHours(23, 59, 59, 999)),
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.routePlan.findMany({
+        where: {
+          companyId,
+          scheduledDate: {
+            gte: new Date(targetDate.setHours(0, 0, 0, 0)),
+            lt: new Date(targetDate.setHours(23, 59, 59, 999)),
+          },
         },
-      },
-      orderBy: { startTime: 'asc' },
-    });
+        orderBy: { startTime: 'asc' },
+      }),
+    );
   }
 
   private async optimizeStopOrder(stops: any[]): Promise<any[]> {

@@ -56,8 +56,16 @@ export class MarketTrendsService {
       select: { name: true, plan: true, city: true, country: true },
     });
 
-    const waybillCount = await this.prisma.waybill.count({ where: { companyId } });
-    const driverCount = await this.prisma.driver.count({ where: { companyId } });
+    // ONE tenant context for both counts so they share `app.company_id` and a
+    // single pooled connection instead of opening two contexts (dispatched
+    // concurrently on that connection). Under Phase 2 both would return zero on
+    // a contextless connection anyway.
+    const [waybillCount, driverCount] = await this.prisma.withTenant(companyId, (tx) =>
+      Promise.all([
+        tx.waybill.count({ where: { companyId } }),
+        tx.driver.count({ where: { companyId } }),
+      ]),
+    );
 
     if (groqApiKey) {
       return this.fetchAITrends(groqApiKey, company, { waybillCount, driverCount }, query);

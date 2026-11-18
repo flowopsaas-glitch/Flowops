@@ -54,14 +54,40 @@ function makePrisma(seed: any[] = []) {
     ),
   };
 
+  /**
+   * Two clients over ONE row set: a bare one and a transaction one.
+   *
+   * Handing `prisma` back as the transaction client — the obvious thing, and
+   * what this double used to do — makes a read inside the context and one
+   * around it the same call on the same object. The suite then lies in both
+   * directions: it cannot tell a scoped operation from a bare one, so a mutant
+   * that moves an operation outside the context survives every assertion about
+   * rows or tenants. Each client records the operations issued through it.
+   */
+  const bareOps: string[] = [];
+  const txOps: string[] = [];
+
+  const client = (sink: string[]) => {
+    const out: any = {};
+    for (const [op, impl] of Object.entries(driverPushSubscription)) {
+      out[op] = jest.fn(async (...args: any[]) => {
+        sink.push(`driverPushSubscription.${op}`);
+        return (impl as any)(...args);
+      });
+    }
+    return { driverPushSubscription: out };
+  };
+
+  const bare = client(bareOps);
+
   const prisma: any = {
-    driverPushSubscription,
+    ...bare,
     withTenant: jest.fn(async (companyId: string, fn: any) => {
       if (typeof companyId !== 'string' || companyId.trim() === '') {
         throw new Error('withTenant requires a non-empty companyId');
       }
       tenants.push(companyId);
-      return fn(prisma);
+      return fn(client(txOps));
     }),
     scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
       if (typeof companyId !== 'string' || companyId.trim() === '') {
@@ -72,7 +98,7 @@ function makePrisma(seed: any[] = []) {
     }),
   };
 
-  return { driverPushSubscription, __subs: subs, __tenants: tenants, prisma };
+  return { driverPushSubscription, __subs: subs, __tenants: tenants, __bareOps: bareOps, __txOps: txOps, prisma };
 }
 
 const build = (prisma: any, vapid = true) => {
@@ -121,6 +147,20 @@ describe('PushService — a driver may only remove their own subscription', () =
     // opposite of what the test name says — worth the note, because it would
     // have passed against a correct implementation for the wrong reason.)
     expect(h.__subs.map((s: any) => s.driverId)).toEqual([DRIVER_A, DRIVER_B]);
+  });
+
+  it('removes it on a connection that has the tenant set', async () => {
+    // A subscription that cannot be removed is a device that keeps receiving
+    // another tenant's dispatch notifications. Under Phase 2 a delete on a
+    // contextless connection matches zero rows and silently removes nothing.
+    const h = makePrisma([sub()]);
+    await build(h.prisma).removeSubscription(DRIVER_A, COMPANY, 'https://push.example/abc');
+
+    expect(h.__tenants).toEqual([COMPANY]);
+    // ...and the delete was issued on that connection, not on the bare client.
+    expect(h.__txOps).toEqual(['driverPushSubscription.deleteMany']);
+    expect(h.__bareOps).toEqual([]);
+    expect(h.__subs).toHaveLength(0);
   });
 
   it('cannot remove a subscription from another tenant', async () => {

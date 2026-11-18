@@ -221,15 +221,22 @@ export class CarbonService {
    * Calculate CO2 for a specific waybill (uses geocoded coordinates for distance).
    */
   async calculateWaybill(waybillId: string, companyId: string): Promise<CarbonCalculation> {
-    const wb = await this.prisma.waybill.findFirst({
-      where: { id: waybillId, companyId },
-      select: {
-        id: true, trackingNumber: true, weight: true,
-        senderLat: true, senderLng: true,
-        recipientLat: true, recipientLng: true,
-        shipments: { select: { driver: { select: { vehicleType: true } } }, take: 1 },
-      },
-    });
+    // Inside the context: the id in the request must not be a way to ask about
+    // someone else's waybill. The where clause names companyId, but under
+    // Phase 2 a contextless connection matches zero rows whatever the clause
+    // says — so without this the calculation 404s for every tenant, and with
+    // it the database is what enforces the boundary.
+    const wb = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: {
+          id: true, trackingNumber: true, weight: true,
+          senderLat: true, senderLng: true,
+          recipientLat: true, recipientLng: true,
+          shipments: { select: { driver: { select: { vehicleType: true } } }, take: 1 },
+        },
+      }),
+    );
 
     if (!wb) throw new Error('Waybill not found');
 
@@ -253,20 +260,22 @@ export class CarbonService {
   async getFleetReport(companyId: string, days = 30): Promise<FleetCarbonReport> {
     const since = new Date(Date.now() - days * 86_400_000);
 
-    const waybills = await this.prisma.waybill.findMany({
-      where: {
-        companyId,
-        createdAt: { gte: since },
-        status: { in: ['DELIVERED', 'COLLECTED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'] },
-      },
-      select: {
-        id: true, weight: true,
-        senderLat: true, senderLng: true,
-        recipientLat: true, recipientLng: true,
-        createdAt: true,
-        shipments: { select: { driver: { select: { vehicleType: true } } }, take: 1 },
-      },
-    });
+    const waybills = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findMany({
+        where: {
+          companyId,
+          createdAt: { gte: since },
+          status: { in: ['DELIVERED', 'COLLECTED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY'] },
+        },
+        select: {
+          id: true, weight: true,
+          senderLat: true, senderLng: true,
+          recipientLat: true, recipientLng: true,
+          createdAt: true,
+          shipments: { select: { driver: { select: { vehicleType: true } } }, take: 1 },
+        },
+      }),
+    );
 
     let totalCo2 = 0;
     let totalDist = 0;

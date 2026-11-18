@@ -96,9 +96,15 @@ export class PushService {
    */
   async removeSubscription(driverId: string, companyId: string, endpoint: string) {
     if (!endpoint) return { ok: true, removed: 0 };
-    const res = await this.prisma.driverPushSubscription.deleteMany({
-      where: { endpoint, driverId, companyId },
-    });
+    // Inside the context. A delete by id on a connection with no
+    // app.company_id succeeds today and matches zero rows the day Phase 2 turns
+    // rls_strict on — and a subscription that cannot be removed is a device
+    // that keeps receiving another tenant's dispatch notifications.
+    const res = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driverPushSubscription.deleteMany({
+        where: { endpoint, driverId, companyId },
+      }),
+    );
     return { ok: true, removed: res.count };
   }
 
