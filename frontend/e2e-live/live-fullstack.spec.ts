@@ -20,7 +20,7 @@ test.describe("Live full-stack browser-to-Postgres logistics E2E", () => {
 
     // Confirm Rate Cards page loads live seeded contract card from PostgreSQL 16
     await page.goto("/rate-cards");
-    await expect(page.getByText("ACME-CORRIDOR")).toBeVisible({ timeout: 15000 });
+    await expect(page.getByRole("cell", { name: "ACME-CORRIDOR" })).toBeVisible({ timeout: 15000 });
 
     // Navigate to Waybills -> trigger real DB rate-cards/calculate -> save real COD waybill
     await page.goto("/waybills");
@@ -41,8 +41,8 @@ test.describe("Live full-stack browser-to-Postgres logistics E2E", () => {
 
     // Check Billing & AI tab receives real DB calculation (base 120 + 2.5kg * 25 = 182.50)
     await page.getByRole("button", { name: /Billing & AI/i }).click();
-    await expect(page.getByText(/Contract Tariff Applied:/i)).toBeVisible({ timeout: 15000 });
-    await expect(page.getByText("ACME-CORRIDOR", { exact: true })).toBeVisible();
+    await expect(page.getByText(/Contract Tariff Applied:/i).first()).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText("ACME-CORRIDOR", { exact: true }).first()).toBeVisible();
     await expect(page.getByText(/R\s*182[.,]50/).first()).toBeVisible();
 
     // Save Draft -> real POST /api/v1/waybills persisted in PostgreSQL 16 under flowops_app (strict=on)
@@ -51,7 +51,7 @@ test.describe("Live full-stack browser-to-Postgres logistics E2E", () => {
     );
     await page.getByRole("button", { name: /Save Draft/i }).click();
     await savePromise;
-    await expect(page.getByText(/Waybill .+ saved successfully!/i)).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText(/Waybill .+ saved successfully!/i).first()).toBeVisible({ timeout: 15000 });
 
     // Dispatch queue loads pending waybill + driver from PostgreSQL and assigns via POST /waybills/:id/assign
     await page.goto("/dispatch");
