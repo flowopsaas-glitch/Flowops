@@ -584,6 +584,7 @@ describe('Generate Invoice Draft', () => {
       // so the fake needs withTenant as well as $transaction. Both hand back
       // the same doubles, so `created` is still what the assertions read.
       const txFakes = () => ({
+        $executeRaw: jest.fn(async () => 0),
         $queryRaw: jest.fn(async () => [{ lastNumber: 0 }]),
         invoice: { count: jest.fn().mockResolvedValue(0), create: jest.fn(async ({ data }: any) => { created.push(data); return { id: 'inv-1', ...data }; }) },
         waybill: { findMany: jest.fn().mockResolvedValue([]) },
