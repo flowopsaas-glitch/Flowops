@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import { formatMoney } from '../lib/currency';
 import { useDismissOnEscape } from "../components/patterns/useDismissOnEscape";
 import { FileText, ArrowRight, Wallet, CheckCircle2, Bot, X, AlertTriangle, Loader2, ShieldCheck } from 'lucide-react';
 import { api } from '../api/client';
 import { describeDraft } from '../lib/invoiceDraft';
 
 function money(v: number) {
-  return `R${Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return formatMoney(v || 0, window.__FLOWOPS_CURRENCY__ ?? 'ZAR');
 }
 
 function unwrap<T>(r: unknown): T { return ((r as { data?: T } | null)?.data ?? r) as T; }

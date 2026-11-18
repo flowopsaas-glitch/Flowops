@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useDismissOnEscape } from "../components/patterns/useDismissOnEscape";
 import { useNavigate } from "react-router-dom";
 import {
@@ -35,6 +35,7 @@ export default function CourierManagement() {
   const navigate = useNavigate();
   const { showToast } = useToast();
   const [entitled, setEntitled] = useState<boolean | null>(null);
+  const [entitlementError, setEntitlementError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [orders, setOrders] = useState<CourierOrder[]>([]);
   const [stats, setStats] = useState<CourierStats | null>(null);
@@ -43,23 +44,31 @@ export default function CourierManagement() {
   const [plan, setPlan] = useState<OrchestrationPlan | null>(null);
   const [applying, setApplying] = useState(false);
 
-  const load = async () => {
+  const load = useCallback(async () => {
     const [o, s] = await Promise.all([listCourierOrders().catch(() => []), getCourierStats().catch(() => null)]);
     setOrders(o);
     setStats(s);
-  };
+  }, []);
+
+  const checkAndLoad = useCallback(() => (async () => {
+    setLoading(true);
+    setEntitlementError(null);
+    try {
+      const ent = await getEntitlements();
+      const ok = !!ent?.features?.courierManagement;
+      setEntitled(ok);
+      if (ok) await load();
+    } catch (e) {
+      setEntitled(null);
+      setEntitlementError(e instanceof Error ? e.message : "Could not verify plan entitlements.");
+    } finally {
+      setLoading(false);
+    }
+  })(), [load]);
 
   useEffect(() => {
-    void (async () => {
-      try {
-        const ent = await getEntitlements().catch(() => null);
-        const ok = !!ent?.features?.courierManagement;
-        setEntitled(ok);
-        if (ok) await load();
-      } catch { setEntitled(false); }
-      finally { setLoading(false); }
-    })();
-  }, []);
+    void checkAndLoad();
+  }, [checkAndLoad]);
 
   const grouped = useMemo(() => {
     const m: Record<string, CourierOrder[]> = { NEW: [], ASSIGNED: [], DISPATCHED: [], COMPLETED: [], CANCELLED: [] };
@@ -98,7 +107,18 @@ export default function CourierManagement() {
 
   if (loading) return <div className="min-h-full grid place-items-center"><Loader2 className="h-7 w-7 animate-spin text-white/40" /></div>;
 
-  if (!entitled) {
+  if (entitlementError) {
+    return (
+      <div className="min-h-full p-8">
+        <div role="alert" className="mx-auto max-w-xl rounded-[24px] border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-3">
+          <p className="text-sm font-bold text-rose-200">{entitlementError}</p>
+          <button type="button" onClick={() => void checkAndLoad()} className="rounded-xl bg-white/10 px-4 py-2 text-xs font-bold text-white hover:bg-white/20">Retry</button>
+        </div>
+      </div>
+    );
+  }
+
+  if (entitled === false) {
     return (
       <div className="min-h-full p-8">
         <div className="mx-auto max-w-2xl rounded-[28px] border border-cyan-500/30 bg-cyan-500/8 p-8 text-center">

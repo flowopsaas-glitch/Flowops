@@ -386,7 +386,7 @@ export default function WaybillCapture() {
             </div>
 
             <div>
-              <div className="text-xs font-semibold text-slate-500">Total Amount (ZAR)</div>
+              <div className="text-xs font-semibold text-slate-500">Total Amount ({window.__FLOWOPS_CURRENCY__ ?? "ZAR"})</div>
               <input className={inputBase()} value={String(form.totalAmount ?? 0)} onChange={(e) => setForm((f) => ({ ...f, totalAmount: Number(e.target.value || 0) }))} />
             </div>
 

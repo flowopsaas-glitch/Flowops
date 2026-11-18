@@ -337,7 +337,7 @@ export default function FleetMaintenance() {
                   </div>
                   {[
                     { label: "Km at service", key: "kmAtService", type: "number", placeholder: "45000" },
-                    { label: "Cost (ZAR)", key: "cost", type: "number", placeholder: "1200.00" },
+                    { label: `Cost (${window.__FLOWOPS_CURRENCY__ ?? "ZAR"})`, key: "cost", type: "number", placeholder: "1200.00" },
                     { label: "Service date", key: "servicedAt", type: "date", placeholder: "" },
                     { label: "Notes", key: "notes", type: "text", placeholder: "Replaced front tyres, aligned…" },
                   ].map(({ label, key, type, placeholder }) => (

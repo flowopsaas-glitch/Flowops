@@ -9,6 +9,7 @@ import { api } from "../api/client";
  */
 
 const QUEUE_KEY = "flowops_pod_queue";
+const REJECTED_KEY = "flowops_pod_rejected";
 
 export type QueuedPod = {
   id: string; // local id
@@ -16,11 +17,17 @@ export type QueuedPod = {
   waybillNumber: string;
   recipient?: string;
   signatureDataUrl: string;
-  /** Optional delivery photo (parcel-at-door) captured as a data URL. */
+  /** Optional delivery photo (parcel-at-door) captured as a compressed JPEG data URL. */
   photoDataUrl?: string;
   /** Barcodes scanned at handover — the audit trail of exactly what was delivered. */
   scannedCodes?: string[];
   queuedAt: string;
+};
+
+export type RejectedPod = QueuedPod & {
+  status?: number;
+  error: string;
+  rejectedAt: string;
 };
 
 export function getPodQueue(): QueuedPod[] {
@@ -31,17 +38,84 @@ export function getPodQueue(): QueuedPod[] {
   }
 }
 
-function saveQueue(items: QueuedPod[]) {
-  localStorage.setItem(QUEUE_KEY, JSON.stringify(items));
+export function getRejectedPods(): RejectedPod[] {
+  try {
+    return JSON.parse(localStorage.getItem(REJECTED_KEY) || "[]");
+  } catch {
+    return [];
+  }
 }
 
-export function queuePod(pod: Omit<QueuedPod, "id" | "queuedAt">): QueuedPod {
+function saveQueue(items: QueuedPod[]): boolean {
+  try {
+    localStorage.setItem(QUEUE_KEY, JSON.stringify(items));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function saveRejected(items: RejectedPod[]): void {
+  try {
+    localStorage.setItem(REJECTED_KEY, JSON.stringify(items.slice(-20)));
+  } catch {
+    /* localStorage full — ignore best-effort rejection log */
+  }
+}
+
+/** Downscale & JPEG-compress a camera photo so it stays well inside 5MB localStorage quota and upload limits. */
+export async function compressPodPhoto(file: File, maxDim = 1024, quality = 0.72): Promise<string> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("Could not read photo file"));
+    reader.readAsDataURL(file);
+  });
+
+  if (typeof document === "undefined" || typeof Image === "undefined") {
+    return dataUrl;
+  }
+
+  return await new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+export function queuePod(pod: Omit<QueuedPod, "id" | "queuedAt">): QueuedPod & { photoDroppedForQuota?: boolean } {
   const entry: QueuedPod = {
     ...pod,
     id: `pod_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     queuedAt: new Date().toISOString(),
   };
-  saveQueue([...getPodQueue(), entry]);
+  const existing = getPodQueue();
+  if (saveQueue([...existing, entry])) {
+    return entry;
+  }
+  // Storage quota exceeded (e.g. multiple photos offline): keep the critical
+  // signature + recipient + scannedCodes and shed the heavy photo so POD isn't lost.
+  const slimEntry: QueuedPod = { ...entry, photoDataUrl: undefined };
+  if (saveQueue([...existing, slimEntry])) {
+    return { ...slimEntry, photoDroppedForQuota: true };
+  }
   return entry;
 }
 
@@ -54,6 +128,22 @@ function dataUrlToBlob(dataUrl: string): Blob {
   return new Blob([arr], { type: mime });
 }
 
+function isPermanentHttpError(err: unknown): { permanent: boolean; status?: number; message: string } {
+  const e = err as { status?: number; response?: { status?: number; data?: { message?: string } }; message?: string } | null;
+  const status = e?.status ?? e?.response?.status;
+  const message = e?.response?.data?.message || e?.message || "Server rejected POD";
+  const permanent =
+    status === 400 ||
+    status === 403 ||
+    status === 404 ||
+    status === 409 ||
+    status === 410 ||
+    status === 413 ||
+    status === 415 ||
+    status === 422;
+  return { permanent, status, message };
+}
+
 /** Replay every queued POD. Returns how many synced successfully. */
 export async function syncPodQueue(): Promise<number> {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return 0;
@@ -62,6 +152,7 @@ export async function syncPodQueue(): Promise<number> {
 
   let synced = 0;
   const remaining: QueuedPod[] = [];
+  const rejected = getRejectedPods();
 
   for (const item of queue) {
     try {
@@ -83,12 +174,18 @@ export async function syncPodQueue(): Promise<number> {
       // Endpoint is /waybills/:id/deliver — NOT /complete (that route does not exist)
       await api.post(`/waybills/${item.waybillId}/deliver`, formData);
       synced++;
-    } catch {
-      remaining.push(item); // keep for the next attempt
+    } catch (err) {
+      const { permanent, status, message } = isPermanentHttpError(err);
+      if (permanent) {
+        rejected.push({ ...item, status, error: message, rejectedAt: new Date().toISOString() });
+      } else {
+        remaining.push(item); // transient error — keep for next sync attempt
+      }
     }
   }
 
   saveQueue(remaining);
+  if (rejected.length > 0) saveRejected(rejected);
   return synced;
 }
 

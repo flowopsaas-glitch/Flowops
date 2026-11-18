@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { ConfirmDialog } from "../components/patterns";
 import { useDismissOnEscape } from "../components/patterns/useDismissOnEscape";
 import {
   Shield, Plus, Search, Edit2, Trash2, MapPin, AlertTriangle, Radio,
@@ -71,6 +72,8 @@ export default function SafetyZones() {
   const [form, setForm] = useState<FormData>({ name: "", description: "", lat: "", lng: "", radiusM: "1000", riskLevel: "HIGH", alertMessage: "", notifyDriver: true, notifyDispatch: true, notifyAdmin: true });
   const [saving, setSaving] = useState(false);
   const [seeding, setSeeding] = useState(false);
+  const [deleteZone, setDeleteZone] = useState<SafetyZone | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
@@ -146,9 +149,20 @@ export default function SafetyZones() {
     finally { setSaving(false); }
   }
 
-  async function handleDelete(id: string) {
-    if (!confirm("Delete this safety zone?")) return;
-    try { await api.delete(`/safety/zones/${id}`); void loadAll(); } catch { /* silent */ }
+  async function confirmDeleteZone() {
+    if (!deleteZone) return;
+    setDeleting(true);
+    setError("");
+    try {
+      await api.delete(`/safety/zones/${deleteZone.id}`);
+      setDeleteZone(null);
+      setSuccess(`Deleted safety zone "${deleteZone.name}".`);
+      void loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete safety zone.");
+    } finally {
+      setDeleting(false);
+    }
   }
 
   const filtered = zones.filter(z => !query || z.name.toLowerCase().includes(query.toLowerCase()));
@@ -261,7 +275,7 @@ export default function SafetyZones() {
                     {/* Actions */}
                     <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 transition">
                       <button onClick={() => openEdit(z)} className="p-2 rounded-xl border border-white/10 hover:bg-white/10 transition" title="Edit"><Edit2 className="h-4 w-4 text-sky-300" /></button>
-                      <button onClick={() => handleDelete(z.id)} className="p-2 rounded-xl border border-white/10 hover:bg-white/10 transition" title="Delete"><Trash2 className="h-4 w-4 text-red-300" /></button>
+                      <button onClick={() => setDeleteZone(z)} className="p-2 rounded-xl border border-white/10 hover:bg-white/10 transition" title="Delete"><Trash2 className="h-4 w-4 text-red-300" /></button>
                     </div>
                   </div>
                 );
@@ -367,6 +381,16 @@ export default function SafetyZones() {
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!deleteZone}
+        onOpenChange={(open) => { if (!open) setDeleteZone(null); }}
+        title={`Delete safety zone "${deleteZone?.name ?? ""}"?`}
+        description="Drivers will no longer receive alerts when entering this zone."
+        confirmLabel="Delete Zone"
+        busy={deleting}
+        onConfirm={confirmDeleteZone}
+      />
 
       <style>{`
         .form-input { width:100%; border-radius:0.75rem; border:1px solid rgba(255,255,255,0.1); background:rgba(0,0,0,0.2); padding:0.75rem 1rem; font-size:0.875rem; color:white; outline:none; }

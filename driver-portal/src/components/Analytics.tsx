@@ -3,6 +3,22 @@ import { TrendingUp, DollarSign, CheckCircle2, Package } from 'lucide-react';
 
 type Job = Record<string, any> & { id: string; status: string };
 
+function formatCodAmount(amount: number): string {
+  const code =
+    (typeof window !== 'undefined' && (window as unknown as { __FLOWOPS_CURRENCY__?: string }).__FLOWOPS_CURRENCY__) ||
+    (typeof localStorage !== 'undefined' && localStorage.getItem('flowops_currency')) ||
+    'ZAR';
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: code,
+      maximumFractionDigits: 0,
+    }).format(amount);
+  } catch {
+    return `${code} ${amount.toFixed(0)}`;
+  }
+}
+
 export default function Analytics({ jobs }: { jobs: Job[] }) {
   const s = useMemo(() => {
     const total = jobs.length;
@@ -32,7 +48,7 @@ export default function Analytics({ jobs }: { jobs: Job[] }) {
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3">
         <Card icon={<CheckCircle2 className="w-5 h-5 text-green-400" />} value={`${s.successRate}%`} label="Success rate" />
-        <Card icon={<DollarSign className="w-5 h-5 text-red-300" />} value={`R${s.codOutstanding.toFixed(0)}`} label="COD to collect" />
+        <Card icon={<DollarSign className="w-5 h-5 text-red-300" />} value={formatCodAmount(s.codOutstanding)} label="COD to collect" />
         <Card icon={<Package className="w-5 h-5 text-cyan-400" />} value={s.deliveries} label="Deliveries" />
         <Card icon={<TrendingUp className="w-5 h-5 text-yellow-400" />} value={s.collections} label="Collections" />
       </div>

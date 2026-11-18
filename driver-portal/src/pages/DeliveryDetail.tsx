@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import SignatureCanvas from 'react-signature-canvas';
-import { ArrowLeft, MapPin, Phone, Package, PenLine, Eraser, CheckCircle2, User } from 'lucide-react';
+import { ArrowLeft, MapPin, Phone, Package, PenLine, Eraser, CheckCircle2, User, Navigation as NavIcon } from 'lucide-react';
 import api from '../services/api';
 import { cacheJobs, getCachedJobs, queueMutation } from '../services/offlineDB';
 import PhotoCapture from '../components/PhotoCapture';
@@ -67,6 +67,8 @@ export default function DeliveryDetail() {
   const [notes, setNotes] = useState('');
   const [photo, setPhoto] = useState<string | null>(null);
   const [parcelCount, setParcelCount] = useState(1);
+  const [codConfirmed, setCodConfirmed] = useState(false);
+  const [codMethod, setCodMethod] = useState<'CASH' | 'DIGITAL' | 'EFT'>('CASH');
   const [saving, setSaving] = useState(false);
   const [done, setDone] = useState(false);
   const [queued, setQueued] = useState(false);
@@ -120,22 +122,31 @@ export default function DeliveryDetail() {
     );
   }
 
-  const isDelivery = !!job.waybillId && job.type !== 'collection';
   const isLinehaul = job.type === 'linehaul';
+  const isDelivery = !isLinehaul && !!job.waybillId && job.type !== 'collection';
+  const requiresCodConfirm = isDelivery && Number(job.codAmount) > 0 && !job.codCollected;
   const phone: string | undefined = job.recipientPhone ?? job.receiverPhone;
   const address: string | undefined = job.recipientAddress ?? job.destination;
 
   const submitPod = async () => {
     setError('');
     if (!recipientName.trim()) { setError('Enter who received the parcel.'); return; }
+    if (requiresCodConfirm && !codConfirmed) {
+      setError(`Confirm you collected R${Number(job.codAmount).toFixed(2)} (${codMethod}) before completing delivery.`);
+      return;
+    }
     setSaving(true);
     const signatureUrl = sigRef.current && !sigRef.current.isEmpty()
       ? sigRef.current.toDataURL('image/png')
       : undefined;
+    const codNote = requiresCodConfirm
+      ? `COD collected (${codMethod}: R${Number(job.codAmount).toFixed(2)})`
+      : '';
+    const mergedNotes = [codNote, notes.trim()].filter(Boolean).join(' · ') || undefined;
     const payload = {
       waybillId: job.waybillId,
       recipientName: recipientName.trim(),
-      notes: notes.trim() || undefined,
+      notes: mergedNotes,
       signatureUrl,
       imageUrl: photo || undefined, // proof photo → stored as waybill.podImageUrl
     };
@@ -153,6 +164,28 @@ export default function DeliveryDetail() {
         setTimeout(() => navigate('/dashboard', { replace: true }), 1400);
       } else {
         setError(err?.message || 'Could not save proof of delivery');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const submitLinehaul = async () => {
+    setError('');
+    setSaving(true);
+    const url = `/driver-portal/manifest/${job.manifestId ?? job.id}/deliver`;
+    try {
+      await api.post(url);
+      setDone(true);
+      setTimeout(() => navigate('/dashboard', { replace: true }), 1200);
+    } catch (err: any) {
+      if (isNetworkError(err)) {
+        await queueMutation('linehaul', url, {});
+        setQueued(true);
+        setDone(true);
+        setTimeout(() => navigate('/dashboard', { replace: true }), 1400);
+      } else {
+        setError(err?.message || 'Could not confirm linehaul delivery');
       }
     } finally {
       setSaving(false);
@@ -190,7 +223,9 @@ export default function DeliveryDetail() {
         </button>
         <div className="min-w-0">
           <div className="font-bold truncate">{job.trackingNumber ?? job.waybillNumber ?? job.id}</div>
-          <div className="text-xs text-gray-400">{job.type === 'collection' ? 'Collection' : 'Delivery'} · {job.status}</div>
+          <div className="text-xs text-gray-400">
+            {isLinehaul ? 'Linehaul' : job.type === 'collection' ? 'Collection' : 'Delivery'} · {job.status}
+          </div>
         </div>
       </div>
 
@@ -212,7 +247,7 @@ export default function DeliveryDetail() {
               href={`https://maps.google.com/?q=${encodeURIComponent(address)}`} target="_blank" rel="noreferrer"
               className="mt-2 inline-flex items-center gap-2 rounded-xl bg-blue-600/20 border border-blue-500/30 px-4 py-2 text-sm font-semibold text-blue-200"
             >
-              <Navigation /> Navigate
+              <NavIcon className="w-4 h-4" /> Navigate
             </a>
           )}
         </div>
@@ -222,8 +257,8 @@ export default function DeliveryDetail() {
             <CheckCircle2 className={`w-12 h-12 mx-auto mb-2 ${queued ? 'text-amber-400' : 'text-green-400'}`} />
             <p className={`font-bold ${queued ? 'text-amber-200' : 'text-green-200'}`}>
               {queued
-                ? (job.type === 'collection' ? 'Collection saved — will sync' : 'Delivery saved — will sync')
-                : (job.type === 'collection' ? 'Collection confirmed' : 'Proof of delivery saved')}
+                ? (isLinehaul ? 'Linehaul saved — will sync' : job.type === 'collection' ? 'Collection saved — will sync' : 'Delivery saved — will sync')
+                : (isLinehaul ? 'Linehaul delivery confirmed' : job.type === 'collection' ? 'Collection confirmed' : 'Proof of delivery saved')}
             </p>
             {queued && (
               <p className="text-xs text-amber-300/80 mt-1">No signal right now. It's stored on your phone and uploads automatically when you're back online.</p>
@@ -239,6 +274,37 @@ export default function DeliveryDetail() {
                 className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white placeholder-gray-500 outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
+            {requiresCodConfirm && (
+              <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-red-200">Cash on Delivery Required</span>
+                  <span className="text-sm font-black text-red-200">R{Number(job.codAmount).toFixed(2)}</span>
+                </div>
+                <div className="flex gap-1.5">
+                  {(['CASH', 'DIGITAL', 'EFT'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setCodMethod(m)}
+                      className={`flex-1 py-1.5 rounded-lg text-xs font-bold border transition ${
+                        codMethod === m ? 'border-red-300 bg-red-500/30 text-white' : 'border-white/10 bg-white/5 text-gray-300'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+                <label className="flex items-start gap-2 text-xs text-red-100 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={codConfirmed}
+                    onChange={(e) => setCodConfirmed(e.target.checked)}
+                    className="mt-0.5 rounded border-red-400"
+                  />
+                  <span>I have collected R{Number(job.codAmount).toFixed(2)} via {codMethod} from the recipient.</span>
+                </label>
+              </div>
+            )}
             <div>
               <label className="block text-xs text-gray-400 mb-1">Notes (optional)</label>
               <input
@@ -275,15 +341,7 @@ export default function DeliveryDetail() {
             </div>
             {error && <div className="bg-red-500/20 border border-red-500/30 text-red-200 p-3 rounded-xl text-sm">{error}</div>}
             <button
-              onClick={async () => {
-                setError(''); setSaving(true);
-                try {
-                  await api.post(`/driver-portal/manifest/${job.manifestId ?? job.id}/deliver`);
-                  setDone(true);
-                  setTimeout(() => navigate('/dashboard', { replace: true }), 1200);
-                } catch (err: any) { setError(err?.message || 'Could not confirm linehaul delivery'); }
-                finally { setSaving(false); }
-              }}
+              onClick={submitLinehaul}
               disabled={saving}
               className="w-full bg-gradient-to-r from-purple-600 to-violet-600 py-4 rounded-xl font-bold text-lg disabled:opacity-50 transition shadow-lg flex items-center justify-center gap-2"
             >
@@ -323,12 +381,5 @@ export default function DeliveryDetail() {
         )}
       </div>
     </div>
-  );
-}
-
-// Small inline icon to avoid an extra import line above.
-function Navigation() {
-  return (
-    <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="3 11 22 2 13 21 11 13 3 11" /></svg>
   );
 }

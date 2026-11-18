@@ -6,7 +6,7 @@ vi.mock('../api/client', () => ({
 }));
 
 import { api } from '../api/client';
-import { getPodQueue, queuePod, syncPodQueue } from './offlinePod';
+import { getPodQueue, getRejectedPods, queuePod, syncPodQueue } from './offlinePod';
 
 const post = api.post as unknown as ReturnType<typeof vi.fn>;
 
@@ -96,5 +96,42 @@ describe('offlinePod queue', () => {
     const synced = await syncPodQueue();
     expect(synced).toBe(0);
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it('separates signatureBase64, photo File, and scannedCodes in FormData', async () => {
+    post.mockResolvedValueOnce({ data: { ok: true } });
+    queuePod({
+      waybillId: 'wb3',
+      waybillNumber: 'FO-003',
+      recipient: 'Bob',
+      signatureDataUrl: PNG_DATA_URL,
+      photoDataUrl: PNG_DATA_URL,
+      scannedCodes: ['PKG-1', 'PKG-2'],
+    });
+
+    const synced = await syncPodQueue();
+    expect(synced).toBe(1);
+    const fd = post.mock.calls[0][1] as FormData;
+    expect(fd.get('signatureBase64')).toBe(PNG_DATA_URL);
+    expect(fd.get('photo')).toBeInstanceOf(File);
+    expect(fd.get('recipient')).toBe('Bob');
+    expect(fd.get('scannedCodes')).toBe('["PKG-1","PKG-2"]');
+  });
+
+  it('moves permanent 4xx errors to rejected log instead of blocking the queue forever', async () => {
+    post
+      .mockRejectedValueOnce({ response: { status: 422, data: { message: 'Already delivered' } } })
+      .mockResolvedValueOnce({ data: { ok: true } });
+    queuePod({ waybillId: 'wb-dup', waybillNumber: 'FO-DUP', signatureDataUrl: PNG_DATA_URL });
+    queuePod({ waybillId: 'wb-ok', waybillNumber: 'FO-OK', signatureDataUrl: PNG_DATA_URL });
+
+    const synced = await syncPodQueue();
+    expect(synced).toBe(1);
+    expect(getPodQueue()).toHaveLength(0);
+    const rejected = getRejectedPods();
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].waybillId).toBe('wb-dup');
+    expect(rejected[0].status).toBe(422);
+    expect(rejected[0].error).toBe('Already delivered');
   });
 });

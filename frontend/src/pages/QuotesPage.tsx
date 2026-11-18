@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { formatMoney } from "../lib/currency";
 import {
   CheckCircle2,
   Clock,
@@ -51,7 +52,7 @@ type QuoteMetrics = {
 };
 
 function money(v?: number | null) {
-  return `ZAR ${(v ?? 0).toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return formatMoney(v ?? 0, window.__FLOWOPS_CURRENCY__ ?? "ZAR");
 }
 
 function isExpired(ts?: string | null) {
@@ -363,7 +364,7 @@ export default function QuotesPage() {
                               `From: ${q.fromAddress}`,
                               `To: ${q.toAddress}`,
                               `Weight: ${q.weight}kg`,
-                              `Price: ZAR ${q.price.toLocaleString("en-ZA", { minimumFractionDigits: 2 })}`,
+                              `Price: ${money(q.price)}`,
                               q.expiresAt ? `Valid until: ${new Date(q.expiresAt).toLocaleDateString("en-ZA")}` : "",
                               "Reply to accept.",
                             ].filter(Boolean).join("\n");

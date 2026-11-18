@@ -34,9 +34,11 @@ export default function AutopilotConsole() {
   const [log, setLog] = useState<AutopilotLogEntry[]>([]);
   const [lastRun, setLastRun] = useState<AutopilotRun | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"scan" | "run" | "save" | null>(null);
 
   const load = () => (async () => {
+    setLoadError(null);
     const cfg = await getAutopilotConfig();
     setConfig(cfg);
     if (cfg.available) {
@@ -47,13 +49,10 @@ export default function AutopilotConsole() {
       setSignals(sig);
       setLog(lg);
     }
-
-  })().catch(() => {
-    /* config endpoint still returns availability=false on non-enterprise */
-
+  })().catch((e: unknown) => {
+    setLoadError(e instanceof Error ? e.message : "Could not load Autopilot configuration.");
   }).finally(() => {
     setLoading(false);
-
   });
 
   useEffect(() => { void load(); }, []);
@@ -109,6 +108,17 @@ export default function AutopilotConsole() {
     return (
       <div className="min-h-full grid place-items-center bg-[#0b1530]">
         <Loader2 className="h-7 w-7 animate-spin text-white/40" />
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="min-h-full bg-[linear-gradient(180deg,#07111f,#0b1530)] p-8">
+        <div role="alert" className="mx-auto max-w-xl rounded-[24px] border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-3">
+          <p className="text-sm font-bold text-rose-200">{loadError}</p>
+          <button type="button" onClick={() => { setLoading(true); void load(); }} className="rounded-xl bg-white/10 px-4 py-2 text-xs font-bold text-white hover:bg-white/20">Retry</button>
+        </div>
       </div>
     );
   }

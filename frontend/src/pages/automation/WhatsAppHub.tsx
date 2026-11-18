@@ -62,20 +62,20 @@ export default function WhatsAppHub() {
   // Start a brand-new conversation with any number (no existing thread needed).
   const [newChatNumber, setNewChatNumber] = useState("");
 
+  const [loadError, setLoadError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const fetchSidebar = useCallback(() => (async () => {
+    setLoadError(null);
     const res = await api.get("/whatsapp/threads");
     const list: Thread[] = Array.isArray(res) ? res : (res?.data ?? []);
     setThreads(list);
     if (list.length > 0) setSelectedPhone((current) => current || list[0].phone);
-
   })().catch((e) => {
-    console.error(e);
-
+    setLoadError(e instanceof Error ? e.message : "Could not load WhatsApp conversations.");
   }), []);
 
-  const fetchSettings = () => (async () => {
+  const fetchSettings = useCallback(() => (async () => {
     try {
       const res = await api.get("/whatsapp/settings");
       const data = res?.data ?? res;
@@ -84,27 +84,29 @@ export default function WhatsAppHub() {
       setNumberDraft(num);
       setApiConfigured(Boolean(data?.apiConfigured));
     } catch (e) {
-      console.error(e);
+      toast({ title: "Could not load WhatsApp settings.", description: e instanceof Error ? e.message : undefined, variant: "destructive" });
     }
-  })();
+  })(), [toast]);
 
   useEffect(() => {
-    fetchSidebar();
-    fetchSettings();
-  }, [fetchSidebar]);
+    void fetchSidebar();
+    void fetchSettings();
+  }, [fetchSidebar, fetchSettings]);
 
-  const loadMessages = (phone: string) => {
+  const loadMessages = useCallback((phone: string) => {
     api.get(`/whatsapp/messages/${phone}`).then((res) => {
       setMessages(Array.isArray(res) ? res : (res?.data ?? []));
       setTimeout(() => {
         if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
       }, 100);
+    }).catch((e) => {
+      toast({ title: "Could not load messages.", description: e instanceof Error ? e.message : undefined, variant: "destructive" });
     });
-  };
+  }, [toast]);
 
   useEffect(() => {
     if (selectedPhone) loadMessages(selectedPhone);
-  }, [selectedPhone]);
+  }, [selectedPhone, loadMessages]);
 
   const saveCompanyNumber = async () => {
     setSavingNumber(true);
@@ -246,6 +248,12 @@ export default function WhatsAppHub() {
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3 custom-scrollbar">
+          {loadError && (
+            <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200 flex items-center justify-between gap-2">
+              <span>{loadError}</span>
+              <button type="button" onClick={() => void fetchSidebar()} className="underline font-bold">Retry</button>
+            </div>
+          )}
           <h3 className="text-[10px] font-black text-slate-500 uppercase tracking-[0.3em] px-2 flex gap-2 items-center">
             <MessageSquare size={12} /> Conversations
           </h3>

@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { formatMoney } from "../lib/currency";
 import {
   Package, Warehouse, TrendingUp, AlertTriangle, Loader2,
   RefreshCw, Sparkles, BarChart3,
@@ -147,12 +148,20 @@ export default function WarehouseManagement() {
 }
 
 
+const KPI_COLOR_CLS: Record<string, string> = {
+  blue: 'text-blue-400',
+  emerald: 'text-emerald-400',
+  amber: 'text-amber-400',
+  purple: 'text-purple-400',
+  red: 'text-red-400',
+};
+
 function KpiCard({ label, value, icon: Icon, color = 'amber', sub }: { label: string; value: ReactNode; icon: LucideIcon; color?: string; sub?: string }) {
   return (
     <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-5">
       <div className="flex items-center justify-between mb-3">
         <span className="text-xs text-white/50 uppercase tracking-wider">{label}</span>
-        <Icon className={`w-5 h-5 text-${color}-400`} />
+        <Icon className={`w-5 h-5 ${KPI_COLOR_CLS[color] ?? 'text-amber-400'}`} />
       </div>
       <div className="text-2xl font-black">{value}</div>
       {sub && <div className="text-xs text-white/40 mt-1">{sub}</div>}
@@ -169,7 +178,7 @@ function DashboardView({ data: rawData }: { data: unknown }) {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <KpiCard label="Total SKUs" value={inv.totalSKUs || 0} icon={Package} color="blue" />
         <KpiCard label="Units On Hand" value={(inv.totalUnits || 0).toLocaleString()} icon={Box} color="amber" />
-        <KpiCard label="Inventory Value" value={`R${(inv.totalValue || 0).toLocaleString()}`} icon={TrendingUp} color="emerald" />
+        <KpiCard label="Inventory Value" value={formatMoney(inv.totalValue || 0, window.__FLOWOPS_CURRENCY__ ?? 'ZAR')} icon={TrendingUp} color="emerald" />
         <KpiCard label="Warehouses" value={data.warehouses || 0} icon={Warehouse} color="purple" />
       </div>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">

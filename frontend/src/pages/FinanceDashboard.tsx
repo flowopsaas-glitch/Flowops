@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { formatMoney, currencySymbol } from "../lib/currency";
 import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle, ArrowRight, BarChart2, CheckCircle2, CreditCard,
@@ -24,13 +25,15 @@ type ClientRow = {
 };
 
 function money(v?: number | null) {
-  if (v == null) return "ZAR 0.00";
-  if (v >= 1_000_000) return `ZAR ${(v / 1_000_000).toFixed(1)}M`;
-  if (v >= 1_000)     return `ZAR ${(v / 1_000).toFixed(1)}k`;
-  return `ZAR ${v.toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const cur = window.__FLOWOPS_CURRENCY__ ?? "ZAR";
+  if (v == null) return formatMoney(0, cur);
+  const sym = currencySymbol(cur);
+  if (v >= 1_000_000) return `${sym}${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000)     return `${sym}${(v / 1_000).toFixed(1)}k`;
+  return formatMoney(v, cur);
 }
 function moneyFull(v?: number | null) {
-  return `ZAR ${(v ?? 0).toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return formatMoney(v ?? 0, window.__FLOWOPS_CURRENCY__ ?? "ZAR");
 }
 function unwrap<T>(r: unknown): T { return ((r as { data?: T } | null)?.data ?? r) as T; }
 function unwrapList<T>(r: unknown): T[] { const d = (r as { data?: unknown } | null)?.data ?? r; return Array.isArray(d) ? (d as T[]) : []; }

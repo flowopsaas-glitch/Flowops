@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   MapPin, Truck, Clock, ShieldAlert, Plus, RefreshCw, Route,
   AlertTriangle, ChevronRight, FileText, type LucideIcon,
@@ -40,6 +40,11 @@ export default function TripLegsBoard() {
   const [selected, setSelected] = useState<wp3.TripWithLegs | null>(null);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [newRef, setNewRef] = useState("");
+  const [newOrigin, setNewOrigin] = useState("Johannesburg");
+  const [newDestination, setNewDestination] = useState("Harare");
+  const [newVehicleReg, setNewVehicleReg] = useState("");
   const [deriving, setDeriving] = useState<Set<string>>(new Set());
   const [error, setError] = useState("");
 
@@ -60,17 +65,26 @@ export default function TripLegsBoard() {
   }, []);
 
   const handleCreate = async () => {
+    if (!newOrigin.trim() || !newDestination.trim()) {
+      setError("Origin and destination are required.");
+      return;
+    }
     setCreating(true);
     setError("");
-    const ref = `T-${Date.now()}`;
+    const ref = newRef.trim() || `T-${Date.now()}`;
     try {
       const t = await wp3.wp3CreateTrip({
         reference: ref,
-        origin: "Johannesburg",
-        destination: "Harare",
+        origin: newOrigin.trim(),
+        destination: newDestination.trim(),
+        vehicleReg: newVehicleReg.trim() || undefined,
       });
       setTrips((prev) => [t, ...prev]);
-      setSelected(null);
+      const full = await wp3.wp3GetTrip(t.id);
+      setSelected(full);
+      setShowCreateForm(false);
+      setNewRef("");
+      setNewVehicleReg("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Create failed.");
     } finally {
@@ -109,24 +123,12 @@ export default function TripLegsBoard() {
   const handleStatus = async (tripId: string, status: string) => {
     try {
       const t = await wp3.wp3UpdateTripStatus(tripId, status);
-      setTrips((prev) => prev.map((x) => (x.id === tripId ? t : x)));
-      if (selected?.id === tripId) setSelected(t as wp3.TripWithLegs);
+      setTrips((prev) => prev.map((x) => (x.id === tripId ? { ...x, ...t } : x)));
+      setSelected((prev) => (prev?.id === tripId ? { ...prev, ...t } : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Status update failed.");
     }
   };
-
-  const provLabel = (p: string) => {
-    switch (p) {
-      case "MEASURED": return "Measured — from dwell session";
-      case "DECLARED": return "Declared — dispatcher keyed";
-      case "REFERENCE": return "Reference — planning only";
-      default: return p;
-    }
-  };
-
-  const fmtDuration = (m: number | null) =>
-    m == null ? "duration unknown" : `${m} min`;
 
   return (
     <div className="min-h-full bg-[radial-gradient(circle_at_top,rgba(20,120,160,0.10),transparent_30%),linear-gradient(180deg,#07111f,#0b1530)]">
@@ -143,7 +145,8 @@ export default function TripLegsBoard() {
           </div>
           <div className="flex items-center gap-2">
             <button
-              onClick={handleCreate}
+              type="button"
+              onClick={() => setShowCreateForm((v) => !v)}
               disabled={creating}
               className="flex items-center gap-2 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 border border-emerald-500/30 rounded text-sm text-white disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -151,6 +154,33 @@ export default function TripLegsBoard() {
             </button>
           </div>
         </div>
+
+        {showCreateForm && (
+          <div className="rounded-xl border border-emerald-500/30 bg-slate-900/80 p-4 grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
+            <div>
+              <label htmlFor="trip-ref" className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">Trip Reference</label>
+              <input id="trip-ref" value={newRef} onChange={(e) => setNewRef(e.target.value)} placeholder="Auto if blank" className="w-full bg-slate-900 border border-slate-600 rounded text-xs text-white px-2.5 py-2" />
+            </div>
+            <div>
+              <label htmlFor="trip-origin" className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">Origin</label>
+              <input id="trip-origin" value={newOrigin} onChange={(e) => setNewOrigin(e.target.value)} placeholder="e.g. Johannesburg" className="w-full bg-slate-900 border border-slate-600 rounded text-xs text-white px-2.5 py-2" />
+            </div>
+            <div>
+              <label htmlFor="trip-dest" className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">Destination</label>
+              <input id="trip-dest" value={newDestination} onChange={(e) => setNewDestination(e.target.value)} placeholder="e.g. Harare" className="w-full bg-slate-900 border border-slate-600 rounded text-xs text-white px-2.5 py-2" />
+            </div>
+            <div>
+              <label htmlFor="trip-reg" className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">Vehicle Reg</label>
+              <input id="trip-reg" value={newVehicleReg} onChange={(e) => setNewVehicleReg(e.target.value)} placeholder="Optional" className="w-full bg-slate-900 border border-slate-600 rounded text-xs text-white px-2.5 py-2" />
+            </div>
+            <div className="flex gap-2">
+              <button type="button" disabled={creating} onClick={() => void handleCreate()} className="flex-1 px-3 py-2 bg-emerald-600 hover:bg-emerald-500 rounded text-xs font-bold text-white disabled:opacity-50">
+                {creating ? "Creating…" : "Create Trip"}
+              </button>
+              <button type="button" onClick={() => setShowCreateForm(false)} className="px-3 py-2 border border-slate-600 rounded text-xs text-slate-300 hover:bg-slate-800">Cancel</button>
+            </div>
+          </div>
+        )}
 
         {error && (
           <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-rose-200 text-sm">
@@ -207,10 +237,15 @@ export default function TripLegsBoard() {
         {/* Selected trip detail */}
         {selected && (
           <TripDetail
+            key={selected.id}
             trip={selected}
             deriving={deriving.has(selected.id)}
             onDerive={() => handleDerive(selected.id)}
             onStatus={handleStatus}
+            onUpdated={(full) => {
+              setSelected(full);
+              setTrips((prev) => prev.map((t) => (t.id === full.id ? full : t)));
+            }}
             onClose={() => setSelected(null)}
             onError={setError}
           />
@@ -250,6 +285,7 @@ function TripDetail({
   deriving,
   onDerive,
   onStatus,
+  onUpdated,
   onClose,
   onError,
 }: {
@@ -257,6 +293,7 @@ function TripDetail({
   deriving: boolean;
   onDerive: () => void;
   onStatus: (id: string, status: string) => void;
+  onUpdated: (full: wp3.TripWithLegs) => void;
   onClose: () => void;
   onError: (message: string) => void;
 }) {
@@ -290,7 +327,18 @@ function TripDetail({
             </div>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <select
+            aria-label="Trip status"
+            value={trip.status}
+            onChange={(e) => onStatus(trip.id, e.target.value)}
+            className={`bg-slate-800 border border-slate-600 rounded px-2 py-1 text-xs font-semibold ${STATUS_CLS[trip.status] ?? "text-white"}`}
+          >
+            <option value="PLANNED">PLANNED</option>
+            <option value="IN_TRANSIT">IN_TRANSIT</option>
+            <option value="COMPLETED">COMPLETED</option>
+            <option value="CANCELLED">CANCELLED</option>
+          </select>
           <span
             className={`px-2.5 py-0.5 rounded text-[10px] font-semibold border ${
               trip.summary.provenance === "MEASURED"
@@ -406,10 +454,11 @@ function TripDetail({
         <h3 className="text-xs font-semibold text-cyan-300 mb-3">Add a DECLARED or REFERENCE leg</h3>
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
           <div className="flex flex-col gap-1">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">Kind</label>
+            <label htmlFor="leg-kind" className="text-[10px] uppercase tracking-wider text-slate-400">Kind</label>
             <select
+              id="leg-kind"
               value={newKind}
-              onChange={(e) => setNewKind(e.target.value as any)}
+              onChange={(e) => setNewKind(e.target.value as "BORDER" | "CLEARING" | "BOND" | "EMPTY_RETURN")}
               className="bg-slate-900 border border-slate-600 rounded text-xs text-white px-2 py-1.5 focus:ring-1 focus:ring-cyan-500"
             >
               <option value="BORDER">BORDER</option>
@@ -419,8 +468,9 @@ function TripDetail({
             </select>
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">Minutes</label>
+            <label htmlFor="leg-minutes" className="text-[10px] uppercase tracking-wider text-slate-400">Minutes</label>
             <input
+              id="leg-minutes"
               type="number"
               value={declaredMinutes}
               onChange={(e) => setDeclaredMinutes(e.target.value)}
@@ -429,8 +479,9 @@ function TripDetail({
             />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">Note</label>
+            <label htmlFor="leg-note" className="text-[10px] uppercase tracking-wider text-slate-400">Note</label>
             <input
+              id="leg-note"
               value={declaredNote}
               onChange={(e) => setDeclaredNote(e.target.value)}
               placeholder="Dispatcher estimate…"
@@ -455,6 +506,9 @@ function TripDetail({
                     });
                   }
                   const full = await wp3.wp3GetTrip(trip.id);
+                  onUpdated(full);
+                  setDeclaredMinutes("");
+                  setDeclaredNote("");
                   setCreatingLeg(false);
                 } catch (err) {
                   setCreatingLeg(false);
@@ -477,8 +531,9 @@ function TripDetail({
         </h3>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="flex flex-col gap-2">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">HS code</label>
+            <label htmlFor="trip-hs-code" className="text-[10px] uppercase tracking-wider text-slate-400">HS code</label>
             <input
+              id="trip-hs-code"
               type="text"
               value={hsCode}
               onChange={(e) => setHsCode(e.target.value)}
@@ -492,10 +547,11 @@ function TripDetail({
             </p>
           </div>
           <div className="flex flex-col gap-2">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">Origin status</label>
+            <label htmlFor="trip-origin-status" className="text-[10px] uppercase tracking-wider text-slate-400">Origin status</label>
             <select
+              id="trip-origin-status"
               value={originStatus}
-              onChange={(e) => setOriginStatus(e.target.value as any)}
+              onChange={(e) => setOriginStatus(e.target.value as "PREFERENTIAL" | "NON_PREFERENTIAL" | "UNKNOWN")}
               className="bg-slate-900 border border-slate-600 rounded text-xs text-white px-2 py-1.5 focus:ring-1 focus:ring-cyan-500"
             >
               <option value="UNKNOWN">UNKNOWN (default — never a guess)</option>
@@ -508,8 +564,9 @@ function TripDetail({
             </p>
           </div>
           <div className="flex flex-col gap-2">
-            <label className="text-[10px] uppercase tracking-wider text-slate-400">Certificate of origin ref</label>
+            <label htmlFor="trip-cert-origin" className="text-[10px] uppercase tracking-wider text-slate-400">Certificate of origin ref</label>
             <input
+              id="trip-cert-origin"
               type="text"
               value={certificateOfOriginRef}
               onChange={(e) => setCertificateOfOriginRef(e.target.value)}
@@ -528,6 +585,7 @@ function TripDetail({
                     certificateOfOriginRef: certificateOfOriginRef || undefined,
                   });
                   const full = await wp3.wp3GetTrip(trip.id);
+                  onUpdated(full);
                 } catch (err) {
                   onError(err instanceof Error ? err.message : "Save failed.");
                 } finally {
@@ -597,8 +655,9 @@ function TripDetail({
           </div>
           <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="flex flex-col gap-2">
-              <label className="text-[10px] uppercase tracking-wider text-slate-400">Duty estimate</label>
+              <label htmlFor="trip-duty-estimate" className="text-[10px] uppercase tracking-wider text-slate-400">Duty estimate</label>
               <input
+                id="trip-duty-estimate"
                 type="number"
                 value={dutyEstimate}
                 onChange={(e) => setDutyEstimate(e.target.value)}
@@ -606,6 +665,7 @@ function TripDetail({
                 className="bg-slate-900 border border-slate-600 rounded text-xs text-white px-2 py-1.5 focus:ring-1 focus:ring-cyan-500"
               />
               <input
+                aria-label="Estimate source"
                 type="text"
                 value={estimateSource}
                 onChange={(e) => setEstimateSource(e.target.value)}
@@ -613,6 +673,7 @@ function TripDetail({
                 className="bg-slate-900 border border-slate-600 rounded text-xs text-white px-2 py-1.5 focus:ring-1 focus:ring-cyan-500"
               />
               <input
+                aria-label="Estimate version"
                 type="text"
                 value={estimateVersion}
                 onChange={(e) => setEstimateVersion(e.target.value)}
@@ -621,8 +682,9 @@ function TripDetail({
               />
             </div>
             <div className="flex flex-col gap-2">
-              <label className="text-[10px] uppercase tracking-wider text-slate-400">Duty actual</label>
+              <label htmlFor="trip-duty-actual" className="text-[10px] uppercase tracking-wider text-slate-400">Duty actual</label>
               <input
+                id="trip-duty-actual"
                 type="number"
                 value={dutyActual}
                 onChange={(e) => setDutyActual(e.target.value)}
@@ -630,6 +692,7 @@ function TripDetail({
                 className="bg-slate-900 border border-slate-600 rounded text-xs text-white px-2 py-1.5 focus:ring-1 focus:ring-cyan-500"
               />
               <input
+                aria-label="Declaration reference"
                 type="text"
                 value={declarationRef}
                 onChange={(e) => setDeclarationRef(e.target.value)}
@@ -650,6 +713,7 @@ function TripDetail({
                   });
                   setDutyEstimate(""); setEstimateSource(""); setEstimateVersion("");
                   const full = await wp3.wp3GetTrip(trip.id);
+                  onUpdated(full);
                 } catch (err) {
                   onError(err instanceof Error ? err.message : "Estimate failed.");
                 } finally {
@@ -671,6 +735,7 @@ function TripDetail({
                   });
                   setDutyActual(""); setDeclarationRef("");
                   const full = await wp3.wp3GetTrip(trip.id);
+                  onUpdated(full);
                 } catch (err) {
                   onError(err instanceof Error ? err.message : "Actual failed.");
                 } finally {

@@ -1,9 +1,11 @@
 import React, { useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle, ShieldAlert, MapPin, Send, FileText, Plus,
   ArrowLeft, Truck,
 } from "lucide-react";
 import { api } from "../api/client";
+import { errorMessageOf } from "../components/patterns/errorMessage";
 
 type IncidentType =
   | "SUSPICIOUS_PERSON" | "SUSPICIOUS_VEHICLE" | "ROAD_BLOCKAGE" | "ACCIDENT"
@@ -22,14 +24,14 @@ const INCIDENT_TYPES: { value: IncidentType; label: string; icon: React.Componen
   { value: "OTHER", label: "Other", icon: FileText },
 ];
 
-const SEVERITY_LEVELS: { value: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL"; label: string; color: string }[] = [
-  { value: "LOW", label: "Low", color: "bg-green-100 text-green-800" },
-  { value: "MEDIUM", label: "Medium", color: "bg-blue-100 text-blue-800" },
-  { value: "HIGH", label: "High", color: "bg-amber-100 text-amber-800" },
-  { value: "CRITICAL", label: "Critical", color: "bg-red-100 text-red-800" },
+const SEVERITY_LEVELS: { value: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL"; label: string; activeCls: string }[] = [
+  { value: "LOW", label: "Low", activeCls: "border-green-500 bg-green-500/10 text-green-400" },
+  { value: "MEDIUM", label: "Medium", activeCls: "border-blue-500 bg-blue-500/10 text-blue-400" },
+  { value: "HIGH", label: "High", activeCls: "border-amber-500 bg-amber-500/10 text-amber-400" },
+  { value: "CRITICAL", label: "Critical", activeCls: "border-red-500 bg-red-500/10 text-red-400" },
 ];
 
-function Cloud({ size, strokeWidth, className }: any) {
+function Cloud({ size, strokeWidth, className }: { size?: number; strokeWidth?: number; className?: string }) {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} fill="none" stroke="currentColor" strokeWidth={strokeWidth} className={className}>
       <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20m0 0A2.5 2.5 0 0 1 19.5 21v-10A2.5 2.5 0 0 0 17 8.5h-10A2.5 2.5 0 0 1 4.5 5M4.5 5v10A2.5 2.5 0 0 0 7 17.5h10A2.5 2.5 0 0 0 19.5 15m0 0v-2.5a2.5 2.5 0 0 1 2.5 2.5m0 0v2.5a2.5 2.5 0 0 0-2.5-2.5m-5 0a2.5 2.5 0 0 1-2.5-2.5m0 0a2.5 2.5 0 0 0 2.5-2.5m-10 0a2.5 2.5 0 0 1-2.5 2.5m0 0a2.5 2.5 0 0 0 2.5-2.5m5 0a2.5 2.5 0 0 1-2.5-2.5m0 0a2.5 2.5 0 0 0-2.5 2.5m10 0a2.5 2.5 0 0 1-2.5-2.5m0 0a2.5 2.5 0 0 0-2.5 2.5m0 0A2.5 2.5 0 0 1 9.5 20m0 0v-2.5A2.5 2.5 0 0 1 12 15m0 0h2.5A2.5 2.5 0 0 0 17 12.5m0 0v-10A2.5 2.5 0 0 0 14.5 0h-10A2.5 2.5 0 0 1 2 2.5m0 0v10A2.5 2.5 0 0 0 4.5 15m0 0h2.5A2.5 2.5 0 0 1 9 12.5m0 0v2.5A2.5 2.5 0 0 0 11.5 17m0 0h-7A2.5 2.5 0 0 1 2 14.5m0 0v-2.5A2.5 2.5 0 0 0 4.5 10m0 0h2.5A2.5 2.5 0 0 1 9 7.5m0 0v-2.5A2.5 2.5 0 0 0 6.5 5m0 0h2.5A2.5 2.5 0 0 1 12 2.5m0 0v2.5A2.5 2.5 0 0 0 14.5 5m0 0h2.5A2.5 2.5 0 0 1 19 7.5m0 0v2.5A2.5 2.5 0 0 0 16.5 10m0 0h-2.5A2.5 2.5 0 0 1 14 12.5m0 0v2.5A2.5 2.5 0 0 1 11.5 15m0 0h-2.5A2.5 2.5 0 0 1 9 17.5m0 0h2.5A2.5 2.5 0 0 1 11.5 20m0 0v2.5A2.5 2.5 0 0 0 14 22.5m0 0h2.5A2.5 2.5 0 0 0 17 20m0 0h-2.5A2.5 2.5 0 0 1 14.5 17.5m0 0h-2.5A2.5 2.5 0 0 0 12 15m0 0v2.5A2.5 2.5 0 0 1 9.5 20m0 0h-2.5A2.5 2.5 0 0 0 7 22.5m0 0h2.5A2.5 2.5 0 0 0 9.5 20m0 0v-2.5A2.5 2.5 0 0 1 12 17.5m0 0h-2.5A2.5 2.5 0 0 0 9.5 15m0 0v2.5A2.5 2.5 0 0 1 7 17.5m0 0h2.5A2.5 2.5 0 0 0 9.5 20m0 0v2.5A2.5 2.5 0 0 1 7 22.5m0 0h2.5A2.5 2.5 0 0 0 9.5 20" />
@@ -38,6 +40,7 @@ function Cloud({ size, strokeWidth, className }: any) {
 }
 
 export default function SafetyIncidentReport() {
+  const navigate = useNavigate();
   const [type, setType] = useState<IncidentType>("SUSPICIOUS_PERSON");
   const [severity, setSeverity] = useState<"LOW" | "MEDIUM" | "HIGH" | "CRITICAL">("MEDIUM");
   const [narrative, setNarrative] = useState("");
@@ -90,8 +93,9 @@ export default function SafetyIncidentReport() {
         locationSource,
       });
       setSubmitted(true);
-    } catch (err: any) {
-      setSubmitError(err.response?.data?.message || err.message || "Failed to report incident");
+    } catch (err: unknown) {
+      setSubmitError(errorMessageOf(err));
+    } finally {
       setSubmitting(false);
     }
   };
@@ -120,7 +124,8 @@ export default function SafetyIncidentReport() {
     <div className="min-h-full bg-[#07111f] max-w-3xl mx-auto">
       <div className="flex items-center gap-3 mb-6">
         <button
-          onClick={() => {}}
+          type="button"
+          onClick={() => navigate("/safety-incident-dispatch")}
           className="flex items-center gap-2 px-3 py-2 rounded-xl bg-white/5 border border-white/10 text-white text-sm hover:bg-white/10 transition"
         >
           <ArrowLeft size={16} strokeWidth={2} />
@@ -140,7 +145,7 @@ export default function SafetyIncidentReport() {
         <form onSubmit={handleSubmit} className="space-y-5">
           {/* Incident Type */}
           <div>
-            <label className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Incident Type</label>
+            <span className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Incident Type</span>
             <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
               {INCIDENT_TYPES.map((t) => (
                 <button
@@ -162,7 +167,7 @@ export default function SafetyIncidentReport() {
 
           {/* Severity */}
           <div>
-            <label className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Severity</label>
+            <span className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Severity</span>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
               {SEVERITY_LEVELS.map((s) => (
                 <button
@@ -171,7 +176,7 @@ export default function SafetyIncidentReport() {
                   onClick={() => setSeverity(s.value)}
                   className={`flex items-center gap-2 px-3 py-2 rounded-lg text-sm transition border ${
                     severity === s.value
-                      ? `border-${s.value === "CRITICAL" ? "red" : s.value === "HIGH" ? "amber" : s.value === "MEDIUM" ? "blue" : "green"}-500 bg-${s.value === "CRITICAL" ? "red" : s.value === "HIGH" ? "amber" : s.value === "MEDIUM" ? "blue" : "green"}-500/10 text-${s.value === "CRITICAL" ? "red" : s.value === "HIGH" ? "amber" : s.value === "MEDIUM" ? "blue" : "green"}-400`
+                      ? s.activeCls
                       : "border-white/10 bg-white/5 text-white/50 hover:border-white/20"
                   }`}
                 >
@@ -183,8 +188,9 @@ export default function SafetyIncidentReport() {
 
           {/* Narrative */}
           <div>
-            <label className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">What happened?</label>
+            <label htmlFor="incident-narrative" className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">What happened?</label>
             <textarea
+              id="incident-narrative"
               rows={3}
               placeholder="e.g. Suspicious white van, no plates, N1 southbound near Beitbridge"
               className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2.5 text-sm text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent transition"
@@ -198,23 +204,25 @@ export default function SafetyIncidentReport() {
           {/* Location */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
-              <label className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Latitude</label>
+              <label htmlFor="incident-lat" className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Latitude</label>
               <input
+                id="incident-lat"
                 type="number"
                 step="any"
                 className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2.5 text-sm text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent transition"
                 value={lat}
-                onChange={(e) => setLat(e.target.value)}
+                onChange={(e) => { setLat(e.target.value); setLocationSource("MAP_PIN"); }}
               />
             </div>
             <div>
-              <label className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Longitude</label>
+              <label htmlFor="incident-lng" className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Longitude</label>
               <input
+                id="incident-lng"
                 type="number"
                 step="any"
                 className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2.5 text-sm text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent transition"
                 value={lng}
-                onChange={(e) => setLng(e.target.value)}
+                onChange={(e) => { setLng(e.target.value); setLocationSource("MAP_PIN"); }}
               />
             </div>
             <div className="flex items-end">
@@ -236,13 +244,13 @@ export default function SafetyIncidentReport() {
 
           {/* Location Source */}
           <div>
-            <label className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Location Source</label>
+            <span className="block text-xs font-bold text-white/60 uppercase tracking-wider mb-2">Location Source</span>
             <div className="flex gap-2">
               {["DEVICE_GPS", "MAP_PIN", "LAST_KNOWN"].map((src) => (
                 <button
                   key={src}
                   type="button"
-                  onClick={() => setLocationSource(src as any)}
+                  onClick={() => setLocationSource(src as "DEVICE_GPS" | "MAP_PIN" | "LAST_KNOWN")}
                   className={`px-3 py-1.5 rounded-lg text-xs transition border ${
                     locationSource === src
                       ? "border-blue-500 bg-blue-500/10 text-blue-400"

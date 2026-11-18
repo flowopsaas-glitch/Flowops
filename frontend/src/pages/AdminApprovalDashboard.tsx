@@ -67,7 +67,7 @@ export default function AdminApprovalDashboard() {
   // useState(true) initial value. Both are cleared in .finally.
   const load = () => {
     return (async () => {
-      const res = await api.get("/admin/approval-requests");
+      const res = await api.get("/owner/approval-requests");
       const data = Array.isArray(res) ? res : res?.data ?? [];
       setRequests(data);
       setError("");
@@ -90,7 +90,7 @@ export default function AdminApprovalDashboard() {
     setActionLoading(true);
     setError("");
     try {
-      await api.post(`/admin/approval-requests/${id}/approve`, {});
+      await api.post(`/owner/approval-requests/${id}/approve`, {});
       setRequests((prev) => prev.map((r) => r.id === id ? { ...r, status: "APPROVED" } : r));
       setSelected(null);
     } catch (e) {
@@ -105,7 +105,7 @@ export default function AdminApprovalDashboard() {
     setActionLoading(true);
     setError("");
     try {
-      await api.post(`/admin/approval-requests/${id}/reject`, { reason: rejectionReason });
+      await api.post(`/owner/approval-requests/${id}/reject`, { reason: rejectionReason });
       setRequests((prev) => prev.map((r) => r.id === id ? { ...r, status: "REJECTED" } : r));
       setSelected(null);
       setRejectionReason("");

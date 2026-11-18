@@ -1,5 +1,6 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
 import { useCallback, useEffect, useState } from "react";
+import { formatMoney } from "../lib/currency";
 import {
   Brain, TrendingUp, TrendingDown, Users, MapPin,
   Zap, RefreshCw, Truck, Activity, Target, ArrowRight,
@@ -161,7 +162,7 @@ export default function FleetIntelligence() {
             {r.idle.idleCount}
           </div>
           <div className="mt-1 text-[11px] text-white/40">
-            {r.idle.idleCount > 0 ? `~R${r.idle.estimatedWaste.toLocaleString()} wasted` : "All drivers active"}
+            {r.idle.idleCount > 0 ? `~${formatMoney(r.idle.estimatedWaste, window.__FLOWOPS_CURRENCY__ ?? "ZAR")} wasted` : "All drivers active"}
           </div>
         </TiltCard>
         <TiltCard className="rounded-[24px] border border-white/10 bg-white/[0.05] p-5">

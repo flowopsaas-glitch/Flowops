@@ -5,6 +5,7 @@
 // the session is cleared and the driver is returned to the PIN screen.
 
 import axios from 'axios';
+import { clearDriverCaches } from './offlineDB';
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api/v1';
 const TOKEN_KEY = 'flowops.driver.token';
@@ -44,6 +45,7 @@ export function clearSession(): void {
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(REFRESH_KEY);
   localStorage.removeItem(DRIVER_KEY);
+  void clearDriverCaches();
 }
 
 function unwrap<T>(resData: any): T {
@@ -52,12 +54,17 @@ function unwrap<T>(resData: any): T {
 
 /** Phone + PIN login. Persists the access token, refresh token + driver. */
 export async function login(phone: string, pin: string): Promise<Driver> {
+  const prev = getStoredDriver();
   const res = await axios.post(`${API_BASE}/driver-portal/login`, { phone, pin });
   const body = unwrap<{ access_token: string; refresh_token?: string; driver: Driver }>(res.data);
   if (!body?.access_token || !body?.driver) throw new Error('Login failed');
   const driver: Driver = { ...body.driver, id: body.driver.id || (body.driver as any).driverId };
+  if (prev?.id && prev.id !== driver.id) {
+    await clearDriverCaches();
+  }
   localStorage.setItem(TOKEN_KEY, body.access_token);
   if (body.refresh_token) localStorage.setItem(REFRESH_KEY, body.refresh_token);
+  else localStorage.removeItem(REFRESH_KEY);
   localStorage.setItem(DRIVER_KEY, JSON.stringify(driver));
   return driver;
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useDismissOnEscape } from "../components/patterns/useDismissOnEscape";
 import { useNavigate } from "react-router-dom";
 import {
@@ -35,6 +35,7 @@ export default function SupportAgent() {
   const navigate = useNavigate();
   const { showToast } = useToast();
   const [entitled, setEntitled] = useState<boolean | null>(null);
+  const [entitlementError, setEntitlementError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const [q, setQ] = useState("");
@@ -50,23 +51,28 @@ export default function SupportAgent() {
 
   const endRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    void (async () => {
-      try {
-        const ent = await getEntitlements().catch(() => null);
-        const ok = !!ent?.features?.aiSupportAgent;
-        setEntitled(ok);
-        if (ok) {
-          getSupportSuggestions().then(setSuggestions).catch((e) => console.error('support suggestions failed', e));
-          listSupportTickets().then(setTickets).catch((e) => console.error('support tickets failed', e));
-        }
-      } catch {
-        setEntitled(false);
-      } finally {
-        setLoading(false);
+  const checkEntitlements = useCallback(() => (async () => {
+    setLoading(true);
+    setEntitlementError(null);
+    try {
+      const ent = await getEntitlements();
+      const ok = !!ent?.features?.aiSupportAgent;
+      setEntitled(ok);
+      if (ok) {
+        getSupportSuggestions().then(setSuggestions).catch((e) => console.error('support suggestions failed', e));
+        listSupportTickets().then(setTickets).catch((e) => console.error('support tickets failed', e));
       }
-    })();
-  }, []);
+    } catch (e) {
+      setEntitled(null);
+      setEntitlementError(e instanceof Error ? e.message : "Could not verify plan entitlements.");
+    } finally {
+      setLoading(false);
+    }
+  })(), []);
+
+  useEffect(() => {
+    void checkEntitlements();
+  }, [checkEntitlements]);
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [entries]);
 
@@ -127,7 +133,18 @@ export default function SupportAgent() {
     return <div className="min-h-full grid place-items-center"><Loader2 className="h-7 w-7 animate-spin text-white/40" /></div>;
   }
 
-  if (!entitled) {
+  if (entitlementError) {
+    return (
+      <div className="min-h-full p-8">
+        <div role="alert" className="mx-auto max-w-xl rounded-[24px] border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-3">
+          <p className="text-sm font-bold text-rose-200">{entitlementError}</p>
+          <button type="button" onClick={() => void checkEntitlements()} className="rounded-xl bg-white/10 px-4 py-2 text-xs font-bold text-white hover:bg-white/20">Retry</button>
+        </div>
+      </div>
+    );
+  }
+
+  if (entitled === false) {
     return (
       <div className="min-h-full p-8">
         <div className="mx-auto max-w-2xl rounded-[28px] border border-cyan-500/30 bg-cyan-500/8 p-8 text-center">

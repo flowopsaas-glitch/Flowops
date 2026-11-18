@@ -63,7 +63,6 @@ beforeEach(() => {
   h.state.possessions = [h.possession()];
   h.state.occurrences = [h.occurrence()];
   h.state.scan = { conflicts: [], unscheduled: [], unresolved: [], consignmentsChecked: 0 };
-  vi.spyOn(window, 'confirm').mockReturnValue(true);
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -130,12 +129,15 @@ describe('cancellations & reschedules', () => {
   it('Confirm cancellation asks first; declining sends nothing', async () => {
     h.state.changes = [h.change({ status: 'ACKNOWLEDGED' })];
     await mount();
-    vi.spyOn(window, 'confirm').mockReturnValue(false);
     fireEvent.click(btn('Confirm cancellation')!);
-    expect(window.confirm).toHaveBeenCalledWith(expect.stringMatching(/cancellation stands/));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(within(dialog).getByText(/cancellation stands/)).toBeTruthy();
     expect(m.changeAction).not.toHaveBeenCalled();
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(m.changeAction).not.toHaveBeenCalled();
     fireEvent.click(btn('Confirm cancellation')!);
+    const dialog2 = await screen.findByRole('alertdialog');
+    fireEvent.click(within(dialog2).getByRole('button', { name: 'Confirm' }));
     await waitFor(() => expect(m.changeAction).toHaveBeenCalledWith('cr1', 'confirm-cancellation'));
   });
 
@@ -237,11 +239,14 @@ describe('possession windows', () => {
     await mount();
     fireEvent.click(inPossessions().getByRole('button', { name: 'Mark completed' }));
     await waitFor(() => expect(m.completePossession).toHaveBeenCalledWith('p1'));
-    vi.spyOn(window, 'confirm').mockReturnValue(false);
     fireEvent.click(inPossessions().getByRole('button', { name: 'Cancel' }));
+    const dialog = await screen.findByRole('alertdialog');
     expect(m.cancelPossession).not.toHaveBeenCalled();
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(m.cancelPossession).not.toHaveBeenCalled();
     fireEvent.click(inPossessions().getByRole('button', { name: 'Cancel' }));
+    const dialog2 = await screen.findByRole('alertdialog');
+    fireEvent.click(within(dialog2).getByRole('button', { name: 'Cancel Window' }));
     await waitFor(() => expect(m.cancelPossession).toHaveBeenCalledWith('p1'));
   });
 

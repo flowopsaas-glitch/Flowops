@@ -10,7 +10,7 @@ import { statusToneFor } from './statusTone';
 import { Pagination } from './Pagination';
 import { pageWindow } from './pageWindow';
 import { DataTable } from './DataTable';
-import { ConfirmDialog } from './ConfirmDialog';
+import { ConfirmDialog, PromptDialog } from './ConfirmDialog';
 
 describe('EmptyState', () => {
   it('states what is absent and offers a way out', () => {
@@ -307,5 +307,56 @@ describe('ConfirmDialog', () => {
       <ConfirmDialog open onOpenChange={() => {}} title="Delete" onConfirm={() => {}} requireTypedConfirmation="DELETE" />,
     );
     expect((screen.getByLabelText(/Type/i) as HTMLInputElement).value).toBe('');
+  });
+});
+
+describe('PromptDialog', () => {
+  it('enforces minLength when required and passes primary + secondary values on submit', () => {
+    const onSubmit = vi.fn();
+    render(
+      <PromptDialog
+        open
+        onOpenChange={() => {}}
+        title="Apply credit note"
+        label="Amount to apply"
+        minLength={2}
+        secondaryField={{ label: 'Invoice ID', placeholder: 'Optional', optional: true }}
+        confirmLabel="Apply"
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const apply = () => screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement;
+    expect(apply().disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('Amount to apply'), { target: { value: '5' } });
+    expect(apply().disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('Amount to apply'), { target: { value: '150' } });
+    fireEvent.change(screen.getByLabelText('Invoice ID'), { target: { value: 'INV-42' } });
+    expect(apply().disabled).toBe(false);
+
+    fireEvent.click(apply());
+    expect(onSubmit).toHaveBeenCalledWith('150', 'INV-42');
+  });
+
+  it('allows empty submission when optional is true', () => {
+    const onSubmit = vi.fn();
+    render(
+      <PromptDialog
+        open
+        onOpenChange={() => {}}
+        title="Resolve"
+        label="Resolution note (optional)"
+        optional
+        confirmLabel="Resolve"
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const resolveBtn = screen.getByRole('button', { name: 'Resolve' }) as HTMLButtonElement;
+    expect(resolveBtn.disabled).toBe(false);
+    fireEvent.click(resolveBtn);
+    expect(onSubmit).toHaveBeenCalledWith('', undefined);
   });
 });

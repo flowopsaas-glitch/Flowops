@@ -7,7 +7,7 @@ import { ChevronLeft, Package, CheckCircle, Square, PenTool, X, ScanLine, Camera
 import { useToast } from "../../components/toast-context";
 import SignatureCanvas from 'react-signature-canvas';
 import BarcodeScanner from '../../components/BarcodeScanner';
-import { queuePod, registerPodAutoSync } from '../../lib/offlinePod';
+import { compressPodPhoto, queuePod, registerPodAutoSync } from '../../lib/offlinePod';
 import LanguageSwitcher from '../../components/LanguageSwitcher';
 import '../../i18n';
 const tenantCurrency = () => window.__FLOWOPS_CURRENCY__ ?? 'ZAR';
@@ -41,6 +41,8 @@ export default function DriverManifest() {
   const [scannedCodes, setScannedCodes] = useState<string[]>([]);
   const [recipientName, setRecipientName] = useState("");
   const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
+  const [codConfirmed, setCodConfirmed] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Flush any deliveries captured offline as soon as we're back online.
@@ -111,14 +113,17 @@ export default function DriverManifest() {
     });
   }, [job]);
 
-  /** Capture (or retake) the delivery photo — parcel at the door. */
-  const handlePhoto = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+  /** Capture (or retake) the delivery photo — compressed to stay within localStorage & upload limits. */
+  const handlePhoto = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    const reader = new FileReader();
-    reader.onload = () => setPhotoDataUrl(String(reader.result));
-    reader.readAsDataURL(f);
-  }, []);
+    try {
+      const compressed = await compressPodPhoto(f);
+      setPhotoDataUrl(compressed);
+    } catch {
+      showToast("Could not process photo — try again.", "error");
+    }
+  }, [showToast]);
 
   // This state persists until the API returns data
   if (!job) {
@@ -131,12 +136,20 @@ export default function DriverManifest() {
 
   const isComplete = confirmed.length === (job.quantity || 1);
 
+  const requiresCodConfirm = Boolean(Number(job.codAmount) > 0 && !job.codCollected);
+
   const submitPOD = async () => {
+    if (submitting) return;
+    if (requiresCodConfirm && !codConfirmed) {
+      showToast(`Confirm COD collection (${formatMoney(Number(job.codAmount) || 0, tenantCurrency())}) before handover.`, "error");
+      return;
+    }
     if (sigPad.current?.isEmpty()) {
       showToast(t('signature_required'), "error");
       return;
     }
 
+    setSubmitting(true);
     const canvas = sigPad.current.getTrimmedCanvas();
     const signatureDataUrl: string = canvas.toDataURL("image/png");
     const waybillNumber = job.trackingNumber ?? job.waybillNumber ?? String(id);
@@ -145,7 +158,7 @@ export default function DriverManifest() {
     // (signature + photo + recipient + scanned codes) and let it sync
     // automatically when the driver is back online — never lose a POD.
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      queuePod({
+      const queued = queuePod({
         waybillId: String(id),
         waybillNumber,
         signatureDataUrl,
@@ -153,7 +166,13 @@ export default function DriverManifest() {
         photoDataUrl: photoDataUrl ?? undefined,
         scannedCodes: scannedCodes.length ? scannedCodes : undefined,
       });
-      showToast(t('saved_offline'), "success");
+      setSubmitting(false);
+      showToast(
+        queued.photoDroppedForQuota
+          ? `${t('saved_offline')} (photo skipped to save device storage)`
+          : t('saved_offline'),
+        "success",
+      );
       navigate("/driver/portal");
       return;
     }
@@ -179,7 +198,7 @@ export default function DriverManifest() {
       navigate('/driver/portal');
     } catch {
       // Network/other failure → queue offline instead of losing the POD.
-      queuePod({
+      const queued = queuePod({
         waybillId: String(id),
         waybillNumber,
         signatureDataUrl,
@@ -187,8 +206,15 @@ export default function DriverManifest() {
         photoDataUrl: photoDataUrl ?? undefined,
         scannedCodes: scannedCodes.length ? scannedCodes : undefined,
       });
-      showToast(t('saved_offline_sync'), "success");
+      showToast(
+        queued.photoDroppedForQuota
+          ? `${t('saved_offline_sync')} (photo skipped to save device storage)`
+          : t('saved_offline_sync'),
+        "success",
+      );
       navigate('/driver/portal');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -210,17 +236,28 @@ export default function DriverManifest() {
         {t('audit_list')}: {job.quantity || 1} {t('units_for_delivery')}
       </p>
 
-      {/* COD indicator — show how much cash to collect */}
-      {job.codAmount && !job.codCollected && (
-        <div className="rounded-[22px] border border-amber-500/30 bg-amber-500/10 px-5 py-4 flex items-center gap-3">
-          <span className="text-2xl">💵</span>
-          <div>
-            <div className="text-xs font-black uppercase tracking-widest text-amber-300">Cash on Delivery</div>
-            <div className="text-xl font-black text-white mt-0.5">
-              {formatMoney(Number(job.codAmount) || 0, tenantCurrency())}
+      {/* COD indicator — show how much cash to collect & require confirmation */}
+      {requiresCodConfirm && (
+        <div className="rounded-[22px] border border-amber-500/30 bg-amber-500/10 px-5 py-4 space-y-3">
+          <div className="flex items-center gap-3">
+            <span className="text-2xl">💵</span>
+            <div>
+              <div className="text-xs font-black uppercase tracking-widest text-amber-300">Cash on Delivery</div>
+              <div className="text-xl font-black text-white mt-0.5">
+                {formatMoney(Number(job.codAmount) || 0, tenantCurrency())}
+              </div>
+              <div className="text-[10px] text-amber-200/70">Collect from recipient before handover</div>
             </div>
-            <div className="text-[10px] text-amber-200/50">Collect from recipient before handover</div>
           </div>
+          <label className="flex items-center gap-2.5 text-xs font-bold text-amber-100 cursor-pointer select-none border-t border-amber-500/20 pt-2.5">
+            <input
+              type="checkbox"
+              checked={codConfirmed}
+              onChange={(e) => setCodConfirmed(e.target.checked)}
+              className="h-4 w-4 rounded border-amber-400"
+            />
+            <span>I confirm {formatMoney(Number(job.codAmount) || 0, tenantCurrency())} COD was collected</span>
+          </label>
         </div>
       )}
 
@@ -369,9 +406,10 @@ export default function DriverManifest() {
 
           <button
             onClick={submitPOD}
-            className="w-full mt-6 bg-emerald-500 py-6 rounded-3xl font-black text-xs uppercase tracking-widest text-white shadow-xl shadow-emerald-500/20 transition-all active:scale-95"
+            disabled={submitting}
+            className="w-full mt-6 bg-emerald-500 py-6 rounded-3xl font-black text-xs uppercase tracking-widest text-white shadow-xl shadow-emerald-500/20 transition-all active:scale-95 disabled:opacity-50"
           >
-            {t('confirm_complete')}
+            {submitting ? t('syncing') : t('confirm_complete')}
           </button>
         </div>
       )}

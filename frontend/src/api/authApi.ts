@@ -41,7 +41,7 @@ export async function login(
 ): Promise<LoginResponse> {
   const res = await api.post<LoginResponse>("/auth/login", { email, password });
   if (res.data?.access_token) setToken(res.data.access_token);
-  if (res.data?.refresh_token) setRefreshToken(res.data.refresh_token);
+  setRefreshToken(res.data?.refresh_token ?? null);
   return res.data;
 }
 
@@ -55,6 +55,7 @@ export async function ownerLogin(
     password,
   });
   if (res.data?.access_token) setToken(res.data.access_token);
+  setRefreshToken(res.data?.refresh_token ?? null);
   return res.data;
 }
 

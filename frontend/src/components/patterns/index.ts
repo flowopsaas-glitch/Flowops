@@ -41,5 +41,5 @@ export type { PaginationProps } from './Pagination';
 export { DataTable } from './DataTable';
 export type { Column, DataTableProps } from './DataTable';
 
-export { ConfirmDialog } from './ConfirmDialog';
-export type { ConfirmDialogProps } from './ConfirmDialog';
+export { ConfirmDialog, PromptDialog } from './ConfirmDialog';
+export type { ConfirmDialogProps, PromptDialogProps } from './ConfirmDialog';

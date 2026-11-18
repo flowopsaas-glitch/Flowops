@@ -11,7 +11,7 @@ import {
   availableActions, envelopeLabel, envelopeTone, formatDate, hasMobilisationClock, mobilisationTone, slotStatusTone,
 } from "../../lib/railSlot";
 import { useToast } from "../../components/toast-context";
-import { useDismissOnEscape } from "../../components/patterns";
+import { ConfirmDialog, PromptDialog, useDismissOnEscape } from "../../components/patterns";
 import { EnvelopeResultCard } from "./EnvelopeChecker";
 import { Banner, Field, Modal, Pill, btnDanger, btnNeutral, btnPrimary, btnWarn, inputCls } from "./railUi";
 
@@ -48,7 +48,9 @@ export default function SlotApplicationDrawer({ id, canWrite, canSign, corridors
   const [allocDate, setAllocDate] = useState("");
   const [imRef, setImRef] = useState("");
   const [linkId, setLinkId] = useState("");
-  useDismissOnEscape(!modal, onClose);
+  const [promptKind, setPromptKind] = useState<"conflict" | "reject" | null>(null);
+  const [confirmExpireOpen, setConfirmExpireOpen] = useState(false);
+  useDismissOnEscape(!modal && !promptKind && !confirmExpireOpen, onClose);
 
   const load = useCallback(() => (async () => {
     const a = await getSlotApplication(id);
@@ -155,23 +157,17 @@ export default function SlotApplicationDrawer({ id, canWrite, canSign, corridors
             )}
             {actions.includes("assess") && <button className={btnNeutral} disabled={!!busy} onClick={() => act("assess", () => assessSlotApplication(app.id), "Assessment started")}>Start assessment</button>}
             {actions.includes("conflict") && (
-              <button className={btnWarn} disabled={!!busy} onClick={() => {
-                const note = window.prompt("Describe the capacity conflict (what clashes, with whom):");
-                if (note && note.trim().length >= 3) void act("conflict", () => flagSlotConflict(app.id, note.trim()), "Capacity conflict recorded");
-              }}>Flag capacity conflict</button>
+              <button className={btnWarn} disabled={!!busy} onClick={() => setPromptKind("conflict")}>Flag capacity conflict</button>
             )}
             {actions.includes("resolve-conflict") && <button className={btnNeutral} disabled={!!busy} onClick={() => act("resolve", () => resolveSlotConflict(app.id), "Conflict resolved")}>Resolve conflict</button>}
             {actions.includes("allocate") && <button className={btnPrimary} disabled={!!busy} onClick={() => setModal("allocate")}>Record allocation</button>}
             {actions.includes("reject") && (
-              <button className={btnDanger} disabled={!!busy} onClick={() => {
-                const reason = window.prompt("Reason the IM rejected this application:");
-                if (reason && reason.trim().length >= 3) void act("reject", () => rejectSlotApplication(app.id, reason.trim()), "Application rejected");
-              }}>Record rejection</button>
+              <button className={btnDanger} disabled={!!busy} onClick={() => setPromptKind("reject")}>Record rejection</button>
             )}
             {actions.includes("operated") && <button className={btnPrimary} disabled={!!busy} onClick={() => act("operated", () => markSlotOperated(app.id), "Operation recorded — mobilisation clock stopped")}>Mark first operation</button>}
             {actions.includes("link") && <button className={btnNeutral} disabled={!!busy} onClick={() => setModal("link")}>Link consignment</button>}
             {actions.includes("expire") && (
-              <button className={btnDanger} disabled={!!busy} onClick={() => { if (window.confirm("Mark this allocation as expired?")) void act("expire", () => expireSlotApplication(app.id), "Allocation expired"); }}>Mark expired</button>
+              <button className={btnDanger} disabled={!!busy} onClick={() => setConfirmExpireOpen(true)}>Mark expired</button>
             )}
           </div>
         )}
@@ -261,6 +257,44 @@ export default function SlotApplicationDrawer({ id, canWrite, canSign, corridors
             </div>
           </Modal>
         )}
+
+        <PromptDialog
+          open={!!promptKind}
+          onOpenChange={(open) => { if (!open) setPromptKind(null); }}
+          title={promptKind === "conflict" ? "Flag capacity conflict" : "Record IM rejection"}
+          label={
+            promptKind === "conflict"
+              ? "Describe the capacity conflict (what clashes, with whom)"
+              : "Reason the IM rejected this application"
+          }
+          minLength={3}
+          tone="destructive"
+          confirmLabel={promptKind === "conflict" ? "Flag Conflict" : "Record Rejection"}
+          busy={!!busy}
+          onSubmit={async (val) => {
+            if (!promptKind) return;
+            const kind = promptKind;
+            setPromptKind(null);
+            if (kind === "conflict") {
+              await act("conflict", () => flagSlotConflict(app.id, val), "Capacity conflict recorded");
+            } else {
+              await act("reject", () => rejectSlotApplication(app.id, val), "Application rejected");
+            }
+          }}
+        />
+
+        <ConfirmDialog
+          open={confirmExpireOpen}
+          onOpenChange={setConfirmExpireOpen}
+          title="Mark this allocation as expired?"
+          description="Marks the slot allocation EXPIRED because mobilisation did not commence inside the statutory window."
+          confirmLabel="Mark Expired"
+          busy={busy === "expire"}
+          onConfirm={async () => {
+            setConfirmExpireOpen(false);
+            await act("expire", () => expireSlotApplication(app.id), "Allocation expired");
+          }}
+        />
       </div>
     </div>
   );

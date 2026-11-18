@@ -1,5 +1,6 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
 import { useEffect, useState, type ReactNode } from "react";
+import { formatMoney } from "../lib/currency";
 import {
   TrendingUp, TrendingDown, DollarSign, Users, MapPin, Target,
   BarChart3, Sparkles, Loader2, ArrowUpRight, ArrowDownRight,
@@ -157,12 +158,20 @@ export default function CommercialAnalytics() {
 
 // ═══════════════════ SUB-COMPONENTS ═══════════════════
 
+const KPI_COLOR_CLS: Record<string, string> = {
+  blue: 'text-blue-400',
+  emerald: 'text-emerald-400',
+  amber: 'text-amber-400',
+  purple: 'text-purple-400',
+  red: 'text-red-400',
+};
+
 function KpiCard({ label, value, delta, icon: Icon, color = 'blue', suffix = '' }: { label: string; value: ReactNode; delta?: number | null; icon: LucideIcon; color?: string; suffix?: string }) {
   return (
     <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-5">
       <div className="flex items-center justify-between mb-3">
         <span className="text-xs text-white/50 uppercase tracking-wider">{label}</span>
-        <Icon className={`w-5 h-5 text-${color}-400`} />
+        <Icon className={`w-5 h-5 ${KPI_COLOR_CLS[color] ?? 'text-blue-400'}`} />
       </div>
       <div className="text-2xl font-black">{value}{suffix}</div>
       {delta !== null && delta !== undefined && (
@@ -196,7 +205,7 @@ function HealthBadge({ health }: { health: string }) {
 function ProfitabilityView({ data }: { data: CommercialData | null }) {
   const s = data?.summary;
   if (!s) return null;
-  const fmt = (v: number) => `R${v.toLocaleString()}`;
+  const fmt = (v: number) => formatMoney(v, window.__FLOWOPS_CURRENCY__ ?? 'ZAR');
 
   return (
     <div className="space-y-6">
@@ -351,7 +360,7 @@ function LaneView({ data }: { data: CommercialData | null }) {
 
 function ForecastView({ data }: { data: CommercialData | null }) {
   if (!data) return null;
-  const fmt = (v: number) => `R${(v ?? 0).toLocaleString()}`;
+  const fmt = (v: number) => formatMoney(v ?? 0, window.__FLOWOPS_CURRENCY__ ?? 'ZAR');
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -429,8 +438,8 @@ function IntelligenceView({ data }: { data: CommercialData | null }) {
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <KpiCard label="Total CLV" value={`R${(data.totalCLV ?? 0).toLocaleString()}`} icon={Crown} color="purple" />
-        <KpiCard label="Avg CLV" value={`R${(data.avgCLV ?? 0).toLocaleString()}`} icon={DollarSign} color="blue" />
+        <KpiCard label="Total CLV" value={formatMoney(data.totalCLV ?? 0, window.__FLOWOPS_CURRENCY__ ?? 'ZAR')} icon={Crown} color="purple" />
+        <KpiCard label="Avg CLV" value={formatMoney(data.avgCLV ?? 0, window.__FLOWOPS_CURRENCY__ ?? 'ZAR')} icon={DollarSign} color="blue" />
         <KpiCard label="At Risk" value={data.atRiskCount ?? 0} icon={ShieldAlert} color="red" />
         <KpiCard label="Growing" value={data.growingCount ?? 0} icon={TrendingUp} color="emerald" />
       </div>

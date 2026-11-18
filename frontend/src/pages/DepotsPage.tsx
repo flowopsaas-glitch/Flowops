@@ -4,6 +4,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
+import { ConfirmDialog } from "../components/patterns";
 import {
   Building2, Edit2, MapPin, Plus, RefreshCw, Save, Trash2, X,
 } from "lucide-react";
@@ -165,6 +166,7 @@ export default function DepotsPage() {
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<Depot | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [toast, setToast] = useState("");
 
   const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 3000); };
@@ -193,12 +195,13 @@ export default function DepotsPage() {
     void load();
   }
 
-  async function handleDelete(id: string) {
-    if (!window.confirm("Remove this depot? This cannot be undone.")) return;
-    setDeleting(id);
+  async function confirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(deleteTarget);
     try {
       // Branches don't have a DELETE endpoint — use PATCH to deactivate or just show message
       showToast("Contact admin to remove depots from the database.");
+      setDeleteTarget(null);
     } finally {
       setDeleting(null);
     }
@@ -322,7 +325,7 @@ export default function DepotsPage() {
                     <Edit2 className="h-3.5 w-3.5" />
                   </button>
                   <button
-                    onClick={() => handleDelete(depot.id)}
+                    onClick={() => setDeleteTarget(depot.id)}
                     disabled={deleting === depot.id}
                     className="rounded-xl border border-white/10 bg-white/5 p-1.5 text-white/50 hover:bg-red-500/20 hover:text-red-300 transition disabled:opacity-40"
                   >
@@ -351,6 +354,16 @@ export default function DepotsPage() {
           onClose={() => { setShowModal(false); setEditing(null); }}
         />
       )}
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
+        title="Remove this depot?"
+        description="Contact your platform administrator if historical branches need permanent archival."
+        confirmLabel="Remove Depot"
+        busy={!!deleting}
+        onConfirm={confirmDelete}
+      />
     </div>
   );
 }

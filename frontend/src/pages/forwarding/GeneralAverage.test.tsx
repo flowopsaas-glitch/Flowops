@@ -21,7 +21,7 @@ const h = vi.hoisted(() => ({
   showToast: vi.fn(),
 }));
 
-type Row = Record<string, any>;
+type Row = Record<string, unknown>;
 
 vi.mock("../../api/client", () => {
   const get = vi.fn(async (url: string) => {

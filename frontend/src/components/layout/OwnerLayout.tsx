@@ -67,6 +67,7 @@ export default function OwnerLayout() {
 
   const onDashboard = location.pathname.startsWith("/owner/dashboard");
   const onTenants = location.pathname.startsWith("/owner/tenants");
+  const onApprovals = location.pathname.startsWith("/owner/approvals") || location.pathname.startsWith("/admin/approvals");
   const onUpgrades = location.pathname.startsWith("/owner/upgrades");
   const onQuote = location.pathname.startsWith("/owner/quote");
   const onOkrs = location.pathname.startsWith("/owner/okrs");
@@ -106,6 +107,14 @@ export default function OwnerLayout() {
               className={navButtonClass(onTenants)}
             >
               Tenants
+            </button>
+
+            <button
+              type="button"
+              onClick={() => navigate("/owner/approvals")}
+              className={navButtonClass(onApprovals)}
+            >
+              Approvals
               <ApprovalBadge />
             </button>
 

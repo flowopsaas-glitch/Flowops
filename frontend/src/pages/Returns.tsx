@@ -1,5 +1,7 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
 import React, { useCallback, useEffect, useState } from "react";
+import { ConfirmDialog, PromptDialog } from "../components/patterns";
+import { formatMoney } from "../lib/currency";
 import { useDismissOnEscape } from "../components/patterns/useDismissOnEscape";
 import {
   RotateCcw, Plus, Search, PackageCheck, Truck, ClipboardCheck,
@@ -45,8 +47,8 @@ const STATUSES: ReturnStatus[] = [
 ];
 
 const pretty = (s: string) => s.replace(/_/g, " ").toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
-const money = (n?: number | null, cur = "ZAR") =>
-  n == null ? "—" : `${cur === "ZAR" ? "R" : cur + " "}${Number(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const money = (n?: number | null, cur?: string) =>
+  n == null ? "—" : formatMoney(n, cur || window.__FLOWOPS_CURRENCY__ || "ZAR");
 
 /** Next-step actions available from a given status. */
 function actionsFor(status: ReturnStatus): { action: ReturnTransition; label: string; tone?: string }[] {
@@ -85,6 +87,8 @@ export default function Returns() {
 
   const [createOpen, setCreateOpen] = useState(false);
   const [resolveFor, setResolveFor] = useState<ReturnRecord | null>(null);
+  const [promptAction, setPromptAction] = useState<{ record: ReturnRecord; action: "reject" | "cancel" } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ReturnRecord | null>(null);
 
   const load = useCallback(() => (async () => {
     const [list, st] = await Promise.all([
@@ -121,19 +125,20 @@ export default function Returns() {
   function onAction(r: ReturnRecord, action: ReturnTransition) {
     if (action === "resolve") { setResolveFor(r); return; }
     if (action === "reject" || action === "cancel") {
-      const note = window.prompt(`${pretty(action)} ${r.rmaNumber} — reason (optional):`) ?? undefined;
-      void runTransition(r, action, note ? { note } : {});
+      setPromptAction({ record: r, action });
       return;
     }
     void runTransition(r, action);
   }
 
-  async function onDelete(r: ReturnRecord) {
-    if (!window.confirm(`Permanently delete ${r.rmaNumber}? This cannot be undone.`)) return;
-    setBusyId(r.id);
+  async function confirmDeleteReturn() {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setBusyId(target.id);
     try {
-      await deleteReturn(r.id);
-      showToast(`${r.rmaNumber} deleted`, "success");
+      await deleteReturn(target.id);
+      setDeleteTarget(null);
+      showToast(`${target.rmaNumber} deleted`, "success");
       await load();
     } catch (e) {
       showToast(errorMessageOf(e) || "Delete failed (admins/managers only)", "error");
@@ -273,7 +278,7 @@ export default function Returns() {
                       )}
                       <button
                         disabled={busyId === r.id}
-                        onClick={() => onDelete(r)}
+                        onClick={() => setDeleteTarget(r)}
                         title="Delete (admins/managers)"
                         className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-xs text-white/30 hover:text-rose-400 disabled:opacity-40"
                       >
@@ -305,6 +310,35 @@ export default function Returns() {
           }}
         />
       )}
+
+      <PromptDialog
+        open={!!promptAction}
+        onOpenChange={(open) => { if (!open) setPromptAction(null); }}
+        title={promptAction ? `${pretty(promptAction.action)} ${promptAction.record.rmaNumber}` : ""}
+        description="Optionally record why this return is being closed."
+        label="Reason (optional)"
+        placeholder="e.g. Outside return window"
+        optional
+        tone="destructive"
+        confirmLabel={promptAction ? pretty(promptAction.action) : "Confirm"}
+        busy={!!promptAction && busyId === promptAction.record.id}
+        onSubmit={async (note) => {
+          if (!promptAction) return;
+          const target = promptAction;
+          setPromptAction(null);
+          await runTransition(target.record, target.action, note ? { note } : {});
+        }}
+      />
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
+        title={`Permanently delete ${deleteTarget?.rmaNumber ?? ""}?`}
+        description="This removes the RMA record permanently and cannot be undone."
+        confirmLabel="Delete Return"
+        busy={!!deleteTarget && busyId === deleteTarget.id}
+        onConfirm={confirmDeleteReturn}
+      />
     </div>
   );
 }

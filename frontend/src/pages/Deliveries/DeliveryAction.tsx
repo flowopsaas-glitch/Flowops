@@ -2,38 +2,36 @@ import React, { useState } from 'react';
 import SignaturePad from '../../components/Delivery/SignaturePad';
 import { useToast } from '../../components/toast-context';
 import { api } from '../../api/client';
+import { errorMessageOf } from '../../components/patterns/errorMessage';
 
-// 🚀 FIX: Defining the "Interface" removes the 3 red errors in your editor
 interface DeliveryActionProps {
-  waybillId: number;
+  waybillId: string | number;
   waybillNumber: string;
   onSuccess: () => void;
 }
 
 const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumber, onSuccess }) => {
   const [recipient, setRecipient] = useState('');
-  const [, setLoading] = useState(false);
+  const [loading, setLoading] = useState(false);
   const { showToast } = useToast();
 
   const handleDelivery = async (signatureBase64: string) => {
-    if (!recipient) {
+    if (!recipient.trim()) {
       showToast("Please enter the recipient's name.", "error");
       return;
     }
 
     setLoading(true);
     try {
-      // 📡 Using the ID from props for the API call
-      await api.post(`/waybills/${waybillId}/deliver`, {
-        recipient,
-        signatureBase64
-      });
+      const fd = new FormData();
+      fd.append('recipient', recipient.trim());
+      fd.append('signatureBase64', signatureBase64);
+      await api.post(`/waybills/${waybillId}/deliver`, fd);
 
       showToast(`Success! Waybill ${waybillNumber} marked as Delivered.`, "success");
       onSuccess();
     } catch (err) {
-      console.error("Delivery failed:", err);
-      showToast("Error saving delivery. Check backend logs.", "error");
+      showToast(errorMessageOf(err), "error");
     } finally {
       setLoading(false);
     }
@@ -41,7 +39,6 @@ const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumbe
 
   return (
     <div className="p-6 max-w-md mx-auto bg-white rounded-xl shadow-lg space-y-4">
-      {/* ... your existing JSX ... */}
       <h2 className="text-xl font-bold border-b pb-2 text-blue-900">Finalize Delivery</h2>
       <div className="bg-blue-50 p-3 rounded-lg border border-blue-100">
          <p className="text-xs text-blue-600 uppercase font-bold tracking-wider">Tracking Number</p>
@@ -52,14 +49,19 @@ const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumbe
         <label className="block text-sm font-bold text-gray-700" htmlFor="field-received-by-1">Received By</label>
         <input id="field-received-by-1"
           type="text"
+          disabled={loading}
           value={recipient}
           onChange={(e) => setRecipient(e.target.value)}
           placeholder="e.g. John Doe"
-          className="block w-full p-3 border-2 border-gray-200 rounded-lg focus:border-blue-500 focus:outline-none transition-colors"
+          className="block w-full p-3 border-2 border-gray-200 rounded-lg focus:border-blue-500 focus:outline-none transition-colors disabled:opacity-50"
         />
       </div>
 
-      <SignaturePad onSave={handleDelivery} />
+      {loading ? (
+        <div className="py-6 text-center text-sm font-bold text-blue-700">Recording delivery…</div>
+      ) : (
+        <SignaturePad onSave={handleDelivery} />
+      )}
     </div>
   );
 };

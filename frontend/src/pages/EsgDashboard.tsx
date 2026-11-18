@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { formatMoney } from "../lib/currency";
 import { Leaf, TrendingDown, TrendingUp, Truck, Loader2, RefreshCw, AlertTriangle, BarChart3, TreePine, Plane, Home, Coins,
   type LucideIcon,
 } from "lucide-react";
@@ -151,7 +152,7 @@ export default function EsgDashboard() {
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
             <KPI label="Total CO₂" value={`${carbon.totalCo2Tonnes.toLocaleString()} t`} icon={Leaf} color="bg-emerald-500/20 text-emerald-300" />
             <KPI label="Per Shipment" value={`${carbon.avgCo2PerShipment} kg`} icon={Truck} color="bg-sky-500/20 text-sky-300" />
-            <KPI label="Offset Cost" value={`R${carbon.offsetCostZar.toLocaleString()}`} icon={Coins} color="bg-amber-500/20 text-amber-300" />
+            <KPI label="Offset Cost" value={formatMoney(carbon.offsetCostZar, window.__FLOWOPS_CURRENCY__ ?? "ZAR")} icon={Coins} color="bg-amber-500/20 text-amber-300" />
             <KPI label="Shipments" value={carbon.totalShipments.toLocaleString()} icon={BarChart3} color="bg-violet-500/20 text-violet-300" />
           </div>
 

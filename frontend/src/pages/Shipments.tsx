@@ -143,15 +143,17 @@ export default function Shipments() {
   const [shipments, setShipments] = useState<Shipment[]>([]);
   const [health, setHealth] = useState<ShipmentHealthData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const { showToast } = useToast();
   // Bulk parcel-label printing — set of selected waybill ids.
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [isPrinting, setIsPrinting] = useState(false);
-  const [statusFilter] = useSearchParams();
+  const [statusFilter, setStatusFilter] = useSearchParams();
   const activeStatusFilter = (statusFilter.get("status") || "").toUpperCase() as ShipmentStatus | "";
 
   const load = useCallback((signal?: AbortSignal) => (async () => {
+    setLoadError(null);
     const res = await api.get("/shipments?limit=500");
     if (signal?.aborted) return;
     const data = res?.data ?? res;
@@ -162,9 +164,10 @@ export default function Shipments() {
       if (!signal?.aborted) setHealth(null);
     });
 
-  })().catch(() => {
-    if (!signal?.aborted) setShipments([]);
-
+  })().catch((e: unknown) => {
+    if (!signal?.aborted) {
+      setLoadError(e instanceof Error ? e.message : "Could not load shipments.");
+    }
   }).finally(() => {
     if (!signal?.aborted) setLoading(false);
 
@@ -273,7 +276,11 @@ export default function Shipments() {
           <div className="flex items-center gap-3">
             {activeStatusFilter && (
               <button
-                onClick={() => statusFilter.delete("status")}
+                onClick={() => {
+                  const next = new URLSearchParams(statusFilter);
+                  next.delete("status");
+                  setStatusFilter(next);
+                }}
                 className="inline-flex items-center gap-1.5 rounded-full border border-blue-500/30 bg-blue-500/10 px-3 py-1.5 text-[11px] font-bold text-blue-300 hover:bg-blue-500/20"
               >
                 {activeStatusFilter}
@@ -344,10 +351,9 @@ export default function Shipments() {
           <button
             key={key}
             onClick={() =>
-              statusFilter.set(
-                "status",
-                key === "inTransit" ? "IN_TRANSIT" : key.toUpperCase()
-              )
+              setStatusFilter({
+                status: key === "inTransit" ? "IN_TRANSIT" : key.toUpperCase(),
+              })
             }
             className={`rounded-[24px] border border-white/10 bg-white/[0.05] p-5 text-left shadow-xl fx-lift fx-reveal fx-reveal-${i + 1} transition-colors hover:bg-white/[0.08] ${
               activeStatusFilter ===
@@ -370,7 +376,13 @@ export default function Shipments() {
       </div>
 
       {/* Ops health */}
-      {health && health.inTransit > 0 && <ShipmentHealthPanel data={health} onFilter={() => statusFilter.set("status", "IN_TRANSIT")} />}
+      {loadError && (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-5 py-3 text-sm text-rose-200">
+          <span className="flex items-center gap-2"><AlertCircle className="h-4 w-4 shrink-0" /> {loadError}</span>
+          <button type="button" onClick={refresh} className="font-bold underline shrink-0">Retry</button>
+        </div>
+      )}
+      {health && health.inTransit > 0 && <ShipmentHealthPanel data={health} onFilter={() => setStatusFilter({ status: "IN_TRANSIT" })} />}
 
       {/* Table */}
       <div className="rounded-[28px] border border-white/10 bg-white/[0.05] shadow-xl fx-glass fx-reveal">

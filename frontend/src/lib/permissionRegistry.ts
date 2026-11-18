@@ -143,4 +143,10 @@ export const PERMISSION_REGISTRY = [
   { key: "safetyIncidents", label: "Safety Incidents", section: "OPS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "DISPATCH", "WAREHOUSE", "DRIVER"] },
   { key: "tripDocuments", label: "Trip Documents", section: "OPS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "DISPATCH", "WAREHOUSE"] },
   { key: "tripLegs", label: "Trip Legs", section: "AI", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "DISPATCH", "WAREHOUSE", "DRIVER"] },
+  { key: "couriers", label: "Courier Management", section: "OPS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER"] },
+  { key: "logisticsAnalytics", label: "Logistics Analytics", section: "INSIGHTS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "VIEWER"] },
+  { key: "commercialAnalytics", label: "Commercial Analytics", section: "INSIGHTS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "VIEWER"] },
+  { key: "warehouseManagement", label: "Warehouse Management", section: "INSIGHTS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE", "DISPATCH"] },
+  { key: "processControl", label: "Process Book", section: "INSIGHTS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE", "DISPATCH", "AGENT"] },
+  { key: "productMaster", label: "Product Master", section: "INSIGHTS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE"] },
 ] as const satisfies readonly PermissionDefinition[];

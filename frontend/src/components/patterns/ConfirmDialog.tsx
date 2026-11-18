@@ -140,3 +140,138 @@ export function ConfirmDialog({
 }
 
 ConfirmDialog.displayName = 'ConfirmDialog';
+
+export interface PromptDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description?: React.ReactNode;
+  label: string;
+  placeholder?: string;
+  defaultValue?: string;
+  inputType?: 'text' | 'number';
+  minLength?: number;
+  optional?: boolean;
+  secondaryField?: {
+    label: string;
+    placeholder?: string;
+    defaultValue?: string;
+    optional?: boolean;
+  };
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: 'destructive' | 'default';
+  busy?: boolean;
+  onSubmit: (value: string, secondaryValue?: string) => void | Promise<void>;
+}
+
+export function PromptDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  label,
+  placeholder,
+  defaultValue = '',
+  inputType = 'text',
+  minLength = 1,
+  optional = false,
+  secondaryField,
+  confirmLabel = 'Submit',
+  cancelLabel = 'Cancel',
+  tone = 'default',
+  busy = false,
+  onSubmit,
+}: PromptDialogProps) {
+  const [value, setValue] = React.useState(defaultValue);
+  const [secondaryValue, setSecondaryValue] = React.useState(secondaryField?.defaultValue ?? '');
+  const [wasOpen, setWasOpen] = React.useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) {
+      setValue(defaultValue);
+      setSecondaryValue(secondaryField?.defaultValue ?? '');
+    }
+  }
+
+  const trimmed = value.trim();
+  const primaryOk = optional || trimmed.length >= minLength;
+  const secondaryOk = !secondaryField || secondaryField.optional || secondaryValue.trim().length > 0;
+  const canSubmit = primaryOk && secondaryOk && !busy;
+
+  return (
+    <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialogContent className="border-white/10 bg-slate-900 text-white">
+        <AlertDialogHeader>
+          <AlertDialogTitle className="text-white">{title}</AlertDialogTitle>
+          <AlertDialogDescription className={description ? 'text-slate-400' : 'sr-only'}>
+            {description ?? 'Provide the details below before confirming.'}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label htmlFor="prompt-dialog-primary" className="block text-xs font-bold uppercase tracking-wider text-slate-300">
+              {label}
+            </label>
+            <input
+              id="prompt-dialog-primary"
+              type={inputType}
+              step={inputType === 'number' ? 'any' : undefined}
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              placeholder={placeholder}
+              className="w-full rounded-md border border-white/10 bg-white/[0.04] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+            />
+          </div>
+
+          {secondaryField ? (
+            <div className="space-y-1.5">
+              <label htmlFor="prompt-dialog-secondary" className="block text-xs font-bold uppercase tracking-wider text-slate-300">
+                {secondaryField.label}
+              </label>
+              <input
+                id="prompt-dialog-secondary"
+                type="text"
+                value={secondaryValue}
+                onChange={(e) => setSecondaryValue(e.target.value)}
+                placeholder={secondaryField.placeholder}
+                className="w-full rounded-md border border-white/10 bg-white/[0.04] px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+              />
+            </div>
+          ) : null}
+        </div>
+
+        <AlertDialogFooter>
+          <AlertDialogCancel
+            className="border-white/15 bg-white/5 text-white hover:bg-white/10"
+            disabled={busy}
+          >
+            {cancelLabel}
+          </AlertDialogCancel>
+          <AlertDialogAction
+            className={cn(
+              tone === 'destructive'
+                ? 'bg-red-500 text-white hover:bg-red-400'
+                : 'bg-sky-500 text-white hover:bg-sky-400',
+              !canSubmit && 'pointer-events-none opacity-50',
+            )}
+            disabled={!canSubmit}
+            onClick={(e) => {
+              if (!canSubmit) {
+                e.preventDefault();
+                return;
+              }
+              e.preventDefault();
+              void onSubmit(trimmed, secondaryField ? secondaryValue.trim() : undefined);
+            }}
+          >
+            {busy ? 'Working…' : confirmLabel}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+PromptDialog.displayName = 'PromptDialog';

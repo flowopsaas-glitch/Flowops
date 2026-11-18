@@ -5,6 +5,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useToast } from "../../components/toast-context";
+import { PromptDialog } from "../../components/patterns";
 import BackButton from "../../components/BackButton";
 import { formatMoney } from "../../lib/currency";
 import * as ga from "../../api/generalAverageApi";
@@ -228,6 +229,7 @@ function EventDetail({
   const [addingValue, setAddingValue] = useState<Record<string, string>>({});
   const [awardInputs, setAwardInputs] = useState<Record<string, string>>({});
   const [awardAdjuster, setAwardAdjuster] = useState(event.adjusterName ?? "");
+  const [lodgeTarget, setLodgeTarget] = useState<ga.GaContributor | null>(null);
 
   const run = async (fn: () => Promise<unknown>, ok: string) => {
     setBusy(true);
@@ -326,18 +328,7 @@ function EventDetail({
           <ContributorsTable
             event={event}
             busy={busy}
-            onLodge={(c) =>
-              run(async () => {
-                const amount = window.prompt("Security amount", String(c.estimatedContribution ?? ""));
-                if (!amount) return;
-                const ref = window.prompt("Security reference (bond / guarantee number)", "");
-                await ga.lodgeGaSecurity(event.id, c.id, {
-                  securityType: "AVERAGE_BOND",
-                  amount: Number(amount),
-                  reference: ref || undefined,
-                });
-              }, "Security lodged")
-            }
+            onLodge={(c) => setLodgeTarget(c)}
             onRelease={(c) =>
               run(() => ga.releaseGaCargo(event.id, c.id), "Cargo released")
             }
@@ -500,6 +491,41 @@ function EventDetail({
           </div>
         </div>
       )}
+
+      <PromptDialog
+        open={!!lodgeTarget}
+        onOpenChange={(open) => { if (!open) setLodgeTarget(null); }}
+        title="Lodge General Average security"
+        description={lodgeTarget ? `Cargo ${lodgeTarget.shipmentFile?.fileNumber ?? lodgeTarget.shipmentFileId}` : undefined}
+        label="Security amount"
+        inputType="number"
+        defaultValue={lodgeTarget?.estimatedContribution != null ? String(lodgeTarget.estimatedContribution) : ""}
+        secondaryField={{
+          label: "Security reference (bond / guarantee number)",
+          placeholder: "Optional",
+          optional: true,
+        }}
+        confirmLabel="Lodge Security"
+        busy={busy}
+        onSubmit={async (amountStr, refStr) => {
+          if (!lodgeTarget) return;
+          const amount = Number(amountStr);
+          if (!Number.isFinite(amount) || amount <= 0) {
+            showToast("Enter a valid positive security amount", "error");
+            return;
+          }
+          const target = lodgeTarget;
+          setLodgeTarget(null);
+          await run(
+            () => ga.lodgeGaSecurity(event.id, target.id, {
+              securityType: "AVERAGE_BOND",
+              amount,
+              reference: refStr || undefined,
+            }),
+            "Security lodged",
+          );
+        }}
+      />
     </div>
   );
 }

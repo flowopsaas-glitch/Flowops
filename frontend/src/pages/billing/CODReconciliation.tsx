@@ -5,6 +5,8 @@ import {
   Truck, Wallet, ChevronRight, Clock, CircleDollarSign,
 } from "lucide-react";
 import { api } from "../../api/client";
+import { formatMoney } from "../../lib/currency";
+import { errorMessageOf } from "../../components/patterns/errorMessage";
 
 type Waybill = {
   id: string; trackingNumber: string; status: string;
@@ -25,8 +27,10 @@ type Summary = {
   collected: number; settled: number; driversHolding: number;
 };
 
+const tenantCurrency = () => window.__FLOWOPS_CURRENCY__ ?? "ZAR";
+
 function money(v?: number | null) {
-  return `ZAR ${(v ?? 0).toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return formatMoney(v ?? 0, tenantCurrency());
 }
 
 function unwrap<T>(raw: unknown): T { return ((raw as { data?: T } | null)?.data ?? raw) as T; }
@@ -41,11 +45,15 @@ function CollectModal({ waybill, onClose, onDone }: {
   waybill: Waybill; onClose: () => void; onDone: () => void;
 }) {
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const confirm = async () => {
     setSaving(true);
+    setError(null);
     try {
       await api.post(`/cod/collect/${waybill.id}`, {});
       onDone(); onClose();
+    } catch (e: unknown) {
+      setError(errorMessageOf(e));
     } finally { setSaving(false); }
   };
   return (
@@ -53,7 +61,7 @@ function CollectModal({ waybill, onClose, onDone }: {
       <div className="w-full max-w-sm rounded-[28px] border border-white/10 bg-[#0b1628] shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between border-b border-white/10 px-6 py-5">
           <div className="text-base font-black text-white">Record COD Collection</div>
-          <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 text-xl">✕</button>
+          <button onClick={onClose} aria-label="Close" className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 text-xl">✕</button>
         </div>
         <div className="px-6 py-5 space-y-4">
           <div className="rounded-2xl border border-white/10 bg-black/20 px-4 py-3">
@@ -68,6 +76,11 @@ function CollectModal({ waybill, onClose, onDone }: {
           <p className="text-xs text-slate-400">
             Marks the waybill as COD collected and credits the assigned driver's wallet.
           </p>
+          {error && (
+            <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              {error}
+            </div>
+          )}
         </div>
         <div className="flex justify-end gap-3 border-t border-white/10 px-6 py-4">
           <button onClick={onClose} className="rounded-2xl border border-white/10 bg-white/5 px-5 py-2.5 text-sm font-bold text-white hover:bg-white/10">Cancel</button>
@@ -95,22 +108,52 @@ export default function CODReconciliation() {
   const [outstanding, setOutstanding] = useState<Waybill[]>([]);
   const [wallets, setWallets] = useState<WalletRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [collectTarget, setCollectTarget] = useState<Waybill | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const [sumRes, outRes, walRes] = await Promise.allSettled([
-        api.get("/cod/summary"),
-        api.get("/cod/outstanding"),
-        api.get("/cod/wallets"),
-      ]);
-      if (sumRes.status === "fulfilled")  setSummary(unwrap<Summary>(sumRes.value));
-      if (outRes.status === "fulfilled")  setOutstanding(unwrapList<Waybill>(outRes.value));
-      if (walRes.status === "fulfilled")  setWallets(unwrapList<WalletRow>(walRes.value));
-    } finally { setLoading(false); }
+  const fetchSummaryAndLists = useCallback(async () => {
+    const [sumRes, outRes, walRes] = await Promise.allSettled([
+      api.get("/cod/summary"),
+      api.get("/cod/outstanding"),
+      api.get("/cod/wallets"),
+    ]);
+    const failures: unknown[] = [];
+    if (sumRes.status === "fulfilled")  setSummary(unwrap<Summary>(sumRes.value));
+    else failures.push(sumRes.reason);
+    if (outRes.status === "fulfilled")  setOutstanding(unwrapList<Waybill>(outRes.value));
+    else failures.push(outRes.reason);
+    if (walRes.status === "fulfilled")  setWallets(unwrapList<WalletRow>(walRes.value));
+    else failures.push(walRes.reason);
+    setLoadError(failures.length > 0 ? errorMessageOf(failures[0]) : null);
+    setLoading(false);
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  const load = useCallback(async () => {
+    setLoadError(null);
+    await fetchSummaryAndLists();
+  }, [fetchSummaryAndLists]);
+
+  useEffect(() => {
+    let alive = true;
+    Promise.allSettled([
+      api.get("/cod/summary"),
+      api.get("/cod/outstanding"),
+      api.get("/cod/wallets"),
+    ]).then(([sumRes, outRes, walRes]) => {
+      if (!alive) return;
+      const failures: unknown[] = [];
+      if (sumRes.status === "fulfilled") setSummary(unwrap<Summary>(sumRes.value));
+      else failures.push(sumRes.reason);
+      if (outRes.status === "fulfilled") setOutstanding(unwrapList<Waybill>(outRes.value));
+      else failures.push(outRes.reason);
+      if (walRes.status === "fulfilled") setWallets(unwrapList<WalletRow>(walRes.value));
+      else failures.push(walRes.reason);
+      setLoadError(failures.length > 0 ? errorMessageOf(failures[0]) : null);
+    }).finally(() => {
+      if (alive) setLoading(false);
+    });
+    return () => { alive = false; };
+  }, []);
 
 
   return (
@@ -138,6 +181,13 @@ export default function CODReconciliation() {
           </button>
         </div>
       </div>
+
+      {loadError && (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-5 py-3 text-sm text-rose-200">
+          <span className="flex items-center gap-2"><AlertTriangle className="h-4 w-4 shrink-0" /> {loadError}</span>
+          <button type="button" onClick={load} className="font-bold underline shrink-0">Retry</button>
+        </div>
+      )}
 
       {/* KPI cards */}
       {summary && (

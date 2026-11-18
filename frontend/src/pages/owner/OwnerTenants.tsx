@@ -1,6 +1,7 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { ConfirmDialog } from "../../components/patterns";
 import {
   Building2,
   CheckCircle,
@@ -65,6 +66,7 @@ export default function OwnerTenants() {
   const [success, setSuccess] = useState("");
   const [query, setQuery] = useState("");
   const [showCreate, setShowCreate] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
 
   // Create tenant form
   const [form, setForm] = useState({ name: "", email: "", phone: "", plan: "starter" });
@@ -157,14 +159,11 @@ export default function OwnerTenants() {
     }, `${name} → ${plan} plan updated.`);
   }
 
-  function deleteTenant(id: string, name: string) {
-    const typed = window.prompt(
-      `⚠️ PERMANENTLY DELETE "${name}" and ALL its data (users, waybills, invoices…)?\n` +
-      `This cannot be undone.\n\nType the tenant name to confirm:`,
-    );
-    if (typed == null) return;
-    if (typed.trim() !== name) { setError("Name did not match — deletion cancelled."); return; }
-    doAction(`delete-${id}`, async () => {
+  async function confirmDeleteTenant() {
+    if (!deleteTarget) return;
+    const { id, name } = deleteTarget;
+    setDeleteTarget(null);
+    await doAction(`delete-${id}`, async () => {
       await api.delete(`/owner/tenants/${id}`);
     }, `${name} deleted.`);
   }
@@ -415,7 +414,7 @@ export default function OwnerTenants() {
                         <option value="enterprise">Enterprise</option>
                       </select>
                       {/* Delete */}
-                      <button disabled={busy === `delete-${t.id}`} onClick={(e) => { e.stopPropagation(); deleteTenant(t.id, t.name); }}
+                      <button disabled={busy === `delete-${t.id}`} onClick={(e) => { e.stopPropagation(); setDeleteTarget({ id: t.id, name: t.name }); }}
                         className="inline-flex items-center gap-1 rounded-xl border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-bold text-rose-300 hover:bg-rose-500/20 disabled:opacity-60">
                         <Trash2 className="h-3 w-3" /> {busy === `delete-${t.id}` ? "…" : "Delete"}
                       </button>
@@ -427,6 +426,17 @@ export default function OwnerTenants() {
           </table>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
+        title={`Permanently delete "${deleteTarget?.name ?? ""}"?`}
+        description="Removes this tenant and ALL its data (users, waybills, invoices, shipments). This cannot be undone."
+        requireTypedConfirmation={deleteTarget?.name}
+        confirmLabel="Delete Tenant Permanently"
+        busy={!!deleteTarget && busy === `delete-${deleteTarget.id}`}
+        onConfirm={confirmDeleteTenant}
+      />
     </div>
   );
 }
