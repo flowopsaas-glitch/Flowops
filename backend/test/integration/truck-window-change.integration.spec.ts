@@ -370,7 +370,7 @@ describe('Truck window changes — closed loop (PostgreSQL)', () => {
 
     // 2. NOTIFY — over the rails that already exist, with observed states.
     expect(gateway.emitToCompanyWithReceipt).toHaveBeenCalledTimes(1);
-    expect(push.wakeDriver).toHaveBeenCalledWith(driverId);
+    expect(push.wakeDriver).toHaveBeenCalledWith(driverId, companyId);
     expect(notifications.broadcast).toHaveBeenCalledTimes(1);
     const recipients = await db.prisma.terminalTruckWindowRecipient.findMany({ where: { changeId: change.id } });
     const haulier = recipients.find((r) => r.recipientType === 'HAULIER')!;

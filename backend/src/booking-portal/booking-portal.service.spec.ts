@@ -438,4 +438,12 @@ describe('BookingPortalService — tenant context', () => {
 
     await expect(svc.listLinks('')).rejects.toThrow(/non-empty companyId/);
   });
+
+  it('rejects an empty or whitespace public token without touching the database', async () => {
+    const prisma = makePrisma();
+    const svc = makeService(prisma);
+
+    await expect(svc.resolvePublicLink('   ')).rejects.toThrow(NotFoundException);
+    expect(prisma.bookingPortalLink.findUnique).not.toHaveBeenCalled();
+  });
 });

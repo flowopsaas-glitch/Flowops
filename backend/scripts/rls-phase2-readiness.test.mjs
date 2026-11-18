@@ -154,3 +154,21 @@ test('a planted unscoped query is caught as mechanical work', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('zero-bare human summary formats 0% instead of NaN% and states no bare ops remain', () => {
+  const dir = join(HERE, '__rls_phase2_zero_fixture__');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(join(dir, 'src', 'clean'), { recursive: true });
+  try {
+    writeFileSync(join(dir, 'src', 'clean', 'clean.service.ts'), 'export class CleanService {}\n');
+    const out = execFileSync(process.execPath, [SCRIPT, '--root', join(dir, 'src')], {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    assert.doesNotMatch(out, /NaN%/);
+    assert.match(out, /0\s+MECHANICAL\s+tenant already in scope\s+\(0%\)/);
+    assert.match(out, /No bare tenant operations remain\./);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

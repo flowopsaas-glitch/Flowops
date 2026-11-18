@@ -138,7 +138,7 @@ describe('CollectionsService state integrity', () => {
       },
       data: { driverId: 'driver-1', status: CollectionStatus.ASSIGNED },
     });
-    expect(push.notifyDriver).toHaveBeenCalledWith('driver-1');
+    expect(push.notifyDriver).toHaveBeenCalledWith('driver-1', 'company-1');
     // The whole custody change now runs inside a tenant transaction, so the write is
     // covered by RLS as well as by the explicit companyId filter.
     expect(prisma.withTenant).toHaveBeenCalledWith('company-1', expect.any(Function));

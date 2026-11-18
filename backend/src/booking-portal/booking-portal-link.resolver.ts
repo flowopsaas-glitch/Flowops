@@ -48,8 +48,11 @@ export class BookingPortalLinkResolver {
   constructor(private readonly prisma: PrismaService) {}
 
   async resolveByToken(token: string): Promise<ResolvedBookingLink | null> {
+    const trimmed = typeof token === 'string' ? token.trim() : '';
+    if (!trimmed) return null;
+
     return this.prisma.bookingPortalLink.findUnique({
-      where: { token },
+      where: { token: trimmed },
       select: {
         id: true,
         companyId: true,

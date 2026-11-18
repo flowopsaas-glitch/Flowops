@@ -22,25 +22,63 @@ export class TrackingService {
   }
 
   /**
+   * Resolve a tracking number to the single waybill it can only refer to.
+   *
+   * A tracking number is `@@unique([trackingNumber, companyId])`, not globally
+   * unique. Reading `take: 2` refuses cross-tenant collisions instead of picking
+   * whichever tenant created the number most recently. Only `(id, companyId)`
+   * is selected here; all branding and shipment telemetry is loaded afterwards
+   * inside `withTenant(companyId)`.
+   */
+  private async resolveSingleWaybill(
+    trackingNumber: string,
+  ): Promise<{ kind: 'none' } | { kind: 'ambiguous' } | { kind: 'one'; id: string; companyId: string }> {
+    const matches = await this.prisma.waybill.findMany({
+      where: { trackingNumber },
+      select: { id: true, companyId: true },
+      take: 2,
+    });
+    if (matches.length === 0) return { kind: 'none' };
+    if (matches.length > 1) return { kind: 'ambiguous' };
+    return { kind: 'one', id: matches[0].id, companyId: matches[0].companyId };
+  }
+
+  /**
    * Public tracking payload for a tracking number. Returns only what a customer
    * needs to follow their parcel (status, ETA, live position, branding) — no
    * sensitive PII such as full addresses or phone numbers.
    */
   async track(trackingNumber: string) {
-    const waybill = await this.prisma.waybill.findFirst({
-      where: { trackingNumber },
-      orderBy: { createdAt: 'desc' },
-      include: {
-        company: {
-          select: { brandName: true, name: true, logoUrl: true, primaryColor: true },
+    const trimmed = typeof trackingNumber === 'string' ? trackingNumber.trim() : '';
+    if (!trimmed) {
+      throw new NotFoundException('Tracking number not found.');
+    }
+
+    const resolved = await this.resolveSingleWaybill(trimmed);
+    if (resolved.kind === 'none') {
+      throw new NotFoundException('Tracking number not found.');
+    }
+    if (resolved.kind === 'ambiguous') {
+      throw new NotFoundException(
+        'That tracking number is used by more than one company. Please use the direct tracking link sent with your order.',
+      );
+    }
+
+    const waybill = await this.prisma.withTenant(resolved.companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { id: resolved.id, companyId: resolved.companyId },
+        include: {
+          company: {
+            select: { brandName: true, name: true, logoUrl: true, primaryColor: true },
+          },
+          shipments: {
+            orderBy: { updatedAt: 'desc' },
+            take: 1,
+            include: { driver: { select: { name: true, vehicleReg: true } } },
+          },
         },
-        shipments: {
-          orderBy: { updatedAt: 'desc' },
-          take: 1,
-          include: { driver: { select: { name: true, vehicleReg: true } } },
-        },
-      },
-    });
+      }),
+    );
 
     if (!waybill) {
       throw new NotFoundException('Tracking number not found.');
@@ -80,17 +118,19 @@ export class TrackingService {
 
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 4000);
-        const res = await fetch(url, { signal: ctrl.signal });
-        clearTimeout(timer);
-
-        if (res.ok) {
-          const data: any = await res.json();
-          const route = data?.routes?.[0];
-          if (route?.distance != null && route?.duration != null) {
-            remainingKm  = Math.round((route.distance / 1000) * 10) / 10;
-            etaMinutes   = Math.max(1, Math.round(route.duration / 60));
-            etaSource    = 'osrm';
+        try {
+          const res = await fetch(url, { signal: ctrl.signal });
+          if (res.ok) {
+            const data: any = await res.json();
+            const route = data?.routes?.[0];
+            if (route?.distance != null && route?.duration != null) {
+              remainingKm  = Math.round((route.distance / 1000) * 10) / 10;
+              etaMinutes   = Math.max(1, Math.round(route.duration / 60));
+              etaSource    = 'osrm';
+            }
           }
+        } finally {
+          clearTimeout(timer);
         }
       } catch { /* fall through to haversine */ }
 

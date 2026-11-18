@@ -366,7 +366,7 @@ export class CollectionsService {
     });
     // Wake the driver's phone: "new job". Best-effort, never blocks the assign, and
     // deliberately OUTSIDE the transaction — a push call must not hold a tx open.
-    void this.push.notifyDriver(driverId);
+    void this.push.notifyDriver(driverId, companyId);
     return assigned;
   }
 
