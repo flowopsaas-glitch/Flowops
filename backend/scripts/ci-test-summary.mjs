@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 
 const [file, label] = process.argv.slice(2);
 try {
-  if (!file || !['unit', 'integration'].includes(label)) throw new Error('expected a report and unit/integration label');
+  if (!file || !['unit', 'integration', 'e2e'].includes(label)) {
+    throw new Error('expected a report and unit/integration/e2e label');
+  }
   const report = JSON.parse(readFileSync(file, 'utf8'));
   const fields = ['numPassedTests', 'numFailedTests', 'numPendingTests', 'numTotalTests', 'numPassedTestSuites', 'numTotalTestSuites'];
   if (!fields.every((key) => Number.isInteger(report[key]))) throw new Error('missing Jest count');

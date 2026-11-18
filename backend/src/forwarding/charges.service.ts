@@ -94,7 +94,7 @@ export class ChargesService {
       // Share the invoice-sequence lock with ordinary and monthly invoice
       // creation. The file-derived number remains stable, and the lookup makes
       // retries idempotent after a successful first request.
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(641902, hashtext(${companyId}))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(641902, hashtext(${companyId}))`;
 
       // Read the charges under the lock, not before it. A charge added between
       // an earlier read and this point would otherwise be missing from the

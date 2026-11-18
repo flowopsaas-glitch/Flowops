@@ -461,6 +461,11 @@ export class FakePrisma {
 
   async $queryRaw(strings: TemplateStringsArray | any, ...values: any[]) {
     const sql = Array.isArray(strings) ? strings.join('?') : String(strings);
+    if (/pg_advisory_(?:xact_)?lock|set_config/i.test(sql)) {
+      throw new Error(
+        `FakePrisma: void-returning Postgres function must use $executeRaw, not $queryRaw (${sql.trim()})`,
+      );
+    }
     if (sql.includes('FROM sku_sequences')) {
       const companyId = String(values[0]);
       const sequence = this.skuSequences[companyId];

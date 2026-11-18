@@ -113,7 +113,13 @@ describe("DriverPortalService", () => {
           update: jest.fn(),
           create: jest.fn(),
         },
-        $queryRaw: jest.fn(async () => []),
+        $executeRaw: jest.fn(async () => 0),
+        $queryRaw: jest.fn(async (strings: TemplateStringsArray) => {
+          if (strings?.[0]?.includes?.('pg_advisory_xact_lock')) {
+            throw new Error('void-returning functions must use $executeRaw, not $queryRaw');
+          }
+          return [];
+        }),
         driver: {
           findFirst: jest.fn(async () => p.driver?.currentResult ?? { id: "driver-1", companyId: "company-1", allowedModes: ['BAKKIE','TRUCK'], vehicleReg: 'CA-123' }),
           updateMany: jest.fn(async () => ({ count: 1 })),
@@ -511,7 +517,7 @@ describe("DriverPortalService", () => {
     it('endDuty takes the per-driver lock before it reads anything', async () => {
       prisma.driverDuty = { activeResult: activeDuty };
       await service.endDuty('driver-1', 'company-1');
-      expect(prisma.__tx.$queryRaw).toHaveBeenCalled();
+      expect(prisma.__tx.$executeRaw).toHaveBeenCalled();
     });
 
     it('endDuty ends the shift with compare-and-set on ACTIVE', async () => {
@@ -572,7 +578,7 @@ describe("DriverPortalService", () => {
 
       // Under READ COMMITTED the post-lock read is a fresh snapshot, so a
       // shift committed by an earlier serialised call is visible here.
-      expect(prisma.__tx.$queryRaw).toHaveBeenCalled();
+      expect(prisma.__tx.$executeRaw).toHaveBeenCalled();
       expect(prisma.__tx.driverDuty.findFirst).toHaveBeenCalled();
     });
 

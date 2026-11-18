@@ -318,6 +318,7 @@ export class AuthService {
         status:      driver.status,
         companyId:   driver.companyId,
         companyName: driver.company?.name,
+        currency:    driver.company?.currency ?? 'ZAR',
       },
     };
   }

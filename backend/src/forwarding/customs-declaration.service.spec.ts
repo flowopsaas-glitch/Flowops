@@ -163,7 +163,7 @@ describe('CustomsDeclarationService', () => {
 
     it('takes the claim under an advisory lock on the declaration', async () => {
       const d = await makeDeclaration();
-      const spy = jest.spyOn(prisma, '$queryRaw');
+      const spy = jest.spyOn(prisma, '$executeRaw');
       await service.submit(COMPANY_A, d.id);
 
       const lockCall = spy.mock.calls.find((c) =>

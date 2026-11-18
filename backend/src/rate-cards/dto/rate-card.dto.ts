@@ -66,4 +66,7 @@ export class CalculateRateDto {
   @IsOptional() @IsString() @MaxLength(64) fromZone?: string;
 
   @IsOptional() @IsString() @MaxLength(64) toZone?: string;
+
+  /** Optional contract card name or ID to force pricing off a client's contracted tariff. */
+  @IsOptional() @IsString() @MaxLength(120) contractCode?: string;
 }

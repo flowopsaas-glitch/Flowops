@@ -228,47 +228,64 @@ function CreateModal({
 
 // ── Manifest row with expand ───────────────────────────────────────────────
 
-function ManifestRow({ m, onDispatch, dispatching }: {
+function ManifestRow({ m, onDispatch, dispatching, onError }: {
   m: Manifest;
   onDispatch: (id: string) => void;
   dispatching: string | null;
+  onError: (message: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [detail, setDetail] = useState<ManifestDetail | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
 
   const expand = async () => {
-    if (!open && !detail) {
+    const nextOpen = !open;
+    setOpen(nextOpen);
+    if (nextOpen && !detail) {
+      setLoading(true);
+      setDetailError(null);
       try {
         const res = await api.get(`/manifests/${m.id}`);
         const d = res?.data ?? res;
         setDetail(d);
+      } catch (err) {
+        const msg = errorMessageOf(err);
+        setDetailError(msg);
+        onError(`Could not load manifest ${m.code}: ${msg}`);
       } finally {
         setLoading(false);
       }
     }
-    setOpen((v) => !v);
   };
 
   const handlePrint = async () => {
     let d = detail;
+    let detailFetchFailed = false;
     if (!d) {
       try {
         const res = await api.get(`/manifests/${m.id}`);
         d = (res?.data ?? res) as ManifestDetail;
         setDetail(d);
-      } catch {
-        // Fallback to printing summary header if detail fetch fails
+        setDetailError(null);
+      } catch (err) {
+        detailFetchFailed = true;
+        const msg = errorMessageOf(err);
+        onError(`Could not load waybills for manifest ${m.code} (${msg}); printed summary header only.`);
       }
     }
-    const wbList = d?.waybills?.map((mw) =>
-      `  - ${escHtml(mw.waybill?.trackingNumber ?? "?")} | ${escHtml(mw.waybill?.recipientName ?? "?")} | ${escHtml(mw.waybill?.status ?? "?")}`
-    ).join("\n") || "  (no waybills on manifest)";
+    const wbList = detailFetchFailed
+      ? "  (failed to load waybill list — check connection and retry)"
+      : d?.waybills?.length
+        ? d.waybills.map((mw) =>
+            `  - ${escHtml(mw.waybill?.trackingNumber ?? "?")} | ${escHtml(mw.waybill?.recipientName ?? "?")} | ${escHtml(mw.waybill?.status ?? "?")}`
+          ).join("\n")
+        : "  (no waybills on manifest)";
     printHtmlDocument(`<!doctype html><html><body style="font-family:monospace;padding:20px"><pre>
 MANIFEST: ${escHtml(m.code)}
 Driver:   ${escHtml(m.driver?.name ?? "Unassigned")}
 Branch:   ${escHtml(m.branch?.name ?? "—")}
-Date:     ${escHtml(new Date(m.createdAt).toLocaleString("en-ZA"))}
+Date:     ${escHtml(new Date(m.createdAt).toLocaleString())}
 Status:   ${m.dispatched ? "DISPATCHED" : "PENDING"}
 Waybills (${m._count?.waybills ?? 0}):
 ${wbList}
@@ -304,7 +321,7 @@ ${wbList}
           )}
         </td>
         <td className="px-5 py-4 text-xs text-slate-400">
-          {new Date(m.createdAt).toLocaleDateString("en-ZA")}
+          {new Date(m.createdAt).toLocaleDateString()}
         </td>
         <td className="px-5 py-4 text-right" onClick={(e) => e.stopPropagation()}>
           <div className="flex items-center justify-end gap-2">
@@ -314,6 +331,7 @@ ${wbList}
               onClick={() => { void handlePrint(); }}
               className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1.5 text-[11px] font-bold text-white/40 hover:bg-white/10 hover:text-white/80"
               title="Print manifest"
+              aria-label={`Print manifest ${m.code}`}
             >
               🖨
             </button>
@@ -338,6 +356,10 @@ ${wbList}
             <div className="ml-6 my-3 rounded-2xl border border-white/10 bg-black/20 overflow-hidden">
               {loading ? (
                 <div className="py-6 text-center text-slate-400 text-sm">Loading waybills…</div>
+              ) : detailError ? (
+                <div className="py-6 text-center text-rose-300 text-sm">
+                  Failed to load waybills ({detailError}).
+                </div>
               ) : detail?.waybills?.length ? (
                 <table className="w-full text-sm">
                   <thead>
@@ -542,7 +564,13 @@ export default function ManifestsPage() {
                   </td>
                 </tr>
               ) : visible.map((m) => (
-                <ManifestRow key={m.id} m={m} onDispatch={dispatch} dispatching={dispatching} />
+                <ManifestRow
+                  key={m.id}
+                  m={m}
+                  onDispatch={dispatch}
+                  dispatching={dispatching}
+                  onError={setActionError}
+                />
               ))}
             </tbody>
           </table>

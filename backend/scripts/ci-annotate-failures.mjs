@@ -72,20 +72,24 @@ function collectFailures(report) {
 }
 
 const reportPath = process.argv[2] ?? 'integration-report.json';
+const suiteLabel = process.argv[3] ?? 'Integration suite';
+const logBranch = process.argv[4] ?? 'ci/integration-log';
 
 let report;
 try {
   report = JSON.parse(readFileSync(reportPath, 'utf8'));
 } catch (error) {
   console.log(
-    `::error::The integration suite failed before writing ${reportPath} (${error.message}). ` +
-      'The full output is on the ci/integration-log branch.',
+    `::error::${escapeData(
+      `${suiteLabel} failed before writing ${reportPath} (${error.message}). ` +
+        `The full output is on the ${logBranch} branch.`,
+    )}`,
   );
   process.exit(0);
 }
 
 const summary =
-  `Integration suite: ${report.numFailedTests ?? '?'} of ${report.numTotalTests ?? '?'} tests failed, ` +
+  `${suiteLabel}: ${report.numFailedTests ?? '?'} of ${report.numTotalTests ?? '?'} tests failed, ` +
   `${report.numFailedTestSuites ?? '?'} of ${report.numTotalTestSuites ?? '?'} suites failed`;
 
 const failures = collectFailures(report);
@@ -98,13 +102,13 @@ for (const failure of shown) {
 
 if (failures.length === 0) {
   console.log(
-    `::error::${escapeData('Jest reported a failure without per-test messages. The full output is on the ci/integration-log branch.')}`,
+    `::error::${escapeData(`Jest reported a failure without per-test messages. The full output is on the ${logBranch} branch.`)}`,
   );
 } else if (failures.length > shown.length) {
   console.log(
     `::notice::${escapeData(
       `${failures.length - shown.length} further distinct failure message(s) were omitted; ` +
-        'the full output is on the ci/integration-log branch.',
+        `the full output is on the ${logBranch} branch.`,
     )}`,
   );
 }

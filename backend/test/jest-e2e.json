@@ -1,0 +1,15 @@
+{
+  "rootDir": "..",
+  "testEnvironment": "node",
+  "testMatch": ["<rootDir>/test/e2e/**/*.e2e-spec.ts"],
+  "transform": {
+    "^.+\\.(t|j)s$": ["ts-jest", { "isolatedModules": true }]
+  },
+  "moduleFileExtensions": ["js", "json", "ts"],
+  "moduleNameMapper": {
+    "^@prisma/client/runtime/wasm\\.js$": "<rootDir>/test/integration/support/wasm-runtime-shim.ts"
+  },
+  "testTimeout": 120000,
+  "maxWorkers": 1,
+  "forceExit": true
+}

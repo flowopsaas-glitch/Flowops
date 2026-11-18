@@ -30,6 +30,8 @@ vi.mock('../services/api', () => ({
 
 import DeliveryDetail from './DeliveryDetail';
 import { cacheJobs, getPendingMutations, getRejectedMutations, queueMutation, removeMutation } from '../services/offlineDB';
+import { clearSession } from '../services/auth';
+import { getDriverCurrency, setDriverCurrency } from '../services/currency';
 import { flushOutbox } from '../services/syncEngine';
 
 /**
@@ -77,6 +79,8 @@ function renderAt(path: string, state?: unknown) {
 beforeEach(() => {
   apiMocks.get.mockReset();
   apiMocks.post.mockReset();
+  setDriverCurrency(null);
+  localStorage.removeItem('flowops.driver');
   void cacheJobs([]);
 });
 
@@ -174,6 +178,31 @@ describe('DeliveryDetail after a refresh', () => {
         }),
       ),
     );
+  });
+
+  it('uses tenant currency propagated into driver profile for COD prompts and clears on logout', async () => {
+    localStorage.setItem('flowops.driver', JSON.stringify({ id: 'drv-1', name: 'Driver', phone: '1', companyId: 'co-usd', currency: 'USD' }));
+    setDriverCurrency('USD');
+    const COD_USD = { ...DELIVERY, id: 'cod-usd', codAmount: 125.5, codCollected: false };
+    apiMocks.post.mockResolvedValue({});
+    renderAt('/delivery/cod-usd', COD_USD);
+
+    expect(await screen.findByText(/Collect COD: \$125\.50/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: /mark delivered/i }));
+
+    await waitFor(() =>
+      expect(apiMocks.post).toHaveBeenCalledWith(
+        '/driver-portal/pod',
+        expect.objectContaining({
+          waybillId: 'wb-1',
+          notes: expect.stringContaining('COD collected (CASH: $125.50)'),
+        }),
+      ),
+    );
+
+    clearSession();
+    expect(getDriverCurrency()).toBe('ZAR');
   });
 });
 

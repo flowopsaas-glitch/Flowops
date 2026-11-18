@@ -146,7 +146,7 @@ export class CustomsDeclarationService {
     // a transaction across an HTTP request to SARS would tie up a pooled
     // connection for the duration.
     const inFlight = await this.prisma.withTenant(companyId, async (tx) => {
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(${SUBMIT_LOCK_NAMESPACE}, hashtext(${id}))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SUBMIT_LOCK_NAMESPACE}, hashtext(${id}))`;
 
       const d = await tx.customsDeclaration.findFirst({ where: { id, companyId } });
       if (!d) throw new NotFoundException('Declaration not found');

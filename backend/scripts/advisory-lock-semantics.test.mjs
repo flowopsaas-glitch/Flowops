@@ -40,7 +40,7 @@
  */
 import { test, describe, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -264,3 +264,36 @@ async function expectedKey(consignmentId) {
   );
   return `${rows[0].classid}:${rows[0].objid}`;
 }
+
+function walkTs(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkTs(full));
+    else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.spec.ts')) out.push(full);
+  }
+  return out;
+}
+
+describe('void-returning SQL calls never use $queryRaw', () => {
+  test('no production service invokes pg_advisory_* or set_config via $queryRaw/$queryRawUnsafe', () => {
+    const srcRoot = join(HERE, '..', 'src');
+    const violations = [];
+    for (const file of walkTs(srcRoot)) {
+      const content = readFileSync(file, 'utf8');
+      const regex = /\$queryRaw(?:Unsafe)?\s*(?:<[^>]*>)?\s*(?:`([^`]*)`|\(\s*(['"`])([\s\S]*?)\2)/g;
+      let match;
+      while ((match = regex.exec(content)) !== null) {
+        const sql = match[1] ?? match[3] ?? '';
+        if (/\b(?:pg_advisory_(?:xact_)?lock|set_config)\s*\(/i.test(sql)) {
+          violations.push(`${file}: ${sql.trim().slice(0, 120)}`);
+        }
+      }
+    }
+    assert.deepEqual(
+      violations,
+      [],
+      `pg_advisory_* and set_config return void in PostgreSQL and fail Prisma deserialization under $queryRaw — use $executeRaw:\n${violations.join('\n')}`,
+    );
+  });
+});

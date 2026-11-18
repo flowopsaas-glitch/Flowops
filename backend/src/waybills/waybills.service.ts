@@ -1,5 +1,5 @@
 import {
-  Injectable, NotFoundException, BadRequestException, ConflictException, Logger,
+  Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
@@ -219,15 +219,41 @@ export class WaybillsService {
     };
   }
 
-  async findOne(id: string, companyId: string) {
-    const w = await this.prisma.withTenant(companyId, (tx) =>
-      tx.waybill.findFirst({
+  async findOne(
+    id: string,
+    companyId: string,
+    actor?: { userId?: string; role?: string },
+  ) {
+    const w = await this.prisma.withTenant(companyId, async (tx) => {
+      const waybill = await tx.waybill.findFirst({
         where: { id, companyId },
         include: {
           shipments: { include: { driver: true } },
           inboxItem: true,
         },
-      }));
+      });
+      if (!waybill) return null;
+
+      if (actor?.role && String(actor.role).toUpperCase() === 'DRIVER') {
+        if (!actor.userId) {
+          throw new ForbiddenException('This waybill is not assigned to you');
+        }
+        const driver = await tx.driver.findFirst({
+          where: { userId: actor.userId, companyId, isActive: true },
+          select: { id: true },
+        });
+        const assigned = driver
+          ? (waybill.shipments ?? []).some(
+              (s: any) => s.driverId === driver.id || s.driver?.id === driver.id,
+            )
+          : false;
+        if (!assigned) {
+          throw new ForbiddenException('This waybill is not assigned to you');
+        }
+      }
+
+      return waybill;
+    });
     if (!w) throw new NotFoundException('Waybill not found');
     return withoutRatingToken(w);
   }
@@ -598,8 +624,9 @@ export class WaybillsService {
     companyId: string,
     dto: { recipient: string; signatureBase64?: string; scannedCodes?: string | string[] },
     file?: Express.Multer.File,
+    actor?: { userId?: string; role?: string },
   ) {
-    await this.findOne(id, companyId); // existence/tenancy check (throws 404)
+    await this.findOne(id, companyId, actor); // existence, tenancy (404), and driver-custody check (403)
     if (!dto || typeof dto.recipient !== 'string' || !dto.recipient.trim() || dto.recipient.length > 200) {
       throw new BadRequestException('A recipient name of 1–200 characters is required');
     }
