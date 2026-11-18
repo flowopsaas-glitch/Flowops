@@ -146,12 +146,18 @@ console.log(`  ${String(findings.filter((f) => f.class === 'contextualised').len
 console.log(`  ${String(bare.length).padStart(5)}  bare — no tenant context`);
 console.log(`  ${String(findings.filter((f) => f.class === 'exempt').length).padStart(5)}  exempt — platform-scoped by design`);
 console.log();
+const pct = (n) => (bare.length === 0 ? '0%' : `${((n / bare.length) * 100).toFixed(0)}%`);
 console.log('  Of the bare, split by the kind of work each needs:');
-console.log(`  ${String(tally.MECHANICAL).padStart(5)}  MECHANICAL    tenant already in scope  (${((tally.MECHANICAL / bare.length) * 100).toFixed(0)}%)`);
-console.log(`  ${String(tally.GLOBAL).padStart(5)}  GLOBAL        no tenant at all        (${((tally.GLOBAL / bare.length) * 100).toFixed(0)}%)`);
-console.log(`  ${String(tally.UNCLASSIFIED).padStart(5)}  UNCLASSIFIED  needs reading          (${((tally.UNCLASSIFIED / bare.length) * 100).toFixed(0)}%)`);
+console.log(`  ${String(tally.MECHANICAL).padStart(5)}  MECHANICAL    tenant already in scope  (${pct(tally.MECHANICAL)})`);
+console.log(`  ${String(tally.GLOBAL).padStart(5)}  GLOBAL        no tenant at all        (${pct(tally.GLOBAL)})`);
+console.log(`  ${String(tally.UNCLASSIFIED).padStart(5)}  UNCLASSIFIED  needs reading          (${pct(tally.UNCLASSIFIED)})`);
 console.log();
-console.log('  Where the mechanical work is (easiest wins first):');
-for (const [mod, v] of Object.entries(byModule).sort((a, b) => b[1].MECHANICAL - a[1].MECHANICAL).slice(0, top)) {
-  console.log(`   ${String(v.MECHANICAL).padStart(4)} mech  ${String(v.GLOBAL).padStart(3)} glob  ${String(v.UNCLASSIFIED).padStart(4)} uncl   ${String(v.total).padStart(4)} tot   ${mod}`);
+const mods = Object.entries(byModule);
+if (mods.length === 0) {
+  console.log('  No bare tenant operations remain.');
+} else {
+  console.log('  Where the mechanical work is (easiest wins first):');
+  for (const [mod, v] of mods.sort((a, b) => b[1].MECHANICAL - a[1].MECHANICAL).slice(0, top)) {
+    console.log(`   ${String(v.MECHANICAL).padStart(4)} mech  ${String(v.GLOBAL).padStart(3)} glob  ${String(v.UNCLASSIFIED).padStart(4)} uncl   ${String(v.total).padStart(4)} tot   ${mod}`);
+  }
 }

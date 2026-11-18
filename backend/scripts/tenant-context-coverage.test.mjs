@@ -626,3 +626,27 @@ export class ShareService {
   assert.equal(result.findings.length, 1);
   assert.equal(result.findings[0].class, 'bare');
 });
+
+test('ES6 shorthand `{ token }` in where counts as identity, while `{ id: token }` value does not', () => {
+  const shorthand = scan(`
+export class LinkResolver {
+  async resolveByToken(token: string) {
+    return this.prisma.bookingPortalLink.findUnique({ where: { token } });
+  }
+}
+`, 'shorthand.resolver.ts');
+  assert.equal(shorthand.findings.length, 1);
+  assert.equal(shorthand.findings[0].class, 'identity');
+  assert.equal(shorthand.summary.bare, 0);
+
+  const valueOnly = scan(`
+export class BadLookup {
+  async byId(token: string) {
+    return this.prisma.bookingPortalLink.findUnique({ where: { id: token } });
+  }
+}
+`, 'value-only.resolver.ts');
+  assert.equal(valueOnly.findings.length, 1);
+  assert.equal(valueOnly.findings[0].class, 'bare');
+  assert.equal(valueOnly.summary.bare, 1);
+});

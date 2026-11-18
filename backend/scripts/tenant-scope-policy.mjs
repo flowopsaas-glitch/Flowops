@@ -550,15 +550,16 @@ export const METHOD_SCOPE = [
       'Public tracking. Unauthenticated by design, keyed by tracking number, and selects only journey fields — the absence of companyId is deliberate and documented on the method.',
   },
   {
+    file: 'src/tracking/tracking.service.ts',
+    method: 'resolveSingleWaybill',
+    reason:
+      'Unauthenticated public tracking endpoint (`GET /track/:trackingNumber`). No tenant exists until the tracking number resolves, and tracking numbers are only `@@unique([trackingNumber, companyId])`, so the method reads `take: 2` selecting ONLY `{ id, companyId }` and refuses cross-tenant collisions instead of guessing newest. All company branding and shipment/driver telemetry are then loaded inside `withTenant(companyId)`.',
+  },
+  {
     file: 'src/whatsapp/whatsapp.service.ts',
     method: 'handleInboundMessage',
     reason:
       'Legacy single-tenant fallback only, gated on !creds.anyConfigured(\'whatsapp\'). In any multi-tenant install the company is resolved from the phone_number_id instead and this branch never runs.',
-  },
-  {
-    file: 'src/push/push.service.ts',
-    method: 'wakeDriver',
-    reason: 'Prunes dead push subscriptions by endpoint while iterating the driver’s own subscriptions.',
   },
 
   // ── Self-service on own record ───────────────────────────────────────────

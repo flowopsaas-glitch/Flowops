@@ -66,10 +66,26 @@ function makePrisma(seed: any[] = []) {
    */
   const bareOps: string[] = [];
   const txOps: string[] = [];
+  let inTx = false;
+  let activeTenant: string | null = null;
+  let rlsStrict = false;
 
-  const client = (sink: string[]) => {
+  const client = (sink: string[], isBare: boolean) => {
+    const guardedSubs = {
+      upsert: jest.fn((args: any) => driverPushSubscription.upsert(args)),
+      deleteMany: jest.fn(async ({ where }: any) => {
+        if (isBare && rlsStrict) return { count: 0 };
+        if (!isBare && where?.companyId !== activeTenant) return { count: 0 };
+        return driverPushSubscription.deleteMany({ where });
+      }),
+      findMany: jest.fn(async ({ where }: any) => {
+        if (isBare && rlsStrict) return [];
+        const rows = await driverPushSubscription.findMany({ where });
+        return isBare ? rows : rows.filter((r: any) => r.companyId === activeTenant);
+      }),
+    };
     const out: any = {};
-    for (const [op, impl] of Object.entries(driverPushSubscription)) {
+    for (const [op, impl] of Object.entries(guardedSubs)) {
       out[op] = jest.fn(async (...args: any[]) => {
         sink.push(`driverPushSubscription.${op}`);
         return (impl as any)(...args);
@@ -78,7 +94,7 @@ function makePrisma(seed: any[] = []) {
     return { driverPushSubscription: out };
   };
 
-  const bare = client(bareOps);
+  const bare = client(bareOps, true);
 
   const prisma: any = {
     ...bare,
@@ -86,8 +102,17 @@ function makePrisma(seed: any[] = []) {
       if (typeof companyId !== 'string' || companyId.trim() === '') {
         throw new Error('withTenant requires a non-empty companyId');
       }
+      if (inTx) throw new Error('nested withTenant forbidden');
       tenants.push(companyId);
-      return fn(client(txOps));
+      const prev = activeTenant;
+      activeTenant = companyId;
+      inTx = true;
+      try {
+        return await fn(client(txOps, false));
+      } finally {
+        inTx = false;
+        activeTenant = prev;
+      }
     }),
     scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
       if (typeof companyId !== 'string' || companyId.trim() === '') {
@@ -98,7 +123,18 @@ function makePrisma(seed: any[] = []) {
     }),
   };
 
-  return { driverPushSubscription, __subs: subs, __tenants: tenants, __bareOps: bareOps, __txOps: txOps, prisma };
+  return {
+    driverPushSubscription,
+    __subs: subs,
+    __tenants: tenants,
+    __bareOps: bareOps,
+    __txOps: txOps,
+    isInTx: () => inTx,
+    enableRlsStrict: () => {
+      rlsStrict = true;
+    },
+    prisma,
+  };
 }
 
 const build = (prisma: any, vapid = true) => {
@@ -272,5 +308,97 @@ describe('PushService — tenant context on the upsert', () => {
     ).rejects.toThrow('Invalid push subscription');
     expect(h.__subs).toHaveLength(0);
     expect(h.__tenants).toEqual([]);
+  });
+});
+
+describe('PushService — wakeDriver & notifyDriver Phase 2 isolation', () => {
+  it('reads subscriptions inside withTenant, sends tickles strictly outside the tx, and sees nothing from other tenants', async () => {
+    const h = makePrisma([
+      sub({ driverId: DRIVER_A, companyId: COMPANY, endpoint: 'https://push.example/co1' }),
+      sub({ driverId: DRIVER_A, companyId: OTHER, endpoint: 'https://push.example/co2' }),
+    ]);
+    h.enableRlsStrict();
+    const svc = build(h.prisma);
+    const sendStates: Array<{ endpoint: string; inTx: boolean }> = [];
+    jest.spyOn(svc as any, 'sendTickle').mockImplementation(async (endpoint: unknown) => {
+      sendStates.push({ endpoint: String(endpoint), inTx: h.isInTx() });
+    });
+
+    const res = await svc.wakeDriver(DRIVER_A, COMPANY);
+
+    expect(res).toEqual({ enabled: true, subscriptions: 1, accepted: 1, failed: 0, pruned: 0 });
+    expect(h.__tenants).toEqual([COMPANY]);
+    expect(h.__bareOps).toEqual([]);
+    expect(h.__txOps).toEqual(['driverPushSubscription.findMany']);
+    expect(h.driverPushSubscription.findMany).toHaveBeenCalledWith({
+      where: { driverId: DRIVER_A, companyId: COMPANY },
+    });
+    expect(sendStates).toEqual([{ endpoint: 'https://push.example/co1', inTx: false }]);
+  });
+
+  it('prunes 404/410 endpoints inside withTenant with driverId + companyId, keeping transient 503 failures', async () => {
+    const h = makePrisma([
+      sub({ driverId: DRIVER_A, companyId: COMPANY, endpoint: 'https://push.example/dead-410' }),
+      sub({ driverId: DRIVER_A, companyId: COMPANY, endpoint: 'https://push.example/temp-503' }),
+      sub({ driverId: DRIVER_B, companyId: OTHER, endpoint: 'https://push.example/other-driver' }),
+    ]);
+    h.enableRlsStrict();
+    const svc = build(h.prisma);
+    jest.spyOn(svc as any, 'sendTickle').mockImplementation(async (endpoint: unknown) => {
+      if (endpoint === 'https://push.example/dead-410') {
+        const err: any = new Error('Gone');
+        err.statusCode = 410;
+        throw err;
+      }
+      const err: any = new Error('Upstream unavailable');
+      err.statusCode = 503;
+      throw err;
+    });
+
+    const res = await svc.wakeDriver(DRIVER_A, COMPANY);
+
+    expect(res).toEqual({ enabled: true, subscriptions: 2, accepted: 0, failed: 2, pruned: 1 });
+    expect(h.__bareOps).toEqual([]);
+    expect(h.__txOps).toEqual(['driverPushSubscription.findMany', 'driverPushSubscription.deleteMany']);
+    expect(h.__tenants).toEqual([COMPANY, COMPANY]);
+    expect(h.driverPushSubscription.deleteMany).toHaveBeenCalledWith({
+      where: {
+        endpoint: 'https://push.example/dead-410',
+        driverId: DRIVER_A,
+        companyId: COMPANY,
+      },
+    });
+    expect(h.__subs.map((s) => s.endpoint)).toEqual([
+      'https://push.example/temp-503',
+      'https://push.example/other-driver',
+    ]);
+  });
+
+  it('skips database work cleanly and remains non-blocking when companyId or driverId is blank', async () => {
+    const h = makePrisma([sub()]);
+    const svc = build(h.prisma);
+    const sendSpy = jest.spyOn(svc as any, 'sendTickle');
+
+    const res = await svc.wakeDriver(DRIVER_A, '   ');
+
+    expect(res.enabled).toBe(true);
+    expect(res.subscriptions).toBe(0);
+    expect(res.error).toMatch(/non-empty/);
+    expect(h.prisma.withTenant).not.toHaveBeenCalled();
+    expect(h.__tenants).toEqual([]);
+    expect(h.__bareOps).toEqual([]);
+    expect(sendSpy).not.toHaveBeenCalled();
+  });
+
+  it('threads companyId from notifyDriver to wakeDriver', async () => {
+    const h = makePrisma([sub({ driverId: DRIVER_A, companyId: COMPANY })]);
+    h.enableRlsStrict();
+    const svc = build(h.prisma);
+    jest.spyOn(svc as any, 'sendTickle').mockResolvedValue(undefined);
+
+    await svc.notifyDriver(DRIVER_A, COMPANY);
+
+    expect(h.__tenants).toEqual([COMPANY]);
+    expect(h.__bareOps).toEqual([]);
   });
 });

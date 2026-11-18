@@ -418,7 +418,9 @@ function identityOf(source, index) {
   const clause = close === -1 ? window.slice(open) : window.slice(open, close + 1);
   if (!clause) return undefined;
   if (/\bcompanyId\b/.test(clause)) return undefined; // a tenant IS known: scope it
-  return IDENTITY_FIELDS.find((f) => new RegExp(`\\b${f}\\s*:`).test(clause));
+  // Match `f: ...` AND ES6 object-property shorthand `{ f }` / `{ a, f }`,
+  // without ever matching `f` as a VALUE after `:` (e.g. `where: { id: token }`).
+  return IDENTITY_FIELDS.find((f) => new RegExp(`(?:^|[{,]\\s*)${f}\\s*(?::|[,}])`).test(clause));
 }
 
 const byClass = (c) => findings.filter((f) => f.class === c).length;

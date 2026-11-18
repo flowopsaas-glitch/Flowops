@@ -845,7 +845,7 @@ describe('propagation and honest delivery states', () => {
     h.db.appointments.push(appointment({ driverId: 'd1', driverName: 'Thabo M' }));
     const change = await publish(h);
     expect(change.recipients.map((r) => r.recipientType).sort()).toEqual(['DRIVER', 'HAULIER']);
-    expect(h.push.wakeDriver).toHaveBeenCalledWith('d1');
+    expect(h.push.wakeDriver).toHaveBeenCalledWith('d1', 'c1');
     const driver = change.recipients.find((r) => r.recipientType === 'DRIVER')!;
     expect(driver.recipientLabel).toBe('Thabo M');
     expect(driver.driverId).toBe('d1');
@@ -1466,7 +1466,7 @@ describe('an urgent change at night is not deferred', () => {
     // The socket, the bell and the push tickle all fired during quiet hours.
     expect(night.h.gateway.emitToCompanyWithReceipt).toHaveBeenCalledTimes(1);
     expect(night.h.notifications.broadcast).toHaveBeenCalledTimes(1);
-    expect(night.h.push.wakeDriver).toHaveBeenCalledWith('d1');
+    expect(night.h.push.wakeDriver).toHaveBeenCalledWith('d1', 'c1');
     // And the webhook event was enqueued inside the change transaction.
     expect(night.h.outbox.enqueue).toHaveBeenCalled();
   });
@@ -2139,7 +2139,7 @@ describe('a driver assigned after the window moved', () => {
 
     const res = await attach(h);
 
-    expect(h.push.wakeDriver).toHaveBeenCalledWith('d9');
+    expect(h.push.wakeDriver).toHaveBeenCalledWith('d9', 'c1');
     // A payload-less tickle the push service accepted is SENT — never DELIVERED.
     expect(res.recipient!.deliveryState).toBe('SENT');
     expect(res.recipient!.ackState).toBe('UNACKED');

@@ -941,7 +941,7 @@ export class RailTruckWindowChangesService {
       outcomes.push({ channel: TruckWindowChannel.DRIVER_PORTAL, state: TruckWindowDeliveryState.PUBLISHED, at: now.toISOString() });
 
       try {
-        const wake = await this.push.wakeDriver(driver.id);
+        const wake = await this.push.wakeDriver(driver.id, companyId);
         if (!wake.enabled) {
           outcomes.push({
             channel: TruckWindowChannel.PUSH, state: TruckWindowDeliveryState.UNAVAILABLE, at: null,

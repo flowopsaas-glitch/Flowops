@@ -128,7 +128,7 @@ export class PushService {
    * push service accepted a wake-up — it can never prove the device displayed
    * anything, and no caller may treat it as delivery.
    */
-  async wakeDriver(driverId: string): Promise<{
+  async wakeDriver(driverId: string, companyId: string): Promise<{
     enabled: boolean;
     subscriptions: number;
     accepted: number;
@@ -140,8 +140,20 @@ export class PushService {
       enabled: boolean; subscriptions: number; accepted: number; failed: number; pruned: number; error?: string;
     };
     if (!this.enabled) return result;
+    if (
+      typeof driverId !== 'string' ||
+      driverId.trim() === '' ||
+      typeof companyId !== 'string' ||
+      companyId.trim() === ''
+    ) {
+      result.error = 'wakeDriver requires non-empty driverId and companyId';
+      this.logger.warn(`wakeDriver skipped (non-blocking): ${result.error}`);
+      return result;
+    }
     try {
-      const subs = await this.prisma.driverPushSubscription.findMany({ where: { driverId } });
+      const subs = await this.prisma.withTenant(companyId, (tx) =>
+        tx.driverPushSubscription.findMany({ where: { driverId, companyId } }),
+      );
       result.subscriptions = subs.length;
       for (const sub of subs) {
         try {
@@ -152,7 +164,11 @@ export class PushService {
           // 404/410 mean the subscription is dead — prune it.
           const code = err?.statusCode;
           if (code === 404 || code === 410) {
-            await this.prisma.driverPushSubscription.deleteMany({ where: { endpoint: sub.endpoint } });
+            await this.prisma.withTenant(companyId, (tx) =>
+              tx.driverPushSubscription.deleteMany({
+                where: { endpoint: sub.endpoint, driverId, companyId },
+              }),
+            );
             result.pruned += 1;
             this.logger.log(`Pruned expired push subscription (${code}).`);
           } else {
@@ -171,8 +187,8 @@ export class PushService {
    * Wake a driver's device(s). Best-effort, never throws — a push failure must
    * never break the job-assignment flow that calls it.
    */
-  async notifyDriver(driverId: string): Promise<void> {
-    await this.wakeDriver(driverId);
+  async notifyDriver(driverId: string, companyId: string): Promise<void> {
+    await this.wakeDriver(driverId, companyId);
   }
 
   // ── VAPID / Web Push protocol (payload-less) ───────────────────────────────
