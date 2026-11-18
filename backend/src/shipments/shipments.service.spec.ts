@@ -188,7 +188,17 @@ describe('ShipmentsService — what an update is allowed to write', () => {
 
     await h.svc.update('sh-1', COMPANY, { driverId: 'dr-2' });
 
-    expect(h.compliance.assertDispatchable).toHaveBeenCalledWith('dr-2', COMPANY);
+    expect(h.compliance.assertDispatchable).toHaveBeenCalledWith('dr-2', COMPANY, {}, h.prisma);
+  });
+
+  it('passes tx to compliance during create when a driver is assigned', async () => {
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    seedDriver(h, 'dr-1', COMPANY);
+
+    await h.svc.create(COMPANY, { waybillId: 'wb-1', driverId: 'dr-1' });
+
+    expect(h.compliance.assertDispatchable).toHaveBeenCalledWith('dr-1', COMPANY, {}, h.prisma);
   });
 
   it('does not treat re-setting the same driver as a new dispatch', async () => {

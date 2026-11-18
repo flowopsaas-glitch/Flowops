@@ -557,7 +557,7 @@ export class CollectionsService {
         // they are not dispatchable — but the situation is logged for operations
         // rather than hidden.
         if (this.compliance) {
-          const check = await this.compliance.evaluate(custodyDriverId, companyId);
+          const check = await this.compliance.evaluate(custodyDriverId, companyId, {}, tx);
           if (!check.compliant) {
             this.logger.warn(
               `Custody recorded for non-dispatchable driver ${custodyDriverId} on collection ${id}: ${check.blockers

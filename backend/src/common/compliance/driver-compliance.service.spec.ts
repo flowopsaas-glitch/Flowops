@@ -51,6 +51,8 @@ function makeHarness(overrides: { drivers?: Row[]; companyId?: string } = {}) {
   // `tenant` is null outside a context and set inside one.
   let tenant: string | null = null;
   let rlsStrict = false;
+  const bareOps: string[] = [];
+  const txOps: string[] = [];
 
   /** The row set visible to the current connection. */
   const visible = () => {
@@ -58,50 +60,115 @@ function makeHarness(overrides: { drivers?: Row[]; companyId?: string } = {}) {
     return rlsStrict ? [] : drivers;
   };
 
-  const driverModel = {
-    findFirst: jest.fn(async ({ where }: any) => {
-      const found = visible().find((d) => d.id === where.id && d.companyId === where.companyId);
-      return found ? { ...found } : null;
+  // Distinct bare vs tx clients over one backing row set + jest.fn spy so
+  // mutants that revert `db`/`tx` calls back to `this.prisma` leave a
+  // recorded trace in `bareOps` AND fail under `enableRlsStrict()`.
+  const driverFindFirst = jest.fn(async ({ where }: any) => {
+    const found = visible().find((d) => d.id === where.id && d.companyId === where.companyId);
+    return found ? { ...found } : null;
+  });
+  const driverFindMany = jest.fn(async ({ where }: any) =>
+    visible()
+      .filter((d) => !where.companyId || d.companyId === where.companyId)
+      .map((d) => ({ ...d })),
+  );
+  const driverUpdate = jest.fn(async ({ where, data }: any) => {
+    const row = visible().find((d) => d.id === where.id);
+    // P2025 is what Prisma raises for an UPDATE that matched nothing. Under
+    // RLS that covers both "no such row" and "not your row", and the
+    // difference is deliberately not observable.
+    if (!row) throw Object.assign(new Error('Record to update not found'), { code: 'P2025' });
+    Object.assign(row, data);
+    return { ...row };
+  });
+  const safetyAlertGroupBy = jest.fn(async (_args: Row) => [] as Row[]);
+
+  const makeDriverClient = (sink: string[], activeBare: boolean) => ({
+    findFirst: jest.fn(async (args: any) => {
+      sink.push('driver.findFirst');
+      if (activeBare && rlsStrict) return null;
+      if (activeBare && tenant !== null) {
+        const prev = tenant;
+        tenant = null;
+        try { return await driverFindFirst(args); } finally { tenant = prev; }
+      }
+      return driverFindFirst(args);
     }),
-    findMany: jest.fn(async ({ where }: any) =>
-      visible()
-        .filter((d) => !where.companyId || d.companyId === where.companyId)
-        .map((d) => ({ ...d })),
-    ),
-    update: jest.fn(async ({ where, data }: any) => {
-      const row = visible().find((d) => d.id === where.id);
-      // P2025 is what Prisma raises for an UPDATE that matched nothing. Under
-      // RLS that covers both "no such row" and "not your row", and the
-      // difference is deliberately not observable.
-      if (!row) throw Object.assign(new Error('Record to update not found'), { code: 'P2025' });
-      Object.assign(row, data);
-      return { ...row };
+    findMany: jest.fn(async (args: any) => {
+      sink.push('driver.findMany');
+      if (activeBare && rlsStrict) return [];
+      if (activeBare && tenant !== null) {
+        const prev = tenant;
+        tenant = null;
+        try { return await driverFindMany(args); } finally { tenant = prev; }
+      }
+      return driverFindMany(args);
     }),
+    update: jest.fn(async (args: any) => {
+      sink.push('driver.update');
+      if (activeBare && rlsStrict) {
+        throw Object.assign(new Error('Record to update not found'), { code: 'P2025' });
+      }
+      if (activeBare && tenant !== null) {
+        const prev = tenant;
+        tenant = null;
+        try { return await driverUpdate(args); } finally { tenant = prev; }
+      }
+      return driverUpdate(args);
+    }),
+  });
+
+  // `safety_alerts` also carries FORCE ROW LEVEL SECURITY: under Phase 2
+  // (`rls_strict = 'on'`) a bare query outside a tenant context cannot see any
+  // alerts (or throws/returns empty, returning a false-clean 0 if queried on
+  // `this.prisma`).
+  const makeSafetyAlertClient = (sink: string[], activeBare: boolean) => ({
+    groupBy: jest.fn(async (args: Row) => {
+      sink.push('safetyAlert.groupBy');
+      if (activeBare && (tenant === null ? rlsStrict : rlsStrict)) {
+        // Under Phase 2 strict RLS, bare safety_alerts reads fail closed or
+        // match zero rows. Returning [] hides an active alert under bare read.
+        return [];
+      }
+      return safetyAlertGroupBy(args);
+    }),
+  });
+
+  const txClient = {
+    driver: makeDriverClient(txOps, false),
+    safetyAlert: makeSafetyAlertClient(txOps, false),
   };
 
-  const prisma = {
+  const prisma: any = {
     // Mirrors PrismaService.withTenant: set app.company_id, run, unset.
     withTenant: jest.fn(async (companyId: string, fn: (tx: any) => Promise<unknown>) => {
+      if (typeof companyId !== 'string' || companyId.trim() === '') {
+        throw new Error('withTenant requires a non-empty companyId');
+      }
       const previous = tenant;
       tenant = companyId;
       try {
-        return await fn({ driver: driverModel });
+        return await fn(txClient);
       } finally {
         tenant = previous;
       }
     }),
-    driver: driverModel,
-    safetyAlert: {
-      // Grouped count for a page of drivers — the only shape the service uses.
-      groupBy: jest.fn(async (_args: Row) => [] as Row[]),
-    },
+    // Mirrors PrismaService.scoped: join caller's tx when given, else open withTenant.
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: (db: any) => Promise<unknown>) => {
+      if (txArg) return fn(txArg);
+      return prisma.withTenant(companyId, fn);
+    }),
+    driver: makeDriverClient(bareOps, true),
+    safetyAlert: makeSafetyAlertClient(bareOps, true),
   };
 
   const audit = { record: jest.fn(async () => 'audit-1') };
   const svc = new DriverComplianceService(prisma as any, audit as any);
   return {
-    svc, prisma, audit, drivers,
-    contexts: () => prisma.withTenant.mock.calls.map(([id]) => id),
+    svc, prisma, audit, drivers, tx: txClient,
+    driverUpdate, safetyAlertGroupBy,
+    bareOps, txOps,
+    contexts: () => prisma.withTenant.mock.calls.map(([id]: [string]) => id),
     /** What `ALTER DATABASE flowops SET app.rls_strict = 'on'` will do. */
     enableRlsStrict: () => { rlsStrict = true; },
   };
@@ -243,14 +310,84 @@ describe('DriverComplianceService — under Phase 2 (app.rls_strict = on)', () =
     await expect(h.svc.recordEvidence('drv-1', 'co-2', { licenseExpiry: '2028-06-30' }))
       .rejects.toThrow(/not found/i);
   });
+
+  it('snapshot, evaluate, assertDispatchable, and fleetReport survive Phase 2 with zero bare ops', async () => {
+    const h = makeHarness();
+    h.enableRlsStrict();
+    h.safetyAlertGroupBy.mockImplementation(async ({ where }: any) =>
+      where.driverId.in.includes('drv-1') ? [] : [],
+    );
+
+    const snap = await h.svc.snapshot('drv-1', 'co-1');
+    expect(snap.driverId).toBe('drv-1');
+
+    const evalRes = await h.svc.evaluate('drv-1', 'co-1');
+    expect(evalRes.compliant).toBe(true);
+
+    await expect(h.svc.assertDispatchable('drv-1', 'co-1')).resolves.toMatchObject({ compliant: true });
+
+    const fleet = await h.svc.fleetReport('co-1');
+    expect(fleet.summary.drivers).toBe(2);
+    expect(fleet.drivers.find((d) => d.driverId === 'drv-1')!.dispatchable).toBe(true);
+
+    // Every driver and safety-alert read ran inside the tenant context — a
+    // bare safety-alert query would drop unresolved CRITICAL alerts silently
+    // under Phase 2.
+    expect(h.bareOps).toEqual([]);
+    expect(h.txOps).toContain('driver.findFirst');
+    expect(h.txOps).toContain('driver.findMany');
+    expect(h.txOps).toContain('safetyAlert.groupBy');
+  });
+
+  it('snapshot, evaluate, and assertDispatchable reuse a caller tx via scoped() without nesting withTenant', async () => {
+    const h = makeHarness();
+    h.enableRlsStrict();
+    // Simulate a driver inside an already-open caller transaction.
+    const externalTx: any = {
+      driver: {
+        findFirst: jest.fn(async () => ({ ...h.drivers[0] })),
+      },
+      safetyAlert: {
+        groupBy: jest.fn(async () => [{ driverId: 'drv-1', _count: { _all: 1 } }]),
+      },
+    };
+
+    const snap = await h.svc.snapshot('drv-1', 'co-1', externalTx);
+    expect(snap.criticalSafetyAlerts).toBe(1);
+
+    const evaluated = await h.svc.evaluate('drv-1', 'co-1', {}, externalTx);
+    expect(evaluated.compliant).toBe(false);
+    expect(evaluated.blockers.map((b) => b.code)).toContain('CRITICAL_SAFETY_ALERT');
+
+    await expect(h.svc.assertDispatchable('drv-1', 'co-1', {}, externalTx)).rejects.toThrow(
+      /CRITICAL_SAFETY_ALERT/,
+    );
+
+    // No new tenant transaction opened; all queries ran against the caller tx.
+    expect(h.prisma.withTenant).not.toHaveBeenCalled();
+    expect(h.bareOps).toEqual([]);
+    expect(externalTx.driver.findFirst).toHaveBeenCalledTimes(3);
+    expect(externalTx.safetyAlert.groupBy).toHaveBeenCalledTimes(3);
+  });
+
+  it('recordEvidence reads before, updates, and re-reads after inside ONE tenant context', async () => {
+    const h = makeHarness();
+    h.enableRlsStrict();
+
+    await h.svc.recordEvidence('drv-1', 'co-1', { licenseExpiry: '2028-06-30' });
+
+    expect(h.prisma.withTenant).toHaveBeenCalledTimes(1);
+    expect(h.bareOps).toEqual([]);
+    expect(h.txOps).toContain('driver.update');
+  });
 });
 
 describe('DriverComplianceService.recordEvidence', () => {
   it('writes only the fields that were sent', async () => {
-    const { svc, prisma } = makeHarness();
+    const { svc, driverUpdate } = makeHarness();
     await svc.recordEvidence('drv-1', 'co-1', { licenseExpiry: '2028-06-30' });
-    expect(prisma.driver.update).toHaveBeenCalledTimes(1);
-    const data = (prisma.driver.update as jest.Mock).mock.calls[0][0].data;
+    expect(driverUpdate).toHaveBeenCalledTimes(1);
+    const data = driverUpdate.mock.calls[0][0].data;
     expect(Object.keys(data)).toEqual(['licenseExpiry']);
   });
 
@@ -275,26 +412,26 @@ describe('DriverComplianceService.recordEvidence', () => {
   });
 
   it('rejects an unparseable date instead of storing it', async () => {
-    const { svc, prisma } = makeHarness();
+    const { svc, driverUpdate } = makeHarness();
     await expect(
       svc.recordEvidence('drv-1', 'co-1', { licenseExpiry: 'not-a-date' }),
     ).rejects.toThrow(BadRequestException);
-    expect(prisma.driver.update).not.toHaveBeenCalled();
+    expect(driverUpdate).not.toHaveBeenCalled();
   });
 
   it('an explicit null clears a document (and the policy then reports it unverified)', async () => {
-    const { svc, prisma } = makeHarness();
+    const { svc, driverUpdate } = makeHarness();
     const result = await svc.recordEvidence('drv-1', 'co-1', { licenseExpiry: null });
-    expect((prisma.driver.update as jest.Mock).mock.calls[0][0].data.licenseExpiry).toBeNull();
+    expect(driverUpdate.mock.calls[0][0].data.licenseExpiry).toBeNull();
     expect(result.compliance.unverifiedDocuments).toContain('licenseExpiry');
   });
 
   it('requires a reason before placing a hold', async () => {
-    const { svc, prisma } = makeHarness();
+    const { svc, driverUpdate } = makeHarness();
     await expect(
       svc.recordEvidence('drv-1', 'co-1', { complianceHold: true }),
     ).rejects.toThrow(/requires a reason/);
-    expect(prisma.driver.update).not.toHaveBeenCalled();
+    expect(driverUpdate).not.toHaveBeenCalled();
   });
 
   it('accepts a hold with a reason and surfaces the block immediately', async () => {
@@ -316,9 +453,10 @@ describe('DriverComplianceService.recordEvidence', () => {
   });
 
   it('rejects an empty patch rather than issuing a pointless write', async () => {
-    const { svc, prisma } = makeHarness();
+    const { svc, driverUpdate, prisma } = makeHarness();
     await expect(svc.recordEvidence('drv-1', 'co-1', {})).rejects.toThrow(BadRequestException);
-    expect(prisma.driver.update).not.toHaveBeenCalled();
+    expect(driverUpdate).not.toHaveBeenCalled();
+    expect(prisma.withTenant).not.toHaveBeenCalled();
   });
 
   it('rejects a negative odometer reading', async () => {
@@ -329,11 +467,11 @@ describe('DriverComplianceService.recordEvidence', () => {
   });
 
   it("is tenant-scoped: evidence cannot be recorded for another company's driver", async () => {
-    const { svc, prisma } = makeHarness();
+    const { svc, driverUpdate } = makeHarness();
     await expect(
       svc.recordEvidence('drv-1', 'co-2', { licenseExpiry: '2028-01-01' }),
     ).rejects.toThrow(NotFoundException);
-    expect(prisma.driver.update).not.toHaveBeenCalled();
+    expect(driverUpdate).not.toHaveBeenCalled();
   });
 });
 
@@ -364,8 +502,8 @@ describe('DriverComplianceService — the safety-alert count is evidence, not a 
    * the driver.
    */
   it('blocks a driver with unresolved critical alerts', async () => {
-    const { svc, prisma } = makeHarness();
-    prisma.safetyAlert.groupBy.mockResolvedValueOnce([
+    const { svc, safetyAlertGroupBy } = makeHarness();
+    safetyAlertGroupBy.mockResolvedValueOnce([
       { driverId: 'drv-1', _count: { _all: 2 } },
     ]);
 
@@ -376,15 +514,15 @@ describe('DriverComplianceService — the safety-alert count is evidence, not a 
   });
 
   it('counts alerts for the whole page in one query, not per driver', async () => {
-    const { svc, prisma } = makeHarness();
+    const { svc, safetyAlertGroupBy } = makeHarness();
     await svc.fleetReport('co-1');
-    expect(prisma.safetyAlert.groupBy).toHaveBeenCalledTimes(1);
-    expect(prisma.safetyAlert.groupBy.mock.calls[0][0].where.driverId.in).toEqual(['drv-1', 'drv-2']);
+    expect(safetyAlertGroupBy).toHaveBeenCalledTimes(1);
+    expect(safetyAlertGroupBy.mock.calls[0][0].where.driverId.in).toEqual(['drv-1', 'drv-2']);
   });
 
   it('treats an unreadable safety check as blocking, not as a clear record', async () => {
-    const { svc, prisma } = makeHarness();
-    prisma.safetyAlert.groupBy.mockRejectedValueOnce(new Error('relation does not exist'));
+    const { svc, safetyAlertGroupBy } = makeHarness();
+    safetyAlertGroupBy.mockRejectedValueOnce(new Error('relation does not exist'));
 
     const report = await svc.fleetReport('co-1');
     expect(report.drivers.every((d) => d.blockerCodes.includes('SAFETY_ALERT_CHECK_UNAVAILABLE'))).toBe(true);
@@ -392,10 +530,10 @@ describe('DriverComplianceService — the safety-alert count is evidence, not a 
   });
 
   it('reports the count as unknown — not zero — on the single-driver snapshot', async () => {
-    const { svc, prisma } = makeHarness();
+    const { svc, safetyAlertGroupBy } = makeHarness();
     // Persistent: both the snapshot read and the evaluate read must fail, which
     // is the state the operator is actually in when the relation is missing.
-    prisma.safetyAlert.groupBy.mockRejectedValue(new Error('timeout'));
+    safetyAlertGroupBy.mockRejectedValue(new Error('timeout'));
 
     const snapshot = await svc.snapshot('drv-1', 'co-1');
     expect(snapshot.criticalSafetyAlerts).toBeNull();

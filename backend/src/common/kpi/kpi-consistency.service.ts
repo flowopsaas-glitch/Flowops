@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { PrismaService } from '../../prisma/prisma.service';
+import { Prisma } from '@prisma/client';
+import { assertCompanyId, PrismaService } from '../../prisma/prisma.service';
 import {
   boundedAverage,
   KpiAverage,
@@ -59,25 +60,36 @@ export class KpiConsistencyService {
     return rollingWindow(days, now);
   }
 
-  // ── Rail KPIs (used by RailService.overview) ───────────────────────────────
+  // ── Rail KPIs ──────────────────────────────────────────────────────────────
 
   /**
    * On-time percentage for rail consignments that actually arrived inside the
    * window and carried a planned arrival. Records missing either timestamp are
    * excluded (they cannot be judged), and CANCELLED consignments never count.
+   *
+   * Always tenant-scoped: `rail_consignments` enforces FORCE ROW LEVEL
+   * SECURITY, so an unscoped or empty-tenant call must fail closed rather than
+   * silently aggregating across operators or returning empty under Phase 2.
    */
-  async railOnTime(windowDays = 90, companyId?: string): Promise<KpiRate> {
+  async railOnTime(
+    windowDays = 90,
+    companyId: string,
+    tx?: Prisma.TransactionClient,
+  ): Promise<KpiRate> {
+    assertCompanyId(companyId);
     const { start, end } = this.window(windowDays);
-    const rows = await this.prisma.railConsignment.findMany({
-      where: {
-        ...(companyId ? { companyId } : {}),
-        status: { notIn: ['CANCELLED'] },
-        actualArrival: { not: null, gte: start, lt: end },
-        plannedArrival: { not: null },
-      },
-      select: { actualArrival: true, plannedArrival: true },
-      take: 5000,
-    });
+    const rows = await this.prisma.scoped(companyId, tx, (db) =>
+      db.railConsignment.findMany({
+        where: {
+          companyId,
+          status: { notIn: ['CANCELLED'] },
+          actualArrival: { not: null, gte: start, lt: end },
+          plannedArrival: { not: null },
+        },
+        select: { actualArrival: true, plannedArrival: true },
+        take: 5000,
+      }),
+    );
     const onTime = rows.filter((c) => c.actualArrival!.getTime() <= c.plannedArrival!.getTime());
     return this.rate(onTime.length, rows.length);
   }
@@ -88,17 +100,24 @@ export class KpiConsistencyService {
    * bad data) and absurd durations (> 60 days) are excluded, and the extreme
    * 5% of the remainder is trimmed.
    */
-  async railAvgTransitHours(windowDays = 90, companyId?: string): Promise<KpiAverage> {
+  async railAvgTransitHours(
+    windowDays = 90,
+    companyId: string,
+    tx?: Prisma.TransactionClient,
+  ): Promise<KpiAverage> {
+    assertCompanyId(companyId);
     const { start, end } = this.window(windowDays);
-    const rows = await this.prisma.railConsignment.findMany({
-      where: {
-        ...(companyId ? { companyId } : {}),
-        actualDeparture: { not: null, gte: start, lt: end },
-        actualArrival: { not: null, gte: start, lt: end },
-      },
-      select: { actualDeparture: true, actualArrival: true },
-      take: 5000,
-    });
+    const rows = await this.prisma.scoped(companyId, tx, (db) =>
+      db.railConsignment.findMany({
+        where: {
+          companyId,
+          actualDeparture: { not: null, gte: start, lt: end },
+          actualArrival: { not: null, gte: start, lt: end },
+        },
+        select: { actualDeparture: true, actualArrival: true },
+        take: 5000,
+      }),
+    );
     const samples = rows.map((c) => {
       const hours = (c.actualArrival!.getTime() - c.actualDeparture!.getTime()) / 3_600_000;
       // A negative duration is impossible: drop it rather than lower the average.
@@ -111,18 +130,28 @@ export class KpiConsistencyService {
    * Average interchange dwell. Only legs that finished (actualEnd present, so
    * the seconds are real), inside the window, capped at 5 days so one abandoned
    * wagon cannot define the metric.
+   *
+   * Joined through `rail_consignments` (`FORCE ROW LEVEL SECURITY`), so runs
+   * inside the caller's tenant context via `scoped()`.
    */
-  async railAvgDwellHours(windowDays = 90, companyId?: string): Promise<KpiAverage> {
+  async railAvgDwellHours(
+    windowDays = 90,
+    companyId: string,
+    tx?: Prisma.TransactionClient,
+  ): Promise<KpiAverage> {
+    assertCompanyId(companyId);
     const { start, end } = this.window(windowDays);
-    const legs = await this.prisma.intermodalLeg.findMany({
-      where: {
-        ...(companyId ? { consignment: { companyId } } : {}),
-        dwellHours: { not: null, lte: 120 },
-        actualEnd: { not: null, gte: start, lt: end },
-      },
-      select: { dwellHours: true },
-      take: 5000,
-    });
+    const legs = await this.prisma.scoped(companyId, tx, (db) =>
+      db.intermodalLeg.findMany({
+        where: {
+          consignment: { companyId },
+          dwellHours: { not: null, lte: 120 },
+          actualEnd: { not: null, gte: start, lt: end },
+        },
+        select: { dwellHours: true },
+        take: 5000,
+      }),
+    );
     return this.average(
       legs.map((l) => l.dwellHours),
       { min: 0, max: 120, unit: 'hours' },

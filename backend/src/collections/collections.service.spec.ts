@@ -304,6 +304,14 @@ describe('CollectionsService — tenant context on every operation', () => {
     expect(tx.waybill.create).toHaveBeenCalled();
   });
 
+  it('passes tx into compliance.evaluate when recording custody for an assigned driver', async () => {
+    const { service, prisma, tx, compliance } = makeHarness(CollectionStatus.ASSIGNED);
+    await service.confirmCollected('collection-1', 'company-1', {});
+
+    expect(prisma.withTenant).toHaveBeenCalledTimes(1);
+    expect(compliance.evaluate).toHaveBeenCalledWith('driver-1', 'company-1', {}, tx);
+  });
+
   it('never opens a context for another tenant', async () => {
     const { service, prisma } = makeHarness();
     await service.findAll('company-1');
