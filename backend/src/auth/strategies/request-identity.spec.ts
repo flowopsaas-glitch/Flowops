@@ -155,20 +155,98 @@ describe('request identity carries no credentials', () => {
   });
 
   describe('DriverAuthGuard (driver portal)', () => {
-    const runGuard = async (row: unknown, sid = 'session-abc') => {
-      const prisma = { driver: { findFirst: jest.fn().mockResolvedValue(row) } };
-      const jwt = { verify: jest.fn().mockReturnValue({ type: 'driver', sub: 'drv1', sid }) };
+    const makeGuardHarness = (
+      row: Record<string, any> | null,
+      payloadOverride: Record<string, unknown> = {},
+    ) => {
+      let tenant: string | null = null;
+      let rlsStrict = false;
+      const bareOps: string[] = [];
+      const txOps: string[] = [];
+
+      const findDriver = async (where: any, activeBare: boolean) => {
+        if (activeBare && rlsStrict) return null;
+        if (!row) return null;
+        const effectiveTenant = activeBare ? null : tenant;
+        if (effectiveTenant !== null && row.companyId !== effectiveTenant) return null;
+        if (where?.id && row.id !== where.id) return null;
+        if (where?.companyId && row.companyId !== where.companyId) return null;
+        if (where?.isActive !== undefined && row.isActive !== where.isActive) return null;
+        return { ...row };
+      };
+
+      const txClient = {
+        driver: {
+          findFirst: jest.fn(async ({ where }: any) => {
+            txOps.push('driver.findFirst');
+            return findDriver(where, false);
+          }),
+        },
+      };
+
+      const prisma: any = {
+        driver: {
+          findFirst: jest.fn(async ({ where }: any) => {
+            bareOps.push('driver.findFirst');
+            return findDriver(where, true);
+          }),
+        },
+        withTenant: jest.fn(async (companyId: string, fn: (tx: any) => Promise<unknown>) => {
+          if (typeof companyId !== 'string' || companyId.trim() === '') {
+            throw new Error('withTenant requires a non-empty companyId');
+          }
+          const prev = tenant;
+          tenant = companyId;
+          try {
+            return await fn(txClient);
+          } finally {
+            tenant = prev;
+          }
+        }),
+        scoped: jest.fn(async (companyId: string, txArg: any, fn: (db: any) => Promise<unknown>) =>
+          txArg ? fn(txArg) : prisma.withTenant(companyId, fn),
+        ),
+      };
+
+      const jwt = {
+        verify: jest.fn().mockReturnValue({
+          type: 'driver',
+          sub: 'drv1',
+          companyId: 'co1',
+          sid: 'session-abc',
+          ...payloadOverride,
+        }),
+      };
+
       const guard = new DriverAuthGuard(
         jwt as unknown as JwtService,
         config(),
         prisma as unknown as PrismaService,
       );
+
       const req: Record<string, any> = { headers: { authorization: 'Bearer driver-token' } };
       const context = {
         switchToHttp: () => ({ getRequest: () => req }),
       } as unknown as ExecutionContext;
-      await guard.canActivate(context);
-      return req;
+
+      return {
+        guard,
+        req,
+        context,
+        prisma,
+        txClient,
+        bareOps,
+        txOps,
+        enableRlsStrict: () => {
+          rlsStrict = true;
+        },
+      };
+    };
+
+    const runGuard = async (row: Record<string, any> | null, sid = 'session-abc') => {
+      const h = makeGuardHarness(row, { sid });
+      await h.guard.canActivate(h.context);
+      return h.req;
     };
 
     it('attaches the driver without the PIN hash or the rating token', async () => {
@@ -188,6 +266,41 @@ describe('request identity carries no credentials', () => {
 
     it('still refuses a driver that no longer exists or was deactivated', async () => {
       await expect(runGuard(null)).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('looks up the driver inside withTenant so Phase 2 strict RLS keeps the driver portal working', async () => {
+      const h = makeGuardHarness(driverRow());
+      h.enableRlsStrict();
+
+      await expect(h.guard.canActivate(h.context)).resolves.toBe(true);
+
+      expect(h.prisma.withTenant).toHaveBeenCalledWith('co1', expect.any(Function));
+      expect(h.bareOps).toEqual([]);
+      expect(h.txOps).toEqual(['driver.findFirst']);
+    });
+
+    it('rejects a driver token missing companyId or sub with 401 before touching Prisma', async () => {
+      for (const bad of [undefined, null, '', '   ', 123]) {
+        const h = makeGuardHarness(driverRow(), { companyId: bad });
+        await expect(h.guard.canActivate(h.context)).rejects.toThrow(UnauthorizedException);
+        expect(h.prisma.withTenant).not.toHaveBeenCalled();
+        expect(h.bareOps).toEqual([]);
+      }
+      for (const badSub of [undefined, null, '', '   ', 42]) {
+        const h = makeGuardHarness(driverRow(), { sub: badSub });
+        await expect(h.guard.canActivate(h.context)).rejects.toThrow(UnauthorizedException);
+        expect(h.prisma.withTenant).not.toHaveBeenCalled();
+        expect(h.bareOps).toEqual([]);
+      }
+    });
+
+    it('rejects a driver token whose companyId claim does not match the driver tenant', async () => {
+      const h = makeGuardHarness(driverRow({ companyId: 'co1' }), { companyId: 'co-other' });
+      h.enableRlsStrict();
+
+      await expect(h.guard.canActivate(h.context)).rejects.toThrow(UnauthorizedException);
+      expect(h.prisma.withTenant).toHaveBeenCalledWith('co-other', expect.any(Function));
+      expect(h.bareOps).toEqual([]);
     });
   });
 });

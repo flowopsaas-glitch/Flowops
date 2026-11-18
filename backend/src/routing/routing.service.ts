@@ -79,18 +79,13 @@ export class RoutingService {
   /**
    * Tenant-scope + compliance check for a driver a route is being built for.
    * Compliance is enforced whenever the service is wired with the shared
-   * policy (always, in the Nest app).
-   */
-  /**
-   * `tx` is the caller's transaction when it has one (used on the no-compliance
-   * fallback so the driver check, route rows, and last position share one
-   * tenant context). When `this.compliance` is wired, callers invoke
-   * `assertDispatchable` before opening `withTenant` until
-   * `DriverComplianceService` accepts a caller `tx`.
+   * policy (always, in the Nest app), joining the caller's `tx` via
+   * `DriverComplianceService` (`scoped`) so compliance and planning run inside
+   * a single tenant context without pinning a second pool connection.
    */
   private async assertDriverUsable(companyId: string, driverId: string, tx?: Prisma.TransactionClient): Promise<void> {
     if (this.compliance) {
-      await this.compliance.assertDispatchable(driverId, companyId);
+      await this.compliance.assertDispatchable(driverId, companyId, {}, tx);
       return;
     }
     // Inside the context: this is the check that decides whether a driver may
@@ -392,27 +387,13 @@ export class RoutingService {
     };
     if (opts.collectionIds?.length) where.id = { in: opts.collectionIds };
 
-    if (opts.driverId && this.compliance) {
-      // Route creation for a driver is a dispatch decision: refuse a driver who
-      // is not dispatchable under the shared compliance policy (expired licence,
-      // insurance, background check, overdue service, hold, inactive …).
-      // Run BEFORE opening `withTenant` because DriverComplianceService still
-      // queries `this.prisma` without a caller `tx`: calling it inside
-      // `withTenant` would pin pool connection #1 across a query on connection
-      // #2, and will nest `withTenant` across files once compliance wraps.
-      // TODO(common): pass `tx` into `assertDispatchable` once it supports `scoped`.
-      await this.compliance.assertDispatchable(opts.driverId, companyId);
-    }
-
-    // ONE tenant context / pooled connection for the fallback ownership check,
-    // the collections read, and the driver's last position (when `this.compliance`
-    // is absent they all share `tx`; OSRM `optimize()` below runs after the
-    // transaction closes so network latency never pins a DB connection).
+    // ONE tenant context / pooled connection for the compliance & ownership
+    // check, the collections read, and the driver's last position (OSRM
+    // `optimize()` below runs after the transaction closes so network latency
+    // never pins a DB connection).
     const { all, start } = await this.prisma.withTenant(companyId, async (tx) => {
       if (opts.driverId) {
-        if (!this.compliance) {
-          await this.assertDriverUsable(companyId, opts.driverId, tx);
-        }
+        await this.assertDriverUsable(companyId, opts.driverId, tx);
         where.driverId = opts.driverId;
       }
 
@@ -470,23 +451,13 @@ export class RoutingService {
     };
     if (opts.waybillIds?.length) where.id = { in: opts.waybillIds };
 
-    if (opts.driverId && this.compliance) {
-      // Same compliance gate every other dispatch path applies. Run BEFORE
-      // opening `withTenant` until DriverComplianceService accepts a caller
-      // `tx` via `scoped`, avoiding holding connection #1 across connection #2
-      // (and cross-file `withTenant` nesting once compliance wraps).
-      await this.compliance.assertDispatchable(opts.driverId, companyId);
-    }
-
-    // ONE tenant context / pooled connection for the fallback ownership check,
-    // the waybills read, and the driver's last known position (OSRM `optimize()`
-    // below runs after the transaction closes).
+    // ONE tenant context / pooled connection for the compliance & ownership
+    // check, the waybills read, and the driver's last known position (OSRM
+    // `optimize()` below runs after the transaction closes).
     const { waybills, start: routeStart } = await this.prisma.withTenant(companyId, async (tx) => {
       let driverFilter: any = {};
       if (opts.driverId) {
-        if (!this.compliance) {
-          await this.assertDriverUsable(companyId, opts.driverId, tx);
-        }
+        await this.assertDriverUsable(companyId, opts.driverId, tx);
         driverFilter = { shipments: { some: { driverId: opts.driverId } } };
       }
 

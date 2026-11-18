@@ -146,14 +146,21 @@ describe('RoutingService — the dispatch gate reads on the tenant’s connectio
       ...client(bareOps),
       withTenant: jest.fn(async (companyId: string, fn: any) => {
         tenants.push(companyId);
-        return fn(client(txOps));
+        const tx = client(txOps);
+        prisma.__lastTx = tx;
+        return fn(tx);
       }),
-      scoped: jest.fn(async (companyId: string, tx: any, fn: any) =>
-        tx ? fn(tx) : (tenants.push(companyId), fn(client(txOps))),
-      ),
+      scoped: jest.fn(async (companyId: string, tx: any, fn: any) => {
+        if (tx) return fn(tx);
+        tenants.push(companyId);
+        const created = client(txOps);
+        prisma.__lastTx = created;
+        return fn(created);
+      }),
       __tenants: tenants,
       __bareOps: bareOps,
       __txOps: txOps,
+      __lastTx: null as any,
     };
     return prisma;
   }
@@ -185,13 +192,17 @@ describe('RoutingService — the dispatch gate reads on the tenant’s connectio
     expect(prisma.__tenants).toEqual([COMPANY]);
   });
 
-  it('runs compliance BEFORE opening withTenant when compliance is wired (no connection pinning / cross-file nesting)', async () => {
+  it('passes the active tx into DriverComplianceService.assertDispatchable inside ONE withTenant context', async () => {
     const events: string[] = [];
     const prisma = makePrisma([{ id: 'd-1', companyId: COMPANY }]);
     const origWithTenant = prisma.withTenant;
     prisma.withTenant = jest.fn(async (companyId: string, fn: any) => {
-      events.push('withTenant');
-      return origWithTenant(companyId, fn);
+      events.push('withTenant:enter');
+      try {
+        return await origWithTenant(companyId, fn);
+      } finally {
+        events.push('withTenant:exit');
+      }
     });
     const compliance = {
       assertDispatchable: jest.fn(async () => {
@@ -202,16 +213,19 @@ describe('RoutingService — the dispatch gate reads on the tenant’s connectio
     const svc = new RoutingService(prisma, { get: () => undefined } as any, compliance as any);
 
     await svc.optimizeCollections(COMPANY, { driverId: 'd-1' });
-    expect(events).toEqual(['assertDispatchable', 'withTenant']);
+    expect(events).toEqual(['withTenant:enter', 'assertDispatchable', 'withTenant:exit']);
+    expect(compliance.assertDispatchable).toHaveBeenCalledWith('d-1', COMPANY, {}, prisma.__lastTx);
     expect(prisma.__bareOps).toEqual([]);
 
     events.length = 0;
+    compliance.assertDispatchable.mockClear();
     await svc.optimizeDeliveries(COMPANY, { driverId: 'd-1' });
-    expect(events).toEqual(['assertDispatchable', 'withTenant']);
+    expect(events).toEqual(['withTenant:enter', 'assertDispatchable', 'withTenant:exit']);
+    expect(compliance.assertDispatchable).toHaveBeenCalledWith('d-1', COMPANY, {}, prisma.__lastTx);
     expect(prisma.__bareOps).toEqual([]);
   });
 
-  it('aborts before opening a tenant transaction when compliance rejects the driver', async () => {
+  it('aborts inside withTenant before reading collections or waybills when compliance rejects the driver', async () => {
     const prisma = makePrisma([{ id: 'd-1', companyId: COMPANY }]);
     const compliance = {
       assertDispatchable: jest.fn(async () => {
@@ -222,7 +236,8 @@ describe('RoutingService — the dispatch gate reads on the tenant’s connectio
 
     await expect(svc.optimizeCollections(COMPANY, { driverId: 'd-1' })).rejects.toThrow('Driver hold');
     await expect(svc.optimizeDeliveries(COMPANY, { driverId: 'd-1' })).rejects.toThrow('Driver hold');
-    expect(prisma.__tenants).toEqual([]);
+    expect(prisma.__txOps).toEqual([]);
+    expect(prisma.__bareOps).toEqual([]);
   });
 
   it('optimizeDeliveries opens ONE context for the gate and the waybills it plans from', async () => {

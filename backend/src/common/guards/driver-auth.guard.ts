@@ -45,13 +45,27 @@ export class DriverAuthGuard implements CanActivate {
       throw new UnauthorizedException('Invalid or expired driver token');
     }
 
-    if (payload?.type !== 'driver' || !payload?.sub) {
+    const companyId = payload?.companyId;
+    if (
+      payload?.type !== 'driver' ||
+      typeof payload?.sub !== 'string' ||
+      payload.sub.trim() === '' ||
+      typeof companyId !== 'string' ||
+      companyId.trim() === ''
+    ) {
       throw new UnauthorizedException('Not a driver session');
     }
 
-    const driver = await this.prisma.driver.findFirst({
-      where: { id: payload.sub, isActive: true },
-    });
+    // `drivers` enforces FORCE ROW LEVEL SECURITY: under Phase 2
+    // (`app.rls_strict = 'on'`), reading without `withTenant` returns null for
+    // every driver token and breaks the entire driver portal. Binding the query
+    // to the token's `companyId` enforces tenant isolation at Postgres too,
+    // without silently returning 500 on a missing/blank claim (checked above).
+    const driver = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findFirst({
+        where: { id: payload.sub, companyId, isActive: true },
+      }),
+    );
     if (!driver) throw new UnauthorizedException('Driver account not found or inactive');
 
     // Single active session: reject tokens from a superseded login.

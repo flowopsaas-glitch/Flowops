@@ -67,18 +67,54 @@ function makeHarness() {
   };
 
   const tenants: string[] = [];
-  const prisma: any = { shipment, waybill, driver, __shipments: shipments, __waybills: waybills, __drivers: drivers };
+  const bareOps: string[] = [];
+  const txOps: string[] = [];
 
-  // withTenant opens a transaction AND sets app.company_id on it. The double
-  // hands the same client back, so the mocks above are the ones under test —
-  // and it refuses an empty tenant the way PrismaService does, so a call that
-  // establishes no tenant fails loudly instead of matching everything.
+  const wrapClient = (sink: string[]) => ({
+    shipment: {
+      create: jest.fn((args: any) => (sink.push('shipment.create'), shipment.create(args))),
+      findMany: jest.fn((args: any) => (sink.push('shipment.findMany'), shipment.findMany(args))),
+      findFirst: jest.fn((args: any) => (sink.push('shipment.findFirst'), shipment.findFirst(args))),
+      groupBy: jest.fn((args: any) => (sink.push('shipment.groupBy'), shipment.groupBy(args))),
+      update: jest.fn((args: any) => (sink.push('shipment.update'), shipment.update(args))),
+    },
+    waybill: {
+      findFirst: jest.fn((args: any) => (sink.push('waybill.findFirst'), waybill.findFirst(args))),
+      update: jest.fn((args: any) => (sink.push('waybill.update'), waybill.update(args))),
+    },
+    driver: {
+      findFirst: jest.fn((args: any) => (sink.push('driver.findFirst'), driver.findFirst(args))),
+    },
+  });
+
+  const txClient: any = wrapClient(txOps);
+  const bareClient = wrapClient(bareOps);
+  const prisma: any = {
+    ...bareClient,
+    shipment,
+    waybill,
+    driver,
+    __shipments: shipments,
+    __waybills: waybills,
+    __drivers: drivers,
+  };
+  // Route bare client ops through bareOps while keeping direct spy handles on `prisma.*`
+  // or better: attach spies directly on `bareClient`? Keep `prisma.shipment = shipment` on
+  // existing assertions by recording bareOps ONLY when bare methods are invoked — make
+  // `prisma.shipment` point to `bareClient.shipment`? Existing tests check `prisma.shipment.groupBy`
+  // etc., so wrap each spy to delegate to `shipment.*` AND expose `txClient` as distinct object!
+  prisma.shipment = bareClient.shipment;
+  prisma.waybill = bareClient.waybill;
+  prisma.driver = bareClient.driver;
+
+  // withTenant opens a transaction AND sets app.company_id on it. `txClient` is
+  // distinct from `prisma` so any bare query bypassing `tx` records into `bareOps`.
   prisma.withTenant = jest.fn(async (companyId: string, fn: any) => {
     if (typeof companyId !== 'string' || companyId.trim() === '') {
       throw new Error('withTenant requires a non-empty companyId');
     }
     tenants.push(companyId);
-    return fn(prisma);
+    return fn(txClient);
   });
   prisma.scoped = jest.fn(async (companyId: string, txArg: any, fn: any) => {
     if (typeof companyId !== 'string' || companyId.trim() === '') {
@@ -91,7 +127,17 @@ function makeHarness() {
   const gateway: any = { emitShipmentUpdate: jest.fn(), emitRiskScoreUpdated: jest.fn() };
   const compliance: any = { assertDispatchable: jest.fn(async () => undefined) };
 
-  return { prisma, gateway, compliance, tenants, svc: new ShipmentsService(prisma, gateway, compliance) };
+  return {
+    prisma,
+    txClient,
+    bareOps,
+    txOps,
+    rawSpies: { shipment, waybill, driver },
+    gateway,
+    compliance,
+    tenants,
+    svc: new ShipmentsService(prisma, gateway, compliance),
+  };
 }
 
 const seedWaybill = (h: any, id: string, companyId: string, over: any = {}) => {
@@ -188,7 +234,19 @@ describe('ShipmentsService — what an update is allowed to write', () => {
 
     await h.svc.update('sh-1', COMPANY, { driverId: 'dr-2' });
 
-    expect(h.compliance.assertDispatchable).toHaveBeenCalledWith('dr-2', COMPANY);
+    expect(h.compliance.assertDispatchable).toHaveBeenCalledWith('dr-2', COMPANY, {}, h.txClient);
+    expect(h.bareOps).toEqual([]);
+  });
+
+  it('passes tx to compliance during create when a driver is assigned', async () => {
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    seedDriver(h, 'dr-1', COMPANY);
+
+    await h.svc.create(COMPANY, { waybillId: 'wb-1', driverId: 'dr-1' });
+
+    expect(h.compliance.assertDispatchable).toHaveBeenCalledWith('dr-1', COMPANY, {}, h.txClient);
+    expect(h.bareOps).toEqual([]);
   });
 
   it('does not treat re-setting the same driver as a new dispatch', async () => {
@@ -284,7 +342,8 @@ describe('ShipmentsService — tenant context on every operation', () => {
     const { svc, prisma } = h;
     await svc.health(COMPANY);
 
-    expect(prisma.shipment.groupBy).toHaveBeenCalled();
+    expect(h.rawSpies.shipment.groupBy).toHaveBeenCalled();
+    expect(h.bareOps).toEqual([]);
     expect(prisma.__tenants).toEqual([COMPANY]);
   });
 
@@ -299,16 +358,17 @@ describe('ShipmentsService — tenant context on every operation', () => {
     await svc.create(COMPANY, { waybillId: 'wb-1' });
 
     expect(prisma.__tenants).toEqual([COMPANY]);
-    expect(prisma.shipment.create).toHaveBeenCalled();
+    expect(h.rawSpies.shipment.create).toHaveBeenCalled();
+    expect(h.bareOps).toEqual([]);
   });
 
   it('stamps the created shipment with the tenant the context was opened for', async () => {
     const h = makeHarness();
-    const { svc, prisma } = h;
+    const { svc } = h;
 
     await svc.create(COMPANY, { status: 'PENDING' });
 
-    expect(prisma.shipment.create.mock.calls[0][0].data.companyId).toBe(COMPANY);
+    expect(h.rawSpies.shipment.create.mock.calls[0][0].data.companyId).toBe(COMPANY);
   });
 
   it('takes the ownership check and the write in the SAME context', async () => {
@@ -321,7 +381,8 @@ describe('ShipmentsService — tenant context on every operation', () => {
     await svc.update('sh-1', COMPANY, { status: 'IN_TRANSIT' });
 
     expect(prisma.__tenants).toEqual([COMPANY]);
-    expect(prisma.shipment.update).toHaveBeenCalled();
+    expect(h.rawSpies.shipment.update).toHaveBeenCalled();
+    expect(h.bareOps).toEqual([]);
   });
 
   it('emits the socket event only after the write is committed', async () => {
@@ -332,7 +393,7 @@ describe('ShipmentsService — tenant context on every operation', () => {
     seed(h);
     let committedWhenEmitted = false;
     prisma.withTenant.mockImplementation(async (companyId: string, fn: any) => {
-      const out = await fn(prisma);
+      const out = await fn(h.txClient);
       committedWhenEmitted = true;
       return out;
     });
@@ -353,7 +414,8 @@ describe('ShipmentsService — tenant context on every operation', () => {
     await svc.recalculateRisk(COMPANY, { waybillId: 'wb-9' });
 
     expect(prisma.__tenants).toEqual([COMPANY]);
-    expect(prisma.waybill.update).toHaveBeenCalled();
+    expect(h.rawSpies.waybill.update).toHaveBeenCalled();
+    expect(h.bareOps).toEqual([]);
   });
 
   it('reads risk inside a tenant context', async () => {

@@ -42,7 +42,7 @@ export class ShipmentsService {
     // leave a live code path that validates references OUTSIDE one — the
     // check that decides whether another tenant's waybill or driver may be
     // attached to this tenant's shipment.
-    client: Prisma.TransactionClient | PrismaService,
+    client: Prisma.TransactionClient,
   ) {
     if (data.waybillId) {
       const waybill = await client.waybill.findFirst({
@@ -61,7 +61,7 @@ export class ShipmentsService {
       if (!driver) throw new BadRequestException('driverId does not belong to this company');
       if (assigningDriver) {
         assertFleetDispatchAllowed(driver);
-        await this.compliance.assertDispatchable(data.driverId, companyId);
+        await this.compliance.assertDispatchable(data.driverId, companyId, {}, client);
       }
     }
   }
