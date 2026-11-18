@@ -125,13 +125,17 @@ export class DriverComplianceService {
       // Older schemas or minimal test doubles may not carry the model at all;
       // that is unavailability, not a clean record.
       if (typeof (db as any)?.safetyAlert?.groupBy !== 'function') return null;
-      const rows: Array<{ driverId: string; _count?: { _all?: number } }> =
-        await db.safetyAlert.groupBy({
-          by: ['driverId'],
-          where: { companyId, driverId: { in: driverIds }, riskLevel: 'CRITICAL', acknowledged: false },
-          _count: { _all: true },
-        });
-      return new Map(rows.map((row) => [row.driverId, row._count?._all ?? 0]));
+      const rows = await db.safetyAlert.groupBy({
+        by: ['driverId'],
+        where: { companyId, driverId: { in: driverIds }, riskLevel: 'CRITICAL', acknowledged: false },
+        _count: { _all: true },
+      });
+      return new Map(
+        (rows as Array<{ driverId: string; _count?: { _all?: number } }>).map((row) => [
+          row.driverId,
+          row._count?._all ?? 0,
+        ]),
+      );
     } catch (err: any) {
       this.logger.warn(`Safety-alert check unavailable for company ${companyId}: ${err?.message ?? err}`);
       return null;
