@@ -106,27 +106,33 @@ export class GeocodingController {
   @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER)
   @ApiOperation({ summary: 'Backfill missing geocodes on collections (admin)' })
   async backfillCollections(@CurrentUser() u: any, @Query('limit') limit?: string) {
-    const take = Math.min(Number(limit) || 50, 200);
+    const take = Math.max(1, Math.min(Math.trunc(Number(limit)) || 50, 200));
     const country = await this.companyCountry(u.companyId);
-    const rows = await this.prisma.collection.findMany({
-      where: {
-        companyId: u.companyId,
-        OR: [{ pickupLat: null }, { pickupLng: null }],
-        NOT: { pickupAddress: '' },
-      },
-      select: { id: true, pickupAddress: true },
-      take,
-    });
+    // Keep external geocoding + rate-limit sleeps OUTSIDE any transaction;
+    // wrap only the candidate read and each matched update in short `withTenant` calls.
+    const rows = await this.prisma.withTenant(u.companyId, (tx) =>
+      tx.collection.findMany({
+        where: {
+          companyId: u.companyId,
+          OR: [{ pickupLat: null }, { pickupLng: null }],
+          NOT: { pickupAddress: '' },
+        },
+        select: { id: true, pickupAddress: true },
+        take,
+      }),
+    );
 
     let updated = 0;
     for (const row of rows) {
       const point = await this.geo.geocode(row.pickupAddress, country);
       if (point) {
-        await this.prisma.collection.update({
-          where: { id: row.id },
-          data: { pickupLat: point.lat, pickupLng: point.lng },
-        });
-        updated++;
+        const res = await this.prisma.withTenant(u.companyId, (tx) =>
+          tx.collection.updateMany({
+            where: { id: row.id, companyId: u.companyId },
+            data: { pickupLat: point.lat, pickupLng: point.lng },
+          }),
+        );
+        if (res.count > 0) updated++;
       }
       await this.sleep(1100); // respect free geocoder rate limits
     }
@@ -140,26 +146,30 @@ export class GeocodingController {
   @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER)
   @ApiOperation({ summary: 'Backfill missing geocodes on waybills (admin)' })
   async backfillWaybills(@CurrentUser() u: any, @Query('limit') limit?: string) {
-    const take = Math.min(Number(limit) || 50, 200);
+    const take = Math.max(1, Math.min(Math.trunc(Number(limit)) || 50, 200));
     const country = await this.companyCountry(u.companyId);
-    const rows = await this.prisma.waybill.findMany({
-      where: {
-        companyId: u.companyId,
-        OR: [{ recipientLat: null }, { recipientLng: null }],
-      },
-      select: { id: true, recipientAddress: true },
-      take,
-    });
+    const rows = await this.prisma.withTenant(u.companyId, (tx) =>
+      tx.waybill.findMany({
+        where: {
+          companyId: u.companyId,
+          OR: [{ recipientLat: null }, { recipientLng: null }],
+        },
+        select: { id: true, recipientAddress: true },
+        take,
+      }),
+    );
 
     let updated = 0;
     for (const row of rows) {
       const point = await this.geo.geocode(row.recipientAddress, country);
       if (point) {
-        await this.prisma.waybill.update({
-          where: { id: row.id },
-          data: { recipientLat: point.lat, recipientLng: point.lng },
-        });
-        updated++;
+        const res = await this.prisma.withTenant(u.companyId, (tx) =>
+          tx.waybill.updateMany({
+            where: { id: row.id, companyId: u.companyId },
+            data: { recipientLat: point.lat, recipientLng: point.lng },
+          }),
+        );
+        if (res.count > 0) updated++;
       }
       await this.sleep(1100);
     }

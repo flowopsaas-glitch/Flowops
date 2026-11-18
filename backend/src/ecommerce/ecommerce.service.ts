@@ -188,9 +188,11 @@ export class EcommerceService {
     // retry of 12 arriving after 123 had landed was silently dropped — the
     // duplicate check firing precisely when it should not.
     const marker = `shopify:${order.id} #`;
-    const existing = await this.prisma.waybill.findFirst({
-      where: { companyId, description: { contains: marker } },
-    });
+    const existing = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { companyId, description: { contains: marker } },
+      }),
+    );
     if (existing) return { status: 'duplicate', waybillId: existing.id };
 
     const result = await this.createOrderWaybill(companyId, marker, (trackingNumber) => ({
@@ -229,9 +231,11 @@ export class EcommerceService {
 
     // Anchored the same way as the Shopify marker, for the same reason.
     const marker = `woo:${order.id} #`;
-    const existing = await this.prisma.waybill.findFirst({
-      where: { companyId, description: { contains: marker } },
-    });
+    const existing = await this.prisma.withTenant(companyId, (tx) =>
+      tx.waybill.findFirst({
+        where: { companyId, description: { contains: marker } },
+      }),
+    );
     if (existing) return { status: 'duplicate', waybillId: existing.id };
 
     const result = await this.createOrderWaybill(companyId, marker, (trackingNumber) => ({

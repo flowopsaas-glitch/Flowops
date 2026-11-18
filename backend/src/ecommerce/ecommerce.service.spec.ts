@@ -33,19 +33,29 @@ const containsMatch = (value: string | null | undefined, needle: any) =>
 function makeHarness(opts: { entitled?: boolean } = {}) {
   const waybills: any[] = [];
   const tenants: string[] = [];
+  const bareOps: string[] = [];
   // Operations grouped by transaction, so a test can assert two statements
   // SHARE one rather than merely that each ran inside one.
   const txOps: string[][] = [];
   let current: string[] | null = null;
-  const record = (op: string) => {
-    if (current) current.push(op);
-    else txOps.push([op]);
+  let activeTenant: string | null = null;
+  const record = (op: string, isTx: boolean) => {
+    if (isTx && current) current.push(op);
+    else {
+      bareOps.push(op);
+      txOps.push([op]);
+    }
   };
   let seq = 0;
   let raceHook: (() => void) | null = null;
 
-  const waybill = {
+  const makeWaybillDelegate = (isTx: boolean) => ({
     create: jest.fn(async ({ data }: any) => {
+      if (activeTenant === null || data.companyId !== activeTenant) {
+        const err: any = new Error('new row violates row-level security policy for table "waybills"');
+        err.code = '42501';
+        throw err;
+      }
       // Mirrors @@unique([trackingNumber, companyId]).
       if (waybills.some((w) => w.trackingNumber === data.trackingNumber && w.companyId === data.companyId)) {
         const err: any = new Error('Unique constraint failed on the fields: (`trackingNumber`,`companyId`)');
@@ -61,22 +71,23 @@ function makeHarness(opts: { entitled?: boolean } = {}) {
         err.code = 'P2002';
         throw err;
       }
-      record('create');
+      record('create', isTx);
       const row = { id: `wb-${++seq}`, ...data };
       waybills.push(row);
       return { ...row };
     }),
     count: jest.fn(async ({ where }: any) => {
-      record('count');
-      return waybills.filter((w) => matches(w, where)).length;
+      record('count', isTx);
+      return waybills.filter((w) => w.companyId === activeTenant && matches(w, where)).length;
     }),
     findFirst: jest.fn(async ({ where }: any) => {
       // `description: { contains }` is an operator object, not a value to
       // compare — strip it before the generic term-by-term match and apply it
       // separately, the way Prisma would.
       const { description, ...rest } = where ?? {};
-      record('findFirst');
+      record('findFirst', isTx);
       const found = waybills.find((w) => {
+        if (w.companyId !== activeTenant) return false;
         if (!matches(w, rest)) return false;
         if (description && typeof description === 'object' && 'contains' in description) {
           return containsMatch(w.description, description.contains);
@@ -85,24 +96,31 @@ function makeHarness(opts: { entitled?: boolean } = {}) {
       });
       return found ?? null;
     }),
-  };
+  });
 
+  const bareWaybill = makeWaybillDelegate(false);
+  const txWaybill = makeWaybillDelegate(true);
   const company = { findMany: jest.fn(async () => [{ id: COMPANY }, { id: VICTIM }]) };
 
   const prisma: any = {
-    waybill,
+    waybill: bareWaybill,
     company,
     withTenant: jest.fn(async (companyId: string, fn: any) => {
       if (typeof companyId !== 'string' || companyId.trim() === '') {
         throw new Error('withTenant requires a non-empty companyId');
       }
       tenants.push(companyId);
+      const prevTenant = activeTenant;
+      const prevCurrent = current;
+      activeTenant = companyId;
       current = [];
       txOps.push(current);
+      const tx = { waybill: txWaybill, company };
       try {
-        return await fn(prisma);
+        return await fn(tx);
       } finally {
-        current = null;
+        activeTenant = prevTenant;
+        current = prevCurrent;
       }
     }),
     scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
@@ -115,6 +133,7 @@ function makeHarness(opts: { entitled?: boolean } = {}) {
     __waybills: waybills,
     __tenants: tenants,
     __txOps: txOps,
+    __bareOps: bareOps,
   };
   const config: any = { get: jest.fn((_k: string, d?: any) => d) };
   const billing: any = { hasFeature: jest.fn(async () => opts.entitled !== false) };
@@ -125,6 +144,7 @@ function makeHarness(opts: { entitled?: boolean } = {}) {
 
   return {
     prisma,
+    tx: { waybill: txWaybill, company },
     billing,
     creds,
     svc: new EcommerceService(prisma, config, billing, creds),
@@ -226,7 +246,8 @@ describe('EcommerceService — tracking-number collisions', () => {
     const out: any = await h.svc.processShopifyOrder(shopifyOrder(), COMPANY);
 
     expect(out.status).toEqual('created');
-    expect(h.prisma.waybill.create).toHaveBeenCalledTimes(2);
+    expect(h.tx.waybill.create).toHaveBeenCalledTimes(2);
+    expect(h.prisma.waybill.create).not.toHaveBeenCalled();
   });
 
   it('reports a duplicate when the same order won the race', async () => {
@@ -242,7 +263,13 @@ describe('EcommerceService — tracking-number collisions', () => {
 
   it('rethrows anything that is not a unique violation', async () => {
     const h = makeHarness();
-    h.prisma.waybill.create.mockRejectedValueOnce(new Error('connection lost'));
+    const origWithTenant = h.prisma.withTenant;
+    h.prisma.withTenant = jest.fn(async (cid: string, fn: any) =>
+      origWithTenant(cid, (tx: any) => {
+        tx.waybill.create = jest.fn().mockRejectedValueOnce(new Error('connection lost'));
+        return fn(tx);
+      }),
+    );
     await expect(h.svc.processShopifyOrder(shopifyOrder(), COMPANY)).rejects.toThrow('connection lost');
   });
 });
@@ -353,5 +380,25 @@ describe('EcommerceService — tracking-number allocation', () => {
       (ops) => ops.includes('findFirst') && !ops.includes('create'),
     );
     expect(readBack).toEqual(['findFirst']);
+  });
+
+  it('runs Shopify and WooCommerce idempotency reads inside withTenant with zero bare ops', async () => {
+    const h = makeHarness();
+    const firstShop = await h.svc.processShopifyOrder(shopifyOrder({ id: 501, order_number: 5001 }), COMPANY);
+    const dupShop = await h.svc.processShopifyOrder(shopifyOrder({ id: 501, order_number: 5001 }), COMPANY);
+    const firstWoo = await h.svc.processWooCommerceOrder(wooOrder({ id: 601, number: 6001 }), COMPANY);
+    const dupWoo = await h.svc.processWooCommerceOrder(wooOrder({ id: 601, number: 6001 }), COMPANY);
+
+    expect(firstShop.status).toBe('created');
+    expect(dupShop.status).toBe('duplicate');
+    expect(firstWoo.status).toBe('created');
+    expect(dupWoo.status).toBe('duplicate');
+    expect(h.prisma.__bareOps).toEqual([]);
+    expect(h.prisma.__tenants).toEqual([
+      COMPANY, COMPANY, // shopify create (idempotency check + allocation)
+      COMPANY,          // shopify duplicate short-circuit
+      COMPANY, COMPANY, // woo create (idempotency check + allocation)
+      COMPANY,          // woo duplicate short-circuit
+    ]);
   });
 });

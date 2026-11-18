@@ -166,13 +166,15 @@ export class GeocodingService {
 
     // ── Step 1: Query address book ──────────────────────────────────────────
     let bookEntries: any[] = [];
-    if (this.prisma) {
+    if (this.prisma && companyId?.trim()) {
       try {
-        bookEntries = await (this.prisma as any).addressBookEntry.findMany({
-          where: { companyId, isActive: true },
-          orderBy: { usageCount: 'desc' },
-          take: 100,
-        });
+        bookEntries = await this.prisma.withTenant(companyId, (tx) =>
+          tx.addressBookEntry.findMany({
+            where: { companyId, isActive: true },
+            orderBy: { usageCount: 'desc' },
+            take: 100,
+          }),
+        );
       } catch (err: any) {
         this.logger.warn(`AddressBook query failed: ${err?.message}`);
       }
@@ -216,13 +218,16 @@ export class GeocodingService {
           ? { lat: entry.lat, lng: entry.lng, provider: 'addressbook', formatted: entry.address }
           : await this.geocode(entry.address, cc) as SmartGeoPoint | null;
 
-      // Increment usage (fire-and-forget)
-      if (this.prisma && entry.id) {
-        (this.prisma as any).addressBookEntry
-          .update({
-            where: { id: entry.id },
-            data: { usageCount: { increment: 1 }, lastUsedAt: new Date() },
-          })
+      // Increment usage in its own short `withTenant` (after releasing the read
+      // tx and outside any geocode HTTP fetch so no pooled connection is pinned).
+      if (this.prisma && companyId?.trim() && entry.id) {
+        this.prisma
+          .withTenant(companyId, (tx) =>
+            tx.addressBookEntry.updateMany({
+              where: { id: entry.id, companyId },
+              data: { usageCount: { increment: 1 }, lastUsedAt: new Date() },
+            }),
+          )
           .catch((e) => this.logger.warn(`address usage tracking failed: ${(e as Error)?.message}`));
       }
 
