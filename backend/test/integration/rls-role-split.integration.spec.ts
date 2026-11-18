@@ -129,7 +129,7 @@ describe('Phase 2 RLS role split (PostgreSQL)', () => {
              r.rolcreaterole,
              s.setconfig::text[] AS setting
         FROM pg_roles r
-        LEFT JOIN pg_db_role_setting s ON s.setrole = r.oid
+        LEFT JOIN pg_db_role_setting s ON s.setrole = r.oid AND s.setdatabase = 0
        WHERE r.rolname IN ('flowops_app', 'flowops_platform')
        ORDER BY r.rolname ASC
     `;

@@ -131,6 +131,34 @@ describe('rls-roles.sql says the right things (static, so it cannot drift)', () 
     assert.match(sql, /ALTER DEFAULT PRIVILEGES[\s\S]*?ON TABLES TO flowops_app/);
   });
 
+  test('executes cleanly and idempotently in real PostgreSQL (PGlite) including step 4 report query', async () => {
+    const freshDb = await PGlite.create();
+    try {
+      const stripped = sql
+        .split(/\r?\n/)
+        .filter((line) => !line.trimStart().startsWith('\\'))
+        .join('\n');
+      await freshDb.exec(stripped);
+      const res = await freshDb.exec(stripped);
+      const report = res[res.length - 1]?.rows ?? [];
+      assert.equal(report.length, 2);
+      assert.deepEqual(report[0], {
+        rolname: 'flowops_app',
+        rolsuper: false,
+        rolbypassrls: false,
+        rls_strict: ['app.rls_strict=on'],
+      });
+      assert.deepEqual(report[1], {
+        rolname: 'flowops_platform',
+        rolsuper: false,
+        rolbypassrls: false,
+        rls_strict: ['app.rls_strict=off'],
+      });
+    } finally {
+      await freshDb.close();
+    }
+  });
+
   test('is idempotent: re-running converges rather than failing', () => {
     assert.match(sql, /IF NOT EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = 'flowops_app'\)/);
     assert.match(sql, /IF NOT EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = 'flowops_platform'\)/);
