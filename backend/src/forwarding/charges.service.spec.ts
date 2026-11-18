@@ -22,7 +22,13 @@ describe('ChargesService invoice generation', () => {
     // client exposes every model, and assertFile() reaches it from inside the
     // tenant context as well as before it.
     const tx = {
-      $queryRaw: jest.fn().mockResolvedValue([]),
+      $executeRaw: jest.fn().mockResolvedValue(0),
+      $queryRaw: jest.fn(async (strings: TemplateStringsArray) => {
+        if (strings?.[0]?.includes?.('pg_advisory_xact_lock')) {
+          throw new Error('void-returning functions must use $executeRaw, not $queryRaw');
+        }
+        return [];
+      }),
       shipmentFile: { findFirst: findFile },
       invoice: {
         findFirst: jest.fn().mockResolvedValue(null),
@@ -48,7 +54,7 @@ describe('ChargesService invoice generation', () => {
     const { service, tx } = makeHarness();
     await service.generateInvoice('company-1', 'file-1');
 
-    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
     expect(tx.invoice.findFirst).toHaveBeenCalledWith({
       where: { companyId: 'company-1', invoiceNumber: 'F-001-INV' },
     });
@@ -79,7 +85,7 @@ describe('ChargesService invoice generation', () => {
     await expect(service.generateInvoice('company-2', 'file-1')).rejects.toThrow(NotFoundException);
     // The real point: no invoice is minted for a file this tenant does not own.
     expect(tx.invoice.create).not.toHaveBeenCalled();
-    expect(tx.$queryRaw).not.toHaveBeenCalled();
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
   });
 
   it('reads the charges inside the lock, not before it', async () => {

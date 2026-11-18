@@ -791,7 +791,7 @@ export class DriverPortalService {
    * it is arbitrary but must not collide.
    */
   private async lockDriverShift(tx: any, driverId: string) {
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(641903, hashtext(${driverId}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(641903, hashtext(${driverId}))`;
   }
 
   /**

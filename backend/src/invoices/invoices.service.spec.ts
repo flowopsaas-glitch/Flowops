@@ -33,9 +33,13 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
   const notificationCreate = jest.fn().mockResolvedValue({ id: 'notification-1' });
 
   const tx = {
-    $queryRaw: jest.fn((strings: TemplateStringsArray) =>
-      Promise.resolve(strings[0].includes('pg_advisory_xact_lock') ? [] : [{ lastNumber: 0 }]),
-    ),
+    $executeRaw: jest.fn(async () => 0),
+    $queryRaw: jest.fn((strings: TemplateStringsArray) => {
+      if (strings[0].includes('pg_advisory_xact_lock')) {
+        return Promise.reject(new Error('void-returning functions must use $executeRaw, not $queryRaw'));
+      }
+      return Promise.resolve([{ lastNumber: 0 }]);
+    }),
     invoice: {
       count: jest.fn().mockResolvedValue(0),
       create: jest.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'inv1', ...data })),
@@ -175,7 +179,8 @@ describe('InvoicesService (financial integrity)', () => {
       expect(arg.data.subtotal).toBe(250);
       expect(arg.data.tax).toBe(37.5);
       expect(arg.data.total).toBe(287.5);
-      expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
     });
 
     it('honours a custom VAT rate when provided', async () => {

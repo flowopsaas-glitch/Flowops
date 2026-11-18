@@ -806,7 +806,7 @@ export class InvoicesService {
   private async lockInvoiceSequence(tx: any, companyId: string) {
     // A transaction-scoped advisory lock serializes every invoice-number
     // allocation and monthly bill run for this tenant across API replicas.
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(641902, hashtext(${companyId}))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(641902, hashtext(${companyId}))`;
   }
 
   private async nextInvoiceNumber(tx: any, companyId: string): Promise<string> {
