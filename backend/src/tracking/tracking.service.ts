@@ -1,5 +1,7 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { GeocodingService } from '../geocoding/geocoding.service';
 
 const STATUS_LABELS: Record<string, string> = {
@@ -15,7 +17,14 @@ const STATUS_LABELS: Record<string, string> = {
 
 @Injectable()
 export class TrackingService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
+  ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   private firstName(full?: string | null) {
     return (full || '').trim().split(/\s+/)[0] || '';
@@ -33,7 +42,7 @@ export class TrackingService {
   private async resolveSingleWaybill(
     trackingNumber: string,
   ): Promise<{ kind: 'none' } | { kind: 'ambiguous' } | { kind: 'one'; id: string; companyId: string }> {
-    const matches = await this.prisma.waybill.findMany({
+    const matches = await this.platform.waybill.findMany({
       where: { trackingNumber },
       select: { id: true, companyId: true },
       take: 2,

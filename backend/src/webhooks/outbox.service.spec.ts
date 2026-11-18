@@ -1,14 +1,17 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { cronLockStub } from '../testing/cron-lock-double';
 import { Test } from '@nestjs/testing';
 import { OutboxService, EVENT_CATALOG, isKnownEvent, OutboxWriter } from './outbox.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { WebhooksService } from './webhooks.service';
 
 function makePrisma() {
   let activeTenant: string | null = null;
   let rlsStrict = false;
-  let inTx = false;
+  const txStorage = new AsyncLocalStorage<boolean>();
+  const isInTx = () => Boolean(txStorage.getStore());
   const bareOps: string[] = [];
   const txOps: string[] = [];
   const tenantsOpened: string[] = [];
@@ -53,7 +56,7 @@ function makePrisma() {
     __txOps: txOps,
     __tenants: tenantsOpened,
     __events: events,
-    __inTx: () => inTx,
+    __inTx: isInTx,
     __enableRlsStrict: () => {
       rlsStrict = true;
     },
@@ -67,17 +70,15 @@ function makePrisma() {
       if (typeof companyId !== 'string' || companyId.trim() === '') {
         throw new Error('withTenant requires a non-empty companyId');
       }
-      if (inTx) throw new Error('nested withTenant forbidden');
+      if (isInTx()) throw new Error('nested withTenant forbidden');
       tenantsOpened.push(companyId);
       const prev = activeTenant;
       activeTenant = companyId;
-      inTx = true;
       events.push(`tx:enter:${companyId}`);
       try {
-        return await fn(buildClient(false));
+        return await txStorage.run(true, () => fn(buildClient(false)));
       } finally {
         events.push(`tx:exit:${companyId}`);
-        inTx = false;
         activeTenant = prev;
       }
     }),
@@ -193,6 +194,16 @@ describe('OutboxService', () => {
       ]);
       await svc.drain();
       expect(webhooks.dispatch).toHaveBeenCalledWith('c1', 'rail.slot.allocated', { a: 1 });
+      expect(prisma.__mocks.findMany).toHaveBeenCalledWith({
+        where: {
+          status: { in: ['PENDING', 'RETRYING'] },
+          attempts: { lt: 5 },
+          nextAttemptAt: { lte: expect.any(Date) },
+        },
+        select: { id: true, companyId: true, event: true, payload: true, attempts: true },
+        take: 50,
+        orderBy: { nextAttemptAt: 'asc' },
+      });
       expect(prisma.__bareOps).toEqual(['outboxEvent.findMany']);
       expect(prisma.__txOps).toEqual(['outboxEvent.updateMany', 'outboxEvent.updateMany']);
       expect(prisma.__tenants).toEqual(['c1', 'c1']);
@@ -201,6 +212,47 @@ describe('OutboxService', () => {
         where: { id: 'ob1', companyId: 'c1' },
         data: expect.objectContaining({ status: 'PROCESSED', attempts: 1 }),
       });
+    });
+
+    it('processes more than one 5-item batch and releases drainMutex between runs', async () => {
+      const batchRows = Array.from({ length: 7 }, (_, idx) => ({
+        id: `ob-${idx}`,
+        companyId: `c-${idx % 2}`,
+        event: 'waybill.status_changed',
+        payload: JSON.stringify({ idx }),
+        attempts: 0,
+      }));
+      prisma.__mocks.findMany.mockResolvedValueOnce(batchRows).mockResolvedValueOnce([]);
+
+      await svc.drain();
+      await svc.drain();
+
+      expect(webhooks.dispatch).toHaveBeenCalledTimes(7);
+      expect(prisma.__mocks.findMany).toHaveBeenCalledTimes(2);
+    });
+
+    it('uses PlatformPrismaService for cross-tenant queue discovery while still writing claims via withTenant', async () => {
+      prisma.__enableRlsStrict();
+      const platformFindMany = jest.fn().mockResolvedValueOnce([
+        { id: 'ob-plat', companyId: 'c1', event: 'waybill.status_changed', payload: '{"ok":true}', attempts: 0 },
+      ]);
+      const mod = await Test.createTestingModule({
+        providers: [
+          OutboxService,
+          { provide: PrismaService, useValue: prisma },
+          { provide: WebhooksService, useValue: webhooks },
+          { provide: CronLockService, useValue: cronLockStub() },
+          { provide: PlatformPrismaService, useValue: { outboxEvent: { findMany: platformFindMany } } },
+        ],
+      }).compile();
+      const splitSvc = mod.get(OutboxService);
+
+      await splitSvc.drain();
+
+      expect(platformFindMany).toHaveBeenCalledTimes(1);
+      expect(prisma.__bareOps).toEqual([]);
+      expect(prisma.__txOps).toEqual(['outboxEvent.updateMany', 'outboxEvent.updateMany']);
+      expect(webhooks.dispatch).toHaveBeenCalledWith('c1', 'waybill.status_changed', { ok: true });
     });
 
     it('schedules a back-off retry inside withTenant when dispatch throws', async () => {

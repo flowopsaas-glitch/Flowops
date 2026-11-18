@@ -1,7 +1,9 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { ConfigService } from '@nestjs/config';
 import { AisStreamService } from './ais-stream.service';
 
@@ -120,7 +122,12 @@ export class VesselTrackingService {
     private config: ConfigService,
     private ais: AisStreamService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ══════════════════════════════════════════════════════════════════════════
   // VESSEL TRACKING — get position + predicted ETA for a shipment file
@@ -383,7 +390,7 @@ export class VesselTrackingService {
     const __cronResult = await this.cronLock.run('fwd:vessel-monitor', 21600 * 1000, async () => {
       this.logger.log('VESSEL INTELLIGENCE: Checking in-transit ocean shipments...');
 
-      const departedFiles = await this.prisma.shipmentFile.findMany({
+      const departedFiles = await this.platform.shipmentFile.findMany({
         where: { mode: 'OCEAN', status: { in: ['DEPARTED', 'LOADED'] } },
         select: { id: true, companyId: true, fileNumber: true, vesselVoyage: true, pod: true, eta: true },
         take: 1000, // Cap to prevent unbounded loops

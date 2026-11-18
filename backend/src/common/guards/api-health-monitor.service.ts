@@ -1,7 +1,9 @@
 import { CronLockService } from '../../common/cron-lock/cron-lock.service';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { PlatformPrismaService } from '../../prisma/platform-prisma.service';
 import { ConfigService } from '@nestjs/config';
 
 /**
@@ -53,7 +55,12 @@ export class ApiHealthMonitorService {
     private prisma: PrismaService,
     private config: ConfigService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /** Every 10 minutes: test all critical cycles. */
   @Cron('*/10 * * * *')
@@ -136,7 +143,7 @@ export class ApiHealthMonitorService {
   private async testDatabaseCycle(): Promise<CycleResult> {
     const start = Date.now();
     try {
-      await this.prisma.$queryRaw`SELECT 1`;
+      await this.platform.$queryRaw`SELECT 1`;
       const latency = Date.now() - start;
       return { cycle: 'database', status: latency > 3000 ? 'DEGRADED' : 'PASS', latencyMs: latency };
     } catch (err: any) {
@@ -147,7 +154,7 @@ export class ApiHealthMonitorService {
   private async testCompanyQuery(): Promise<CycleResult> {
     const start = Date.now();
     try {
-      await this.prisma.company.findFirst({ select: { id: true }, take: 1 });
+      await this.platform.company.findFirst({ select: { id: true }, take: 1 });
       const latency = Date.now() - start;
       return { cycle: 'company-query', status: latency > 3000 ? 'DEGRADED' : 'PASS', latencyMs: latency };
     } catch (err: any) {
@@ -158,7 +165,7 @@ export class ApiHealthMonitorService {
   private async testWaybillCycle(): Promise<CycleResult> {
     const start = Date.now();
     try {
-      await this.prisma.waybill.findFirst({ select: { id: true, status: true }, take: 1 });
+      await this.platform.waybill.findFirst({ select: { id: true, status: true }, take: 1 });
       const latency = Date.now() - start;
       return { cycle: 'waybill-query', status: latency > 3000 ? 'DEGRADED' : 'PASS', latencyMs: latency };
     } catch (err: any) {
@@ -169,7 +176,7 @@ export class ApiHealthMonitorService {
   private async testDriverCycle(): Promise<CycleResult> {
     const start = Date.now();
     try {
-      await this.prisma.driver.findFirst({ select: { id: true, status: true }, take: 1 });
+      await this.platform.driver.findFirst({ select: { id: true, status: true }, take: 1 });
       const latency = Date.now() - start;
       return { cycle: 'driver-query', status: latency > 3000 ? 'DEGRADED' : 'PASS', latencyMs: latency };
     } catch (err: any) {
@@ -180,7 +187,7 @@ export class ApiHealthMonitorService {
   private async testBillingCycle(): Promise<CycleResult> {
     const start = Date.now();
     try {
-      const company = await this.prisma.company.findFirst({ select: { id: true, plan: true, trialEndsAt: true }, take: 1 });
+      const company = await this.platform.company.findFirst({ select: { id: true, plan: true, trialEndsAt: true }, take: 1 });
       if (!company) return { cycle: 'billing', status: 'PASS', latencyMs: Date.now() - start };
       // Verify plan field is readable
       const plan = company.plan || 'starter';
@@ -194,7 +201,7 @@ export class ApiHealthMonitorService {
   private async testNotificationCycle(): Promise<CycleResult> {
     const start = Date.now();
     try {
-      await this.prisma.notification.findFirst({ select: { id: true }, take: 1 });
+      await this.platform.notification.findFirst({ select: { id: true }, take: 1 });
       const latency = Date.now() - start;
       return { cycle: 'notifications', status: latency > 3000 ? 'DEGRADED' : 'PASS', latencyMs: latency };
     } catch (err: any) {
@@ -205,7 +212,7 @@ export class ApiHealthMonitorService {
   private async testForwardingCycle(): Promise<CycleResult> {
     const start = Date.now();
     try {
-      await this.prisma.shipmentFile.findFirst({ select: { id: true }, take: 1 });
+      await this.platform.shipmentFile.findFirst({ select: { id: true }, take: 1 });
       const latency = Date.now() - start;
       return { cycle: 'forwarding', status: latency > 3000 ? 'DEGRADED' : 'PASS', latencyMs: latency };
     } catch (err: any) {

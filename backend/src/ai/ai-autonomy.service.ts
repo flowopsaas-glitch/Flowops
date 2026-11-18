@@ -1,10 +1,11 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { spawn } from 'child_process';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { AiDiscoveryService } from './ai-discovery.service';
 import { AiDevOpsService } from './ai-devops.service';
 
@@ -18,7 +19,12 @@ export class AiAutonomyService {
     private readonly devops: AiDevOpsService,
     private readonly config: ConfigService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /**
    * Orchestrates the scheduled intelligence sweep for security, 
@@ -114,7 +120,7 @@ export class AiAutonomyService {
       // Filter for unresolved items that contain body text to prevent type runtime drops.
       // `resolved` is the canonical "handled" flag (a `status` column also exists
       // since the Email Hub revamp, but `resolved` stays the source of truth here).
-      const pendingItems = await (this.prisma as any).emailHubItem.findMany({ 
+      const pendingItems = await (this.platform as any).emailHubItem.findMany({
         where: { 
           resolved: false,
           body: { not: null }

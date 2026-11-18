@@ -105,7 +105,8 @@ services:
       # ── Security posture ────────────────────
       RBAC_STRICT: \${RBAC_STRICT:-false}
       INTEGRATIONS_ENC_KEY: \${INTEGRATIONS_ENC_KEY:-}
-      DATABASE_URL: postgresql://u:\${POSTGRES_PASSWORD:?set it}@postgres:5432/db
+      DATABASE_URL: \${DATABASE_URL:-postgresql://u:\${POSTGRES_PASSWORD:?set it}@postgres:5432/db}
+      PLATFORM_DATABASE_URL: \${PLATFORM_DATABASE_URL:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -117,7 +118,7 @@ volumes:
   postgres-data:
 `;
 
-function fixture({ base = BASE_FIXTURE, overlays = {}, templates = {}, guard = null, crypto = null } = {}) {
+function fixture({ base = BASE_FIXTURE, overlays = {}, templates = {}, guard = null, crypto = null, platform = null } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'flowops-compose-env-'));
   writeFileSync(path.join(root, BASE_COMPOSE), base);
   for (const [rel, text] of Object.entries(overlays)) {
@@ -141,12 +142,18 @@ function fixture({ base = BASE_FIXTURE, overlays = {}, templates = {}, guard = n
     cryptoAbs,
     crypto ?? "this.key = this.loadKey('INTEGRATIONS_ENC_KEY') ?? this.loadKey('CUSTOMS_EDI_KEY');\n",
   );
+  const platformAbs = path.join(root, 'backend/src/prisma/platform-prisma.service.ts');
+  mkdirSync(path.dirname(platformAbs), { recursive: true });
+  writeFileSync(
+    platformAbs,
+    platform ?? "const platformUrl = process.env.PLATFORM_DATABASE_URL?.trim();\n",
+  );
   return { root, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 const GOOD_TEMPLATES = {
-  '.env.example': 'JWT_SECRET=x\nRBAC_STRICT=false\nINTEGRATIONS_ENC_KEY=\n',
-  '.env.production.example': 'JWT_SECRET=x\nRBAC_STRICT=true\nINTEGRATIONS_ENC_KEY=\n',
+  '.env.example': 'JWT_SECRET=x\nRBAC_STRICT=false\nINTEGRATIONS_ENC_KEY=\nPLATFORM_DATABASE_URL=\n',
+  '.env.production.example': 'JWT_SECRET=x\nRBAC_STRICT=true\nINTEGRATIONS_ENC_KEY=\nPLATFORM_DATABASE_URL=\n',
 };
 
 test('readServiceEnvironment finds the api allowlist and ignores comment/blank lines', () => {
@@ -157,7 +164,7 @@ test('readServiceEnvironment finds the api allowlist and ignores comment/blank l
   assert.equal(env.replaceTag, null);
   assert.deepEqual(
     env.entries.map((e) => e.key),
-    ['NODE_ENV', 'PORT', 'RBAC_STRICT', 'INTEGRATIONS_ENC_KEY', 'DATABASE_URL'],
+    ['NODE_ENV', 'PORT', 'RBAC_STRICT', 'INTEGRATIONS_ENC_KEY', 'DATABASE_URL', 'PLATFORM_DATABASE_URL'],
   );
   assert.equal(env.entries.find((e) => e.key === 'RBAC_STRICT').raw, '${RBAC_STRICT:-false}');
 });
@@ -542,12 +549,6 @@ console.log(JSON.stringify({services: {api: {environment: {RBAC_STRICT: process.
 });
 
 test('GAP: the integration encryption key missing from the allowlist', () => {
-  // The second instance of the RBAC_STRICT production bug, found by tracing a
-  // real deploy rather than by reading code: INTEGRATIONS_ENC_KEY is set in the
-  // host .env, but the api service allowlists `environment:` and declares no
-  // env_file, so without this line the container never sees it and
-  // IntegrationCryptoService stays unconfigured. The symptom is not a wrong
-  // value — it is every integration-secret save refusing to work.
   const f = fixture({
     base: BASE_FIXTURE.replace('      INTEGRATIONS_ENC_KEY: ${INTEGRATIONS_ENC_KEY:-}\n', ''),
     templates: GOOD_TEMPLATES,
@@ -562,4 +563,40 @@ test('GAP: the integration encryption key missing from the allowlist', () => {
   } finally {
     f.cleanup();
   }
+});
+
+test('GAP: PLATFORM_DATABASE_URL missing from the allowlist', () => {
+  const f = fixture({
+    base: BASE_FIXTURE.replace('      PLATFORM_DATABASE_URL: ${PLATFORM_DATABASE_URL:-}\n', ''),
+    templates: GOOD_TEMPLATES,
+  });
+  try {
+    const result = checkComposeEnvAllowlist(f.root);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.gaps.some((g) => g.includes('PLATFORM_DATABASE_URL')),
+      `expected a gap naming PLATFORM_DATABASE_URL, got ${JSON.stringify(result.gaps)}`,
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('interpolate: DATABASE_URL supports Phase 2 override while preserving Phase 1 default', () => {
+  const expr = repoFile(BASE_COMPOSE)
+    .split('\n')
+    .find((l) => /^\s+DATABASE_URL:\s/.test(l))
+    .replace(/^\s+DATABASE_URL:\s*/, '')
+    .trim();
+  assert.equal(
+    interpolate(expr, { POSTGRES_PASSWORD: 'pw' }),
+    'postgresql://flowops:pw@postgres:5432/flowops?schema=public',
+  );
+  assert.equal(
+    interpolate(expr, {
+      POSTGRES_PASSWORD: 'pw',
+      DATABASE_URL: 'postgresql://flowops_app:app@postgres:5432/flowops?schema=public',
+    }),
+    'postgresql://flowops_app:app@postgres:5432/flowops?schema=public',
+  );
 });

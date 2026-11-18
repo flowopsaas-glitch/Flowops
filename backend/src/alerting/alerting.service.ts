@@ -1,9 +1,11 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { EmailService } from '../email/email.service';
 import { AuditService } from '../audit/audit.service';
 
@@ -33,7 +35,12 @@ export class AlertingService {
     private config: ConfigService,
     private audit: AuditService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   @Cron(CronExpression.EVERY_6_HOURS)
   async scheduledEvaluate() {
@@ -61,7 +68,7 @@ export class AlertingService {
     const ownerEmail = this.config.get<string>('OWNER_SEED_EMAIL');
 
     for (const d of drafts) {
-      const existing = await this.prisma.platformAlert.findUnique({
+      const existing = await this.platform.platformAlert.findUnique({
         where: { dedupeKey: d.dedupeKey },
       });
       if (existing) continue;
@@ -74,7 +81,7 @@ export class AlertingService {
       // fired. Losing the race is not an error; it means someone else already
       // raised it.
       try {
-        await this.prisma.platformAlert.create({
+        await this.platform.platformAlert.create({
           data: {
             type: d.type,
             severity: d.severity,
@@ -114,7 +121,7 @@ export class AlertingService {
   }
 
   async list(includeResolved = false) {
-    return this.prisma.platformAlert.findMany({
+    return this.platform.platformAlert.findMany({
       where: includeResolved ? {} : { resolved: false },
       orderBy: { createdAt: 'desc' },
       take: 100,
@@ -122,7 +129,7 @@ export class AlertingService {
   }
 
   async resolve(id: string) {
-    return this.prisma.platformAlert.update({
+    return this.platform.platformAlert.update({
       where: { id },
       data: { resolved: true, resolvedAt: new Date() },
     });
@@ -134,7 +141,7 @@ export class AlertingService {
   private async churnRule(): Promise<DraftAlert[]> {
     const since = new Date();
     since.setDate(since.getDate() - 7);
-    const churned = await this.prisma.company.findMany({
+    const churned = await this.platform.company.findMany({
       where: { isActive: false, updatedAt: { gt: since } },
       select: { id: true, name: true, plan: true, updatedAt: true },
     });
@@ -156,7 +163,7 @@ export class AlertingService {
     const out: DraftAlert[] = [];
     const warnDays = [7, 3, 1];
 
-    const trialCos = await (this.prisma.company as any).findMany({
+    const trialCos = await (this.platform.company as any).findMany({
       where: { plan: 'starter', isActive: true, trialEndsAt: { not: null } } as any,
       select: { id: true, name: true, email: true, trialEndsAt: true },
     });
@@ -203,7 +210,7 @@ export class AlertingService {
     let warned = 0, expired = 0, subWarned = 0, subSuspended = 0;
 
     // ── 1. STARTER — free trial expiry ─────────────────────────────────
-    const starters = await (this.prisma.company as any).findMany({
+    const starters = await (this.platform.company as any).findMany({
       where: { plan: 'starter', isActive: true, trialEndsAt: { not: null } } as any,
       select: { id: true, name: true, email: true, trialEndsAt: true },
     }) as any[];
@@ -223,7 +230,7 @@ export class AlertingService {
 
         // ── TENANT EMAIL: warn the tenant directly ──
         if (co.email) {
-          const adminUser = await this.prisma.user.findFirst({
+          const adminUser = await this.platform.user.findFirst({
             where: { companyId: co.id, role: 'ADMIN' },
             select: { name: true, phone: true },
           });
@@ -263,14 +270,14 @@ export class AlertingService {
     }
 
     // ── 2. PROFESSIONAL & ENTERPRISE — subscription renewal check ────────
-    const paidCos = await this.prisma.company.findMany({
+    const paidCos = await this.platform.company.findMany({
       where: { plan: { in: ['professional', 'enterprise'] }, isActive: true },
       select: { id: true, name: true, email: true, plan: true, updatedAt: true },
     });
 
     for (const co of paidCos) {
       // Get last successful payment
-      const lastPayment = await this.prisma.payment.findFirst({
+      const lastPayment = await this.platform.payment.findFirst({
         where: { companyId: co.id, status: 'SUCCESS' },
         orderBy: { createdAt: 'desc' },
         select: { createdAt: true, amount: true },
@@ -320,10 +327,10 @@ export class AlertingService {
 
   /** Upsert a platform alert and notify owner (idempotent). */
   private async _upsertAlert(dedupeKey: string, data: any, ownerEmail?: string) {
-    const exists = await this.prisma.platformAlert.findUnique({ where: { dedupeKey } });
+    const exists = await this.platform.platformAlert.findUnique({ where: { dedupeKey } });
     if (exists) return;
     try {
-      await this.prisma.platformAlert.create({
+      await this.platform.platformAlert.create({
         data: { type: data.type, severity: data.severity, title: data.title,
                 message: data.message, tenantId: data.tenantId ?? null,
                 tenantName: data.tenantName ?? null, dedupeKey,
@@ -348,10 +355,10 @@ export class AlertingService {
   /** Suspend a company whose trial/subscription lapsed. */
   private async _expireSubscription(co: any, reason: string, today: string, ownerEmail?: string, ownerWa?: string) {
     const expiredKey = `${reason}_expired:${co.id}:${today}`;
-    const already = await this.prisma.platformAlert.findUnique({ where: { dedupeKey: expiredKey } });
+    const already = await this.platform.platformAlert.findUnique({ where: { dedupeKey: expiredKey } });
     if (already) return;
 
-    await this.prisma.company.update({ where: { id: co.id }, data: { isActive: false } });
+    await this.platform.company.update({ where: { id: co.id }, data: { isActive: false } });
 
     const title   = `🔴 Account SUSPENDED: ${co.name} — ${reason.replace('_', ' ')}`;
     const message = `${co.name} has been suspended due to ${reason.replace(/_/g, ' ')}. ` +
@@ -363,7 +370,7 @@ export class AlertingService {
 
     // ── TENANT EMAIL: notify tenant their trial ended & account is locked ──
     if (co.email) {
-      const adminUser = await this.prisma.user.findFirst({
+      const adminUser = await this.platform.user.findFirst({
         where: { companyId: co.id, role: 'ADMIN' },
         select: { name: true, phone: true },
       });
@@ -455,7 +462,7 @@ export class AlertingService {
     const day = new Date().toISOString().slice(0, 10);
 
     // BATCH: Use groupBy to aggregate ALL companies in ONE query per status
-    const stats = await this.prisma.waybill.groupBy({
+    const stats = await this.platform.waybill.groupBy({
       by: ['companyId', 'status'],
       where: {
         status: { in: ['DELIVERED', 'FAILED_DELIVERY', 'RETURNED'] },
@@ -477,7 +484,7 @@ export class AlertingService {
     }
 
     // Get company names for those with spikes
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       where: { isActive: true, id: { in: Array.from(statsByCompany.keys()) } },
       select: { id: true, name: true },
     });
@@ -507,7 +514,7 @@ export class AlertingService {
   private async paymentFailureRule(): Promise<DraftAlert[]> {
     const since = new Date();
     since.setHours(since.getHours() - 24);
-    const failures = await this.prisma.payment.findMany({
+    const failures = await this.platform.payment.findMany({
       where: { status: 'FAILED', createdAt: { gt: since } },
       select: {
         id: true, amount: true, currency: true, reference: true,
@@ -554,7 +561,7 @@ export class AlertingService {
 
     // Find all integration credentials that are either in ERROR state or
     // haven't been verified in the last 7 days (or never verified).
-    const stale = await (this.prisma as any).integrationCredential.findMany({
+    const stale = await (this.platform as any).integrationCredential.findMany({
       where: {
         OR: [
           { status: 'ERROR' },
@@ -648,7 +655,7 @@ export class AlertingService {
     const fourHoursAgo = new Date(now.getTime() - 4 * 60 * 60 * 1000);
 
     // Find stale collections across all active companies
-    const staleCollections = await this.prisma.collection.findMany({
+    const staleCollections = await this.platform.collection.findMany({
       where: {
         OR: [
           { status: 'PENDING', createdAt: { lt: twoHoursAgo } },
@@ -680,7 +687,7 @@ export class AlertingService {
       if (!company?.email) continue;
 
       // Get admin user for personalization
-      const admin = await this.prisma.user.findFirst({
+      const admin = await this.platform.user.findFirst({
         where: { companyId, role: 'ADMIN' },
         select: { name: true, phone: true, email: true },
       });

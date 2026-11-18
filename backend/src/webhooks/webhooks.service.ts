@@ -1,7 +1,9 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { CronMutex } from '../common/utils/cron-mutex';
 import { isKnownEvent } from './event-catalog';
 import * as crypto from 'crypto';
@@ -11,16 +13,24 @@ export class WebhooksService {
   private readonly logger = new Logger(WebhooksService.name);
   private readonly retryMutex = new CronMutex('webhook-retries');
 
-  constructor(private prisma: PrismaService,
+  constructor(
+    private prisma: PrismaService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
 
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
+
   list(companyId: string) {
-    return this.prisma.webhookEndpoint.findMany({
-      where: { companyId },
-      select: { id: true, url: true, events: true, active: true, createdAt: true },
-      orderBy: { createdAt: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.webhookEndpoint.findMany({
+        where: { companyId },
+        select: { id: true, url: true, events: true, active: true, createdAt: true },
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
   }
 
   async create(companyId: string, dto: { url: string; events?: string[] }) {
@@ -28,22 +38,26 @@ export class WebhooksService {
     // Keep only events from the published catalog; fall back to the pre-existing
     // default when nothing valid is supplied.
     const events = (dto.events ?? []).filter((e) => isKnownEvent(e));
-    const endpoint = await this.prisma.webhookEndpoint.create({
-      data: {
-        companyId,
-        url: dto.url,
-        events: events.length ? events : ['waybill.status_changed'],
-        secret,
-      },
-    });
+    const endpoint = await this.prisma.withTenant(companyId, (tx) =>
+      tx.webhookEndpoint.create({
+        data: {
+          companyId,
+          url: dto.url,
+          events: events.length ? events : ['waybill.status_changed'],
+          secret,
+        },
+      }),
+    );
     // Secret returned once so the integrator can verify signatures.
     return { id: endpoint.id, url: endpoint.url, events: endpoint.events, secret };
   }
 
   async remove(id: string, companyId: string) {
-    const ep = await this.prisma.webhookEndpoint.findFirst({ where: { id, companyId } });
-    if (!ep) throw new NotFoundException('Webhook endpoint not found');
-    await this.prisma.webhookEndpoint.delete({ where: { id } });
+    await this.prisma.withTenant(companyId, async (tx) => {
+      const ep = await tx.webhookEndpoint.findFirst({ where: { id, companyId } });
+      if (!ep) throw new NotFoundException('Webhook endpoint not found');
+      await tx.webhookEndpoint.delete({ where: { id } });
+    });
     return { deleted: true };
   }
 
@@ -56,10 +70,12 @@ export class WebhooksService {
   async dispatch(companyId: string, event: string, payload: Record<string, any>) {
     let endpoints: Array<{ id: string; url: string; secret: string }> = [];
     try {
-      endpoints = await this.prisma.webhookEndpoint.findMany({
-        where: { companyId, active: true, events: { has: event } },
-        select: { id: true, url: true, secret: true },
-      });
+      endpoints = await this.prisma.withTenant(companyId, (tx) =>
+        tx.webhookEndpoint.findMany({
+          where: { companyId, active: true, events: { has: event } },
+          select: { id: true, url: true, secret: true },
+        }),
+      );
     } catch (err: any) {
       this.logger.warn(`Webhook lookup failed: ${err?.message ?? err}`);
       return;
@@ -73,12 +89,14 @@ export class WebhooksService {
         // Create a delivery record before attempting
         let deliveryId: string | null = null;
         try {
-          const delivery = await this.prisma.webhookDelivery.create({
-            data: {
-              endpointId: ep.id, event, payload: body,
-              status: 'PENDING', attempts: 1,
-            },
-          });
+          const delivery = await this.prisma.withTenant(companyId, (tx) =>
+            tx.webhookDelivery.create({
+              data: {
+                endpointId: ep.id, event, payload: body,
+                status: 'PENDING', attempts: 1,
+              },
+            }),
+          );
           deliveryId = delivery.id;
         } catch { /* non-critical, continue with delivery */ }
 
@@ -99,29 +117,33 @@ export class WebhooksService {
 
           if (deliveryId) {
             const responseBody = await res.text().catch(() => '');
-            await this.prisma.webhookDelivery.update({
-              where: { id: deliveryId },
-              data: {
-                status: res.ok ? 'DELIVERED' : 'RETRYING',
-                responseStatus: res.status,
-                responseBody: responseBody.slice(0, 1000),
-                // Schedule first retry in 1 minute on non-2xx
-                nextRetryAt: !res.ok ? new Date(Date.now() + 60_000) : null,
-              },
-            }).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
+            await this.prisma.withTenant(companyId, (tx) =>
+              tx.webhookDelivery.update({
+                where: { id: deliveryId },
+                data: {
+                  status: res.ok ? 'DELIVERED' : 'RETRYING',
+                  responseStatus: res.status,
+                  responseBody: responseBody.slice(0, 1000),
+                  // Schedule first retry in 1 minute on non-2xx
+                  nextRetryAt: !res.ok ? new Date(Date.now() + 60_000) : null,
+                },
+              }),
+            ).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
           }
         } catch (err: any) {
           this.logger.warn(`Webhook delivery to ${ep.url} failed: ${err?.message ?? err}`);
           if (deliveryId) {
-            await this.prisma.webhookDelivery.update({
-              where: { id: deliveryId },
-              data: {
-                status: 'RETRYING',
-                responseBody: err?.message ?? 'Network error',
-                // Schedule first retry in 1 minute
-                nextRetryAt: new Date(Date.now() + 60_000),
-              },
-            }).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
+            await this.prisma.withTenant(companyId, (tx) =>
+              tx.webhookDelivery.update({
+                where: { id: deliveryId },
+                data: {
+                  status: 'RETRYING',
+                  responseBody: err?.message ?? 'Network error',
+                  // Schedule first retry in 1 minute
+                  nextRetryAt: new Date(Date.now() + 60_000),
+                },
+              }),
+            ).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
           }
         }
       }),
@@ -131,14 +153,16 @@ export class WebhooksService {
   // ── Delivery log ───────────────────────────────────────────────────────────
 
   async listDeliveries(companyId: string, limit = 100) {
-    return this.prisma.webhookDelivery.findMany({
-      where: { endpoint: { companyId } },
-      orderBy: { createdAt: 'desc' },
-      take: limit,
-      include: {
-        endpoint: { select: { id: true, url: true } },
-      },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.webhookDelivery.findMany({
+        where: { endpoint: { companyId } },
+        orderBy: { createdAt: 'desc' },
+        take: limit,
+        include: {
+          endpoint: { select: { id: true, url: true } },
+        },
+      }),
+    );
   }
 
   // ── Exponential back-off retry engine ─────────────────────────────────────
@@ -160,7 +184,7 @@ export class WebhooksService {
       try {
         let due: Array<{ id: string; endpointId: string; payload: string; attempts: number }> = [];
         try {
-          due = await this.prisma.webhookDelivery.findMany({
+          due = await this.platform.webhookDelivery.findMany({
             where: {
               status: { in: ['FAILED', 'RETRYING'] },
               attempts: { lt: 5 },
@@ -188,13 +212,13 @@ export class WebhooksService {
   private async retryDelivery(delivery: {
     id: string; endpointId: string; payload: string; attempts: number;
   }) {
-    const endpoint = await this.prisma.webhookEndpoint.findUnique({
+    const endpoint = await this.platform.webhookEndpoint.findUnique({
       where: { id: delivery.endpointId },
       select: { url: true, secret: true, active: true },
     }).catch(() => null);
 
     if (!endpoint?.active) {
-      await this.prisma.webhookDelivery.update({
+      await this.platform.webhookDelivery.update({
         where: { id: delivery.id },
         data: { status: 'EXHAUSTED' },
       }).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
@@ -207,7 +231,7 @@ export class WebhooksService {
     // claims its events: the retry mutex is per-process, so a second instance
     // would pick up the same due delivery and POST it a second time.
     // Comparing on `attempts` means the loser's WHERE stops matching.
-    const claimed = await this.prisma.webhookDelivery.updateMany({
+    const claimed = await this.platform.webhookDelivery.updateMany({
       where: {
         id: delivery.id,
         status: { in: ['FAILED', 'RETRYING'] },
@@ -224,21 +248,25 @@ export class WebhooksService {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
-      const res = await fetch(endpoint.url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-FlowOps-Event': event,
-          'X-FlowOps-Signature': `sha256=${signature}`,
-          'X-FlowOps-Retry': String(newAttempts),
-        },
-        body: delivery.payload,
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
+      let res: Response;
+      try {
+        res = await fetch(endpoint.url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-FlowOps-Event': event,
+            'X-FlowOps-Signature': `sha256=${signature}`,
+            'X-FlowOps-Retry': String(newAttempts),
+          },
+          body: delivery.payload,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
 
       const responseBody = await res.text().catch(() => '');
-      await this.prisma.webhookDelivery.update({
+      await this.platform.webhookDelivery.update({
         where: { id: delivery.id },
         data: {
           attempts:       newAttempts,
@@ -252,7 +280,7 @@ export class WebhooksService {
       }).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
     } catch (err: any) {
       const status = newAttempts >= 5 ? 'EXHAUSTED' : 'RETRYING';
-      await this.prisma.webhookDelivery.update({
+      await this.platform.webhookDelivery.update({
         where: { id: delivery.id },
         data: {
           attempts:    newAttempts,

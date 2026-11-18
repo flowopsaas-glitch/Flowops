@@ -114,9 +114,9 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public
 SELECT rolname,
        rolsuper,
        rolbypassrls,
-       (SELECT setting FROM pg_db_role_setting s
-          JOIN pg_roles r2 ON r2.oid = s.setrole
-         WHERE r2.rolname = pg_roles.rolname
+       (SELECT s.setconfig FROM pg_db_role_setting s
+         WHERE s.setrole = pg_roles.oid
+           AND s.setdatabase = 0
            AND s.setconfig::text LIKE '%app.rls_strict%') AS rls_strict
   FROM pg_roles
  WHERE rolname IN ('flowops_app', 'flowops_platform')

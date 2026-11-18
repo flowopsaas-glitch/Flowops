@@ -1,8 +1,10 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { PrismaClient } from '@prisma/client';
 import { AiDevOpsService } from './ai-devops.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 @Injectable()
 export class AiWatchdog {
@@ -12,7 +14,12 @@ export class AiWatchdog {
     private readonly aiDevOps: AiDevOpsService,
     private readonly prisma: PrismaService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /**
    * Autonomous Health Check — runs every hour.
@@ -29,7 +36,7 @@ export class AiWatchdog {
 
         // 2. Single aggregate health probe — count active companies with recent waybills.
         //    This replaces the N+1 pattern (one query per company) with ONE query total.
-        const healthCheck = await this.prisma.company.findMany({
+        const healthCheck = await this.platform.company.findMany({
           where: { isActive: true },
           select: {
             id: true,
@@ -44,7 +51,7 @@ export class AiWatchdog {
 
         // 4. Run a single aggregate query to verify database connectivity
         //    instead of one findFirst per company.
-        const dbProbe = await this.prisma.waybill.count({
+        const dbProbe = await this.platform.waybill.count({
           where: {
             companyId: { in: activeWithData.slice(0, 10).map((c) => c.id) },
           },

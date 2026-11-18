@@ -219,4 +219,68 @@ describe('PredictiveDeliveryService — ranking a zone', () => {
 
     expect(score?.totalDeliveries).toBe(3);
   });
+
+  it('rebuildIntelligence sweeps active companies via PlatformPrismaService and persists stats inside withTenant', async () => {
+    const statCreates: any[] = [];
+    const prisma = makePrisma();
+    const origWithTenant = prisma.withTenant;
+    const groupBy = jest
+      .fn()
+      .mockResolvedValueOnce([
+        { status: 'DELIVERED', _count: { _all: 3 } },
+        { status: 'FAILED_DELIVERY', _count: { _all: 1 } },
+        { status: 'RETURNED', _count: { _all: 1 } },
+      ])
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('tenant db glitch'));
+
+    const txAug = {
+      waybill: { groupBy },
+      deliveryIntelligenceStat: {
+        create: jest.fn(async (args: any) => {
+          statCreates.push(args.data);
+          return args.data;
+        }),
+      },
+    };
+    prisma.withTenant = jest.fn(async (companyId: string, fn: any) => {
+      prisma.__tenants.push(companyId);
+      return fn({ ...prisma, ...txAug });
+    });
+
+    const platformFindMany = jest.fn().mockResolvedValueOnce([
+      { id: 'cmp-active-1' },
+      { id: 'cmp-empty-2' },
+      { id: 'cmp-err-3' },
+    ]);
+
+    const cronLock = { run: jest.fn(async (_k: string, _ttl: number, fn: () => unknown) => fn()) };
+    const service = new PredictiveDeliveryService(
+      prisma,
+      { get: jest.fn() } as any,
+      cronLock as any,
+      { company: { findMany: platformFindMany } } as any,
+    );
+
+    await service.rebuildIntelligence();
+
+    expect(cronLock.run).toHaveBeenCalledWith('intel:rebuild', 3600 * 1000, expect.any(Function));
+    expect(platformFindMany).toHaveBeenCalledWith({
+      where: { isActive: true },
+      select: { id: true },
+    });
+    expect(prisma.__tenants).toEqual(['cmp-active-1', 'cmp-empty-2', 'cmp-err-3']);
+    expect(statCreates).toEqual([
+      {
+        companyId: 'cmp-active-1',
+        windowDays: 90,
+        totalDeliveries: 5,
+        delivered: 3,
+        failed: 1,
+        returned: 1,
+        successRate: 60,
+      },
+    ]);
+    prisma.withTenant = origWithTenant;
+  });
 });

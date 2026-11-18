@@ -214,7 +214,7 @@ export class DriverPortalController {
   @UseGuards(DriverAuthGuard)
   @Post('chat/read')
   markRead(@Req() req: any) {
-    return this.svc.markRead(req.driver.id);
+    return this.svc.markRead(req.driver.id, req.driver.companyId);
   }
 
   /** POST /driver-portal/chat/typing — driver typing indicator. */

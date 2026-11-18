@@ -4,8 +4,10 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { EventsGateway } from '../gateway/events.gateway';
 import { DriverSafetyService } from '../driver-safety/driver-safety.service';
@@ -17,7 +19,7 @@ import { legalPredecessorStatuses } from '../waybills/waybill-status.machine';
 import {
   DRIVE_MODE_CONFIG, DRIVER_MODES, canEndDuty, checkStartDuty, dutyMinutes, jobKindsForMode, JobKind,
 } from './driver-mode.rules';
-import { CollectionStatus, TripCostType, type DriverMode } from '@prisma/client';
+import { CollectionStatus, PrismaClient, TripCostType, type DriverMode } from '@prisma/client';
 import { randomBytes } from 'crypto';
 
 const CONFIRMABLE_COLLECTION_STATUSES: CollectionStatus[] = [
@@ -39,7 +41,12 @@ export class DriverPortalService {
     private compliance: DriverComplianceService,
     private audit: AuditService,
     private outbox: OutboxService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /**
    * The tenant a driver belongs to.
@@ -56,7 +63,7 @@ export class DriverPortalService {
    * when they last logged in.
    */
   private async tenantFor(driverId: string): Promise<string> {
-    const driver = await this.prisma.driver.findFirst({
+    const driver = await this.platform.driver.findFirst({
       where: { id: driverId },
       select: { companyId: true },
     });
@@ -387,10 +394,13 @@ export class DriverPortalService {
   }
 
   async updateGps(driverId: string, lat: number, lng: number, speed?: number) {
-    const driver = await this.prisma.driver.update({
-      where: { id: driverId },
-      data: { lastLat: lat, lastLng: lng, lastSeen: new Date() },
-    });
+    const companyId = await this.tenantFor(driverId);
+    const driver = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.update({
+        where: { id: driverId },
+        data: { lastLat: lat, lastLng: lng, lastSeen: new Date() },
+      }),
+    );
 
     // ── AI SAFETY SUPERVISOR: Check crime hotspots on every GPS update ────
     // Non-blocking — safety alerts fire asynchronously without slowing GPS response.
@@ -732,13 +742,17 @@ export class DriverPortalService {
 
   /** GET /driver-portal/modes — the five crafts, what this driver may drive, and the active duty. */
   async getModes(driverId: string) {
-    const driver = await this.prisma.driver.findUnique({
-      where: { id: driverId },
-      select: { allowedModes: true, defaultMode: true, vehicleReg: true, vehicleType: true },
-    });
-    if (!driver) throw new NotFoundException('Driver not found');
-    const activeDuty = await this.prisma.driverDuty.findFirst({
-      where: { driverId, status: 'ACTIVE' }, orderBy: { startedAt: 'desc' },
+    const companyId = await this.tenantFor(driverId);
+    const { driver, activeDuty } = await this.prisma.withTenant(companyId, async (tx) => {
+      const d = await tx.driver.findUnique({
+        where: { id: driverId },
+        select: { allowedModes: true, defaultMode: true, vehicleReg: true, vehicleType: true },
+      });
+      if (!d) throw new NotFoundException('Driver not found');
+      const duty = await tx.driverDuty.findFirst({
+        where: { driverId, status: 'ACTIVE' }, orderBy: { startedAt: 'desc' },
+      });
+      return { driver: d, activeDuty: duty };
     });
     const allowed = driver.allowedModes.length ? driver.allowedModes : [...DRIVER_MODES];
     return {
@@ -754,10 +768,13 @@ export class DriverPortalService {
   }
 
   /** GET /driver-portal/duty/active */
-  getActiveDuty(driverId: string) {
-    return this.prisma.driverDuty.findFirst({
-      where: { driverId, status: 'ACTIVE' }, orderBy: { startedAt: 'desc' },
-    });
+  async getActiveDuty(driverId: string) {
+    const companyId = await this.tenantFor(driverId);
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.driverDuty.findFirst({
+        where: { driverId, status: 'ACTIVE' }, orderBy: { startedAt: 'desc' },
+      }),
+    );
   }
 
   /**
@@ -887,9 +904,12 @@ export class DriverPortalService {
    * null so the UI can prompt for a shift start.
    */
   async getWorkForDuty(driverId: string) {
+    const companyId = await this.tenantFor(driverId);
     const [jobs, duty] = await Promise.all([
       this.getDriverJobs(driverId),
-      this.prisma.driverDuty.findFirst({ where: { driverId, status: 'ACTIVE' }, orderBy: { startedAt: 'desc' } }),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.driverDuty.findFirst({ where: { driverId, status: 'ACTIVE' }, orderBy: { startedAt: 'desc' } }),
+      ),
     ]);
     if (!duty) return { duty: null, mode: null, config: null, jobs };
     const kinds = jobKindsForMode(duty.mode);
@@ -982,22 +1002,25 @@ export class DriverPortalService {
     );
   }
 
-  async markRead(id: string) {
+  async markRead(id: string, companyId: string) {
     // The driver portal frontend passes the driverId (not a messageId) to this
     // endpoint. Detect which case we're in: if the id matches a driver record,
-    // bulk-mark all unread dispatch messages for that driver as read.
-    const driver = await this.prisma.driver.findUnique({ where: { id }, select: { id: true } });
-    if (driver) {
-      const result = await this.prisma.driverChatMessage.updateMany({
-        where: { driverId: id, senderType: 'dispatch', readAt: null },
+    // bulk-mark all unread dispatch messages for that driver as read inside
+    // the driver's tenant context.
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const driver = await tx.driver.findUnique({ where: { id }, select: { id: true } });
+      if (driver) {
+        const result = await tx.driverChatMessage.updateMany({
+          where: { driverId: id, senderType: 'dispatch', readAt: null },
+          data: { readAt: new Date() },
+        });
+        return { ok: true, marked: result.count };
+      }
+      // Fallback: treat as a single messageId within the same tenant context.
+      return tx.driverChatMessage.update({
+        where: { id },
         data: { readAt: new Date() },
       });
-      return { ok: true, marked: result.count };
-    }
-    // Fallback: treat as a single messageId (original behavior)
-    return this.prisma.driverChatMessage.update({
-      where: { id },
-      data: { readAt: new Date() },
     });
   }
 

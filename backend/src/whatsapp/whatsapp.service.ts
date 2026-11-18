@@ -1,8 +1,10 @@
-import { BadRequestException, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, Optional, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
 import axios from 'axios';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { IntegrationCredentialService } from '../integrations/integration-credential.service';
 import { WhatsAppInboxAiService } from './whatsapp-inbox-ai.service';
 
@@ -31,7 +33,12 @@ export class WhatsAppService {
     private config: ConfigService,
     private creds: IntegrationCredentialService,
     private inboxAi: WhatsAppInboxAiService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /**
    * Resolves the WhatsApp Business API config for a company. Tenant self-service
@@ -585,7 +592,7 @@ export class WhatsAppService {
     // Legacy single-tenant fallback: only when NO tenant has connected WhatsApp
     // via the credential store (i.e. an env-configured single-tenant install).
     if (!companyId && !(await this.creds.anyConfigured('whatsapp'))) {
-      const company = await this.prisma.company.findFirst({ where: { isActive: true } });
+      const company = await this.platform.company.findFirst({ where: { isActive: true } });
       companyId = company?.id ?? null;
     }
 
@@ -650,14 +657,16 @@ export class WhatsAppService {
       return;
     }
 
-    await this.prisma.whatsAppThread.update({
-      where: { id: thread.id },
-      data: {
-        lastMessage: body,
-        lastMessageAt: new Date(),
-        unreadCount: { increment: 1 },
-      },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.whatsAppThread.update({
+        where: { id: thread.id },
+        data: {
+          lastMessage: body,
+          lastMessageAt: new Date(),
+          unreadCount: { increment: 1 },
+        },
+      }),
+    );
 
     this.logger.log(`Inbound WhatsApp → company ${companyId} from ${phone}: ${body.slice(0, 50)}`);
 
@@ -681,14 +690,16 @@ export class WhatsAppService {
           });
 
           // Log a notification for the dispatch desk
-          await this.prisma.notification.create({
-            data: {
-              companyId,
-              title: `New collection from WhatsApp`,
-              body: `${msg.profile?.name ?? phone} requested a pickup${analysis.pickupAddress ? ` from ${analysis.pickupAddress}` : ''}. Auto-created — assign a driver.`,
-              type: 'STATUS_UPDATE',
-            },
-          }).catch(() => { /* best-effort */ });
+          await this.prisma.withTenant(companyId, (tx) =>
+            tx.notification.create({
+              data: {
+                companyId,
+                title: `New collection from WhatsApp`,
+                body: `${msg.profile?.name ?? phone} requested a pickup${analysis.pickupAddress ? ` from ${analysis.pickupAddress}` : ''}. Auto-created — assign a driver.`,
+                type: 'STATUS_UPDATE',
+              },
+            }),
+          ).catch(() => { /* best-effort */ });
 
           this.logger.log(`AI Inbox: Auto-created collection from WhatsApp message (confidence: ${analysis.confidence}%)`);
         }
@@ -710,9 +721,11 @@ export class WhatsAppService {
    */
   private async handleStatusUpdate(status: any, companyId: string | null) {
     if (!status.id || !status.status || !companyId) return;
-    await this.prisma.whatsAppMessage.updateMany({
-      where: { wabaMessageId: status.id, thread: { companyId } },
-      data: { status: status.status },
-    });
+    await this.prisma.withTenant(companyId, (tx) =>
+      tx.whatsAppMessage.updateMany({
+        where: { wabaMessageId: status.id, thread: { companyId } },
+        data: { status: status.status },
+      }),
+    );
   }
 }

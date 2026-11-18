@@ -1,11 +1,12 @@
 import { createHash } from 'crypto';
 import {
-  BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException,
+  BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, Optional,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { BillingService } from '../billing/billing.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { parseRailScheduleBatches } from './rail-timetable.parser';
 
 const INSERT_BATCH_SIZE = 1_000;
@@ -16,7 +17,12 @@ export class RailTimetableService {
     private readonly prisma: PrismaService,
     private readonly billing: BillingService,
     private readonly audit: AuditService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   private async assertEntitled(companyId: string): Promise<void> {
     if (!(await this.billing.hasFeature(companyId, 'rail'))) {
@@ -71,7 +77,7 @@ export class RailTimetableService {
       // PLATFORM TRANSACTION: no tenant exists for a shared import — the row
       // belongs to the platform, and the shared policy hides NULL rows from any
       // context that names a tenant. See the comment on this method.
-      return this.prisma.$transaction(fn, options);
+      return this.platform.$transaction(fn, options);
     }
     return this.prisma.withTenant(companyId, fn, options);
   }
@@ -182,7 +188,7 @@ export class RailTimetableService {
    * scanner exemption for this method records that rather than hiding it.
    */
   async listSharedImports() {
-    return this.prisma.railScheduleImport.findMany({
+    return this.platform.railScheduleImport.findMany({
       where: { companyId: null },
       orderBy: { importedAt: 'desc' },
       take: 100,

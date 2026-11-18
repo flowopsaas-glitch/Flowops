@@ -92,7 +92,7 @@ const OPS = [
 const CLIENT_TEMPLATE =
   `(?:this\\.)?(?:__RECEIVERS__)(?:\\s+as\\s+any\\s*\\))?\\.(\\w+)(?:\\s+as\\s+any\\s*\\))?\\.(${OPS.join('|')})\\s*\\(`;
 
-const BASE_RECEIVERS = ['prisma', 'tx', 'db', 'trx'];
+const BASE_RECEIVERS = ['prisma', 'platform', 'platformPrisma', 'tx', 'db', 'trx'];
 
 /** The call matcher for one file — see the note on CLIENT_TEMPLATE. */
 function callFor(extraReceivers) {

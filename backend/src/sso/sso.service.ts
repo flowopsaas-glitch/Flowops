@@ -7,6 +7,7 @@ import {
   Logger,
   NotFoundException,
   OnModuleDestroy,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -18,7 +19,9 @@ import { isIP } from 'net';
 import Redis from 'ioredis';
 import { Agent, fetch as undiciFetch, Response as UndiciResponse } from 'undici';
 import * as bcrypt from 'bcrypt';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { AuthService } from '../auth/auth.service';
 import { withCompanyId } from '../common/security/tenant.util';
@@ -123,7 +126,12 @@ export class SsoService implements OnModuleDestroy {
     private readonly billing: BillingService,
     private readonly auth: AuthService,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   async onModuleDestroy(): Promise<void> {
     await this.oidcDispatcher.close();
@@ -478,7 +486,7 @@ export class SsoService implements OnModuleDestroy {
   async lookupByEmail(rawEmail: string) {
     const parsedEmail = normalizeEmailAddress(rawEmail);
     if (!parsedEmail) return { sso: false };
-    const conn = await (this.prisma as any).ssoConnection.findFirst({
+    const conn = await (this.platform as any).ssoConnection.findFirst({
       where: { enabled: true, allowedDomain: parsedEmail.domain },
       select: { companyId: true },
     });

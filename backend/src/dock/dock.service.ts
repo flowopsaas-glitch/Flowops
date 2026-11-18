@@ -487,10 +487,12 @@ export class DockService {
 
   /** Slot must belong to a warehouse in the caller's tenant. */
   private async assertSlot(companyId: string, slotId: string) {
-    const slot = await this.prisma.dockSlot.findFirst({
-      where: { id: slotId, warehouse: { companyId } },
-      include: { warehouse: { select: { id: true, companyId: true } } },
-    });
+    const slot = await this.prisma.withTenant(companyId, (tx) =>
+      tx.dockSlot.findFirst({
+        where: { id: slotId, warehouse: { companyId } },
+        include: { warehouse: { select: { id: true, companyId: true } } },
+      }),
+    );
     if (!slot) throw new NotFoundException('Dock slot not found in this company');
     if (!slot.isActive) throw new ConflictException('This dock is not active');
     return slot;

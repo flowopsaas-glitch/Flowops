@@ -1,5 +1,7 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 /**
  * The three waybill endpoints a member of the public can reach.
@@ -33,13 +35,20 @@ import { PrismaService } from '../prisma/prisma.service';
  */
 @Injectable()
 export class WaybillPublicService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
+  ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /** Public — returns waybill info for the rating page (no auth needed). */
   async getPublicRating(token: string) {
     // Unscoped by necessity: the token IS the credential, and the company is
     // not known until this row is read.
-    const waybill = await this.prisma.waybill.findUnique({
+    const waybill = await this.platform.waybill.findUnique({
       where: { ratingToken: token },
       select: {
         id: true, trackingNumber: true, status: true,
@@ -55,7 +64,7 @@ export class WaybillPublicService {
   async submitRating(token: string, dto: { rating: number; note?: string }) {
     // Resolved by token, for the same reason as above — there is nothing else
     // to look it up by.
-    const waybill = await this.prisma.waybill.findUnique({ where: { ratingToken: token } });
+    const waybill = await this.platform.waybill.findUnique({ where: { ratingToken: token } });
     if (!waybill) throw new NotFoundException('Rating link not found or expired');
     if (waybill.customerRating) {
       throw new BadRequestException('Rating already submitted');
@@ -92,7 +101,7 @@ export class WaybillPublicService {
    * which is precisely why it lives in this file and not in the main service.
    */
   async getPublicView(id: string, token?: string) {
-    const waybill = await this.prisma.waybill.findFirst({
+    const waybill = await this.platform.waybill.findFirst({
       where: { id },
       select: {
         id: true, trackingNumber: true, status: true,

@@ -1,8 +1,8 @@
 import {
-  BadRequestException, ConflictException, Injectable, Logger, NotFoundException,
+  BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional,
 } from '@nestjs/common';
 import {
-  Prisma, TruckAppointmentStatus, TruckWindowAckSource, TruckWindowChangeKind,
+  Prisma, PrismaClient, TruckAppointmentStatus, TruckWindowAckSource, TruckWindowChangeKind,
   TruckWindowChannel, TruckWindowDeliveryState, TruckWindowEscalation, TruckWindowRecipientType,
 } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
@@ -10,6 +10,7 @@ import { EventsGateway } from '../gateway/events.gateway';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PushService } from '../push/push.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { OutboxService } from '../webhooks/outbox.service';
 import {
   RAIL_AUDIT_ACTION, RAIL_AUDIT_TARGET, RailActor, railAuditEntry, railSystemAuditEntry, recordRailAudit,
@@ -235,7 +236,12 @@ export class RailTruckWindowChangesService {
     private readonly push: PushService,
     private readonly notifications: NotificationsService,
     private readonly outbox: OutboxService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ── Tenant-scoped reads ────────────────────────────────────────────────────
 
@@ -1309,7 +1315,7 @@ export class RailTruckWindowChangesService {
     // this read returns one. Every read after it is scoped to `appt.companyId`.
     // The isolation scanner classifies this as an identity lookup, which is
     // what keeps it from being a finding.
-    const appt = await this.prisma.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
+    const appt = await this.platform.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
     if (!appt) throw new NotFoundException('Shared appointment not found or the link was revoked');
 
     const validity = assessShareToken(appt, now);
@@ -1752,7 +1758,7 @@ export class RailTruckWindowChangesService {
     // this read returns one. Every read after it is scoped to `appt.companyId`.
     // The isolation scanner classifies this as an identity lookup, which is
     // what keeps it from being a finding.
-    const appt = await this.prisma.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
+    const appt = await this.platform.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
     if (!appt) throw new NotFoundException('Shared appointment not found or the link was revoked');
 
     const validity = assessShareToken(appt, now);

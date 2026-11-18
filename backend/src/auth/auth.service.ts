@@ -6,13 +6,16 @@ import {
   BadRequestException,
   Logger,
   ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
 import { createHash, randomBytes } from 'crypto';
 import { v4 as uuid } from 'uuid';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { EmailService } from '../email/email.service';
 import { AccountLockoutService } from '../common/guards/account-lockout.service';
 import { LoginDto } from './dto/login.dto';
@@ -59,7 +62,12 @@ export class AuthService {
     private config: ConfigService,
     private email: EmailService,
     private lockout: AccountLockoutService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ── Tenant login ──────────────────────────────────────────────────────
 
@@ -86,7 +94,7 @@ export class AuthService {
     }
 
     // Find user by email across all active companies
-    const user = await this.prisma.user.findFirst({
+    const user = await this.platform.user.findFirst({
       where: { email: emailLower, isActive: true },
       include: { company: true },
     });
@@ -229,7 +237,7 @@ export class AuthService {
     const significant = (d: string) => d.replace(/^27/, '').replace(/^0/, '');
     const inputSig = significant(inputDigits);
 
-    const candidates = await this.prisma.driver.findMany({
+    const candidates = await this.platform.driver.findMany({
       where: { isActive: true },
       include: { company: true },
     });
@@ -256,13 +264,15 @@ export class AuthService {
     if (!pinOk) {
       const attempts = ((driver as any).failedPinAttempts ?? 0) + 1;
       const shouldLock = attempts >= MAX_PIN_ATTEMPTS;
-      await this.prisma.driver.update({
-        where: { id: driver.id },
-        data: {
-          failedPinAttempts: shouldLock ? 0 : attempts,
-          pinLockedUntil: shouldLock ? new Date(Date.now() + LOCK_MINUTES * 60000) : null,
-        } as any,
-      });
+      await this.prisma.withTenant(driver.companyId, (tx) =>
+        tx.driver.update({
+          where: { id: driver.id },
+          data: {
+            failedPinAttempts: shouldLock ? 0 : attempts,
+            pinLockedUntil: shouldLock ? new Date(Date.now() + LOCK_MINUTES * 60000) : null,
+          } as any,
+        }),
+      );
       if (shouldLock) {
         throw new UnauthorizedException(
           `Too many incorrect PIN attempts. Account locked for ${LOCK_MINUTES} minutes.`,
@@ -278,18 +288,20 @@ export class AuthService {
     // is embedded in the token and stored on the driver; stale tokens (sid
     // mismatch) are rejected wherever the driver token is validated.
     const sid = uuid();
-    await this.prisma.driver.update({
-      where: { id: driver.id },
-      data: {
-        activeSessionId: sid,
-        lastLoginAt: new Date(),
-        lastLoginIp: ctx?.ip ?? null,
-        lastLoginUserAgent: ctx?.userAgent ?? null,
-        // Successful login clears any accumulated failed-PIN lockout state.
-        failedPinAttempts: 0,
-        pinLockedUntil: null,
-      } as any,
-    });
+    await this.prisma.withTenant(driver.companyId, (tx) =>
+      tx.driver.update({
+        where: { id: driver.id },
+        data: {
+          activeSessionId: sid,
+          lastLoginAt: new Date(),
+          lastLoginIp: ctx?.ip ?? null,
+          lastLoginUserAgent: ctx?.userAgent ?? null,
+          // Successful login clears any accumulated failed-PIN lockout state.
+          failedPinAttempts: 0,
+          pinLockedUntil: null,
+        } as any,
+      }),
+    );
 
     const tokens = this.issueDriverTokenPair(driver, sid);
 
@@ -313,7 +325,7 @@ export class AuthService {
   // ── Driver token refresh (silent re-issue using refresh token) ────────
 
   async driverRefresh(refreshToken: string) {
-    return this.prisma.$transaction(async (tx) => {
+    return this.platform.$transaction(async (tx) => {
       const stored = await tx.driverRefreshToken.findUnique({
         where: { token: refreshToken },
         include: { driver: true },
@@ -345,7 +357,7 @@ export class AuthService {
   // ── Register (creates ApprovalRequest, awaiting admin approval) ───────
 
   async register(dto: RegisterDto) {
-    const existing = await this.prisma.approvalRequest.findFirst({
+    const existing = await this.platform.approvalRequest.findFirst({
       where: { email: dto.email.toLowerCase() },
     });
     if (existing) {
@@ -358,7 +370,7 @@ export class AuthService {
     // Stored in the dedicated passwordHash column — never in notes/JSON.
     const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
 
-    const request = await this.prisma.approvalRequest.create({
+    const request = await this.platform.approvalRequest.create({
       data: {
         fullName: dto.fullName,
         email: dto.email.toLowerCase(),
@@ -391,7 +403,7 @@ export class AuthService {
   async refresh(dto: RefreshDto) {
     // Use transaction to prevent race condition: two concurrent requests
     // with the same refresh token could both succeed without this.
-    return this.prisma.$transaction(async (tx) => {
+    return this.platform.$transaction(async (tx) => {
       const stored = await tx.refreshToken.findUnique({
         where: { token: dto.refreshToken },
         include: { user: { include: { company: true } } },
@@ -430,20 +442,22 @@ export class AuthService {
   // ── Get current user (GET /auth/me) ───────────────────────────────────
 
   async me(userId: string, companyId: string) {
-    const user = await this.prisma.user.findFirst({
-      where: { id: userId, companyId },
-      include: {
-        company: {
-          select: {
-            id: true, name: true, tradingName: true,
-            logoUrl: true, primaryColor: true,
-            portalPrimaryColor: true, portalBrandName: true,
-            plan: true,
+    const user = await this.prisma.withTenant(companyId, (tx) =>
+      tx.user.findFirst({
+        where: { id: userId, companyId },
+        include: {
+          company: {
+            select: {
+              id: true, name: true, tradingName: true,
+              logoUrl: true, primaryColor: true,
+              portalPrimaryColor: true, portalBrandName: true,
+              plan: true,
+            },
           },
+          notificationPreference: true,
         },
-        notificationPreference: true,
-      },
-    });
+      }),
+    );
 
     if (!user) throw new NotFoundException('User not found');
 
@@ -451,7 +465,7 @@ export class AuthService {
     const safeUser = this.safeUser(user) as any;
     if (safeUser.company && user.companyId) {
       try {
-        const co = await this.prisma.company.findUnique({
+        const co = await this.platform.company.findUnique({
           where: { id: user.companyId },
           select: { plan: true, trialEndsAt: true } as any,
         }) as any;
@@ -476,14 +490,14 @@ export class AuthService {
 
   async logout(userId: string, refreshToken?: string) {
     if (refreshToken) {
-      await this.prisma.refreshToken.deleteMany({
+      await this.platform.refreshToken.deleteMany({
         where: { token: refreshToken, userId },
       });
     } else {
       // Revoke all refresh tokens AND rotate the session id so any still-live
       // access token is rejected immediately (not just at its 15-min expiry).
-      await this.prisma.refreshToken.deleteMany({ where: { userId } });
-      await this.prisma.user
+      await this.platform.refreshToken.deleteMany({ where: { userId } });
+      await this.platform.user
         .update({ where: { id: userId }, data: { activeSessionId: uuid() } as any })
         .catch(() => undefined);
     }
@@ -493,7 +507,7 @@ export class AuthService {
   // ── Owner login ───────────────────────────────────────────────────────
 
   async ownerLogin(dto: LoginDto) {
-    const owner = await this.prisma.ownerUser.findUnique({
+    const owner = await this.platform.ownerUser.findUnique({
       where: { email: dto.email.toLowerCase() },
     });
 
@@ -525,7 +539,7 @@ export class AuthService {
   // ── Owner refresh ─────────────────────────────────────────────────────
 
   async ownerRefresh(dto: RefreshDto) {
-    const stored = await this.prisma.ownerRefreshToken.findUnique({
+    const stored = await this.platform.ownerRefreshToken.findUnique({
       where: { token: dto.refreshToken },
       include: { owner: true },
     });
@@ -534,7 +548,7 @@ export class AuthService {
       throw new UnauthorizedException('Refresh token invalid or expired');
     }
 
-    await this.prisma.ownerRefreshToken.delete({ where: { id: stored.id } });
+    await this.platform.ownerRefreshToken.delete({ where: { id: stored.id } });
 
     const payload: OwnerJwtPayload = {
       sub: stored.owner.id,
@@ -554,7 +568,7 @@ export class AuthService {
   // ── Email verification ────────────────────────────────────────────────
 
   async verifyEmail(token: string) {
-    const user = await this.prisma.user.findFirst({
+    const user = await this.platform.user.findFirst({
       where: {
         verifyToken: token,
         verifyTokenExpiry: { gt: new Date() },
@@ -567,21 +581,25 @@ export class AuthService {
       );
     }
 
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: {
-        emailVerified: true,
-        verifyToken: null,
-        verifyTokenExpiry: null,
-      },
-    });
+    await this.prisma.withTenant(user.companyId, (tx) =>
+      tx.user.update({
+        where: { id: user.id },
+        data: {
+          emailVerified: true,
+          verifyToken: null,
+          verifyTokenExpiry: null,
+        },
+      }),
+    );
 
     this.logger.log(`Email verified for user ${user.email}`);
     return { message: 'Email verified successfully. You can now sign in.' };
   }
 
   async resendVerification(userId: string, companyId: string) {
-    const user = await this.prisma.user.findFirst({ where: { id: userId, companyId } });
+    const user = await this.prisma.withTenant(companyId, (tx) =>
+      tx.user.findFirst({ where: { id: userId, companyId } }),
+    );
     if (!user) throw new NotFoundException('User not found');
     if (user.emailVerified) {
       return { message: 'Email is already verified.' };
@@ -609,7 +627,7 @@ export class AuthService {
       return { message: 'If an account exists for that email, a password reset link has been sent.' };
     }
 
-    const user = await this.prisma.user.findFirst({
+    const user = await this.platform.user.findFirst({
       where: { email: normalizedEmail },
     });
 
@@ -618,10 +636,12 @@ export class AuthService {
       const tokenHash = createHash('sha256').update(token).digest('hex');
       const expiry = new Date(Date.now() + 60 * 60 * 1000);
 
-      await this.prisma.user.update({
-        where: { id: user.id },
-        data: { resetToken: tokenHash, resetTokenExpiry: expiry },
-      });
+      await this.prisma.withTenant(user.companyId, (tx) =>
+        tx.user.update({
+          where: { id: user.id },
+          data: { resetToken: tokenHash, resetTokenExpiry: expiry },
+        }),
+      );
 
       let delivered = false;
       try {
@@ -631,10 +651,12 @@ export class AuthService {
       }
       if (!delivered) {
         // Do not leave an active but undelivered reset credential behind.
-        await this.prisma.user.updateMany({
-          where: { id: user.id, resetToken: tokenHash },
-          data: { resetToken: null, resetTokenExpiry: null },
-        }).catch(() => undefined);
+        await this.prisma.withTenant(user.companyId, (tx) =>
+          tx.user.updateMany({
+            where: { id: user.id, resetToken: tokenHash },
+            data: { resetToken: null, resetTokenExpiry: null },
+          }),
+        ).catch(() => undefined);
       }
     }
 
@@ -656,7 +678,7 @@ export class AuthService {
     // Accept a still-live pre-deployment UUID once, then clear it; all newly
     // issued tokens are stored as SHA-256 digests rather than bearer secrets.
     const acceptedTokenValues = [tokenHash, presentedToken];
-    const user = await this.prisma.user.findFirst({
+    const user = await this.platform.user.findFirst({
       where: {
         resetToken: { in: acceptedTokenValues },
         resetTokenExpiry: { gt: new Date() },
@@ -668,7 +690,7 @@ export class AuthService {
     }
 
     const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
-    await this.prisma.$transaction(async (tx) => {
+    await this.platform.$transaction(async (tx) => {
       const consumedAt = new Date();
       const consumed = await tx.user.updateMany({
         where: {
@@ -700,11 +722,11 @@ export class AuthService {
     const password = this.config.get<string>('OWNER_SEED_PASSWORD');
     if (!email || !password) return;
 
-    const existing = await this.prisma.ownerUser.findUnique({ where: { email } });
+    const existing = await this.platform.ownerUser.findUnique({ where: { email } });
     if (existing) return;
 
     const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-    await this.prisma.ownerUser.create({
+    await this.platform.ownerUser.create({
       data: { email, passwordHash, name: 'Platform Owner' },
     });
     this.logger.log(`Owner account seeded: ${email}`);
@@ -734,10 +756,12 @@ export class AuthService {
     const expiry = new Date();
     expiry.setHours(expiry.getHours() + 24); // 24 hours
 
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: { verifyToken: token, verifyTokenExpiry: expiry },
-    });
+    await this.prisma.withTenant(user.companyId, (tx) =>
+      tx.user.update({
+        where: { id: user.id },
+        data: { verifyToken: token, verifyTokenExpiry: expiry },
+      }),
+    );
 
     const delivered = await this.email.sendVerificationEmail(user.email, token, user.name);
     if (!delivered) {
@@ -760,16 +784,18 @@ export class AuthService {
   private async startSession(user: any, ctx?: LoginCtx) {
     const sid = uuid();
     // Single active session — drop all other devices' refresh tokens.
-    await this.prisma.refreshToken.deleteMany({ where: { userId: user.id } });
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: {
-        activeSessionId: sid,
-        lastLoginAt: new Date(),
-        lastLoginIp: ctx?.ip ?? null,
-        lastLoginUserAgent: ctx?.userAgent ?? null,
-      } as any,
-    });
+    await this.platform.refreshToken.deleteMany({ where: { userId: user.id } });
+    await this.prisma.withTenant(user.companyId, (tx) =>
+      tx.user.update({
+        where: { id: user.id },
+        data: {
+          activeSessionId: sid,
+          lastLoginAt: new Date(),
+          lastLoginIp: ctx?.ip ?? null,
+          lastLoginUserAgent: ctx?.userAgent ?? null,
+        } as any,
+      }),
+    );
     return this.issueTokenPair(user, sid);
   }
 
@@ -792,7 +818,7 @@ export class AuthService {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
 
-    await this.prisma.refreshToken.create({
+    await this.platform.refreshToken.create({
       data: { token: refreshToken, userId: user.id, expiresAt },
     });
 
@@ -803,7 +829,7 @@ export class AuthService {
     const token = uuid();
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
-    await this.prisma.ownerRefreshToken.create({
+    await this.platform.ownerRefreshToken.create({
       data: { token, ownerId, expiresAt },
     });
     return token;
@@ -831,7 +857,7 @@ export class AuthService {
     // Fire-and-forget: don't await in the sync helper — callers must await the
     // refresh token creation separately if they need the token value.
     // (driverLogin awaits via the returned object; driverRefresh awaits explicitly)
-    void this.prisma.driverRefreshToken.create({
+    void this.platform.driverRefreshToken.create({
       data: { token: refreshToken, driverId: driver.id, expiresAt },
     }).catch((e) => this.logger.warn(`Driver refresh token create failed: ${e?.message}`));
 

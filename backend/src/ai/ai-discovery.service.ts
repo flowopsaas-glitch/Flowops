@@ -108,22 +108,38 @@ export class AiDiscoveryService {
     }
   }
 
-  /** 
+  /**
    * Operations Pattern Recognition: Identifies density for Ghost Dispatching.
    */
-  async learnOperations(companyId: number) {
-    this.logger.log(`Discovery: Analyzing patterns for company ${companyId}`);
-    
-    // Aggregates waybill data to find delivery clusters
-    const clusters = await this.prisma.$queryRawUnsafe(
-      'SELECT status, COUNT(id) as cnt FROM "Waybill" WHERE "companyId"=$1 GROUP BY status HAVING COUNT(id)>5', companyId
-    ).catch(() => []);
+  async learnOperations(companyId: string) {
+    const tenantId = typeof companyId === 'string' ? companyId.trim() : String(companyId ?? '').trim();
+    if (!tenantId) {
+      return { insight: 'Standard operations detected.', upgradeAvailable: false };
+    }
+    this.logger.log(`Discovery: Analyzing patterns for company ${tenantId}`);
 
-    if (clusters && (clusters as any[]).length > 0) {
-      return { 
-        insight: 'Detected high delivery density.', 
-        action: 'Ghost Dispatching recommended.', 
-        upgradeAvailable: true 
+    // Aggregates waybill data inside strict tenant context to find delivery clusters.
+    const clusters = await this.prisma
+      .withTenant(tenantId, (tx) =>
+        tx.waybill.groupBy({
+          by: ['status'],
+          where: { companyId: tenantId },
+          _count: { id: true },
+          having: { id: { _count: { gt: 5 } } },
+        }),
+      )
+      .catch((err) => {
+        this.logger.warn(
+          `Discovery pattern query failed for company ${tenantId}: ${(err as Error)?.message ?? err}`,
+        );
+        return [];
+      });
+
+    if (clusters && clusters.length > 0) {
+      return {
+        insight: 'Detected high delivery density.',
+        action: 'Ghost Dispatching recommended.',
+        upgradeAvailable: true,
       };
     }
     return { insight: 'Standard operations detected.', upgradeAvailable: false };

@@ -1,8 +1,10 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { EventsGateway } from '../gateway/events.gateway';
 import { AI_INTERNAL_PREAMBLE, AI_SECURITY_PREAMBLE, validateAiOutput } from '../common/ai-security.util';
 import { GROQ_MODEL } from './groq-model';
@@ -157,7 +159,12 @@ export class CompetitiveIntelligenceService {
     private readonly gateway: EventsGateway,
     private readonly config: ConfigService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ── Weekly cron: every Monday at 08:00 ────────────────────────────────────
 
@@ -167,7 +174,7 @@ export class CompetitiveIntelligenceService {
       const startedAt = Date.now();
       this.logger.log('🌐 CLAW INTEL: Starting weekly competitive sweep...');
 
-      const companies = await this.prisma.company.findMany({
+      const companies = await this.platform.company.findMany({
         where: { isActive: true },
         select: { id: true },
       });
@@ -704,7 +711,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
   async getActionItemsAny(includeClosed = false) {
     const where: any = { type: { in: OWNER_ACTIONABLE_TYPES } };
     if (!includeClosed) { where.resolved = false; where.dismissed = false; }
-    const rows = await (this.prisma.aiEvent as any).findMany({
+    const rows = await (this.platform.aiEvent as any).findMany({
       where, orderBy: { createdAt: 'desc' }, take: 400,
     });
     const seen = new Set<string>();
@@ -726,7 +733,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
    * is also written to CLAW's competitive memory.
    */
   async setActionStatusAny(id: string, status: string) {
-    const ev = await (this.prisma.aiEvent as any).findFirst({
+    const ev = await (this.platform.aiEvent as any).findFirst({
       where: { id, type: { in: OWNER_ACTIONABLE_TYPES } },
       select: { sourceId: true, title: true, companyId: true, metadata: true },
     });
@@ -735,7 +742,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
     const match = ev.sourceId
       ? { sourceId: ev.sourceId }
       : { type: { in: ACTIONABLE_TYPES }, title: ev.title };
-    const res = await (this.prisma.aiEvent as any).updateMany({ where: match, data: this.statusData(status) });
+    const res = await (this.platform.aiEvent as any).updateMany({ where: match, data: this.statusData(status) });
     await this.recordDecisionLearning(ev.companyId, ev.metadata, status);
     return { updated: res.count, status };
   }
@@ -792,7 +799,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
   // implements behind CI + PR review. It never writes or ships code itself.
 
   async generateBuildPlan(id: string, force = false): Promise<any> {
-    const ev = await (this.prisma.aiEvent as any).findFirst({
+    const ev = await (this.platform.aiEvent as any).findFirst({
       where: { id, type: { in: OWNER_ACTIONABLE_TYPES } },
       select: { id: true, title: true, body: true, type: true, sourceId: true, metadata: true },
     });
@@ -837,7 +844,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
 
     plan.generatedAt = new Date().toISOString();
     meta.buildPlan = plan;
-    await (this.prisma.aiEvent as any)
+    await (this.platform.aiEvent as any)
       .update({ where: { id }, data: { metadata: JSON.stringify(meta) } })
       .catch(() => undefined); // persistence is best-effort; still return the plan
     this.logger.log(`🛠️ CLAW Build Planner: generated ${plan.generator || 'ai'} plan for action item ${id}`);
@@ -944,7 +951,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
   // token lives server-side only and is never returned to the client.
 
   async createGithubIssue(id: string): Promise<any> {
-    const ev = await (this.prisma.aiEvent as any).findFirst({
+    const ev = await (this.platform.aiEvent as any).findFirst({
       where: { id, type: { in: OWNER_ACTIONABLE_TYPES } },
       select: { id: true, title: true, metadata: true },
     });
@@ -1003,7 +1010,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
     const data = (await res.json()) as any;
     meta.githubIssueUrl = data.html_url;
     meta.githubIssueNumber = data.number;
-    await (this.prisma.aiEvent as any)
+    await (this.platform.aiEvent as any)
       .update({ where: { id }, data: { metadata: JSON.stringify(meta) } })
       .catch(() => undefined);
     this.logger.log(`📌 CLAW: opened GitHub issue #${data.number} for action item ${id}`);
@@ -1156,7 +1163,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
 
   /** Latest competitive report across every company. */
   async getLatestReportAny(): Promise<IntelligenceReport | null> {
-    const event = await (this.prisma.aiEvent as any).findFirst({
+    const event = await (this.platform.aiEvent as any).findFirst({
       where: { type: 'COMPETITIVE_INTELLIGENCE' },
       orderBy: { createdAt: 'desc' },
     });
@@ -1172,7 +1179,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
 
   /** Recent intel events across every company, de-duplicated by title. */
   async getInsightsAny(limit = 20) {
-    const rows = await (this.prisma.aiEvent as any).findMany({
+    const rows = await (this.platform.aiEvent as any).findMany({
       where: { type: { in: ['COMPETITIVE_INTELLIGENCE', 'COMPETITOR_THREAT'] } },
       orderBy: { createdAt: 'desc' },
       take: limit * 4,
@@ -1195,7 +1202,7 @@ Return ONLY the JSON array, no other text. NEVER include commentary, explanation
    */
   async runSweepForPlatform(): Promise<IntelligenceReport> {
     const report = await this.runSweep('platform');
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       where: { isActive: true },
       select: { id: true },
     });

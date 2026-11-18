@@ -1,8 +1,9 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import {
   RAIL_AUDIT_ACTION, RAIL_AUDIT_TARGET, RailActor, railAuditEntry, recordRailAudit,
 } from './rail-audit';
@@ -54,7 +55,12 @@ export class RailTruckAppointmentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /**
    * Tenant-scoped read. Returns the row WITHOUT its share token: this is the
@@ -405,7 +411,7 @@ export class RailTruckAppointmentsService {
    */
   async getShared(token: string, now: Date = new Date()) {
     if (!token || token.length < 16) throw new NotFoundException('Shared appointment not found');
-    const appt = await this.prisma.terminalTruckAppointment.findFirst({
+    const appt = await this.platform.terminalTruckAppointment.findFirst({
       where: { shareToken: token },
     });
     if (!appt) throw new NotFoundException('Shared appointment not found or the link was revoked');

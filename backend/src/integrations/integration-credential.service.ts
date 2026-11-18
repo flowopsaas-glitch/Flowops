@@ -1,5 +1,7 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, Optional } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { IntegrationCryptoService } from './integration-crypto.service';
 
 export type ProviderId = 'whatsapp' | 'shopify' | 'woocommerce';
@@ -78,7 +80,12 @@ export class IntegrationCredentialService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly crypto: IntegrationCryptoService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   get encryptionReady(): boolean {
     return this.crypto.isConfigured;
@@ -279,7 +286,7 @@ export class IntegrationCredentialService {
   /** Resolve the owning company for an inbound webhook by its routing key. */
   async resolveCompanyByRef(provider: ProviderId, ref: string): Promise<string | null> {
     if (!ref) return null;
-    const row = await (this.prisma as any).integrationCredential.findFirst({
+    const row = await (this.platform as any).integrationCredential.findFirst({
       where: { provider, externalRef: normaliseRef(provider, ref) },
       select: { companyId: true },
     });
@@ -289,7 +296,7 @@ export class IntegrationCredentialService {
   /** WhatsApp webhook verification: find a tenant whose verify token matches. */
   async findWhatsAppByVerifyToken(token: string): Promise<string | null> {
     if (!token) return null;
-    const rows = await (this.prisma as any).integrationCredential.findMany({
+    const rows = await (this.platform as any).integrationCredential.findMany({
       where: { provider: 'whatsapp' },
     });
     for (const row of rows) {
@@ -316,7 +323,7 @@ export class IntegrationCredentialService {
    * which is how a create with no companyId has stayed unreported.
    */
   async anyConfigured(provider: ProviderId): Promise<boolean> {
-    const n = await (this.prisma as any).integrationCredential.count({ where: { provider } });
+    const n = await (this.platform as any).integrationCredential.count({ where: { provider } });
     return n > 0;
   }
 

@@ -7,7 +7,7 @@ import { PrismaService } from '../prisma/prisma.service';
 // ── Prisma mock factory ───────────────────────────────────────────────────────
 
 function makePrisma() {
-  return {
+  const prisma: any = {
     webhookEndpoint: {
       findMany:   jest.fn().mockResolvedValue([]),
       findFirst:  jest.fn(),
@@ -23,7 +23,12 @@ function makePrisma() {
       // another worker having taken the delivery first.
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
-  } as unknown as PrismaService;
+    withTenant: jest.fn(async (_companyId: string, fn: any) => fn(prisma)),
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: any) =>
+      txArg ? fn(txArg) : prisma.withTenant(companyId, fn),
+    ),
+  };
+  return prisma as unknown as PrismaService;
 }
 
 const mockFetch = (status: number, body = 'ok') => {
