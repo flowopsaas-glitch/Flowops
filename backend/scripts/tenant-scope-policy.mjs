@@ -504,27 +504,6 @@ export const METHOD_SCOPE = [
   // These never receive a tenant because their caller already did the scoped
   // read and is handing them a row it owns.
   {
-    file: 'src/fleet-maintenance/fleet-maintenance.service.ts',
-    method: 'logService',
-    reason:
-      'Writes keyed by uniqueWhere built from the tenant-scoped logService(companyId, dto) input; the vehicle/driver were resolved in this method.',
-  },
-  {
-    file: 'src/fleet-maintenance/fleet-maintenance.service.ts',
-    method: 'predictForDriver',
-    reason: 'Private. Called from the tenant-scoped prediction sweep with a driver already resolved inside the company.',
-  },
-  {
-    file: 'src/fleet-maintenance/fleet-maintenance.service.ts',
-    method: 'predictNextService',
-    reason: 'Private continuation of logService(companyId, dto) — the service row was created in that scoped call.',
-  },
-  {
-    file: 'src/fleet-maintenance/fleet-maintenance.service.ts',
-    method: 'updateDriverNextService',
-    reason: 'Private continuation of logService(companyId, dto) — the driver was resolved in that scoped call.',
-  },
-  {
     file: 'src/rail/rail.service.ts',
     method: 'gatherHandoffEvidence',
     reason: 'Private evidence gatherer; the handoff was resolved with companyId by its caller.',
