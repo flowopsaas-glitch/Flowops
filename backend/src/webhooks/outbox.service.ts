@@ -1,7 +1,7 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { OutboxStatus } from '@prisma/client';
+import { OutboxStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { WebhooksService } from './webhooks.service';
 import { CronMutex } from '../common/utils/cron-mutex';
@@ -52,25 +52,41 @@ export class OutboxService {
   ) {}
 
   /**
-   * Record a domain event. Pass the surrounding transaction client (tx) when the
-   * caller runs inside `prisma.$transaction` so the event commits atomically with
-   * the domain change; the plain service also works for non-transactional callers.
+   * Record a domain event. Pass the surrounding `withTenant` transaction client
+   * (`tx`) when already inside a tenant transaction so the event commits
+   * atomically with the domain change; pass `undefined` when outside a
+   * transaction so `scoped()` opens `withTenant(companyId)`.
    */
   async enqueue(
-    db: OutboxWriter,
+    db: OutboxWriter | null | undefined,
     companyId: string,
     event: FlowOpsEvent,
     payload: Record<string, unknown>,
   ): Promise<string | null> {
+    if (typeof companyId !== 'string' || companyId.trim() === '') {
+      this.logger.error(`Outbox enqueue rejected missing companyId for ${event}`);
+      return null;
+    }
     try {
-      const row = await db.outboxEvent.create({
-        data: {
-          companyId,
-          event,
-          payload: JSON.stringify(payload),
-        },
-        select: { id: true },
-      });
+      // Treat `db` as an already-scoped transaction client only when it is not
+      // the root PrismaService (which exposes `withTenant`). Callers outside a
+      // transaction therefore go through `withTenant(companyId)` so Phase 2
+      // RLS `WITH CHECK` on `outbox_events` passes.
+      const isTxClient =
+        Boolean(db) &&
+        db !== (this.prisma as unknown) &&
+        typeof (db as { withTenant?: unknown }).withTenant !== 'function';
+      const txArg = isTxClient ? (db as unknown as Prisma.TransactionClient) : undefined;
+      const row = await this.prisma.scoped(companyId, txArg, (client) =>
+        client.outboxEvent.create({
+          data: {
+            companyId,
+            event,
+            payload: JSON.stringify(payload),
+          },
+          select: { id: true },
+        }),
+      );
       return row.id;
     } catch (err) {
       // An event that cannot be recorded is logged loudly: the domain change
@@ -98,7 +114,7 @@ export class OutboxService {
       try {
         let due: Array<{ id: string; companyId: string; event: string; payload: string; attempts: number }> = [];
         try {
-          due = await (this.prisma as unknown as PrismaService).outboxEvent.findMany({
+          due = await this.prisma.outboxEvent.findMany({
             where: {
               status: { in: ['PENDING', 'RETRYING'] },
               attempts: { lt: 5 },
@@ -161,23 +177,27 @@ export class OutboxService {
     try {
       const data = JSON.parse(event.payload) as Record<string, unknown>;
       await this.webhooks.dispatch(event.companyId, event.event, data);
-      await (this.prisma as unknown as PrismaService).outboxEvent.update({
-        where: { id: event.id },
-        data: { status: 'PROCESSED', attempts, processedAt: new Date(), lastError: null, nextAttemptAt: new Date() },
-      }).catch((e) => this.logger.warn(` outbox status update failed: ${(e as Error)?.message}`.replace(' outbox','Outbox')));
+      await this.prisma.withTenant(event.companyId, (tx) =>
+        tx.outboxEvent.updateMany({
+          where: { id: event.id, companyId: event.companyId },
+          data: { status: 'PROCESSED', attempts, processedAt: new Date(), lastError: null, nextAttemptAt: new Date() },
+        }),
+      ).catch((e) => this.logger.warn(`Outbox status update failed: ${(e as Error)?.message}`));
     } catch (err) {
       const message = (err as Error)?.message ?? 'Dispatch failed';
       const exhausted = attempts >= 5;
       this.logger.warn(`Outbox dispatch failed for ${event.event} (attempt ${attempts}): ${message}`);
-      await (this.prisma as unknown as PrismaService).outboxEvent.update({
-        where: { id: event.id },
-        data: {
-          status: exhausted ? 'EXHAUSTED' : 'RETRYING',
-          attempts,
-          lastError: message.slice(0, 1000),
-          nextAttemptAt: exhausted ? new Date() : new Date(Date.now() + OutboxService.retryDelayMs(attempts)),
-        },
-      }).catch((e) => this.logger.warn(` outbox status update failed: ${(e as Error)?.message}`.replace(' outbox','Outbox')));
+      await this.prisma.withTenant(event.companyId, (tx) =>
+        tx.outboxEvent.updateMany({
+          where: { id: event.id, companyId: event.companyId },
+          data: {
+            status: exhausted ? 'EXHAUSTED' : 'RETRYING',
+            attempts,
+            lastError: message.slice(0, 1000),
+            nextAttemptAt: exhausted ? new Date() : new Date(Date.now() + OutboxService.retryDelayMs(attempts)),
+          },
+        }),
+      ).catch((e) => this.logger.warn(`Outbox status update failed: ${(e as Error)?.message}`));
     }
   }
 }

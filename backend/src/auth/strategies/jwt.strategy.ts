@@ -20,14 +20,27 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   }
 
   async validate(payload: JwtPayload) {
-    if (payload.type !== 'tenant') throw new UnauthorizedException();
+    if (
+      payload?.type !== 'tenant' ||
+      typeof payload.sub !== 'string' ||
+      payload.sub.trim() === '' ||
+      typeof payload.companyId !== 'string' ||
+      payload.companyId.trim() === ''
+    ) {
+      throw new UnauthorizedException();
+    }
 
-    const user = await this.prisma.user.findFirst({
-      where: { id: payload.sub, companyId: payload.companyId, isActive: true },
-      include: { company: { select: { id: true, name: true, isActive: true } } },
-    });
+    const sub = payload.sub.trim();
+    const companyId = payload.companyId.trim();
 
-    if (!user || !user.company.isActive) {
+    const user = await this.prisma.withTenant(companyId, (tx) =>
+      tx.user.findFirst({
+        where: { id: sub, companyId, isActive: true },
+        include: { company: { select: { id: true, name: true, isActive: true } } },
+      }),
+    );
+
+    if (!user || !user.company?.isActive) {
       throw new UnauthorizedException('Account is inactive or company suspended');
     }
 
@@ -46,8 +59,13 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     const HEARTBEAT_MS = 2 * 60 * 1000;
     const last = (user as any).lastActiveAt as Date | null;
     if (!last || Date.now() - new Date(last).getTime() > HEARTBEAT_MS) {
-      void this.prisma.user
-        .update({ where: { id: user.id }, data: { lastActiveAt: new Date() } })
+      void this.prisma
+        .withTenant(companyId, (tx) =>
+          tx.user.updateMany({
+            where: { id: user.id, companyId },
+            data: { lastActiveAt: new Date() },
+          }),
+        )
         .catch(() => undefined);
     }
 

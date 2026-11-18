@@ -61,16 +61,88 @@ const CREDENTIALS = ['passwordHash', 'resetToken', 'verifyToken'];
 
 describe('request identity carries no credentials', () => {
   describe('JwtStrategy (tenant routes)', () => {
-    const makePrisma = (row: unknown) =>
-      ({
-        user: {
-          findFirst: jest.fn().mockResolvedValue(row),
-          update: jest.fn().mockResolvedValue(row),
-        },
-      }) as unknown as PrismaService & { user: { findFirst: jest.Mock; update: jest.Mock } };
+    const makePrisma = (row: Record<string, any> | null) => {
+      let tenant: string | null = null;
+      let rlsStrict = false;
+      const bareOps: string[] = [];
+      const txOps: string[] = [];
+      const tenants: string[] = [];
 
-    it('returns the profile with every credential stripped', async () => {
+      const findImpl = jest.fn(async (args: any, bare: boolean) => {
+        if (bare && rlsStrict) return null;
+        if (!row) return null;
+        const effectiveTenant = bare ? null : tenant;
+        if (effectiveTenant !== null && row.companyId !== effectiveTenant) return null;
+        if (args?.where?.id && row.id !== args.where.id) return null;
+        if (args?.where?.companyId && row.companyId !== args.where.companyId) return null;
+        if (args?.where?.isActive !== undefined && row.isActive !== args.where.isActive) return null;
+        return { ...row };
+      });
+      const updateManyImpl = jest.fn(async (args: any, bare: boolean) => {
+        if (bare && rlsStrict) return { count: 0 };
+        if (!row) return { count: 0 };
+        const effectiveTenant = bare ? null : tenant;
+        if (effectiveTenant !== null && row.companyId !== effectiveTenant) return { count: 0 };
+        if (args?.where?.id && row.id !== args.where.id) return { count: 0 };
+        if (args?.where?.companyId && row.companyId !== args.where.companyId) return { count: 0 };
+        Object.assign(row, args.data);
+        return { count: 1 };
+      });
+
+      const buildClient = (bare: boolean) => {
+        const sink = bare ? bareOps : txOps;
+        return {
+          user: {
+            findFirst: jest.fn(async (args: any) => {
+              sink.push('user.findFirst');
+              return findImpl(args, bare);
+            }),
+            update: jest.fn(async (_args: any) => {
+              sink.push('user.update');
+              return row;
+            }),
+            updateMany: jest.fn(async (args: any) => {
+              sink.push('user.updateMany');
+              return updateManyImpl(args, bare);
+            }),
+          },
+        };
+      };
+
+      const prisma: any = {
+        ...buildClient(true),
+        __bareOps: bareOps,
+        __txOps: txOps,
+        __tenants: tenants,
+        __updateManyCalls: () => updateManyImpl.mock.calls,
+        __enableRlsStrict: () => {
+          rlsStrict = true;
+        },
+        withTenant: jest.fn(async (companyId: string, fn: any) => {
+          if (typeof companyId !== 'string' || companyId.trim() === '') {
+            throw new Error('withTenant requires a non-empty companyId');
+          }
+          tenants.push(companyId);
+          const prev = tenant;
+          tenant = companyId;
+          try {
+            return await fn(buildClient(false));
+          } finally {
+            tenant = prev;
+          }
+        }),
+        scoped: jest.fn(async (companyId: string, txArg: any, fn: any) => {
+          if (txArg) return fn(txArg);
+          return prisma.withTenant(companyId, fn);
+        }),
+      };
+
+      return prisma as unknown as PrismaService & typeof prisma;
+    };
+
+    it('returns the profile inside withTenant under Phase 2 RLS with credentials stripped', async () => {
       const prisma = makePrisma(tenantRow());
+      prisma.__enableRlsStrict();
       const strategy = new JwtStrategy(config(), prisma);
 
       const user = (await strategy.validate({
@@ -81,22 +153,56 @@ describe('request identity carries no credentials', () => {
 
       for (const field of CREDENTIALS) expect(user).not.toHaveProperty(field);
       expect(user).not.toHaveProperty('activeSessionId');
-      // Everything a handler legitimately needs is still there.
       expect(user.id).toBe('u1');
       expect(user.companyId).toBe('co1');
       expect(user.role).toBe('DISPATCH');
       expect(user.company).toEqual({ id: 'co1', name: 'Co One', isActive: true });
+      expect(prisma.__bareOps).toEqual([]);
+      expect(prisma.__txOps).toEqual(['user.findFirst']);
+      expect(prisma.__tenants).toEqual(['co1']);
       // A fresh heartbeat must not trigger a write on every request.
-      expect(prisma.user.update).not.toHaveBeenCalled();
+      expect(prisma.__updateManyCalls()).toHaveLength(0);
     });
 
-    it('still rejects a non-tenant payload, an unknown user and a suspended company', async () => {
-      const strategy = new JwtStrategy(config(), makePrisma(tenantRow()));
-      await expect(strategy.validate({ type: 'driver', sub: 'u1' } as any)).rejects.toThrow(
-        UnauthorizedException,
-      );
+    it('stamps lastActiveAt inside withTenant when the heartbeat is stale', async () => {
+      const stale = new Date(Date.now() - 5 * 60_000);
+      const prisma = makePrisma(tenantRow({ lastActiveAt: stale }));
+      prisma.__enableRlsStrict();
+      const strategy = new JwtStrategy(config(), prisma);
+
+      await strategy.validate({ type: 'tenant', sub: 'u1', companyId: 'co1' } as any);
+      // Let fire-and-forget heartbeat resolve.
+      await new Promise((r) => setImmediate(r));
+
+      expect(prisma.__bareOps).toEqual([]);
+      expect(prisma.__txOps).toEqual(['user.findFirst', 'user.updateMany']);
+      expect(prisma.__tenants).toEqual(['co1', 'co1']);
+      expect(prisma.__updateManyCalls()[0][0].where).toEqual({ id: 'u1', companyId: 'co1' });
+    });
+
+    it('rejects missing or whitespace sub/companyId before calling withTenant', async () => {
+      const prisma = makePrisma(tenantRow());
+      const strategy = new JwtStrategy(config(), prisma);
+
+      for (const bad of [
+        { type: 'tenant', sub: 'u1' },
+        { type: 'tenant', sub: 'u1', companyId: '   ' },
+        { type: 'tenant', sub: '   ', companyId: 'co1' },
+        { type: 'driver', sub: 'u1', companyId: 'co1' },
+      ]) {
+        await expect(strategy.validate(bad as any)).rejects.toThrow(UnauthorizedException);
+      }
+      expect(prisma.__tenants).toEqual([]);
+      expect(prisma.__bareOps).toEqual([]);
+    });
+
+    it('still rejects an unknown user and a suspended company', async () => {
       await expect(
-        new JwtStrategy(config(), makePrisma(null)).validate({ type: 'tenant', sub: 'u1' } as any),
+        new JwtStrategy(config(), makePrisma(null)).validate({
+          type: 'tenant',
+          sub: 'u1',
+          companyId: 'co1',
+        } as any),
       ).rejects.toThrow(UnauthorizedException);
       await expect(
         new JwtStrategy(
