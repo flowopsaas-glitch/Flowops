@@ -25,7 +25,10 @@ vi.mock("react-signature-canvas", async () => {
       React.useImperativeHandle(ref, () => ({
         isEmpty: () => h.sigEmpty,
         clear: () => undefined,
-        getTrimmedCanvas: () => ({
+        getCanvas: () => ({
+          width: 0,
+          height: 0,
+          getContext: () => null,
           toDataURL: () => "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
         }),
       }));
@@ -90,6 +93,7 @@ describe("DriverManifest POD submission", () => {
     await waitFor(() =>
       expect(h.showToast).toHaveBeenCalledWith("Waybill status does not allow delivery yet.", "error"),
     );
+    expect(screen.getByRole("alert").textContent).toContain("Waybill status does not allow delivery yet.");
     expect(getPodQueue()).toHaveLength(0);
     expect(h.navigate).not.toHaveBeenCalled();
     expect(screen.getByTestId("sig-canvas")).toBeTruthy();
@@ -104,6 +108,7 @@ describe("DriverManifest POD submission", () => {
     fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
 
     expect(h.showToast).toHaveBeenCalledWith("Enter who received the parcel.", "error");
+    expect(screen.getByRole("alert").textContent).toContain("Enter who received the parcel.");
     expect(h.post).not.toHaveBeenCalled();
     expect(getPodQueue()).toHaveLength(0);
   });

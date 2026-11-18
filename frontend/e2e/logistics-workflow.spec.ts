@@ -197,25 +197,47 @@ test.describe("Core logistics frontend workflows (E2E)", () => {
     });
 
     await page.addInitScript(() => {
-      (window as unknown as { __printedHtml?: string }).__printedHtml = "";
-      window.open = (() => ({
-        document: {
-          open: () => undefined,
-          write: (html: string) => {
-            (window as unknown as { __printedHtml?: string }).__printedHtml = html;
-          },
-          close: () => undefined,
-        },
-        focus: () => undefined,
-        print: () => undefined,
-      })) as unknown as typeof window.open;
+      const state = window as unknown as { __printedHtml?: string };
+      state.__printedHtml = "";
+      const captureFrame = (node: unknown) => {
+        if (node instanceof HTMLIFrameElement && node.getAttribute("aria-hidden") === "true") {
+          const html = node.getAttribute("srcdoc") || node.srcdoc || "";
+          if (html) state.__printedHtml = html;
+        }
+      };
+      const obs = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (const node of m.addedNodes) captureFrame(node);
+          if (m.type === "attributes") captureFrame(m.target);
+        }
+      });
+      const start = () => {
+        if (document.body) {
+          obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["srcdoc"] });
+        }
+      };
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", start, { once: true });
+      } else {
+        start();
+      }
     });
 
     await page.goto("/manifests");
     await expect(page.getByText("MAN-00404")).toBeVisible();
     await page.getByRole("button", { name: "Print manifest MAN-00404" }).click();
 
-    await expect(page.getByRole("alert")).toBeVisible();
+    await expect(page.getByRole("alert")).toBeVisible({ timeout: 15000 });
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const winHtml = (window as unknown as { __printedHtml?: string }).__printedHtml ?? "";
+          if (winHtml) return winHtml;
+          const frame = document.querySelector('iframe[aria-hidden="true"]') as HTMLIFrameElement | null;
+          return frame?.getAttribute("srcdoc") || frame?.srcdoc || "";
+        }),
+      )
+      .toContain("failed to load waybill list");
     const html = await page.evaluate(() => (window as unknown as { __printedHtml?: string }).__printedHtml ?? "");
     expect(html).toContain("failed to load waybill list");
     expect(html).not.toContain("(no waybills on manifest)");
@@ -303,19 +325,19 @@ test.describe("Core logistics frontend workflows (E2E)", () => {
     if (box) {
       await page.mouse.move(box.x + 20, box.y + 20);
       await page.mouse.down();
-      await page.mouse.move(box.x + 120, box.y + 60);
+      await page.mouse.move(box.x + 120, box.y + 60, { steps: 6 });
       await page.mouse.up();
     }
 
-    // First submit gets 422 -> must stay on page with inline error and ZERO offline queue entries
+    // First submit gets 422 -> must stay on page with persistent inline alert and ZERO offline queue entries
     await page.getByRole("button", { name: /Confirm & Complete/i }).click();
-    await expect(page.getByText("Waybill status does not allow delivery yet.")).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText("Waybill status does not allow delivery yet.");
     await expect(page).toHaveURL(/\/driver\/manifest\/wb-drv-1/);
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem("flowops_pod_queue") || "[]"))).toHaveLength(0);
 
-    // Second submit gets 503 -> transient outage, queues offline and navigates to /driver/portal
+    // Second submit gets 503 -> transient outage, retries and queues offline, then navigates to /driver/portal
     await page.getByRole("button", { name: /Confirm & Complete/i }).click();
-    await expect(page).toHaveURL(/\/driver\/portal/, { timeout: 10000 });
+    await expect(page).toHaveURL(/\/driver\/portal/, { timeout: 15000 });
     const queued = await page.evaluate(() => JSON.parse(localStorage.getItem("flowops_pod_queue") || "[]"));
     expect(queued).toHaveLength(1);
     expect(queued[0]).toMatchObject({ waybillId: "wb-drv-1", recipient: "Zanele Dlamini" });

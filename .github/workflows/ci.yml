@@ -918,14 +918,30 @@ jobs:
 
       - name: Prepare database, RLS split roles, and backend build
         working-directory: backend
+        shell: bash
         env:
           DATABASE_URL: postgresql://flowops_test:test_password@localhost:5432/flowops_test
         run: |
-          npm run prisma:validate
-          npx prisma generate
-          npx prisma migrate deploy
-          node scripts/seed-fullstack-e2e.mjs
-          npm run build
+          set -o pipefail
+          {
+            npm run prisma:validate
+            npx prisma generate
+            npx prisma migrate deploy
+            node scripts/seed-fullstack-e2e.mjs
+            npm run build
+          } 2>&1 | tee fullstack-prepare.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            node -e '
+              const fs = require("fs");
+              const esc = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+              const tail = fs.existsSync("fullstack-prepare.log")
+                ? fs.readFileSync("fullstack-prepare.log", "utf8").trim().split("\n").slice(-35).join("\n")
+                : "";
+              if (tail) console.log("::error::" + esc("Full-stack E2E prepare step failed (ci/fullstack-e2e-log):\n" + tail));
+            '
+            exit "$status"
+          fi
 
       - name: Cache Playwright browsers
         id: playwright-cache
@@ -1003,7 +1019,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ ! -f backend/fullstack-backend.log ] && [ ! -f backend/fullstack-playwright.log ]; then
+          if [ ! -f backend/fullstack-prepare.log ] && [ ! -f backend/fullstack-backend.log ] && [ ! -f backend/fullstack-playwright.log ]; then
             echo "No live E2E logs were written - nothing to publish."
             exit 0
           fi
@@ -1012,6 +1028,7 @@ jobs:
           git checkout --detach
           git checkout -B ci/fullstack-e2e-log
           mkdir -p ci/logs
+          [ -f backend/fullstack-prepare.log ] && cp backend/fullstack-prepare.log ci/logs/fullstack-prepare.log || true
           [ -f backend/fullstack-backend.log ] && cp backend/fullstack-backend.log ci/logs/fullstack-backend.log || true
           [ -f backend/fullstack-playwright.log ] && cp backend/fullstack-playwright.log ci/logs/fullstack-playwright.log || true
           git add -f ci/logs/
@@ -1024,6 +1041,7 @@ jobs:
         with:
           name: fullstack-e2e-artifacts
           path: |
+            backend/fullstack-prepare.log
             backend/fullstack-backend.log
             backend/fullstack-playwright.log
             frontend/playwright-report/

@@ -8,6 +8,7 @@ import { useToast } from "../../components/toast-context";
 import SignatureCanvas from 'react-signature-canvas';
 import BarcodeScanner from '../../components/BarcodeScanner';
 import { compressPodPhoto, queuePod, registerPodAutoSync } from '../../lib/offlinePod';
+import { trimSignatureCanvas } from '../../lib/signatureCanvas';
 import { errorMessageOf } from '../../components/patterns/errorMessage';
 import LanguageSwitcher from '../../components/LanguageSwitcher';
 import '../../i18n';
@@ -57,6 +58,7 @@ export default function DriverManifest() {
   const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
   const [codConfirmed, setCodConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Flush any deliveries captured offline as soon as we're back online.
@@ -113,6 +115,7 @@ export default function DriverManifest() {
    *  background so the waybill status can advance before the driver signs. */
   const handleOpenSignature = useCallback(() => {
     void triggerGeofence();   // non-blocking
+    setSubmitError(null);
     setShowSig(true);
   }, [triggerGeofence]);
 
@@ -154,21 +157,28 @@ export default function DriverManifest() {
 
   const submitPOD = async () => {
     if (submitting) return;
+    setSubmitError(null);
     if (requiresCodConfirm && !codConfirmed) {
-      showToast(`Confirm COD collection (${formatMoney(Number(job.codAmount) || 0, tenantCurrency())}) before handover.`, "error");
+      const msg = `Confirm COD collection (${formatMoney(Number(job.codAmount) || 0, tenantCurrency())}) before handover.`;
+      setSubmitError(msg);
+      showToast(msg, "error");
       return;
     }
     if (!recipientName.trim()) {
-      showToast("Enter who received the parcel.", "error");
+      const msg = "Enter who received the parcel.";
+      setSubmitError(msg);
+      showToast(msg, "error");
       return;
     }
-    if (sigPad.current?.isEmpty()) {
-      showToast(t('signature_required'), "error");
+    if (!sigPad.current || sigPad.current.isEmpty()) {
+      const msg = t('signature_required');
+      setSubmitError(msg);
+      showToast(msg, "error");
       return;
     }
 
     setSubmitting(true);
-    const canvas = sigPad.current.getTrimmedCanvas();
+    const canvas = trimSignatureCanvas(sigPad.current.getCanvas());
     const signatureDataUrl: string = canvas.toDataURL("image/png");
     const waybillNumber = job.trackingNumber ?? job.waybillNumber ?? String(id);
 
@@ -234,7 +244,9 @@ export default function DriverManifest() {
         navigate('/driver/portal');
       } else {
         // 4xx validation / conflict / custody rejection → show inline immediately.
-        showToast(errorMessageOf(err), "error");
+        const msg = errorMessageOf(err);
+        setSubmitError(msg);
+        showToast(msg, "error");
       }
     } finally {
       setSubmitting(false);
@@ -381,7 +393,10 @@ export default function DriverManifest() {
              <button
                type="button"
                aria-label="Close signature overlay"
-               onClick={() => setShowSig(false)}
+               onClick={() => {
+                 setSubmitError(null);
+                 setShowSig(false);
+               }}
                className="p-3 bg-white/5 rounded-full text-white"
              >
                <X size={20}/>
@@ -442,9 +457,19 @@ export default function DriverManifest() {
             <SignatureCanvas
               ref={sigPad}
               penColor="black"
+              clearOnResize={false}
               canvasProps={{ className: 'w-full h-full' }}
             />
           </div>
+
+          {submitError && (
+            <div
+              role="alert"
+              className="mt-4 rounded-2xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-sm font-semibold text-rose-200"
+            >
+              {submitError}
+            </div>
+          )}
 
           <button
             onClick={submitPOD}

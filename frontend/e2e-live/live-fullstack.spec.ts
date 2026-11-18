@@ -43,7 +43,7 @@ test.describe("Live full-stack browser-to-Postgres logistics E2E", () => {
     await page.getByRole("button", { name: /Billing & AI/i }).click();
     await expect(page.getByText(/Contract Tariff Applied:/i)).toBeVisible({ timeout: 15000 });
     await expect(page.getByText("ACME-CORRIDOR", { exact: true })).toBeVisible();
-    await expect(page.getByText(/R182\.50/).first()).toBeVisible();
+    await expect(page.getByText(/R\s*182[.,]50/).first()).toBeVisible();
 
     // Save Draft -> real POST /api/v1/waybills persisted in PostgreSQL 16 under flowops_app (strict=on)
     const savePromise = page.waitForResponse(
@@ -62,7 +62,7 @@ test.describe("Live full-stack browser-to-Postgres logistics E2E", () => {
     const assignPromise = page.waitForResponse(
       (res) => res.url().includes("/assign") && res.request().method() === "POST" && res.status() < 400,
     );
-    await page.getByRole("button", { name: /Manual Assign/i }).first().click();
+    await page.getByRole("button", { name: /Assign Sipho LiveDriver|Manual Assign/i }).first().click();
     await assignPromise;
     await expect(page.getByText(/Assigned /i).first()).toBeVisible({ timeout: 10000 });
 

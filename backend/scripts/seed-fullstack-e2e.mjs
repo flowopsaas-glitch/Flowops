@@ -89,7 +89,6 @@ try {
       role: 'ADMIN',
       emailVerified: true,
       companyId: company.id,
-      branchId: branch.id,
     },
   });
 
@@ -101,7 +100,6 @@ try {
       role: 'DISPATCH',
       emailVerified: true,
       companyId: company.id,
-      branchId: branch.id,
     },
   });
 
