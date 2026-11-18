@@ -18,6 +18,7 @@
 //                SUPERSEDED. That is NOT a confirmation, and the UI must show
 //                it as such rather than letting the badge go to zero.
 import api from './api';
+import { getStoredDriver } from './auth';
 import {
   getPendingMutations, markMutationTried, markRejected, pendingCount, removeMutation,
 } from './offlineDB';
@@ -47,8 +48,14 @@ export async function flushOutbox(): Promise<void> {
   if (!navigator.onLine) return;
   flushing = true;
   try {
+    const activeDriverId = getStoredDriver()?.id;
     const pending = await getPendingMutations();
     for (const m of pending) {
+      // Never replay Driver A's offline work under Driver B's token on a shared device.
+      if (m.driverId && activeDriverId && m.driverId !== activeDriverId) {
+        await markMutationTried(m.id, 'Queued by another driver account');
+        continue;
+      }
       try {
         await api.post(m.url, m.body, { headers: { 'X-Idempotency-Key': m.id } });
         await removeMutation(m.id);      // confirmed on the server
@@ -59,7 +66,15 @@ export async function flushOutbox(): Promise<void> {
         // no. 401 is excluded — the api interceptor already tried a silent
         // token refresh, and a session that cannot be refreshed must not
         // silently discard field work.
-        const permanent = status === 400 || status === 404 || status === 409 || status === 422;
+        const permanent =
+          status === 400 ||
+          status === 403 ||
+          status === 404 ||
+          status === 409 ||
+          status === 410 ||
+          status === 413 ||
+          status === 415 ||
+          status === 422;
         if (permanent) {
           await markRejected(m.id, {
             status,

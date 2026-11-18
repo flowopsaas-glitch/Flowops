@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { formatMoney } from "../lib/currency";
 import { Sparkles, Send, Loader2, Bot } from "lucide-react";
 import { useToast } from "../components/toast-context";
 import { cn } from "../lib/utils";
@@ -155,7 +156,7 @@ function AnswerCard({ a }: { a: CopilotAnswer }) {
 }
 
 function formatValue(v: number, unit: string) {
-  if (unit === "currency") return `R${Number(v).toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  if (unit === "currency") return formatMoney(v, window.__FLOWOPS_CURRENCY__ ?? "ZAR");
   if (unit === "percent") return `${v}%`;
   return Number(v).toLocaleString();
 }
@@ -164,7 +165,7 @@ const PALETTE = ["#38bdf8", "#a78bfa", "#34d399", "#f472b6", "#fbbf24", "#f87171
 
 function Chart({ chart, unit }: { chart: CopilotChart; unit?: string | null }) {
   const max = Math.max(...chart.values, 1);
-  const fmt = (n: number) => (unit === "currency" ? `R${Math.round(n).toLocaleString()}` : n.toLocaleString());
+  const fmt = (n: number) => (unit === "currency" ? formatMoney(Math.round(n), window.__FLOWOPS_CURRENCY__ ?? "ZAR") : n.toLocaleString());
 
   if (chart.type === "donut") {
     const total = chart.values.reduce((s, v) => s + v, 0) || 1;

@@ -10,8 +10,10 @@ import api, {
   getToken,
   isTenantMode,
   setLoginMode,
+  setRefreshToken,
   setToken,
 } from "../api/client";
+import { getRefreshToken } from "../lib/session";
 
 /** Login modes the backend distinguishes between. */
 export type LoginMode = "tenant" | "owner";
@@ -94,8 +96,11 @@ export type AuthContextValue = {
 
 
 type LoginResponse = {
+  access_token?: string;
   accessToken?: string;
   token?: string;
+  refresh_token?: string;
+  refreshToken?: string;
   user?: User;
 } & Partial<User>;
 
@@ -145,11 +150,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       mode,
     });
 
-    const token = data.accessToken ?? data.token;
+    const token = data.access_token ?? data.accessToken ?? data.token;
     if (!token) {
       throw new Error("Login response did not contain an access token");
     }
     setToken(token);
+    setRefreshToken(data.refresh_token ?? data.refreshToken ?? null);
     setLoginMode(mode);
 
     // The backend sometimes returns `{ user }`, sometimes the user fields are
@@ -169,10 +175,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
-    void api.post("/auth/logout").finally(() => {
-      clearClientSession();
-      setUser(null);
-    });
+    const token = getToken();
+    const refreshToken = getRefreshToken();
+    // Snapshot credentials before wiping client session synchronously so
+    // navigation to /login never races with a lingering in-memory token.
+    clearClientSession();
+    setUser(null);
+    void api
+      .post(
+        "/auth/logout",
+        refreshToken ? { refreshToken } : {},
+        token ? { headers: { Authorization: `Bearer ${token}` } } : undefined,
+      )
+      .catch(() => undefined);
   }, []);
 
   const value: AuthContextValue = {

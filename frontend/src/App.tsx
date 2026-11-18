@@ -292,6 +292,9 @@ export default function App() {
               <Route path="/owner/audit" element={<OwnerAudit />} />
               <Route path="/owner/intel" element={<CompetitiveIntelligence />} />
               <Route path="/owner/observatory" element={<Observatory />} />
+              <Route path="/owner/approvals" element={<AdminApprovalDashboard />} />
+              {/* Approval queue is owner-only (@OwnerOnly / OwnerAuthGuard on backend). Keep /admin/approvals here under OwnerRoute so bookmarked URLs keep working for owners and never expose a broken 401 page to tenants. */}
+              <Route path="/admin/approvals" element={<AdminApprovalDashboard />} />
             </Route>
           </Route>
 
@@ -391,9 +394,9 @@ export default function App() {
               <Route path="/ask" element={<RequirePermission perm="copilot"><RequireFeature feature="copilot" name="Ask FlowOps"><AskFlowOps /></RequireFeature></RequirePermission>} />
               <Route path="/copilot" element={<RequirePermission perm="copilot"><RequireFeature feature="copilot" name="Ask FlowOps"><AskFlowOps /></RequireFeature></RequirePermission>} />
               <Route path="/support" element={<RequireFeature feature="aiSupportAgent" name="AI Support Agent"><SupportAgent /></RequireFeature>} />
-              <Route path="/couriers" element={<RequireFeature feature="courierManagement" name="Courier Management"><CourierManagement /></RequireFeature>} />
-              <Route path="/logistics-analytics" element={<RequireFeature feature="logisticsAnalytics" name="Logistics Analytics"><LogisticsAnalytics /></RequireFeature>} />
-              <Route path="/commercial-analytics" element={<RequireFeature feature="commercialAnalytics" name="Commercial Analytics"><CommercialAnalytics /></RequireFeature>} />
+              <Route path="/couriers" element={<RequirePermission perm="couriers"><RequireFeature feature="courierManagement" name="Courier Management"><CourierManagement /></RequireFeature></RequirePermission>} />
+              <Route path="/logistics-analytics" element={<RequirePermission perm="logisticsAnalytics"><RequireFeature feature="logisticsAnalytics" name="Logistics Analytics"><LogisticsAnalytics /></RequireFeature></RequirePermission>} />
+              <Route path="/commercial-analytics" element={<RequirePermission perm="commercialAnalytics"><RequireFeature feature="commercialAnalytics" name="Commercial Analytics"><CommercialAnalytics /></RequireFeature></RequirePermission>} />
               <Route path="/fleet-intelligence" element={<RequirePermission perm="fleetIntelligence"><FleetIntelligence /></RequirePermission>} />
               <Route path="/safety-zones" element={<RequirePermission perm="safetyZones"><SafetyZones /></RequirePermission>} />
               <Route path="/trip-legs" element={<RequirePermission perm="tripLegs"><TripLegsBoard /></RequirePermission>} />
@@ -451,16 +454,16 @@ export default function App() {
                   </RequirePermission>
                 }
               />
-              <Route path="/wms" element={<RequireFeature feature="warehouseManagement" name="Warehouse Management"><WarehouseManagement /></RequireFeature>} />
-              <Route path="/wms/cross-dock" element={<RequireFeature feature="warehouseManagement" name="Cross-Docking"><WmsCrossDocking /></RequireFeature>} />
-              <Route path="/wms/waves" element={<RequireFeature feature="warehouseManagement" name="Wave Planning"><WmsWavePlanning /></RequireFeature>} />
-              <Route path="/wms/slotting" element={<RequireFeature feature="warehouseManagement" name="AI Slotting"><WmsAISlotting /></RequireFeature>} />
-              <Route path="/wms/scan" element={<RequireFeature feature="warehouseManagement" name="Barcode Scan"><WmsBarcodeScan /></RequireFeature>} />
+              <Route path="/wms" element={<RequirePermission perm="warehouseManagement"><RequireFeature feature="warehouseManagement" name="Warehouse Management"><WarehouseManagement /></RequireFeature></RequirePermission>} />
+              <Route path="/wms/cross-dock" element={<RequirePermission perm="warehouseManagement"><RequireFeature feature="warehouseManagement" name="Cross-Docking"><WmsCrossDocking /></RequireFeature></RequirePermission>} />
+              <Route path="/wms/waves" element={<RequirePermission perm="warehouseManagement"><RequireFeature feature="warehouseManagement" name="Wave Planning"><WmsWavePlanning /></RequireFeature></RequirePermission>} />
+              <Route path="/wms/slotting" element={<RequirePermission perm="warehouseManagement"><RequireFeature feature="warehouseManagement" name="AI Slotting"><WmsAISlotting /></RequireFeature></RequirePermission>} />
+              <Route path="/wms/scan" element={<RequirePermission perm="warehouseManagement"><RequireFeature feature="warehouseManagement" name="Barcode Scan"><WmsBarcodeScan /></RequireFeature></RequirePermission>} />
               {/* Process Control: versioned standards + execution evidence, and the governed
                   product/variant/SKU master data that receipt validation depends on. Both are
                   feature-flagged off by default and render an explicit "switched off" state. */}
-              <Route path="/process-book" element={<RequireFeature feature="warehouseManagement" name="Process Book"><ProcessBookPage /></RequireFeature>} />
-              <Route path="/product-master" element={<RequireFeature feature="warehouseManagement" name="Product Master"><ProductMasterPage /></RequireFeature>} />
+              <Route path="/process-book" element={<RequirePermission perm="processControl"><RequireFeature feature="warehouseManagement" name="Process Book"><ProcessBookPage /></RequireFeature></RequirePermission>} />
+              <Route path="/product-master" element={<RequirePermission perm="productMaster"><RequireFeature feature="warehouseManagement" name="Product Master"><ProductMasterPage /></RequireFeature></RequirePermission>} />
               <Route path="/carriers" element={<RequirePermission perm="rateCards"><CarrierManagement /></RequirePermission>} />
               <Route path="/ai/control-tower" element={<RequirePermission perm="aiControlTower"><RequireFeature feature="aiControlTower" name="AI Control Tower"><AIControlTower /></RequireFeature></RequirePermission>} />
               <Route path="/depots" element={<RequirePermission perm="driverDispatch"><DepotsPage /></RequirePermission>} />
@@ -469,7 +472,6 @@ export default function App() {
                   The route did not, so anyone who typed the URL saw ESG &
                   Carbon regardless of their permissions. */}
               <Route path="/esg" element={<RequirePermission perm="driverDispatch"><EsgDashboard /></RequirePermission>} />
-              <Route path="/admin/approvals" element={<RequirePermission adminOnly><AdminApprovalDashboard /></RequirePermission>} />
               <Route path="/forwarding/sars-edi" element={<RequirePermission adminOnly><RequireFeature feature="freightForwarding" name="SARS EDI Setup"><SarsEdiSetup /></RequireFeature></RequirePermission>} />
               <Route path="/settings" element={<RequirePermission perm="settings"><SettingsPage /></RequirePermission>} />
               <Route path="/settings/branding" element={<RequirePermission perm="settings"><BrandingSettings /></RequirePermission>} />

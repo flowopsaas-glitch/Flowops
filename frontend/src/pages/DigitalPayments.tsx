@@ -173,7 +173,7 @@ export default function DigitalPayments() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
           <div className="bg-[#0a1628] rounded-2xl border border-white/10 p-6 w-full max-w-lg space-y-4">
             <h2 className="text-lg font-bold text-white">Create Payment</h2>
-            <input type="number" className="w-full px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-white placeholder-white/30 outline-none" placeholder="Amount (ZAR)" value={form.amount} onChange={e => setForm({ ...form, amount: e.target.value })} />
+            <input type="number" className="w-full px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-white placeholder-white/30 outline-none" placeholder={`Amount (${tenantCurrency()})`} value={form.amount} onChange={e => setForm({ ...form, amount: e.target.value })} />
             <select className="w-full px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-white/70 outline-none" value={form.method} onChange={e => setForm({ ...form, method: e.target.value as PaymentMethod })}>
               <option value="CARD">Card</option>
               <option value="EFT">EFT</option>

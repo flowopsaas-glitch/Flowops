@@ -1,5 +1,7 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { PromptDialog } from "../components/patterns";
+import { formatMoney } from "../lib/currency";
 import { useDismissOnEscape } from "../components/patterns/useDismissOnEscape";
 import {
   Calculator, Sparkles, FileMinus, FilePlus, ScrollText, Layers, Percent,
@@ -28,7 +30,7 @@ import {
 const glassCard = (c?: string) =>
   cn("rounded-2xl border border-white/10 bg-white/5 backdrop-blur-xl shadow-xl fx-lift", c);
 const money = (n?: number | null) =>
-  `R${Number(n ?? 0).toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  formatMoney(n ?? 0, window.__FLOWOPS_CURRENCY__ ?? "ZAR");
 const pretty = (s: string) => s.replace(/_/g, " ").toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
 const thisMonth = () => new Date().toISOString().slice(0, 7);
 
@@ -234,6 +236,7 @@ function CreditNotesTab() {
   const [rows, setRows] = useState<CreditNote[]>([]);
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState(false);
+  const [applyTarget, setApplyTarget] = useState<CreditNote | null>(null);
 
   const load = useCallback(() => (async () => {
     try { setRows(await listCreditNotes()); }
@@ -247,14 +250,17 @@ function CreditNotesTab() {
     catch (e) { showToast(errorMessageOf(e) || "Action failed", "error"); }
   }
 
-  function onApply(cn: CreditNote) {
-    const amtStr = window.prompt(`Apply how much of ${cn.number}? (remaining ${money(cn.total - cn.appliedAmount)})`,
-      String(cn.total - cn.appliedAmount));
-    if (amtStr == null) return;
+  function submitApply(amtStr: string, invoiceIdStr?: string) {
+    if (!applyTarget) return;
     const amount = Number(amtStr);
-    if (!amount || amount <= 0) { showToast("Enter a valid amount", "error"); return; }
-    const invoiceId = window.prompt("Invoice id to offset against (optional):", cn.invoiceId ?? "") || undefined;
-    void act(() => applyCreditNote(cn.id, { amount, invoiceId }), `${cn.number} applied`);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      showToast("Enter a valid positive amount", "error");
+      return;
+    }
+    const target = applyTarget;
+    setApplyTarget(null);
+    const invoiceId = invoiceIdStr?.trim() || undefined;
+    void act(() => applyCreditNote(target.id, { amount, invoiceId }), `${target.number} applied`);
   }
 
   return (
@@ -272,12 +278,28 @@ function CreditNotesTab() {
         renderActions={(cn) => (
           <>
             {cn.status === "DRAFT" && <ActBtn onClick={() => void act(() => issueCreditNote(cn.id), `${cn.number} issued`)}>Issue</ActBtn>}
-            {cn.status === "ISSUED" && <ActBtn tone="ok" onClick={() => onApply(cn)}>Apply</ActBtn>}
+            {cn.status === "ISSUED" && <ActBtn tone="ok" onClick={() => setApplyTarget(cn)}>Apply</ActBtn>}
             {cn.status !== "APPLIED" && cn.status !== "VOID" && <ActBtn tone="bad" onClick={() => void act(() => voidCreditNote(cn.id), `${cn.number} voided`)}>Void</ActBtn>}
           </>
         )}
       />
       {open && <NoteModal kind="credit" onClose={() => setOpen(false)} onCreated={() => { setOpen(false); void load(); }} />}
+      <PromptDialog
+        open={!!applyTarget}
+        onOpenChange={(v) => { if (!v) setApplyTarget(null); }}
+        title={applyTarget ? `Apply credit note ${applyTarget.number}` : ""}
+        description={applyTarget ? `Remaining balance: ${money(applyTarget.total - applyTarget.appliedAmount)}` : undefined}
+        label="Amount to apply"
+        inputType="number"
+        defaultValue={applyTarget ? String(applyTarget.total - applyTarget.appliedAmount) : ""}
+        secondaryField={{
+          label: "Invoice ID to offset against (optional)",
+          defaultValue: applyTarget?.invoiceId ?? "",
+          optional: true,
+        }}
+        confirmLabel="Apply Credit Note"
+        onSubmit={submitApply}
+      />
     </div>
   );
 }

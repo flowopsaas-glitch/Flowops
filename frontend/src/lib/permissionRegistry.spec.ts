@@ -200,4 +200,25 @@ describe("permission registry", () => {
       "ADMIN", "COMPANY_ADMIN", "MANAGER", "DISPATCH", "WAREHOUSE", "DRIVER",
     ]);
   });
+
+  it("mirrors the backend role sets for Enterprise feature routes", () => {
+    expect(PERMISSION_REGISTRY.find((p) => p.key === "couriers")!.roles).toEqual([
+      "ADMIN", "COMPANY_ADMIN", "MANAGER",
+    ]);
+    expect(PERMISSION_REGISTRY.find((p) => p.key === "logisticsAnalytics")!.roles).toEqual([
+      "ADMIN", "COMPANY_ADMIN", "MANAGER", "VIEWER",
+    ]);
+    expect(PERMISSION_REGISTRY.find((p) => p.key === "commercialAnalytics")!.roles).toEqual([
+      "ADMIN", "COMPANY_ADMIN", "MANAGER", "VIEWER",
+    ]);
+    expect(PERMISSION_REGISTRY.find((p) => p.key === "warehouseManagement")!.roles).toEqual([
+      "ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE", "DISPATCH",
+    ]);
+    expect(PERMISSION_REGISTRY.find((p) => p.key === "processControl")!.roles).toEqual([
+      "ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE", "DISPATCH", "AGENT",
+    ]);
+    expect(PERMISSION_REGISTRY.find((p) => p.key === "productMaster")!.roles).toEqual([
+      "ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE",
+    ]);
+  });
 });

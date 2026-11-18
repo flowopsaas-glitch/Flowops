@@ -14,9 +14,11 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { api, getToken } from "../api/client";
+import { api, apiFetchText } from "../api/client";
 import { exportCsv, csvFilename } from "../lib/exportCsv";
 import { buildInvoiceCreatePayload } from "../lib/invoiceCreatePayload";
+import { formatMoney } from "../lib/currency";
+import { errorMessageOf } from "../components/patterns/errorMessage";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -74,7 +76,7 @@ function StatusBadge({ status }: { status: string }) {
 }
 
 function money(v?: number | null) {
-  return `ZAR ${(v ?? 0).toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return formatMoney(v ?? 0, window.__FLOWOPS_CURRENCY__ ?? "ZAR");
 }
 
 // ── Create Invoice modal ───────────────────────────────────────────────────
@@ -243,6 +245,7 @@ export default function Invoices() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -252,6 +255,7 @@ export default function Invoices() {
   const statusFilter = (searchParams.get("status") || "").toUpperCase() as InvoiceStatus | "";
 
   const load = useCallback(() => (async () => {
+    setLoadError(null);
     try {
       const [invRes, metRes] = await Promise.allSettled([
         api.get("/invoices"),
@@ -261,6 +265,8 @@ export default function Invoices() {
         const data = invRes.value as unknown as { data?: Invoice[] } | Invoice[];
         const arr = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : []);
         setInvoices(arr);
+      } else {
+        setLoadError(errorMessageOf(invRes.reason));
       }
       if (metRes.status === "fulfilled") {
         const m = metRes.value as unknown as { data?: Metrics } | Metrics;
@@ -285,27 +291,40 @@ export default function Invoices() {
 
   const markPaid = async (id: string) => {
     setBusy(id);
+    setLoadError(null);
     try {
       await api.post(`/invoices/${id}/mark-paid`, {});
       await load();
+    } catch (e: unknown) {
+      setLoadError(errorMessageOf(e));
     } finally {
       setBusy(null);
     }
   };
 
-  const printInvoice = (id: string) => {
-    // Open the print-HTML endpoint in a new tab — the page auto-triggers print
-    const base = (import.meta.env.VITE_API_URL ?? "/api/v1") as string;
-    const token = getToken();
-    const url = `${base}/invoices/${id}/print-html${token ? `?t=${encodeURIComponent(token)}` : ""}`;
-    window.open(url, "_blank", "noopener,noreferrer");
+  const printInvoice = async (id: string) => {
+    setBusy(`print-${id}`);
+    setLoadError(null);
+    try {
+      const html = await apiFetchText(`/invoices/${id}/print-html`);
+      const blobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+      window.open(blobUrl, "_blank", "noopener,noreferrer");
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    } catch (e: unknown) {
+      setLoadError(errorMessageOf(e));
+    } finally {
+      setBusy(null);
+    }
   };
 
   const sendInvoice = async (id: string) => {
     setBusy(`send-${id}`);
+    setLoadError(null);
     try {
       await api.patch(`/invoices/${id}`, { status: "SENT", sentAt: new Date().toISOString() });
       await load();
+    } catch (e: unknown) {
+      setLoadError(errorMessageOf(e));
     } finally {
       setBusy(null);
     }
@@ -376,7 +395,7 @@ export default function Invoices() {
                   { key: "status",        label: "Status"     },
                   { key: "subtotal",      label: "Subtotal"   },
                   { key: "tax",           label: "Tax"        },
-                  { key: "total",         label: "Total ZAR"  },
+                  { key: "total",         label: `Total (${window.__FLOWOPS_CURRENCY__ ?? "ZAR"})` },
                   { key: "due",           label: "Due Date"   },
                   { key: "paid",          label: "Paid At"    },
                   { key: "created",       label: "Created"    },
@@ -393,6 +412,13 @@ export default function Invoices() {
           </div>
         </div>
       </div>
+
+      {loadError && (
+        <div role="alert" className="flex items-center justify-between gap-2 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+          <span>{loadError}</span>
+          <button type="button" onClick={() => void load()} className="font-bold underline shrink-0">Retry</button>
+        </div>
+      )}
 
       {/* Auto-generate result banner */}
       {genMsg && (

@@ -1,5 +1,6 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
 import { useCallback, useEffect, useState } from "react";
+import { PromptDialog } from "../../components/patterns";
 import { CheckCircle2, XCircle, Loader2, ArrowUpCircle, RefreshCw, Clock } from "lucide-react";
 import { api } from "../../api/client";
 
@@ -43,6 +44,7 @@ export default function OwnerUpgradeRequests() {
   const [rows, setRows] = useState<UpgradeRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  const [declineId, setDeclineId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(() => (async () => {
@@ -75,11 +77,14 @@ export default function OwnerUpgradeRequests() {
     }
   };
 
-  const decline = async (id: string) => {
-    const reason = window.prompt("Reason for declining (optional — shown to the tenant):") ?? undefined;
-    setBusy(id);
+  const confirmDecline = async (reason: string) => {
+    if (!declineId) return;
+    setBusy(declineId);
     try {
-      await api.post(`/owner/plan-upgrade-requests/${id}/decline`, { reason });
+      await api.post(`/owner/plan-upgrade-requests/${declineId}/decline`, {
+        reason: reason || undefined,
+      });
+      setDeclineId(null);
       await load();
     } catch (e) {
       setError(errorMessageOf(e) || "Could not decline.");
@@ -165,7 +170,7 @@ export default function OwnerUpgradeRequests() {
                       Approve
                     </button>
                     <button
-                      onClick={() => decline(r.id)}
+                      onClick={() => setDeclineId(r.id)}
                       disabled={busy === r.id}
                       className="inline-flex items-center gap-2 rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 py-2 text-sm font-bold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
                     >
@@ -212,6 +217,20 @@ export default function OwnerUpgradeRequests() {
           </div>
         </div>
       )}
+
+      <PromptDialog
+        open={!!declineId}
+        onOpenChange={(open) => { if (!open) setDeclineId(null); }}
+        title="Decline plan upgrade request"
+        description="Optional reason shown to the tenant on their billing page."
+        label="Reason for declining (optional)"
+        placeholder="e.g. Outstanding invoice balance"
+        optional
+        tone="destructive"
+        confirmLabel="Decline Request"
+        busy={!!declineId && busy === declineId}
+        onSubmit={confirmDecline}
+      />
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import React, {useCallback,  useEffect, useMemo, useState } from "react";
+import { currencySymbol } from "../lib/currency";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Truck,
@@ -445,7 +446,7 @@ export default function Collections() {
                         palletCount !== "0" && `Pallets: ${palletCount}`,
                         weightKg && `Weight: ${weightKg}kg`,
                         `Service: ${serviceLevel}`,
-                        `Payment: ${paymentType}${paymentType === 'COD' && codAmount ? ` R${codAmount}` : ''}`,
+                        `Payment: ${paymentType}${paymentType === 'COD' && codAmount ? ` ${currencySymbol(window.__FLOWOPS_CURRENCY__ ?? 'ZAR')}${codAmount}` : ''}`,
                         deliveryAddress && `Deliver to: ${recipientName || 'TBC'}, ${deliveryAddress}${recipientCity ? `, ${recipientCity}` : ''}`,
                         recipientPhone && `Recipient ph: ${recipientPhone}`,
                         recipientEmail && `Recipient email: ${recipientEmail}`,

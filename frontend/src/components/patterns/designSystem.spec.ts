@@ -215,6 +215,7 @@ describe('the pattern barrel', () => {
     'pageWindow',
     'DataTable',
     'ConfirmDialog',
+    'PromptDialog',
   ];
 
   expected.forEach((name) => {

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 // jsdom has no canvas and no camera; both are incidental to what is under test.
@@ -29,7 +29,8 @@ vi.mock('../services/api', () => ({
 }));
 
 import DeliveryDetail from './DeliveryDetail';
-import { cacheJobs } from '../services/offlineDB';
+import { cacheJobs, getPendingMutations, getRejectedMutations, queueMutation, removeMutation } from '../services/offlineDB';
+import { flushOutbox } from '../services/syncEngine';
 
 /**
  * Recovering the job after a reload.
@@ -127,5 +128,94 @@ describe('DeliveryDetail after a refresh', () => {
     apiMocks.get.mockResolvedValue([DELIVERY]);
     renderAt('/delivery/job-1');
     await waitFor(() => expect(screen.getByText('Thandi Mokoena')).toBeTruthy());
+  });
+
+  it('queues linehaul confirmation offline instead of failing when signal drops', async () => {
+    const LINEHAUL = {
+      id: 'lh-1',
+      manifestId: 'man-9',
+      type: 'linehaul',
+      status: 'IN_TRANSIT',
+      trackingNumber: 'MAN-009',
+      destinationBranch: 'Durban Hub',
+      parcelCount: 12,
+    };
+    apiMocks.post.mockRejectedValueOnce(new Error('Network Error'));
+    renderAt('/delivery/lh-1', LINEHAUL);
+
+    const btn = await screen.findByRole('button', { name: /confirm linehaul delivered/i });
+    fireEvent.click(btn);
+
+    await waitFor(async () => {
+      const pending = await getPendingMutations();
+      expect(pending.some((m) => m.kind === 'linehaul' && m.url === '/driver-portal/manifest/man-9/deliver')).toBe(true);
+    });
+    for (const m of await getPendingMutations()) await removeMutation(m.id);
+  });
+
+  it('requires explicit COD confirmation before completing a COD delivery', async () => {
+    const COD_DELIVERY = { ...DELIVERY, id: 'cod-1', codAmount: 450, codCollected: false };
+    apiMocks.post.mockResolvedValue({});
+    renderAt('/delivery/cod-1', COD_DELIVERY);
+
+    const btn = await screen.findByRole('button', { name: /mark delivered/i });
+    fireEvent.click(btn);
+    expect(await screen.findByText(/confirm you collected r450\.00/i)).toBeTruthy();
+    expect(apiMocks.post).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(btn);
+    await waitFor(() =>
+      expect(apiMocks.post).toHaveBeenCalledWith(
+        '/driver-portal/pod',
+        expect.objectContaining({
+          waybillId: 'wb-1',
+          notes: expect.stringContaining('COD collected (CASH: R450.00)'),
+        }),
+      ),
+    );
+  });
+});
+
+describe('syncEngine safety invariants', () => {
+  beforeEach(async () => {
+    localStorage.clear();
+    for (const m of [...await getPendingMutations(), ...await getRejectedMutations()]) {
+      await removeMutation(m.id);
+    }
+    Object.defineProperty(navigator, 'onLine', { value: true, configurable: true });
+  });
+
+  it('does not replay mutations captured by a different driver on a shared tablet', async () => {
+    localStorage.setItem('flowops.driver', JSON.stringify({ id: 'driver-A', name: 'Driver A' }));
+    await queueMutation('pod', '/driver-portal/pod', { waybillId: 'wb-A' });
+
+    localStorage.setItem('flowops.driver', JSON.stringify({ id: 'driver-B', name: 'Driver B' }));
+    await flushOutbox();
+
+    expect(apiMocks.post).not.toHaveBeenCalled();
+    const pending = await getPendingMutations();
+    expect(pending).toHaveLength(1);
+    expect(pending[0].driverId).toBe('driver-A');
+
+    for (const m of pending) await removeMutation(m.id);
+  });
+
+  it('marks 403 and 413 as permanent REJECTED instead of blocking the FIFO queue', async () => {
+    apiMocks.post
+      .mockRejectedValueOnce(Object.assign(new Error('Payload too large'), { status: 413 }))
+      .mockResolvedValueOnce({ ok: true });
+
+    await queueMutation('pod', '/driver-portal/pod', { waybillId: 'wb-big' });
+    await queueMutation('collect', '/driver-portal/collect/c1', { parcelCount: 1 });
+    await flushOutbox();
+
+    const [pending, rejected] = await Promise.all([getPendingMutations(), getRejectedMutations()]);
+    expect(pending).toHaveLength(0);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].rejection?.status).toBe(413);
+    expect(apiMocks.post).toHaveBeenCalledTimes(2);
+
+    for (const m of rejected) await removeMutation(m.id);
   });
 });

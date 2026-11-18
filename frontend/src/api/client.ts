@@ -120,10 +120,25 @@ const api = axios.create({
   timeout: REQUEST_TIMEOUT_MS,
 });
 
-// Request: attach JWT
+// Request: attach JWT & let browser set multipart boundary for FormData
 api.interceptors.request.use((config) => {
   const token = getToken();
   if (token) config.headers.Authorization = `Bearer ${token}`;
+  // Axios instance defaults include `'Content-Type': 'application/json'`.
+  // When sending a FormData payload, leaving that default intact makes
+  // transformRequest serialize FormData as JSON, and simply deleting the header
+  // causes dispatchRequest to fall back to `application/x-www-form-urlencoded`.
+  // Setting Content-Type to Axios's `false` sentinel omits the header on XHR
+  // so the browser emits `multipart/form-data; boundary=...` automatically.
+  if (typeof FormData !== 'undefined' && config.data instanceof FormData && config.headers) {
+    const h = config.headers as { setContentType?: (v: unknown) => void } & Record<string, unknown>;
+    if (typeof h.setContentType === 'function') {
+      h.setContentType(false);
+    } else {
+      delete h['content-type'];
+      h['Content-Type'] = false;
+    }
+  }
   return config;
 });
 
@@ -135,16 +150,16 @@ api.interceptors.response.use(
     const url: string = originalRequest.url || '';
     const isAuthRoute = url.includes('/auth/');
 
-    // Only attempt a silent refresh (and only clear the session on failure)
-    // for TENANT sessions hitting a non-auth endpoint. Owner/driver sessions
-    // use different tokens/refresh endpoints — refreshing/clearing them here
-    // would wipe a valid owner session and bounce them to /login. We also skip
-    // the auth routes themselves to avoid a 401->refresh->400 loop on login.
+    // Attempt silent refresh for both TENANT (`/auth/refresh`) and OWNER
+    // (`/auth/owner-refresh`) sessions hitting non-auth endpoints. Driver
+    // sessions use the standalone driver-portal app/refresh flow, so we don't
+    // touch them here. Skip auth routes to avoid 401 -> refresh loops.
+    const canSilentRefresh = sessionIsTenantMode() || sessionIsOwnerMode();
     if (
       error.response?.status === 401 &&
       !originalRequest._retry &&
       !isAuthRoute &&
-      sessionIsTenantMode()
+      canSilentRefresh
     ) {
       originalRequest._retry = true;
       const storedRefresh = sessionGetRefreshToken();
@@ -168,9 +183,10 @@ api.interceptors.response.use(
         });
       }
       isRefreshing = true;
+      const refreshPath = sessionIsOwnerMode() ? '/auth/owner-refresh' : '/auth/refresh';
       try {
         const resp = await axios.post(
-          `${API_BASE}/auth/refresh`,
+          `${API_BASE}${refreshPath}`,
           { refreshToken: storedRefresh },
           { withCredentials: true, timeout: REQUEST_TIMEOUT_MS },
         );
@@ -183,6 +199,7 @@ api.interceptors.response.use(
         setMemoryToken(newAccess);
         setToken(newAccess);
         flushRefreshQueue(newAccess);
+        originalRequest.headers = originalRequest.headers || {};
         originalRequest.headers.Authorization = `Bearer ${newAccess}`;
         return api(originalRequest);
       } catch {
@@ -243,8 +260,9 @@ export const apiGet = get;
 export const apiPost = post;
 export const apiFetch = async <T>(url: string, opts?: RequestInit): Promise<T> => {
   const token = getToken();
+  const isFormData = typeof FormData !== 'undefined' && opts?.body instanceof FormData;
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...(opts?.headers as Record<string, string> || {}),
   };
   if (token) headers['Authorization'] = `Bearer ${token}`;
@@ -253,11 +271,43 @@ export const apiFetch = async <T>(url: string, opts?: RequestInit): Promise<T> =
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const res = await fetch(`${API_BASE}${url}`, { ...opts, headers, signal: controller.signal });
+    const res = await fetch(`${API_BASE}${url}`, {
+      credentials: 'include',
+      ...opts,
+      headers,
+      signal: controller.signal,
+    });
     if (!res.ok) throw new ApiError(res.statusText, res.status);
     return res.json();
   } catch (err) {
     if (err?.name === 'AbortError') {
+      throw new ApiError('Can’t reach FlowOps — please check your internet connection and try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+export const apiFetchText = async (url: string, opts?: RequestInit): Promise<string> => {
+  const token = getToken();
+  const headers: Record<string, string> = {
+    ...(opts?.headers as Record<string, string> || {}),
+  };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${API_BASE}${url}`, {
+      credentials: 'include',
+      ...opts,
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new ApiError(res.statusText || `HTTP ${res.status}`, res.status);
+    return res.text();
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') {
       throw new ApiError('Can’t reach FlowOps — please check your internet connection and try again.');
     }
     throw err;

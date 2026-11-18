@@ -40,11 +40,13 @@ export type MutationRejection = {
 /** A queued, not-yet-confirmed server write. */
 export type PendingMutation = {
   id: string;                 // client-generated uuid — also the idempotency key
-  kind: 'pod' | 'collect' | 'gps' | 'window-ack' | 'journey-update';
+  kind: 'pod' | 'collect' | 'linehaul' | 'gps' | 'window-ack' | 'journey-update';
   url: string;                // relative API path, e.g. /driver-portal/pod
   body: Record<string, any>;  // JSON payload
   createdAt: number;          // epoch ms — replay in FIFO order
   attempts: number;           // how many times we've tried to send it
+  /** Driver who captured this mutation, to avoid replaying it under another driver's JWT on a shared tablet. */
+  driverId?: string;
   lastError?: string;
   /**
    * PENDING  — still to be sent (or being retried after a network failure).
@@ -133,12 +135,24 @@ export function newId(): string {
 
 const uuid = newId;
 
+function activeStoredDriverId(): string | undefined {
+  try {
+    const raw = localStorage.getItem('flowops.driver');
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { id?: string; driverId?: string };
+    return parsed?.id || parsed?.driverId || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Queue a mutation for reliable delivery. Returns the mutation id (idempotency key). */
 export async function queueMutation(
   kind: PendingMutation['kind'],
   url: string,
   body: Record<string, any>,
 ): Promise<string> {
+  const driverId = activeStoredDriverId();
   const m: PendingMutation = {
     id: uuid(),
     kind,
@@ -146,11 +160,23 @@ export async function queueMutation(
     body,
     createdAt: Date.now(),
     attempts: 0,
+    ...(driverId ? { driverId } : {}),
     state: 'PENDING',
   };
   await db.mutations.put(m);
   await notifyMutationChange();
   return m.id;
+}
+
+/** Clear read-only cached route/window/journey data when signing out or switching drivers on a shared device. */
+export async function clearDriverCaches(): Promise<void> {
+  try {
+    await db.transaction('rw', db.jobs, db.gateWindows, db.journeys, async () => {
+      await Promise.all([db.jobs.clear(), db.gateWindows.clear(), db.journeys.clear()]);
+    });
+  } catch {
+    /* best-effort cleanup */
+  }
 }
 
 /**

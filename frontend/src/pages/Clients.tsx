@@ -6,6 +6,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { ConfirmDialog } from "../components/patterns";
 import { formatMoney } from "../lib/currency";
 import {
   BadgeDollarSign, Building2, Edit2, Mail, Package, Phone, Plus, RefreshCw,
@@ -270,6 +271,7 @@ export default function ClientsPage() {
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<Client | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [toast, setToast] = useState("");
 
   const showToast = (msg: string) => {
@@ -337,12 +339,13 @@ export default function ClientsPage() {
     void load();
   }
 
-  async function handleDelete(id: string, name: string) {
-    if (!window.confirm(`Remove "${name}" from your client directory? This cannot be undone.`)) return;
-    setDeleting(id);
+  async function confirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(deleteTarget.id);
     try {
-      await api.delete(`/clients/${id}`);
+      await api.delete(`/clients/${deleteTarget.id}`);
       showToast("Client removed.");
+      setDeleteTarget(null);
       void load();
     } finally {
       setDeleting(null);
@@ -511,7 +514,7 @@ export default function ClientsPage() {
                     <Edit2 className="h-3.5 w-3.5" />
                   </button>
                   <button
-                    onClick={() => handleDelete(c.id, c.name)}
+                    onClick={() => setDeleteTarget({ id: c.id, name: c.name })}
                     disabled={deleting === c.id}
                     className="rounded-xl border border-white/10 bg-white/5 p-1.5 text-white/50 hover:bg-red-500/20 hover:text-red-300 transition disabled:opacity-40"
                   >
@@ -523,6 +526,16 @@ export default function ClientsPage() {
           ))}
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
+        title={`Remove "${deleteTarget?.name ?? ""}"?`}
+        description="Removes this client from your directory. This cannot be undone."
+        confirmLabel="Remove Client"
+        busy={!!deleting}
+        onConfirm={confirmDelete}
+      />
 
       {/* Create / Edit Modal */}
       {showModal && (

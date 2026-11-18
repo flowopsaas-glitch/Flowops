@@ -39,6 +39,7 @@ export default function ForwardingConsole() {
   const navigate = useNavigate();
   const { showToast } = useToast();
   const [entitled, setEntitled] = useState<boolean | null>(null);
+  const [entitlementError, setEntitlementError] = useState<string | null>(null);
   // "Now" is captured once on mount via the sanctioned lazy initializer
   // (Date.now() must not be called during render). The ages computed from it
   // below are day-granular, so mount-time precision is honest.
@@ -52,27 +53,32 @@ export default function ForwardingConsole() {
   const [showEdi, setShowEdi] = useState(false);
   const [form, setForm] = useState({ mode: "OCEAN", direction: "IMPORT", loadType: "FCL", shipperName: "", consigneeName: "" });
 
-  useEffect(() => {
-    void (async () => {
-      try {
-        const ent = await getEntitlements().catch(() => null);
-        const ok = !!ent?.features?.freightForwarding;
-        setEntitled(ok);
-        if (ok) {
-          const [f, ov] = await Promise.all([
-            listFiles(),
-            getForwardingOverview().catch(() => null),
-          ]);
-          setFiles(f);
-          setOverview(ov);
-        }
-      } catch {
-        setEntitled(false);
-      } finally {
-        setLoading(false);
+  const checkEntitlements = useCallback(() => (async () => {
+    setLoading(true);
+    setEntitlementError(null);
+    try {
+      const ent = await getEntitlements();
+      const ok = !!ent?.features?.freightForwarding;
+      setEntitled(ok);
+      if (ok) {
+        const [f, ov] = await Promise.all([
+          listFiles(),
+          getForwardingOverview().catch(() => null),
+        ]);
+        setFiles(f);
+        setOverview(ov);
       }
-    })();
-  }, []);
+    } catch (e) {
+      setEntitled(null);
+      setEntitlementError(e instanceof Error ? e.message : "Could not verify plan entitlements.");
+    } finally {
+      setLoading(false);
+    }
+  })(), []);
+
+  useEffect(() => {
+    void checkEntitlements();
+  }, [checkEntitlements]);
 
   const reload = useCallback(() => listFiles(filter).catch(() => []).then(setFiles), [filter]);
   useEffect(() => { if (entitled) void reload(); }, [entitled, reload]);
@@ -112,7 +118,18 @@ export default function ForwardingConsole() {
     return <div className="min-h-full grid place-items-center bg-[#0b1530]"><Loader2 className="h-7 w-7 animate-spin text-white/40" /></div>;
   }
 
-  if (!entitled) {
+  if (entitlementError) {
+    return (
+      <div className="min-h-full bg-[linear-gradient(180deg,#07111f,#0b1530)] p-8">
+        <div role="alert" className="mx-auto max-w-xl rounded-[24px] border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-3">
+          <p className="text-sm font-bold text-rose-200">{entitlementError}</p>
+          <button type="button" onClick={() => void checkEntitlements()} className="rounded-xl bg-white/10 px-4 py-2 text-xs font-bold text-white hover:bg-white/20">Retry</button>
+        </div>
+      </div>
+    );
+  }
+
+  if (entitled === false) {
     return (
       <div className="min-h-full bg-[linear-gradient(180deg,#07111f,#0b1530)] p-8">
         <div className="mx-auto max-w-2xl rounded-[28px] border border-cyan-500/30 bg-cyan-500/8 p-8 text-center">

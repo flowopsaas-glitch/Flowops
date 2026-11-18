@@ -14,6 +14,12 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api/client";
+import { errorMessageOf } from "../components/patterns/errorMessage";
+import { printHtmlDocument } from "../lib/railHandshakeExport";
+
+function escHtml(v: string): string {
+  return v.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch] ?? ch));
+}
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -55,12 +61,6 @@ type ManifestWaybillRow = {
 };
 type ManifestDetail = { waybills?: ManifestWaybillRow[] };
 
-declare global {
-  interface Window {
-    _manifestDetailCache?: Record<string, ManifestDetail>;
-  }
-}
-
 function CreateModal({
   drivers,
   branches,
@@ -90,6 +90,8 @@ function CreateModal({
         const data: Waybill[] = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : [];
         // Only show pending / collected waybills not yet dispatched
         setWaybills(data.filter((w) => ["PENDING", "COLLECTED"].includes(w.status)));
+      } catch (err) {
+        setError(errorMessageOf(err));
       } finally {
         setWbLoading(false);
       }
@@ -241,14 +243,36 @@ function ManifestRow({ m, onDispatch, dispatching }: {
         const res = await api.get(`/manifests/${m.id}`);
         const d = res?.data ?? res;
         setDetail(d);
-        // Cache for the print button
-        window._manifestDetailCache = window._manifestDetailCache ?? {};
-        window._manifestDetailCache[m.id] = d;
       } finally {
         setLoading(false);
       }
     }
     setOpen((v) => !v);
+  };
+
+  const handlePrint = async () => {
+    let d = detail;
+    if (!d) {
+      try {
+        const res = await api.get(`/manifests/${m.id}`);
+        d = (res?.data ?? res) as ManifestDetail;
+        setDetail(d);
+      } catch {
+        // Fallback to printing summary header if detail fetch fails
+      }
+    }
+    const wbList = d?.waybills?.map((mw) =>
+      `  - ${escHtml(mw.waybill?.trackingNumber ?? "?")} | ${escHtml(mw.waybill?.recipientName ?? "?")} | ${escHtml(mw.waybill?.status ?? "?")}`
+    ).join("\n") || "  (no waybills on manifest)";
+    printHtmlDocument(`<!doctype html><html><body style="font-family:monospace;padding:20px"><pre>
+MANIFEST: ${escHtml(m.code)}
+Driver:   ${escHtml(m.driver?.name ?? "Unassigned")}
+Branch:   ${escHtml(m.branch?.name ?? "—")}
+Date:     ${escHtml(new Date(m.createdAt).toLocaleString("en-ZA"))}
+Status:   ${m.dispatched ? "DISPATCHED" : "PENDING"}
+Waybills (${m._count?.waybills ?? 0}):
+${wbList}
+</pre></body></html>`);
   };
 
   return (
@@ -286,26 +310,8 @@ function ManifestRow({ m, onDispatch, dispatching }: {
           <div className="flex items-center justify-end gap-2">
             {/* Print load sheet */}
             <button
-              onClick={() => {
-                const d = window._manifestDetailCache?.[m.id];
-                const wbList = d?.waybills?.map((mw) =>
-                  `  - ${mw.waybill?.trackingNumber ?? "?"} | ${mw.waybill?.recipientName ?? "?"} | ${mw.waybill?.status ?? "?"}`
-                ).join("\n") || "  (expand to load waybills first)";
-                const win = window.open("", "_blank");
-                if (win) {
-                  win.document.write(`<pre style="font-family:monospace;padding:20px">
-MANIFEST: ${m.code}
-Driver:   ${m.driver?.name ?? "Unassigned"}
-Branch:   ${m.branch?.name ?? "—"}
-Date:     ${new Date(m.createdAt).toLocaleString("en-ZA")}
-Status:   ${m.dispatched ? "DISPATCHED" : "PENDING"}
-Waybills (${m._count?.waybills ?? 0}):
-${wbList}
-</pre>`);
-                  win.document.close();
-                  win.print();
-                }
-              }}
+              type="button"
+              onClick={() => { void handlePrint(); }}
               className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-white/5 px-2.5 py-1.5 text-[11px] font-bold text-white/40 hover:bg-white/10 hover:text-white/80"
               title="Print manifest"
             >
@@ -372,11 +378,13 @@ export default function ManifestsPage() {
   const [branches, setBranches] = useState<Branch[]>([]);
   const [loading, setLoading] = useState(true);
   const [dispatching, setDispatching] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | "pending" | "dispatched">("all");
 
   const load = useCallback(() => (async () => {
+    setActionError(null);
     try {
       const [mRes, dRes, bRes] = await Promise.allSettled([
         api.get("/manifests"),
@@ -386,6 +394,8 @@ export default function ManifestsPage() {
       if (mRes.status === "fulfilled") {
         const d = mRes.value as unknown as { data?: Manifest[] } | Manifest[];
         setManifests(Array.isArray(d) ? d : (d?.data ?? []));
+      } else {
+        setActionError(errorMessageOf(mRes.reason));
       }
       if (dRes.status === "fulfilled") {
         const d = dRes.value as unknown as { data?: Driver[] } | Driver[];
@@ -404,9 +414,12 @@ export default function ManifestsPage() {
 
   const dispatch = async (id: string) => {
     setDispatching(id);
+    setActionError(null);
     try {
       await api.patch(`/manifests/${id}`, { dispatched: true, dispatchedAt: new Date().toISOString() });
       await load();
+    } catch (err) {
+      setActionError(errorMessageOf(err));
     } finally {
       setDispatching(null);
     }
@@ -455,6 +468,13 @@ export default function ManifestsPage() {
           </div>
         </div>
       </div>
+
+      {actionError && (
+        <div role="alert" className="flex items-center justify-between gap-2 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => void load()} className="font-bold underline shrink-0">Retry</button>
+        </div>
+      )}
 
       {/* Stats */}
       <div className="grid gap-4 md:grid-cols-4">

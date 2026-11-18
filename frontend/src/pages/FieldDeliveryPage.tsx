@@ -61,6 +61,7 @@ const STATUS_COLOR: Record<string, string> = {
 };
 
 function makePin(color: string, label: string) {
+  const safeLabel = label.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch] ?? ch));
   return L.divIcon({
     className: "",
     html: `<div style="
@@ -68,7 +69,7 @@ function makePin(color: string, label: string) {
       border-radius:50% 50% 50% 0;transform:rotate(-45deg);
       width:28px;height:28px;display:flex;align-items:center;justify-content:center;
       box-shadow:0 2px 8px rgba(0,0,0,0.4)">
-        <span style="transform:rotate(45deg);font-size:11px;font-weight:900;color:#fff">${label}</span>
+        <span style="transform:rotate(45deg);font-size:11px;font-weight:900;color:#fff">${safeLabel}</span>
     </div>`,
     iconSize: [28, 28],
     iconAnchor: [14, 28],

@@ -6,10 +6,19 @@ const API_BASE = import.meta.env.VITE_API_URL || '/api/v1';
 
 export const api = axios.create({ baseURL: API_BASE, withCredentials: false });
 
-// Attach the driver bearer token to every request.
+// Attach the driver bearer token and omit JSON Content-Type for FormData uploads.
 api.interceptors.request.use((config) => {
   const token = getToken();
   if (token) config.headers.Authorization = `Bearer ${token}`;
+  if (typeof FormData !== 'undefined' && config.data instanceof FormData && config.headers) {
+    const h = config.headers as { setContentType?: (v: unknown) => void } & Record<string, unknown>;
+    if (typeof h.setContentType === 'function') {
+      h.setContentType(false);
+    } else {
+      delete h['content-type'];
+      h['Content-Type'] = false;
+    }
+  }
   return config;
 });
 

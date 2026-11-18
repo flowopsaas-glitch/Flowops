@@ -9,6 +9,7 @@ import {
   POSSESSION_KIND_LABEL, POSSESSION_STATUS_LABEL, formatDateTime, localInputToIso, possessionActions, possessionStatusTone,
 } from "../../lib/railChange";
 import { useToast } from "../../components/toast-context";
+import { ConfirmDialog } from "../../components/patterns";
 import PossessionConflictBanner from "./PossessionConflictBanner";
 import { Field, Modal, Pill, Section, btnNeutral, btnPrimary, inputCls } from "./railUi";
 
@@ -23,6 +24,7 @@ export default function PossessionsSection({ canWrite }: { canWrite: boolean }) 
   const [corridorsError, setCorridorsError] = useState<string | null>(null);
   const [busy, setBusy] = useState("");
   const [showNew, setShowNew] = useState(false);
+  const [cancelTarget, setCancelTarget] = useState<PossessionWindow | null>(null);
 
   const load = useCallback(() => (async () => {
     const [windowsResult, scanResult, corridorsResult] = await Promise.allSettled([
@@ -56,14 +58,21 @@ export default function PossessionsSection({ canWrite }: { canWrite: boolean }) 
 
   const corridorName = (code: string) => corridors.find((c) => c.code === code)?.name ?? code;
 
-  async function act(w: PossessionWindow, action: "complete" | "cancel") {
-    if (action === "cancel" && !window.confirm(`Cancel the possession window “${w.title}”?`)) return;
+  async function executeAct(w: PossessionWindow, action: "complete" | "cancel") {
     setBusy(`${w.id}:${action}`);
     try {
       await (action === "cancel" ? cancelPossession(w.id) : completePossession(w.id));
       showToast(`“${w.title}” ${action === "cancel" ? "cancelled" : "completed"}`, "success");
       await load();
     } catch (e) { showToast((e as Error)?.message || "Action failed", "error"); } finally { setBusy(""); }
+  }
+
+  async function act(w: PossessionWindow, action: "complete" | "cancel") {
+    if (action === "cancel") {
+      setCancelTarget(w);
+      return;
+    }
+    await executeAct(w, action);
   }
 
   return (
@@ -134,6 +143,20 @@ export default function PossessionsSection({ canWrite }: { canWrite: boolean }) 
           }}
         />
       )}
+      <ConfirmDialog
+        open={!!cancelTarget}
+        onOpenChange={(open) => { if (!open) setCancelTarget(null); }}
+        title={cancelTarget ? `Cancel the possession window “${cancelTarget.title}”?` : ""}
+        description="Cancels this possession window and clears its conflict reservation."
+        confirmLabel="Cancel Window"
+        busy={!!cancelTarget && busy === `${cancelTarget.id}:cancel`}
+        onConfirm={async () => {
+          if (!cancelTarget) return;
+          const target = cancelTarget;
+          setCancelTarget(null);
+          await executeAct(target, "cancel");
+        }}
+      />
     </Section>
   );
 }

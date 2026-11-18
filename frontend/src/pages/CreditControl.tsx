@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { formatMoney } from "../lib/currency";
 import {
   AlertTriangle,
   BellRing,
@@ -39,7 +40,7 @@ type Metrics = {
 };
 
 function money(v?: number | null) {
-  return `ZAR ${(v ?? 0).toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return formatMoney(v ?? 0, window.__FLOWOPS_CURRENCY__ ?? "ZAR");
 }
 
 function isOverdue(inv: Invoice) {
@@ -215,7 +216,7 @@ export default function CreditControl() {
                 csvFilename("ar-report"),
                 [
                   { key: "invoice", label: "Invoice #" }, { key: "client",  label: "Client"    },
-                  { key: "email",   label: "Email"     }, { key: "amount",  label: "Amount ZAR"},
+                  { key: "email",   label: "Email"     }, { key: "amount",  label: `Amount (${window.__FLOWOPS_CURRENCY__ ?? "ZAR"})`},
                   { key: "due",     label: "Due Date"  }, { key: "status",  label: "Status"    },
                   { key: "days",    label: "Days Overdue" },
                 ]

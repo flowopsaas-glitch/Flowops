@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Building2, CheckCircle2, Copy, Crown, KeyRound, Loader2, Lock, Save, ShieldCheck,
@@ -21,29 +21,38 @@ export default function SsoSettings() {
   const [form, setForm] = useState<SsoConfigInput>({});
   const [loading, setLoading] = useState(true);
   const [forbidden, setForbidden] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const loadConfig = useCallback(() => (async () => {
+    setLoading(true);
+    setLoadError(null);
+    setForbidden(false);
+    try {
+      const c = await getSsoConfig();
+      setCfg(c);
+      setForm({
+        enabled: c.enabled,
+        issuer: c.issuer ?? "",
+        clientId: c.clientId ?? "",
+        scopes: c.scopes ?? "openid email profile",
+        allowedDomain: c.allowedDomain ?? "",
+        autoProvision: c.autoProvision ?? true,
+        defaultRole: c.defaultRole ?? "AGENT",
+      });
+    } catch (e) {
+      const status = (e as { status?: number; response?: { status?: number } })?.status ??
+        (e as { response?: { status?: number } })?.response?.status;
+      if (status === 403) setForbidden(true);
+      else setLoadError(e instanceof Error ? e.message : "Could not load SSO configuration.");
+    } finally {
+      setLoading(false);
+    }
+  })(), []);
+
   useEffect(() => {
-    void (async () => {
-      try {
-        const c = await getSsoConfig();
-        setCfg(c);
-        setForm({
-          enabled: c.enabled,
-          issuer: c.issuer ?? "",
-          clientId: c.clientId ?? "",
-          scopes: c.scopes ?? "openid email profile",
-          allowedDomain: c.allowedDomain ?? "",
-          autoProvision: c.autoProvision ?? true,
-          defaultRole: c.defaultRole ?? "AGENT",
-        });
-      } catch (e) {
-        if (e?.status === 403) setForbidden(true);
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, []);
+    void loadConfig();
+  }, [loadConfig]);
 
   const set = (k: keyof SsoConfigInput, v: string | boolean) => setForm((f) => ({ ...f, [k]: v }));
 
@@ -71,6 +80,17 @@ export default function SsoSettings() {
     return (
       <div className="min-h-full grid place-items-center bg-[#0b1530]">
         <Loader2 className="h-7 w-7 animate-spin text-white/40" />
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="min-h-full bg-[linear-gradient(180deg,#07111f,#0b1530)] p-8">
+        <div role="alert" className="mx-auto max-w-xl rounded-[24px] border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-3">
+          <p className="text-sm font-bold text-rose-200">{loadError}</p>
+          <button type="button" onClick={() => void loadConfig()} className="rounded-xl bg-white/10 px-4 py-2 text-xs font-bold text-white hover:bg-white/20">Retry</button>
+        </div>
       </div>
     );
   }

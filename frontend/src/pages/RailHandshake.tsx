@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { formatMoney } from "../lib/currency";
 import {
   Handshake,
   RefreshCw,
@@ -38,6 +39,7 @@ import {
   type SlotImpact,
 } from "../api/railHandshakeApi";
 import { useToast } from "../components/toast-context";
+import { ConfirmDialog, PromptDialog } from "../components/patterns";
 import { useAuth } from "../contexts/auth-context";
 import { canSignRailHandshake, getRailAccessLevel, userPermissionOverrides } from "../lib/tenantUserPermissions";
 import ChangeRequestModal from "./rail/ChangeRequestModal";
@@ -51,7 +53,7 @@ import {
 import { DataTable, StatusBadge, useDismissOnEscape, type StatusTone } from "../components/patterns";
 
 const money = (v?: number | null) =>
-  v == null ? "R0" : `R${Math.round(v).toLocaleString("en-ZA")}`;
+  formatMoney(Math.round(v ?? 0), window.__FLOWOPS_CURRENCY__ ?? "ZAR");
 
 const REPORT_STATUS_STYLE: Record<string, string> = {
   DRAFT: "bg-slate-500/15 text-slate-300 border-slate-500/30",
@@ -150,6 +152,13 @@ export default function RailHandshake() {
   const [showCreate, setShowCreate] = useState(false);
   const [showLog, setShowLog] = useState(false);
   const [showChange, setShowChange] = useState(false);
+  const [promptAction, setPromptAction] = useState<
+    | { kind: "signoff"; reportId: string }
+    | { kind: "review"; reportId: string; devId: string }
+    | { kind: "resolve"; reportId: string; devId: string }
+    | null
+  >(null);
+  const [disputeTarget, setDisputeTarget] = useState<{ reportId: string; devId: string } | null>(null);
 
   const load = useCallback(() => (async () => {
     // The overview is a secondary panel, so its failure is tolerated and it
@@ -361,26 +370,72 @@ export default function RailHandshake() {
           onLogDeviation={() => setShowLog(true)}
           onCancelReschedule={() => setShowChange(true)}
           onIssue={() => act("issue", () => issueHandshakeReport(selected.id), "Report issued for review")}
-          onSignOff={() => {
-            const name = window.prompt("Sign off as (name / role):");
-            if (name) void act("signoff", () => signOffHandshakeReport(selected.id, name), "Report signed off");
-          }}
+          onSignOff={() => setPromptAction({ kind: "signoff", reportId: selected.id })}
           onRunEscalation={() => act("escalate", () => runHandshakeEscalation(selected.id), "Escalation ladder updated")}
           onReview={(dev, agree) => {
             if (agree) return act(`rev-${dev.id}`, () => reviewDeviation(selected.id, dev.id, true), "Marked agreed");
-            const reason = window.prompt("Reason for flagging this item OPEN (dispute reason):");
-            if (reason) void act(`rev-${dev.id}`, () => reviewDeviation(selected.id, dev.id, false, reason), "Flagged OPEN");
+            setPromptAction({ kind: "review", reportId: selected.id, devId: dev.id });
           }}
-          onResolve={(dev) => {
-            const note = window.prompt("Resolution note (optional):") ?? undefined;
-            void act(`res-${dev.id}`, () => resolveDeviation(selected.id, dev.id, { resolutionNote: note }), "Deviation resolved");
-          }}
-          onDispute={(dev) => {
-            if (window.confirm("Lodge this item as a formal dispute with the Regulator?"))
-              void act(`dis-${dev.id}`, () => lodgeDispute(selected.id, dev.id), "Dispute lodged with Regulator");
-          }}
+          onResolve={(dev) => setPromptAction({ kind: "resolve", reportId: selected.id, devId: dev.id })}
+          onDispute={(dev) => setDisputeTarget({ reportId: selected.id, devId: dev.id })}
         />
       )}
+
+      <PromptDialog
+        open={!!promptAction}
+        onOpenChange={(open) => { if (!open) setPromptAction(null); }}
+        title={
+          promptAction?.kind === "signoff"
+            ? "Sign off handshake report"
+            : promptAction?.kind === "review"
+              ? "Flag deviation OPEN"
+              : "Resolve deviation"
+        }
+        label={
+          promptAction?.kind === "signoff"
+            ? "Sign off as (name / role)"
+            : promptAction?.kind === "review"
+              ? "Dispute reason for flagging OPEN"
+              : "Resolution note (optional)"
+        }
+        optional={promptAction?.kind === "resolve"}
+        tone={promptAction?.kind === "review" ? "destructive" : "default"}
+        confirmLabel={
+          promptAction?.kind === "signoff"
+            ? "Sign Off"
+            : promptAction?.kind === "review"
+              ? "Flag OPEN"
+              : "Resolve"
+        }
+        busy={!!busy}
+        onSubmit={async (val) => {
+          if (!promptAction) return;
+          const p = promptAction;
+          setPromptAction(null);
+          if (p.kind === "signoff") {
+            await act("signoff", () => signOffHandshakeReport(p.reportId, val), "Report signed off");
+          } else if (p.kind === "review") {
+            await act(`rev-${p.devId}`, () => reviewDeviation(p.reportId, p.devId, false, val), "Flagged OPEN");
+          } else {
+            await act(`res-${p.devId}`, () => resolveDeviation(p.reportId, p.devId, { resolutionNote: val || undefined }), "Deviation resolved");
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={!!disputeTarget}
+        onOpenChange={(open) => { if (!open) setDisputeTarget(null); }}
+        title="Lodge formal dispute with the Regulator?"
+        description="Escalates this deviation to a formal regulatory dispute on the handshake dossier."
+        confirmLabel="Lodge Dispute"
+        busy={!!disputeTarget && busy === `dis-${disputeTarget.devId}`}
+        onConfirm={async () => {
+          if (!disputeTarget) return;
+          const d = disputeTarget;
+          setDisputeTarget(null);
+          await act(`dis-${d.devId}`, () => lodgeDispute(d.reportId, d.devId), "Dispute lodged with Regulator");
+        }}
+      />
 
       {/* Create report modal */}
       {showCreate && (
@@ -688,7 +743,7 @@ function LogDeviationModal({
           <input id="field-delay-minutes-3" type="number" min="0" className={inputCls} value={delayMinutes} onChange={(e) => setDelayMinutes(e.target.value)} />
         </div>
         <div>
-          <label className="block text-xs font-semibold text-slate-400" htmlFor="field-cost-zar-2">Cost (ZAR)</label>
+          <label className="block text-xs font-semibold text-slate-400" htmlFor="field-cost-zar-2">Cost ({window.__FLOWOPS_CURRENCY__ ?? "ZAR"})</label>
           <input id="field-cost-zar-2" type="number" min="0" className={inputCls} value={costZar} onChange={(e) => setCostZar(e.target.value)} />
         </div>
       </div>

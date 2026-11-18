@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { useToast } from "../components/toast-context";
 import { printWaybillLabel } from "../lib/labelPrint";
 import { api } from "../api/client";
@@ -52,11 +53,11 @@ type WaybillDraft = {
 const uid = () => Math.random().toString(16).slice(2) + Date.now().toString(16);
 const todayISO = () => new Date().toISOString().split('T')[0];
 const nnum = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
-const moneyZAR = (v: unknown) => {
+const currencySym = () => {
   const code = window.__FLOWOPS_CURRENCY__ ?? 'ZAR';
-  const sym = { ZAR: 'R', USD: '$', GBP: '£', EUR: '€', ZIG: 'ZiG', KES: 'KSh', NGN: '₦', BWP: 'P' }[code] ?? code;
-  return `${sym}${nnum(v).toFixed(2)}`;
+  return ({ ZAR: 'R', USD: '$', GBP: '£', EUR: '€', ZIG: 'ZiG', KES: 'KSh', NGN: '₦', BWP: 'P' } as Record<string, string>)[code] ?? code;
 };
+const moneyZAR = (v: unknown) => `${currencySym()}${nnum(v).toFixed(2)}`;
 const VOL_DIVISOR = 5000;
 
 function volumetricKg(p: ParcelLine) {
@@ -154,12 +155,13 @@ const glassSelect = () => cn("w-full rounded-xl border border-white/10 bg-[#1a1f
 
 // --- Main Component ---
 export default function Waybills() {
+  const navigate = useNavigate();
   const { showToast } = useToast();
-  const [mode, setMode] = useState<"CAPTURE" | "SCAN" | "UPLOAD">("CAPTURE");
   const [step, setStep] = useState<StepKey>("DETAILS");
   const [isSaving, setIsSaving] = useState(false);
   const [lastSaved, setLastSaved] = useState<{ id: string; trackingNumber: string } | null>(null);
   const [isPrinting, setIsPrinting] = useState(false);
+  const [customCharge, setCustomCharge] = useState<string>("");
   const [draft, setDraft] = useState<WaybillDraft>(() => ({
     waybillNo: `WB-${Math.floor(100000 + Math.random() * 900000)}`,
     orderDate: todayISO(),
@@ -193,13 +195,28 @@ export default function Waybills() {
     }
     setIsSaving(true);
     try {
-      // Map UI field names to the backend Waybill schema
+      // Map UI field names to the backend Waybill schema (CreateWaybillDto)
       const senderAddress = [draft.senderAddress1, draft.senderCity].filter(Boolean).join(", ");
       const recipientAddress = [draft.receiverAddress1, draft.receiverCity].filter(Boolean).join(", ");
-      const totalAmount = parseFloat((t.chargeKg * 15.5).toFixed(2));
+      const parsedOverride = customCharge.trim() !== "" ? Number(customCharge) : NaN;
+      const estimatedCharge = parseFloat((t.chargeKg * 15.5).toFixed(2));
+      const totalAmount = Number.isFinite(parsedOverride) && parsedOverride >= 0 ? parsedOverride : estimatedCharge;
+
+      const dimsSummary = draft.parcels
+        .map((p) => `${Math.max(1, Math.floor(nnum(p.qty)))}x(${nnum(p.lengthCm)}x${nnum(p.widthCm)}x${nnum(p.heightCm)}cm)`)
+        .join("; ")
+        .slice(0, 200);
+      const metaParts = [
+        draft.serviceLevel ? `Service: ${draft.serviceLevel}` : "",
+        `Payer: ${draft.chargeSide}`,
+        draft.reference.trim() ? `Ref: ${draft.reference.trim()}` : "",
+        draft.clientContractCode.trim() ? `Contract: ${draft.clientContractCode.trim()}` : "",
+        draft.senderCompany.trim() ? `SenderCo: ${draft.senderCompany.trim()}` : "",
+        draft.receiverCompany.trim() ? `ReceiverCo: ${draft.receiverCompany.trim()}` : "",
+        draft.notes.trim(),
+      ].filter(Boolean);
 
       const payload: Record<string, unknown> = {
-        trackingNumber:   draft.waybillNo,
         senderName:       draft.senderName,
         senderPhone:      draft.senderPhone,
         senderEmail:      draft.senderEmail || undefined,
@@ -209,7 +226,8 @@ export default function Waybills() {
         recipientEmail:   draft.receiverEmail || undefined,
         recipientAddress: recipientAddress || "N/A",
         weight:           parseFloat(t.chargeKg.toFixed(3)),
-        description:      draft.notes || undefined,
+        dimensions:       dimsSummary || undefined,
+        description:      metaParts.join(" · ").slice(0, 2000) || undefined,
         totalAmount,
         status:           "PENDING",
       };
@@ -219,13 +237,15 @@ export default function Waybills() {
 
       const saved = await api.post("/waybills", payload);
       const savedWb = saved?.data ?? saved;
-      showToast(`Waybill ${draft.waybillNo} saved successfully!`, "success");
+      const actualTracking = savedWb?.trackingNumber || draft.waybillNo;
+      showToast(`Waybill ${actualTracking} saved successfully!`, "success");
       if (savedWb?.id) {
         setLastSaved({
           id: savedWb.id,
-          trackingNumber: savedWb.trackingNumber || draft.waybillNo,
+          trackingNumber: actualTracking,
         });
       }
+      setCustomCharge("");
       setDraft({
         waybillNo: `WB-${Math.floor(100000 + Math.random() * 900000)}`,
         orderDate: todayISO(),
@@ -280,7 +300,7 @@ export default function Waybills() {
             <p className="text-sm text-white/50">Flowops Logistics Management System v2.0</p>
           </div>
           <div className="flex gap-2">
-            <Button variant="outline" className="border-white/10 bg-white/5" onClick={() => setMode("SCAN")}><ScanLine className="mr-2 h-4 w-4"/> Scan</Button>
+            <Button variant="outline" className="border-white/10 bg-white/5" onClick={() => navigate("/waybills/scan")}><ScanLine className="mr-2 h-4 w-4"/> Scan</Button>
             {lastSaved && (
               <Button
                 variant="outline"
@@ -302,8 +322,8 @@ export default function Waybills() {
 
         {/* Mode Selector */}
         <div className={cn(glassCard(), "p-2 flex gap-2")}>
-          <Tab active={mode === "CAPTURE"} onClick={() => setMode("CAPTURE")}><FileText className="mr-2 h-4 w-4"/> Manual</Tab>
-          <Tab active={mode === "UPLOAD"} onClick={() => setMode("UPLOAD")}><Upload className="mr-2 h-4 w-4"/> Import</Tab>
+          <Tab active={true} onClick={() => {}}><FileText className="mr-2 h-4 w-4"/> Manual</Tab>
+          <Tab active={false} onClick={() => navigate("/waybills/bulk-import")}><Upload className="mr-2 h-4 w-4"/> Bulk CSV Import</Tab>
         </div>
 
         {/* Step Navigation */}
@@ -336,7 +356,7 @@ export default function Waybills() {
                 </div>
               </Field>
               {draft.paymentType === "COD" && (
-                <Field label="COD Amount (R)">
+                <Field label={`COD Amount (${currencySym()})`}>
                   <input type="number" className={glassInput()} placeholder="e.g. 3499.00" value={draft.codAmount || ""} onChange={e => set("codAmount", nnum(e.target.value))}/>
                 </Field>
               )}
@@ -396,9 +416,21 @@ export default function Waybills() {
                 <div className="flex justify-between text-sm text-white/60"><span>Actual Weight</span><span>{t.actualKg.toFixed(2)} kg</span></div>
                 <div className="flex justify-between text-sm text-white/60"><span>Volumetric Weight</span><span>{t.volKg.toFixed(2)} kg</span></div>
                 <div className="flex justify-between text-sm text-white/60"><span>Chargeable Weight (higher of actual/vol)</span><span className="font-bold text-white">{t.chargeKg.toFixed(2)} kg</span></div>
-                <div className="border-t border-white/10 pt-3 flex justify-between text-xl font-black text-sky-400">
-                  <span>Delivery Charge</span><span>{moneyZAR(t.chargeKg * 15.5)}</span>
+                <div className="border-t border-white/10 pt-3 flex justify-between items-center text-xl font-black text-sky-400">
+                  <span>Delivery Charge {customCharge.trim() !== "" ? "(Contract / Custom)" : "(Est. Tariff)"}</span>
+                  <span>{moneyZAR(customCharge.trim() !== "" && Number.isFinite(Number(customCharge)) ? Number(customCharge) : t.chargeKg * 15.5)}</span>
                 </div>
+                <Field label={`Override Delivery Charge (${currencySym()}) — leave blank for standard ${moneyZAR(15.5)}/kg estimate`}>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    className={glassInput()}
+                    placeholder={(t.chargeKg * 15.5).toFixed(2)}
+                    value={customCharge}
+                    onChange={(e) => setCustomCharge(e.target.value)}
+                  />
+                </Field>
                 {draft.paymentType === "COD" && draft.codAmount > 0 && (
                   <div className="flex justify-between text-sm text-amber-300/70 border-t border-amber-400/10 pt-2"><span>+ COD to collect at door</span><span className="font-bold">{moneyZAR(draft.codAmount)}</span></div>
                 )}

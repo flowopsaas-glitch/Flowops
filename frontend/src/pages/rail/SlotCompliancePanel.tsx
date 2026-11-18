@@ -11,6 +11,7 @@ import {
   describeDaysLeft, docTone, envelopeLabel, envelopeTone, formatDate, rsrBlocksSubmission, rsrTone, slotStatusTone,
 } from "../../lib/railSlot";
 import { useToast } from "../../components/toast-context";
+import { PromptDialog } from "../../components/patterns";
 import EnvelopeChecker from "./EnvelopeChecker";
 import SlotApplicationDrawer, { MobilisationBadge } from "./SlotApplicationDrawer";
 import { Banner, Field, Modal, Pill, Section, btnDanger, btnNeutral, btnPrimary, inputCls } from "./railUi";
@@ -36,6 +37,7 @@ export default function SlotCompliancePanel({ canWrite, canSign }: { canWrite: b
   const [openId, setOpenId] = useState<string | null>(null);
   const [showNew, setShowNew] = useState(false);
   const [docModal, setDocModal] = useState<RailComplianceDocType | null>(null);
+  const [revokeDocId, setRevokeDocId] = useState<string | null>(null);
 
   const load = useCallback(() => (async () => {
     const [overviewResult, complianceResult, applicationsResult, corridorsResult, consignmentsResult] = await Promise.allSettled([
@@ -152,7 +154,7 @@ export default function SlotCompliancePanel({ canWrite, canSign }: { canWrite: b
                           <button className={btnPrimary} onClick={() => docAction(() => verifyComplianceDoc(best.id), "Document verified")}>Verify</button>
                         )}
                         {canSign && best && best.status !== "REVOKED" && (
-                          <button className={btnDanger} onClick={() => { const r = window.prompt("Reason for revoking this document:"); if (r && r.trim().length >= 3) void docAction(() => revokeComplianceDoc(best.id, r.trim()), "Document revoked"); }}>Revoke</button>
+                          <button className={btnDanger} onClick={() => setRevokeDocId(best.id)}>Revoke</button>
                         )}
                         {canWrite && <button className={btnNeutral} onClick={() => setDocModal(type)}>{best ? "Add renewal" : "Add"}</button>}
                       </div>
@@ -212,6 +214,21 @@ export default function SlotCompliancePanel({ canWrite, canSign }: { canWrite: b
       )}
       {showNew && <NewApplicationModal corridors={corridors} onClose={() => setShowNew(false)} onCreated={(a) => { setShowNew(false); void load(); setOpenId(a.id); }} />}
       {docModal && <AddDocModal initialType={docModal} onClose={() => setDocModal(null)} onSaved={() => { setDocModal(null); void load(); }} />}
+      <PromptDialog
+        open={!!revokeDocId}
+        onOpenChange={(open) => { if (!open) setRevokeDocId(null); }}
+        title="Revoke compliance document"
+        label="Reason for revoking this document"
+        minLength={3}
+        tone="destructive"
+        confirmLabel="Revoke Document"
+        onSubmit={async (reason) => {
+          if (!revokeDocId) return;
+          const id = revokeDocId;
+          setRevokeDocId(null);
+          await docAction(() => revokeComplianceDoc(id, reason), "Document revoked");
+        }}
+      />
     </div>
   );
 }

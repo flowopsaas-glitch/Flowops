@@ -44,6 +44,7 @@ export default function SlotOptimizerPanel({ canWrite }: { canWrite: boolean }) 
   const [applying, setApplying] = useState(false);
   const [result, setResult] = useState<OptimizerResult | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [now] = useState(() => Date.now());
 
   const load = useCallback(() => (async () => {
     try {
@@ -86,7 +87,6 @@ export default function SlotOptimizerPanel({ canWrite }: { canWrite: boolean }) 
    * rather than hidden, so the operator can see where the number came from.
    */
   const inForce = useMemo(() => {
-    const now = Date.now();
     const byCorridor = new Map<string, CorridorCapacity>();
     const sorted = [...statements].sort(
       (a, b) => new Date(b.validFrom).getTime() - new Date(a.validFrom).getTime(),
@@ -98,7 +98,7 @@ export default function SlotOptimizerPanel({ canWrite }: { canWrite: boolean }) 
       if (!byCorridor.has(s.corridorCode)) byCorridor.set(s.corridorCode, s);
     }
     return byCorridor;
-  }, [statements]);
+  }, [statements, now]);
 
   const declaredTrainsPerWeek = useMemo(() => {
     const out = new Map<string, number>();

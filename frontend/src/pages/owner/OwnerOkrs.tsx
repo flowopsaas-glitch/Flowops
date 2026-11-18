@@ -1,5 +1,6 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { ConfirmDialog } from "../../components/patterns";
 import { useDismissOnEscape } from "../../components/patterns/useDismissOnEscape";
 import {
   Target, Plus, Trash2, Loader2, TrendingUp, RefreshCw, X, ChevronDown, ChevronRight, Save,
@@ -81,6 +82,7 @@ export default function OwnerOkrs() {
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showNewObj, setShowNewObj] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
   useDismissOnEscape(showNewObj && !busy, () => setShowNewObj(false));
   const [newObj, setNewObj] = useState({ title: "", quarter: currentQuarter(), owner: "" });
   const [krDraft, setKrDraft] = useState<Record<string, { title: string; unit: Unit; targetValue: string; startValue: string }>>({});
@@ -120,10 +122,10 @@ export default function OwnerOkrs() {
     } finally { setBusy(false); }
   };
 
-  const deleteObjective = async (id: string) => {
-    if (!window.confirm("Delete this objective and its key results?")) return;
+  const confirmDeleteObjective = async () => {
+    if (!deleteTarget) return;
     setBusy(true);
-    try { await api.delete(`/owner/okrs/${id}`); await load(); }
+    try { await api.delete(`/owner/okrs/${deleteTarget.id}`); setDeleteTarget(null); await load(); }
     catch (e) { setError(errorMessageOf(e) || "Could not delete."); }
     finally { setBusy(false); }
   };
@@ -271,7 +273,7 @@ export default function OwnerOkrs() {
                     >
                       {(Object.keys(STATUS_LABEL) as Status[]).map((s) => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}
                     </select>
-                    <button onClick={() => deleteObjective(o.id)} className="rounded-lg p-2 text-white/40 hover:bg-rose-500/10 hover:text-rose-300">
+                    <button onClick={() => setDeleteTarget({ id: o.id, title: o.title })} className="rounded-lg p-2 text-white/40 hover:bg-rose-500/10 hover:text-rose-300">
                       <Trash2 className="h-4 w-4" />
                     </button>
                   </div>
@@ -377,6 +379,16 @@ export default function OwnerOkrs() {
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
+        title={`Delete objective "${deleteTarget?.title ?? ""}"?`}
+        description="Removes this objective and all its key results permanently."
+        confirmLabel="Delete Objective"
+        busy={busy}
+        onConfirm={confirmDeleteObjective}
+      />
     </div>
   );
 }

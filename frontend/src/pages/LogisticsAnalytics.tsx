@@ -1,4 +1,5 @@
 import { useEffect, useState, useMemo } from "react";
+import { formatMoney } from "../lib/currency";
 import {
   BarChart3,
   TrendingUp,
@@ -216,9 +217,9 @@ function TrendChart({ data }: { data: TrendPoint[] }) {
       {/* Revenue trend line */}
       <div className="rounded-xl border border-white/5 bg-white/[0.02] p-3">
         <div className="mb-1 flex items-center justify-between">
-          <span className="text-[10px] font-black uppercase tracking-wider text-white/30">Revenue Trend (ZAR)</span>
+          <span className="text-[10px] font-black uppercase tracking-wider text-white/30">Revenue Trend ({window.__FLOWOPS_CURRENCY__ ?? "ZAR"})</span>
           <span className="text-xs font-bold text-emerald-400">
-            R{data[data.length - 1]?.revenue?.toLocaleString() ?? 0}
+            {formatMoney(data[data.length - 1]?.revenue ?? 0, window.__FLOWOPS_CURRENCY__ ?? "ZAR")}
           </span>
         </div>
         <MiniSparkline data={data.map(d => d.revenue)} color="emerald" />
@@ -532,11 +533,11 @@ export default function LogisticsAnalytics() {
             />
             <KpiCard
               label="Revenue"
-              value={`R${s.revenue.toLocaleString()}`}
+              value={formatMoney(s.revenue, window.__FLOWOPS_CURRENCY__ ?? "ZAR")}
               icon={DollarSign}
               color="bg-violet-500/20 text-violet-300"
               trend="up"
-              subtitle={s.costPerDelivery ? `R${s.costPerDelivery}/delivery` : ""}
+              subtitle={s.costPerDelivery ? `${formatMoney(s.costPerDelivery, window.__FLOWOPS_CURRENCY__ ?? "ZAR")}/delivery` : ""}
             />
             <KpiCard
               label="Collections"
@@ -546,7 +547,7 @@ export default function LogisticsAnalytics() {
             />
             <KpiCard
               label="COD Collected"
-              value={`R${s.codCollected.toLocaleString()}`}
+              value={formatMoney(s.codCollected, window.__FLOWOPS_CURRENCY__ ?? "ZAR")}
               icon={DollarSign}
               color="bg-emerald-500/20 text-emerald-300"
             />

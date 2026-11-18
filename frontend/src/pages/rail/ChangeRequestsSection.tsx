@@ -9,6 +9,7 @@ import {
   ackTone, allowedAttributions, attributionTone, availableChangeActions, changeStatusTone, consequenceTone, formatDateTime, localInputToIso, type ChangeActionKey,
 } from "../../lib/railChange";
 import { useToast } from "../../components/toast-context";
+import { ConfirmDialog } from "../../components/patterns";
 import ChangeRequestModal from "./ChangeRequestModal";
 import NoteModal from "./NoteModal";
 import { Field, Modal, Pill, Section, btnNeutral, btnPrimary, btnWarn, inputCls } from "./railUi";
@@ -28,6 +29,7 @@ export default function ChangeRequestsSection({ canWrite, canSign }: { canWrite:
   const [showNew, setShowNew] = useState(false);
   const [propose, setPropose] = useState<ChangeRequest | null>(null);
   const [allocate, setAllocate] = useState<ChangeRequest | null>(null);
+  const [confirmPending, setConfirmPending] = useState<{ req: ChangeRequest; action: ChangeActionKey; message: string } | null>(null);
 
   const load = useCallback(() => (async () => {
     setRows(await listChanges());
@@ -45,11 +47,7 @@ export default function ChangeRequestsSection({ canWrite, canSign }: { canWrite:
   }), [showToast]);
   useEffect(() => { void load(); }, [load]);
 
-  async function run(req: ChangeRequest, action: ChangeActionKey) {
-    if (action === "propose-alternative") return setPropose(req);
-    if (action === "allocate-party") return setAllocate(req);
-    const confirmText = CONFIRM_TEXT[action];
-    if (confirmText && !window.confirm(confirmText)) return undefined;
+  async function executeAction(req: ChangeRequest, action: ChangeActionKey) {
     setBusy(`${req.id}:${action}`);
     try {
       await changeAction(req.id, action as ChangeAction);
@@ -60,6 +58,17 @@ export default function ChangeRequestsSection({ canWrite, canSign }: { canWrite:
     } finally {
       setBusy("");
     }
+  }
+
+  async function run(req: ChangeRequest, action: ChangeActionKey) {
+    if (action === "propose-alternative") return setPropose(req);
+    if (action === "allocate-party") return setAllocate(req);
+    const confirmText = CONFIRM_TEXT[action];
+    if (confirmText) {
+      setConfirmPending({ req, action, message: confirmText });
+      return undefined;
+    }
+    await executeAction(req, action);
     return undefined;
   }
 
@@ -123,6 +132,21 @@ export default function ChangeRequestsSection({ canWrite, canSign }: { canWrite:
       )}
       {propose && <ProposeModal req={propose} onClose={() => setPropose(null)} onDone={() => { setPropose(null); void load(); }} />}
       {allocate && <AllocateModal req={allocate} onClose={() => setAllocate(null)} onDone={() => { setAllocate(null); void load(); }} />}
+      <ConfirmDialog
+        open={!!confirmPending}
+        onOpenChange={(open) => { if (!open) setConfirmPending(null); }}
+        title={confirmPending ? `${CHANGE_ACTION_LABEL[confirmPending.action]} — ${confirmPending.req.requestNumber}` : ""}
+        description={confirmPending?.message}
+        confirmLabel="Confirm"
+        tone="default"
+        busy={!!confirmPending && busy === `${confirmPending.req.id}:${confirmPending.action}`}
+        onConfirm={async () => {
+          if (!confirmPending) return;
+          const next = confirmPending;
+          setConfirmPending(null);
+          await executeAction(next.req, next.action);
+        }}
+      />
     </Section>
   );
 }

@@ -46,7 +46,10 @@ function actionLabel(a: string) {
 /** Converts the audit rows to a CSV blob and triggers download. */
 function exportCsv(rows: AuditRow[]) {
   const header = ["When","Action","Actor","Target","Type","Details"];
-  const escape = (v: string) => `"${v.replace(/"/g, '""')}"`;
+  const escape = (v: string) => {
+    const safe = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
   const lines = rows.map((r) => [
     new Date(r.createdAt).toLocaleString("en-ZA"),
     r.action,

@@ -2,13 +2,16 @@ import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Truck, Package, MapPin, LogOut, RefreshCw, Navigation, Inbox,
-  ClipboardList, MessageCircle, Wifi, WifiOff, ChevronRight, ScanLine, Bell, BellOff, Fuel, Route,
+  ClipboardList, MessageCircle, Wifi, WifiOff, ChevronRight, ScanLine, Bell, BellOff, Fuel, Route, AlertTriangle, X,
 } from 'lucide-react';
 import api from '../services/api';
 import { clearSession, getStoredDriver } from '../services/auth';
 import { useGeolocation } from '../hooks/useGeolocation';
-import { cacheJobs, getCachedJobs, queueCoalesced } from '../services/offlineDB';
-import { onPendingChange, flushOutbox } from '../services/syncEngine';
+import {
+  cacheJobs, getCachedJobs, getRejectedMutations, onMutationsChange, queueCoalesced, removeMutation,
+  type PendingMutation,
+} from '../services/offlineDB';
+import { flushOutbox } from '../services/syncEngine';
 import { enablePush, pushSupported, pushPermission } from '../services/push';
 // Gate windows are time-critical and small, so they are NOT lazy-loaded: a
 // changed terminal window has to be on screen before the driver scrolls.
@@ -39,17 +42,28 @@ export default function Dashboard() {
   const [online, setOnline] = useState(navigator.onLine);
   const [scanning, setScanning] = useState(false);
   const [pending, setPending] = useState(0);
+  const [rejectedItems, setRejectedItems] = useState<PendingMutation[]>([]);
+  const [notice, setNotice] = useState<{ tone: 'info' | 'warn'; text: string } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [pushOn, setPushOn] = useState(pushPermission() === 'granted');
   const geo = useGeolocation(true, 30000);
 
   async function toggleNotifications() {
     const result = await enablePush();
-    if (result === 'enabled') { setPushOn(true); alert('Notifications on — dispatch can now alert you to new jobs.'); }
-    else if (result === 'ios-install') alert('On iPhone: tap Share → "Add to Home Screen", open FlowOps from there, then enable notifications.');
-    else if (result === 'denied') alert('Notifications are blocked. Enable them for FlowOps in your browser/phone settings.');
-    else if (result === 'server-off') alert('Push isn\'t configured on the server yet. You\'ll still see jobs in the app.');
-    else if (result === 'unsupported') alert('This device doesn\'t support push notifications. You\'ll still see jobs in the app.');
-    else alert('Could not enable notifications right now — you\'ll still see jobs in the app.');
+    if (result === 'enabled') {
+      setPushOn(true);
+      setNotice({ tone: 'info', text: 'Notifications on — dispatch can now alert you to new jobs.' });
+    } else if (result === 'ios-install') {
+      setNotice({ tone: 'info', text: 'On iPhone: tap Share → "Add to Home Screen", open FlowOps from there, then enable notifications.' });
+    } else if (result === 'denied') {
+      setNotice({ tone: 'warn', text: 'Notifications are blocked. Enable them for FlowOps in your browser or phone settings.' });
+    } else if (result === 'server-off') {
+      setNotice({ tone: 'info', text: "Push isn't configured on the server yet. You'll still see jobs in the app." });
+    } else if (result === 'unsupported') {
+      setNotice({ tone: 'info', text: "This device doesn't support push notifications. You'll still see jobs in the app." });
+    } else {
+      setNotice({ tone: 'warn', text: "Could not enable notifications right now — you'll still see jobs in the app." });
+    }
   }
 
   const userLocation = geo.latitude != null && geo.longitude != null
@@ -71,8 +85,15 @@ export default function Dashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Track how many field actions are still waiting to upload.
-  useEffect(() => onPendingChange(setPending), []);
+  // Track pending AND permanently rejected offline actions so drivers never lose refused writes silently.
+  useEffect(() => onMutationsChange((p, r) => {
+    setPending(p);
+    if (r > 0) {
+      void getRejectedMutations().then(setRejectedItems);
+    } else {
+      setRejectedItems([]);
+    }
+  }), []);
 
   useEffect(() => {
     if (geo.latitude != null && geo.longitude != null) {
@@ -91,14 +112,20 @@ export default function Dashboard() {
 
   async function load() {
     setLoading(true);
+    setLoadError(null);
     try {
       const data = await api.get<Job[]>('/driver-portal/deliveries');
       const all = Array.isArray(data) ? data : [];
       setJobs(all);
       void cacheJobs(all);
-    } catch {
+    } catch (err: any) {
       const cached = await getCachedJobs();
-      if (cached.length) setJobs(cached as Job[]);
+      if (cached.length) {
+        setJobs(cached as Job[]);
+        setLoadError('Showing cached jobs stored on this device — could not refresh from server.');
+      } else {
+        setLoadError(err?.message || 'Could not load assigned jobs. Pull to retry.');
+      }
     } finally {
       setLoading(false);
     }
@@ -115,7 +142,7 @@ export default function Dashboard() {
       (j) => [j.trackingNumber, j.waybillNumber, j.id].filter(Boolean).some((v) => String(v).toLowerCase() === tn.toLowerCase()),
     );
     if (match) navigate(`/delivery/${match.id}`, { state: match });
-    else alert(`Waybill "${tn}" is not in your assigned jobs.`);
+    else setNotice({ tone: 'warn', text: `Waybill "${tn}" is not in your assigned jobs.` });
   }
 
   const collections = useMemo(() => jobs.filter((j) => j.status === 'PENDING'), [jobs]);
@@ -182,13 +209,14 @@ export default function Dashboard() {
             {online ? <Wifi className="w-4 h-4 text-green-400" /> : <WifiOff className="w-4 h-4 text-red-400" />}
             <span className="text-gray-300">{online ? 'Online' : 'Offline'}</span>
             {pending > 0 && (
-              <span
+              <button
+                type="button"
                 onClick={() => { if (online) void flushOutbox(); }}
                 title={online ? 'Tap to sync now' : 'Will upload when back online'}
                 className="ml-auto flex items-center gap-1 text-[10px] font-bold text-amber-300 bg-amber-500/15 border border-amber-500/30 rounded-md px-1.5 py-0.5 cursor-pointer"
               >
                 {pending} to sync
-              </span>
+              </button>
             )}
           </div>
           <div className="flex items-center gap-2 text-xs bg-white/5 border border-white/10 rounded-xl p-3">
@@ -199,6 +227,60 @@ export default function Dashboard() {
           </div>
         </div>
       </div>
+
+      {/* Inline alerts (no blocking window.alert dialogs, and rejected offline mutations stay visible) */}
+      {(notice || loadError || rejectedItems.length > 0) && (
+        <div className="px-4 pt-3 space-y-2">
+          {notice && (
+            <div
+              role="status"
+              className={`flex items-start justify-between gap-2 rounded-xl border p-3 text-xs ${
+                notice.tone === 'warn'
+                  ? 'border-amber-500/30 bg-amber-500/15 text-amber-100'
+                  : 'border-sky-500/30 bg-sky-500/15 text-sky-100'
+              }`}
+            >
+              <span>{notice.text}</span>
+              <button
+                type="button"
+                aria-label="Dismiss notice"
+                onClick={() => setNotice(null)}
+                className="p-0.5 rounded hover:bg-white/10 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+          {loadError && (
+            <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/15 p-3 text-xs text-amber-100">
+              <span className="flex items-center gap-1.5"><AlertTriangle className="w-4 h-4 shrink-0" /> {loadError}</span>
+              <button type="button" onClick={() => void load()} className="underline font-semibold shrink-0">Retry</button>
+            </div>
+          )}
+          {rejectedItems.length > 0 && (
+            <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/15 p-3 text-xs text-red-100 space-y-1.5">
+              <div className="flex items-center gap-1.5 font-bold text-red-200">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                {rejectedItems.length} offline {rejectedItems.length === 1 ? 'action was' : 'actions were'} rejected by the server
+              </div>
+              {rejectedItems.map((m) => (
+                <div key={m.id} className="flex items-start justify-between gap-2 border-t border-red-500/20 pt-1.5">
+                  <span className="text-red-100/90">
+                    <strong className="uppercase">{m.kind}</strong>: {m.rejection?.message ?? m.lastError ?? 'Server rejected this action'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void removeMutation(m.id)}
+                    className="shrink-0 underline text-red-200 hover:text-white"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Stats */}
       <div className="grid grid-cols-3 gap-3 p-4">

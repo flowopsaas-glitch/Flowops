@@ -1,8 +1,15 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
 import { useState, useEffect, useCallback } from 'react';
-import { FileSignature, Camera, AlertTriangle, Loader2, MapPin, Clock, Eye, Shield } from 'lucide-react';
+import { FileSignature, Camera, AlertTriangle, Loader2, MapPin, Clock, Eye, Shield, X } from 'lucide-react';
 import { listEpods, getEpodStats, verifyEpod, disputeEpod, type ElectronicPod as EPod, type EpodStats } from '../api/epodApi';
 import { useToast } from '../components/toast-context';
+import { useDismissOnEscape } from '../components/patterns/useDismissOnEscape';
+import { FLOWOPS_HTTP_ORIGIN } from '../lib/env';
+
+function resolveAssetUrl(url: string): string {
+  if (/^(https?:|data:|blob:)/i.test(url)) return url;
+  return `${FLOWOPS_HTTP_ORIGIN}${url.startsWith('/') ? '' : '/'}${url}`;
+}
 
 export default function ElectronicPod() {
   const { showToast } = useToast();
@@ -11,6 +18,14 @@ export default function ElectronicPod() {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState('');
   const [selected, setSelected] = useState<EPod | null>(null);
+  const [verifying, setVerifying] = useState(false);
+  const [disputeTarget, setDisputeTarget] = useState<EPod | null>(null);
+  const [disputeReason, setDisputeReason] = useState('');
+  const [disputing, setDisputing] = useState(false);
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+
+  useDismissOnEscape(!!disputeTarget, () => setDisputeTarget(null));
+  useDismissOnEscape(!!lightboxSrc, () => setLightboxSrc(null));
 
   const load = useCallback(() => (async () => {
     const params: Record<string, string> = {};
@@ -30,15 +45,27 @@ export default function ElectronicPod() {
   useEffect(() => { load(); }, [load]);
 
   const handleVerify = async (id: string) => {
+    setVerifying(true);
     try { await verifyEpod(id); showToast('ePOD verified', 'success'); load(); setSelected(null); }
     catch (e) { showToast(errorMessageOf(e), 'error'); }
+    finally { setVerifying(false); }
   };
 
-  const handleDispute = async (id: string) => {
-    const reason = prompt('Dispute reason:');
-    if (!reason) return;
-    try { await disputeEpod(id, reason); showToast('ePOD disputed', 'success'); load(); setSelected(null); }
-    catch (e) { showToast(errorMessageOf(e), 'error'); }
+  const handleDisputeSubmit = async () => {
+    if (!disputeTarget || !disputeReason.trim()) return;
+    setDisputing(true);
+    try {
+      await disputeEpod(disputeTarget.id, disputeReason.trim());
+      showToast('ePOD disputed', 'success');
+      setDisputeTarget(null);
+      setDisputeReason('');
+      load();
+      setSelected(null);
+    } catch (e) {
+      showToast(errorMessageOf(e), 'error');
+    } finally {
+      setDisputing(false);
+    }
   };
 
   const statusStyle = (s: string) => {
@@ -132,13 +159,42 @@ export default function ElectronicPod() {
                 <div className="flex justify-between"><span className="text-white/50">ID Number</span><span className="text-white">{selected.recipientId || '—'}</span></div>
                 <div className="flex justify-between"><span className="text-white/50">Signature</span><span className={selected.signatureUrl ? 'text-emerald-400' : 'text-white/30'}>{selected.signatureUrl ? 'Captured' : 'None'}</span></div>
                 <div className="flex justify-between"><span className="text-white/50">Photos</span><span className="text-white">{selected.photoUrls?.length || 0}</span></div>
+                {selected.signatureUrl && (
+                  <div className="pt-2 border-t border-white/10">
+                    <p className="text-xs text-white/50 mb-1.5">Captured Signature</p>
+                    <button
+                      type="button"
+                      onClick={() => setLightboxSrc(resolveAssetUrl(selected.signatureUrl!))}
+                      className="w-full rounded-xl bg-white p-2 border border-white/10 hover:ring-2 hover:ring-indigo-400 transition"
+                    >
+                      <img src={resolveAssetUrl(selected.signatureUrl)} alt="Recipient signature" className="max-h-28 mx-auto object-contain" />
+                    </button>
+                  </div>
+                )}
+                {selected.photoUrls?.length > 0 && (
+                  <div className="pt-2 border-t border-white/10">
+                    <p className="text-xs text-white/50 mb-1.5">Delivery Photos</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {selected.photoUrls.map((url, idx) => (
+                        <button
+                          key={`${url}-${idx}`}
+                          type="button"
+                          onClick={() => setLightboxSrc(resolveAssetUrl(url))}
+                          className="aspect-video rounded-xl overflow-hidden border border-white/10 bg-black/30 hover:ring-2 hover:ring-indigo-400 transition"
+                        >
+                          <img src={resolveAssetUrl(url)} alt={`Delivery proof ${idx + 1}`} className="w-full h-full object-cover" />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {selected.notes && <div className="pt-2 border-t border-white/10"><p className="text-xs text-white/50">Notes</p><p className="text-sm text-white/70 mt-1">{selected.notes}</p></div>}
                 {selected.disputeReason && <div className="pt-2 border-t border-white/10"><p className="text-xs text-red-400">Dispute Reason</p><p className="text-sm text-white/70 mt-1">{selected.disputeReason}</p></div>}
               </div>
               {selected.status === 'CAPTURED' && (
                 <div className="flex gap-2 pt-3 border-t border-white/10">
-                  <button onClick={() => handleVerify(selected.id)} className="flex-1 px-3 py-2 rounded-lg bg-emerald-500/10 text-emerald-400 text-xs font-bold hover:bg-emerald-500/20 flex items-center justify-center gap-1"><Shield className="w-3.5 h-3.5" />Verify</button>
-                  <button onClick={() => handleDispute(selected.id)} className="flex-1 px-3 py-2 rounded-lg bg-red-500/10 text-red-400 text-xs font-bold hover:bg-red-500/20 flex items-center justify-center gap-1"><AlertTriangle className="w-3.5 h-3.5" />Dispute</button>
+                  <button disabled={verifying} onClick={() => handleVerify(selected.id)} className="flex-1 px-3 py-2 rounded-lg bg-emerald-500/10 text-emerald-400 text-xs font-bold hover:bg-emerald-500/20 flex items-center justify-center gap-1 disabled:opacity-50"><Shield className="w-3.5 h-3.5" />{verifying ? 'Verifying…' : 'Verify'}</button>
+                  <button onClick={() => { setDisputeReason(''); setDisputeTarget(selected); }} className="flex-1 px-3 py-2 rounded-lg bg-red-500/10 text-red-400 text-xs font-bold hover:bg-red-500/20 flex items-center justify-center gap-1"><AlertTriangle className="w-3.5 h-3.5" />Dispute</button>
                 </div>
               )}
             </div>
@@ -150,6 +206,46 @@ export default function ElectronicPod() {
           )}
         </div>
       </div>
+
+      {/* Accessible Dispute Modal */}
+      {disputeTarget && (
+        <div role="dialog" aria-modal="true" aria-labelledby="epod-dispute-title" className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#0b1628] p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h2 id="epod-dispute-title" className="text-base font-black text-white">Dispute ePOD</h2>
+              <button type="button" onClick={() => setDisputeTarget(null)} aria-label="Close" className="p-1 text-white/50 hover:text-white"><X className="w-4 h-4" /></button>
+            </div>
+            <p className="text-xs text-white/60">Waybill <span className="font-mono text-white">{disputeTarget.waybillId}</span></p>
+            <textarea
+              rows={3}
+              value={disputeReason}
+              onChange={(e) => setDisputeReason(e.target.value)}
+              placeholder="Explain why this proof of delivery is disputed (e.g. illegible signature, damaged parcel)..."
+              className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white placeholder:text-white/30 focus:outline-none focus:ring-2 focus:ring-red-500/40"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setDisputeTarget(null)} className="px-4 py-2 rounded-xl border border-white/10 text-xs font-bold text-white/70 hover:bg-white/10">Cancel</button>
+              <button
+                type="button"
+                disabled={disputing || !disputeReason.trim()}
+                onClick={handleDisputeSubmit}
+                className="px-4 py-2 rounded-xl bg-red-600 text-xs font-bold text-white hover:bg-red-500 disabled:opacity-50"
+              >
+                {disputing ? 'Submitting…' : 'Submit Dispute'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Photo / Signature Lightbox */}
+      {lightboxSrc && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <button type="button" aria-label="Close preview" onClick={() => setLightboxSrc(null)} className="absolute inset-0 bg-black/85" />
+          <button type="button" onClick={() => setLightboxSrc(null)} aria-label="Close preview button" className="absolute top-5 right-5 z-10 rounded-full bg-white/10 p-2 text-white hover:bg-white/20"><X className="w-5 h-5" /></button>
+          <img src={lightboxSrc} alt="Proof preview" className="relative z-10 max-h-[85vh] max-w-[90vw] rounded-2xl bg-white/5 object-contain" />
+        </div>
+      )}
     </div>
   );
 }

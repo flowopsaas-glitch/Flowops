@@ -1,5 +1,6 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
 import {useCallback,  useEffect, useMemo, useState } from "react";
+import { formatMoney } from "../lib/currency";
 import {
   Landmark, Plus, Loader2, Search, CheckCircle2, Trash2, Wallet, Clock, AlertTriangle, TrendingUp,
   Users, Receipt, Target, Layers,
@@ -10,7 +11,7 @@ import { useToast } from "../components/toast-context";
 import { TiltCard } from "../components/premium/TiltCard";
 
 const input = "rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white placeholder-white/25";
-const money = (v: number) => `R${(v ?? 0).toLocaleString("en-ZA")}`;
+const money = (v: number) => formatMoney(v ?? 0, window.__FLOWOPS_CURRENCY__ ?? "ZAR");
 const fmt = (d?: string | null) => (d ? new Date(d).toLocaleDateString("en-ZA", { day: "numeric", month: "short" }) : "—");
 
 const STATUS_CFG: Record<api.DisbursementStatus, { label: string; cls: string }> = {

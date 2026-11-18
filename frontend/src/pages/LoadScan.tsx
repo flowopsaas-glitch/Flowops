@@ -3,6 +3,7 @@ import { useParams } from "react-router-dom";
 import { ScanLine, Package, Truck, CheckCircle2, AlertTriangle, Loader2, ArrowRight } from "lucide-react";
 import api from "../api/client";
 import BarcodeQrScanner from "../components/BarcodeQrScanner";
+import { errorMessageOf } from "../components/patterns/errorMessage";
 
 interface WaybillEntry {
   waybill: {
@@ -38,16 +39,19 @@ export default function LoadScan() {
   const [manualInput, setManualInput] = useState("");
   const [lastScan, setLastScan] = useState<ScanResult | null>(null);
   const [completing, setCompleting] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [completionResult, setCompletionResult] = useState<{ loaded: number; totalExpected: number; unscanned: { trackingNumber: string; recipientName?: string }[] } | null>(null);
   const [showConfirmComplete, setShowConfirmComplete] = useState(false);
 
   const fetchManifest = useCallback(() => (async () => {
     if (!id) return;
+    setLoadError(null);
     try {
       const res = await api.get(`/manifests/${id}/load-scan`);
       setManifest(res.data);
     } catch (err) {
-      console.error("Failed to load manifest", err);
+      setLoadError(errorMessageOf(err));
     } finally {
       setLoading(false);
     }
@@ -61,6 +65,7 @@ export default function LoadScan() {
     if (!id || !trackingNumber.trim()) return;
     setScanning(true);
     setLastScan(null);
+    setActionError(null);
     try {
       const res = await api.post(`/manifests/${id}/load-scan/verify`, {
         trackingNumber: trackingNumber.trim(),
@@ -69,7 +74,7 @@ export default function LoadScan() {
       // Refresh manifest data to update statuses
       await fetchManifest();
     } catch (err) {
-      console.error("Scan failed", err);
+      setActionError(errorMessageOf(err));
       setLastScan({ status: "NOT_FOUND", trackingNumber: trackingNumber.trim() });
     } finally {
       setScanning(false);
@@ -85,11 +90,12 @@ export default function LoadScan() {
   const handleCompleteLoading = async () => {
     if (!id) return;
     setCompleting(true);
+    setActionError(null);
     try {
       const res = await api.post(`/manifests/${id}/load-scan/complete`);
       setCompletionResult(res.data);
     } catch (err) {
-      console.error("Complete loading failed", err);
+      setActionError(errorMessageOf(err));
     } finally {
       setCompleting(false);
       setShowConfirmComplete(false);
@@ -113,9 +119,12 @@ export default function LoadScan() {
   if (!manifest) {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
-        <div className="text-center">
-          <AlertTriangle className="w-12 h-12 text-yellow-400 mx-auto mb-4" />
-          <p className="text-white/70 text-lg">Manifest not found</p>
+        <div className="text-center space-y-3">
+          <AlertTriangle className="w-12 h-12 text-yellow-400 mx-auto mb-2" />
+          <p className="text-white/70 text-lg">{loadError || "Manifest not found"}</p>
+          {loadError && (
+            <button type="button" onClick={() => { setLoading(true); void fetchManifest(); }} className="rounded-xl bg-white/10 px-4 py-2 text-xs font-bold text-white hover:bg-white/20">Retry</button>
+          )}
         </div>
       </div>
     );
@@ -173,6 +182,12 @@ export default function LoadScan() {
           <p className="text-sm text-white/50 mt-1">Verify each parcel as it&apos;s loaded onto the vehicle</p>
         </div>
       </div>
+
+      {actionError && (
+        <div role="alert" className="rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" /> {actionError}
+        </div>
+      )}
 
       {/* Manifest Info */}
       <div className="rounded-[24px] border border-white/10 bg-white/[0.03] p-6">

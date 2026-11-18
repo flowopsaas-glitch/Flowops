@@ -336,7 +336,7 @@ export default function AppLayout() {
   const location = useLocation();
   const navigate = useNavigate();
   const { branding } = useTenant();
-  const { user, isAuthenticated } = useAuth();
+  const { user, isAuthenticated, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
 
   useEffect(() => {
@@ -388,7 +388,7 @@ export default function AppLayout() {
     // sidebar moves to the enforcement layer rather than the other way round.
     { section: "OPS", label: "Field Delivery",      desc: "Live fleet & driver portal",    to: "/field-delivery",     icon: Truck,    perm: "podDeliveries" },
     { section: "OPS", label: "Collections", desc: "AI-Ranked scheduling", to: "/collections", icon: Truck, perm: "collections" },
-    { section: "OPS", label: "Courier Management", desc: "Client orders + AI orchestration (Enterprise)", to: "/couriers", icon: PackageCheck, entitlement: "courierManagement" },
+    { section: "OPS", label: "Courier Management", desc: "Client orders + AI orchestration (Enterprise)", to: "/couriers", icon: PackageCheck, perm: "couriers", entitlement: "courierManagement" },
     { section: "OPS", label: "Carriers & Procurement", desc: "Lines, airlines & buy-rate contracts", to: "/carriers", icon: Ship, perm: "rateCards" },
     { section: "OPS", label: "Returns / RMA", desc: "Collect, inspect, refund, restock", to: "/returns", icon: RotateCcw, perm: "returns", entitlement: "returns" },
     { section: "OPS", label: "POD / Deliveries", desc: "Proof of delivery", to: "/pod-deliveries", icon: ClipboardCheck, perm: "podDeliveries" },
@@ -462,15 +462,15 @@ export default function AppLayout() {
     { section: "BILLING", label: "Plans & Usage", desc: "Subscription, limits & upgrades", to: "/billing/plans", icon: Crown, perm: "invoices" },
     { section: "BILLING", label: "Client Portal Links", desc: "Customer booking portal access", to: "/billing/client-portal-links", icon: Globe, perm: "creditControl" },
 
-    { section: "INSIGHTS", label: "Logistics Analytics", desc: "AI-powered delivery insights (Enterprise)", to: "/logistics-analytics", icon: BarChart3, entitlement: "logisticsAnalytics" },
-    { section: "INSIGHTS", label: "Commercial Analytics", desc: "Pricing, profitability & revenue intelligence", to: "/commercial-analytics", icon: PieChart, entitlement: "commercialAnalytics" },
-    { section: "INSIGHTS", label: "Warehouse Management", desc: "Inventory, pick/pack & AI optimization", to: "/wms", icon: Layers, entitlement: "warehouseManagement" },
-    { section: "INSIGHTS", label: "Cross-Docking", desc: "Bypass storage — direct to dispatch", to: "/wms/cross-dock", icon: Zap, entitlement: "warehouseManagement" },
-    { section: "INSIGHTS", label: "Wave Planning", desc: "Batch picks into efficient waves", to: "/wms/waves", icon: Layers, entitlement: "warehouseManagement" },
-    { section: "INSIGHTS", label: "Slotting Analysis", desc: "Rule-based velocity bin suggestions", to: "/wms/slotting", icon: Brain, entitlement: "warehouseManagement" },
-    { section: "INSIGHTS", label: "Barcode Verify", desc: "Scan & validate warehouse items", to: "/wms/scan", icon: ScanLine, entitlement: "warehouseManagement" },
-    { section: "INSIGHTS", label: "Process Book", desc: "Versioned SOPs, evidence & exceptions", to: "/process-book", icon: BookOpen, entitlement: "warehouseManagement" },
-    { section: "INSIGHTS", label: "Product Master", desc: "Product / variant / SKU governance", to: "/product-master", icon: Boxes, entitlement: "warehouseManagement" },
+    { section: "INSIGHTS", label: "Logistics Analytics", desc: "AI-powered delivery insights (Enterprise)", to: "/logistics-analytics", icon: BarChart3, perm: "logisticsAnalytics", entitlement: "logisticsAnalytics" },
+    { section: "INSIGHTS", label: "Commercial Analytics", desc: "Pricing, profitability & revenue intelligence", to: "/commercial-analytics", icon: PieChart, perm: "commercialAnalytics", entitlement: "commercialAnalytics" },
+    { section: "INSIGHTS", label: "Warehouse Management", desc: "Inventory, pick/pack & AI optimization", to: "/wms", icon: Layers, perm: "warehouseManagement", entitlement: "warehouseManagement" },
+    { section: "INSIGHTS", label: "Cross-Docking", desc: "Bypass storage — direct to dispatch", to: "/wms/cross-dock", icon: Zap, perm: "warehouseManagement", entitlement: "warehouseManagement" },
+    { section: "INSIGHTS", label: "Wave Planning", desc: "Batch picks into efficient waves", to: "/wms/waves", icon: Layers, perm: "warehouseManagement", entitlement: "warehouseManagement" },
+    { section: "INSIGHTS", label: "Slotting Analysis", desc: "Rule-based velocity bin suggestions", to: "/wms/slotting", icon: Brain, perm: "warehouseManagement", entitlement: "warehouseManagement" },
+    { section: "INSIGHTS", label: "Barcode Verify", desc: "Scan & validate warehouse items", to: "/wms/scan", icon: ScanLine, perm: "warehouseManagement", entitlement: "warehouseManagement" },
+    { section: "INSIGHTS", label: "Process Book", desc: "Versioned SOPs, evidence & exceptions", to: "/process-book", icon: BookOpen, perm: "processControl", entitlement: "warehouseManagement" },
+    { section: "INSIGHTS", label: "Product Master", desc: "Product / variant / SKU governance", to: "/product-master", icon: Boxes, perm: "productMaster", entitlement: "warehouseManagement" },
 
     { section: "AI", label: "AI Control Tower",        desc: "6-Claw Mesh Status",          to: "/ai-control-tower", icon: Sparkles,    perm: "aiControlTower", entitlement: "aiControlTower"   },
     { section: "AI", label: "Ask FlowOps",              desc: "AI copilot — analytics Q&A",   to: "/ask",              icon: Bot,         perm: "copilot", entitlement: "copilot"          },
@@ -482,9 +482,8 @@ export default function AppLayout() {
     { section: "AI", label: "High Risk Queue",          desc: "Exception management",         to: "/high-risk-queue",  icon: ShieldAlert, perm: "risksExceptions"  },
 
     { section: "ADMIN", label: "Admin Home", desc: "Tenant manager landing", to: "/admin", icon: LayoutDashboard, adminOnly: true },
-    { section: "ADMIN", label: "Admin Approvals", desc: "Signup approval queue", to: "/admin/approvals", icon: ShieldCheck, adminOnly: true },
     { section: "ADMIN", label: "User Roles", desc: "Permission matrix", to: "/user-roles", icon: Users, perm: "usersRoles" },
-    { section: "ADMIN", label: "Integrations", desc: "API keys, webhooks & store connectors", to: "/settings/integrations", icon: Settings, perm: "settings", entitlement: "api" },
+    { section: "ADMIN", label: "Integrations", desc: "API keys, webhooks & store connectors", to: "/settings/integrations", icon: Settings, perm: "settings" },
     { section: "ADMIN", label: "Single Sign-On", desc: "OIDC SSO (Enterprise)", to: "/settings/sso", icon: ShieldCheck, adminOnly: true, entitlement: "sso" },
     { section: "ADMIN", label: "Settings", desc: "System configuration", to: "/settings", icon: Settings, perm: "settings" },
   ], []);
@@ -547,7 +546,7 @@ export default function AppLayout() {
   }, [location.pathname, nav]);
 
   const handleLogout = () => {
-    localStorage.clear();
+    logout();
     navigate("/login", { replace: true });
   };
 

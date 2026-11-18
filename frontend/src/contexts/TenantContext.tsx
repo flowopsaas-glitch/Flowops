@@ -118,7 +118,7 @@ function applyBrandingToRoot(branding: ResolvedBranding) {
 }
 
 export function TenantProvider({ children }: { children: ReactNode }) {
-  const { isAuthenticated, booting } = useAuth();
+  const { isAuthenticated, booting, user } = useAuth();
   const [tenant, setTenant] = useState<CompanyRecord | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -148,7 +148,7 @@ export function TenantProvider({ children }: { children: ReactNode }) {
     if (booting) return;
     if (!isAuthenticated) return;
     void load();
-  }, [booting, isAuthenticated, load]);
+  }, [booting, isAuthenticated, user?.companyId, load]);
 
   // While signed out, the tenant record is hidden (the derivation below),
   // rather than cleared by a synchronous effect setState; signing back in

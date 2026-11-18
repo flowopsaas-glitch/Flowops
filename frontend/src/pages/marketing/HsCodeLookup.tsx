@@ -44,8 +44,21 @@ export default function HsCodeLookup() {
   // Show the whole reference set on first load — an empty page converts
   // nobody, and there are few enough entries to browse.
   useEffect(() => {
-    void run("");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    let alive = true;
+    searchHsCodes(" ")
+      .then((r) => {
+        if (!alive) return;
+        setResults(r.results);
+        setDisclaimer(r.disclaimer);
+        setSearched(true);
+      })
+      .catch(() => {
+        if (alive) setError("Could not reach the lookup service. Try again in a moment.");
+      })
+      .finally(() => {
+        if (alive) setBusy(false);
+      });
+    return () => { alive = false; };
   }, []);
 
   const grouped = results.reduce<Record<string, HsCodeResult[]>>((acc, r) => {
