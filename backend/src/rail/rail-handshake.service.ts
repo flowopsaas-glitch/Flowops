@@ -1,12 +1,13 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import {
-  BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException,
+  BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import {
-  DeviationStatus, EscalationStage, HandshakeReportStatus, Prisma,
+  DeviationStatus, EscalationStage, HandshakeReportStatus, Prisma, PrismaClient,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { AuditService } from '../audit/audit.service';
 import { OutboxService } from '../webhooks/outbox.service';
@@ -44,7 +45,12 @@ export class RailHandshakeService {
     private readonly outbox: OutboxService,
     private readonly networks: RailNetworkService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /** Best-effort audit write attributed to an authenticated user. */
   private record(companyId: string, actor: RailActor, action: string, target: { type: string; id: string; name?: string | null }, metadata: Record<string, unknown> = {}) {
@@ -797,7 +803,7 @@ export class RailHandshakeService {
   async scheduledEscalationSweep() {
     const __cronResult = await this.cronLock.run('rail:handshake-escalation', 3600 * 1000, async () => {
       try {
-        const reports = await this.prisma.railHandshakeReport.findMany({
+        const reports = await this.platform.railHandshakeReport.findMany({
           where: { status: { in: RailHandshakeService.ACTIVE_REPORT_STATUSES } },
           include: { deviations: true },
         });

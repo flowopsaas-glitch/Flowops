@@ -45,8 +45,8 @@
  */
 export function callerTxIsTenantBound(receiver, methodText) {
   if (/\$transaction\s*\(/.test(methodText)) return false;
-  if (new RegExp(`\\b${receiver}\\s*(?::[^=;\\n]*)?=[^;\\n]*\\bthis\\.prisma\\b`).test(methodText)) return false;
-  if (/\(\s*this\.prisma\s*[,)]/.test(methodText)) return false;
+  if (new RegExp(`\\b${receiver}\\s*(?::[^=;\\n]*)?=[^;\\n]*\\bthis\\.(?:prisma|platform)\\b`).test(methodText)) return false;
+  if (/\(\s*this\.(?:prisma|platform)\s*[,)]/.test(methodText)) return false;
   return true;
 }
 
@@ -206,14 +206,10 @@ export const PLATFORM_MODELS = [
  * producing findings.
  */
   const SWEEP_REASON =
-    'Scheduled sweep across all tenants. NOTE: it does NOT iterate companies — it reads every due ' +
-    'row in ONE cross-tenant query and then acts row by row, attributing each audit entry to that ' +
-    "row's own companyId. That works only because app_tenant_guard admits a NULL app.company_id " +
-    '("companyId" = app_tenant() OR (app_tenant() IS NULL AND NOT rls_strict)); it stops working ' +
-    'the moment Phase 2 sets rls_strict. Making it Phase 2 safe means splitting it into one ' +
-    'platform-privileged query for the distinct companyIds followed by a per-tenant withTenant for ' +
-    'the reads and writes. Not done here: all three sweeps share this shape and it is one ' +
-    'platform-wide change, not three service-local ones.';
+    'Scheduled sweep across all tenants. Reads due rows in a platform-wide sweep via ' +
+    'PlatformPrismaService (the flowops_platform role with app.rls_strict = off) and performs ' +
+    'each per-tenant mutation inside withTenant(companyId, ...) on PrismaService (flowops_app ' +
+    'with app.rls_strict = on), preserving strict Phase 2 RLS isolation for all tenant writes.';
 
 export const METHOD_SCOPE = [
   // ── Cross-tenant cron sweeps ──────────────────────────────────────────────
@@ -467,47 +463,12 @@ export const METHOD_SCOPE = [
     file: 'src/driver-portal/driver-portal.service.ts',
     method: 'tenantFor',
     reason:
-      'A driver-portal request carries a driver token, not a company token, so the company is not known until the driver row has been read — the same shape as a login looking a user up by email before any tenant exists. This is the single place that happens; every query after it runs in the tenant it returns. Resolving from the row rather than from a companyId in the JWT also keeps the boundary right if a driver is ever moved between companies.',
-  },
-
-  // ── Driver portal: the tenant is the DRIVER, not a company ────────────────
-  // Every one of these is reached as `req.driver.id` from the driver JWT, so
-  // the scope is the driver. companyId would be the wrong key here.
-  {
-    file: 'src/driver-portal/driver-portal.service.ts',
-    method: 'updateGps',
-    reason: 'Driver portal. The controller passes req.driver.id from the driver JWT; a driver writes their own GPS.',
-  },
-  {
-    file: 'src/driver-portal/driver-portal.service.ts',
-    method: 'getModes',
-    reason: 'Driver portal, keyed by req.driver.id. Reads the calling driver’s own record and duty.',
-  },
-  {
-    file: 'src/driver-portal/driver-portal.service.ts',
-    method: 'getActiveDuty',
-    reason: 'Driver portal, keyed by req.driver.id. Reads the calling driver’s own duty.',
-  },
-  {
-    file: 'src/driver-portal/driver-portal.service.ts',
-    method: 'getWorkForDuty',
-    reason: 'Driver portal, keyed by req.driver.id. Reads the calling driver’s own duty.',
-  },
-  {
-    file: 'src/driver-portal/driver-portal.service.ts',
-    method: 'markRead',
-    reason:
-      'Driver portal. Called only as markRead(req.driver.id), so both the driver lookup and the bulk update are confined to the calling driver. Guarded by the caller, not by companyId.',
+      'A driver-portal request carries a driver token, not a company token, so the company is not known until the driver row has been read — the same shape as a login looking a user up by email before any tenant exists. This is the single place that happens via PlatformPrismaService; every query after it runs in withTenant(companyId).',
   },
 
   // ── Private continuations of an already-scoped operation ─────────────────
   // These never receive a tenant because their caller already did the scoped
   // read and is handing them a row it owns.
-  {
-    file: 'src/rail/rail.service.ts',
-    method: 'gatherHandoffEvidence',
-    reason: 'Private evidence gatherer; the handoff was resolved with companyId by its caller.',
-  },
   {
     file: 'src/rail/rail.service.ts',
     method: 'findHandoffApproval',

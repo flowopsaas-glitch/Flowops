@@ -25,16 +25,30 @@ const path = require('path');
 // override with BACKEND_DIR=/app when running inside the Compose api container.
 const BACKEND_DIR = process.env.BACKEND_DIR || path.resolve(__dirname, '..', 'backend');
 
-// ── Load DATABASE_URL from backend/.env if not already in the environment ──
+// ── Load PLATFORM_DATABASE_URL (preferred for cross-tenant scan) or DATABASE_URL ──
 function loadDatabaseUrl() {
-  if (process.env.DATABASE_URL) return;
+  const readEnvKey = (envText, key) => {
+    const m = envText.match(new RegExp(`^${key}=(.*)$`, 'm'));
+    return m ? m[1].trim().replace(/^["']|["']$/g, '') : '';
+  };
+
+  let fileEnv = '';
   try {
-    const env = fs.readFileSync(path.join(BACKEND_DIR, '.env'), 'utf8');
-    const m = env.match(/^DATABASE_URL=(.*)$/m);
-    if (m) process.env.DATABASE_URL = m[1].trim().replace(/^["']|["']$/g, '');
+    fileEnv = fs.readFileSync(path.join(BACKEND_DIR, '.env'), 'utf8');
   } catch {
-    /* no .env — Prisma will surface the missing-URL error */
+    /* no .env — fall back to process.env / Prisma default */
   }
+
+  const platformUrl =
+    (process.env.PLATFORM_DATABASE_URL || '').trim() || readEnvKey(fileEnv, 'PLATFORM_DATABASE_URL');
+  if (platformUrl) {
+    process.env.DATABASE_URL = platformUrl;
+    return { url: platformUrl, role: 'platform' };
+  }
+
+  const dbUrl = (process.env.DATABASE_URL || '').trim() || readEnvKey(fileEnv, 'DATABASE_URL');
+  if (dbUrl) process.env.DATABASE_URL = dbUrl;
+  return { url: dbUrl || undefined, role: 'default' };
 }
 
 // ── Resolve the plan entitlements (prefer the built source of truth) ──
@@ -71,7 +85,7 @@ function effectivePlan(normalizePlan, plan, trialEndsAt) {
 }
 
 async function main() {
-  loadDatabaseUrl();
+  const { url: dbUrl, role } = loadDatabaseUrl();
 
   let PrismaClient;
   try {
@@ -83,11 +97,11 @@ async function main() {
   }
 
   const { PLAN_ENTITLEMENTS, normalizePlan, source } = loadEntitlements();
-  const prisma = new PrismaClient();
+  const prisma = new PrismaClient(dbUrl ? { datasources: { db: { url: dbUrl } } } : undefined);
 
   console.log('');
   console.log('── Plan-limit pre-flight ───────────────────────────────────────');
-  console.log(`   limits source: ${source}`);
+  console.log(`   limits source: ${source} (role: ${role})`);
 
   const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
   const overages = [];

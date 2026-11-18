@@ -531,7 +531,7 @@ export class RailService {
     const leg = await this.prisma.intermodalLeg.findFirst({ where: { id: legId, consignmentId } });
     if (!leg) throw new NotFoundException('Intermodal leg not found');
 
-    const evidence = await this.gatherHandoffEvidence(leg);
+    const evidence = await this.gatherHandoffEvidence(companyId, leg);
     const readiness = evaluateHandoffReadiness(evidence);
     const approval = await this.findHandoffApproval(companyId, legId);
 
@@ -573,7 +573,7 @@ export class RailService {
     const leg = await this.prisma.intermodalLeg.findFirst({ where: { id: legId, consignmentId } });
     if (!leg) throw new NotFoundException('Intermodal leg not found');
 
-    const evidence = await this.gatherHandoffEvidence(leg);
+    const evidence = await this.gatherHandoffEvidence(companyId, leg);
     const readiness = evaluateHandoffReadiness(evidence);
     const target = { type: RAIL_AUDIT_TARGET.LEG, id: legId };
 
@@ -647,7 +647,7 @@ export class RailService {
     // ── Handoff gate: evidence + approval, checked before the write ──────────
     let readiness: HandoffReadiness | null = null;
     if (nextStatus === 'HANDED_OVER' && leg.status !== 'HANDED_OVER') {
-      const evidence = await this.gatherHandoffEvidence(leg);
+      const evidence = await this.gatherHandoffEvidence(companyId, leg);
       readiness = evaluateHandoffReadiness(evidence);
       const approval = await this.findHandoffApproval(companyId, legId);
 
@@ -714,15 +714,20 @@ export class RailService {
   }
 
   /** Assemble the handoff evidence snapshot for a leg (single source of truth). */
-  private async gatherHandoffEvidence(leg: {
-    id: string; status: string; actualStart?: Date | null; handler?: string | null;
-    toLocation?: string | null; consignmentId: string;
-  }): Promise<HandoffEvidence> {
-    const tariff = await this.prisma.railTariffCalculation.findFirst({
-      where: { consignmentId: leg.consignmentId },
-      orderBy: { createdAt: 'desc' },
-      select: { id: true, status: true, holdTriggered: true },
-    });
+  private async gatherHandoffEvidence(
+    companyId: string,
+    leg: {
+      id: string; status: string; actualStart?: Date | null; handler?: string | null;
+      toLocation?: string | null; consignmentId: string;
+    },
+  ): Promise<HandoffEvidence> {
+    const tariff = await this.prisma.withTenant(companyId, (tx) =>
+      tx.railTariffCalculation.findFirst({
+        where: { consignmentId: leg.consignmentId, companyId },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, status: true, holdTriggered: true },
+      }),
+    );
     return {
       legId: leg.id,
       status: leg.status,

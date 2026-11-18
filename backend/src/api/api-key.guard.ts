@@ -1,5 +1,7 @@
-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, Injectable, Optional, UnauthorizedException } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import * as crypto from 'crypto';
 
 /**
@@ -9,7 +11,14 @@ import * as crypto from 'crypto';
  */
 @Injectable()
 export class ApiKeyGuard implements CanActivate {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
+  ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest();
@@ -24,7 +33,7 @@ export class ApiKeyGuard implements CanActivate {
     // cannot even see this file's write (a chained `.update(` on its own line
     // is invisible to it), so the exemption is asserted by a test instead.
     const keyHash = crypto.createHash('sha256').update(raw).digest('hex');
-    const key = await this.prisma.apiKey.findUnique({ where: { keyHash } });
+    const key = await this.platform.apiKey.findUnique({ where: { keyHash } });
     if (!key || key.revokedAt) throw new UnauthorizedException('Invalid or revoked API key');
 
     // Everything AFTER the credential resolves IS scoped — we know the tenant

@@ -1,8 +1,9 @@
-import { Controller, Get, Post, Body, Param, Query, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, Query, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { PrismaService } from '../prisma/prisma.service';
-import { Prisma } from '@prisma/client';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { Public } from '../common/decorators/public.decorator';
 import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
 
@@ -56,7 +57,12 @@ export class ReturnsPortalController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly trackingLinks: LiveTrackingLinkService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /**
    * Resolve a tracking number to the single waybill it can only mean.
@@ -113,7 +119,7 @@ export class ReturnsPortalController {
     | { kind: 'ambiguous' }
     | { kind: 'one'; waybill: Prisma.WaybillGetPayload<{ select: T }> }
   > {
-    const matches = await this.prisma.waybill.findMany({
+    const matches = await this.platform.waybill.findMany({
       where: { trackingNumber },
       select,
       take: 2,
@@ -347,7 +353,7 @@ export class ReturnsPortalController {
   @Get('status/:returnId')
   @ApiOperation({ summary: 'Track return status (public)' })
   async getReturnStatus(@Param('returnId') returnId: string) {
-    const ret = await this.prisma.return.findFirst({
+    const ret = await this.platform.return.findFirst({
       where: { id: returnId },
       include: {
         waybill: { select: { trackingNumber: true } },

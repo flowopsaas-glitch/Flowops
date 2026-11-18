@@ -1,6 +1,8 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
 import { createHash } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { GROQ_ENDPOINT, GROQ_MODEL } from '../ai/groq-model';
 
 export interface CaptureInput {
@@ -19,7 +21,14 @@ export interface CaptureInput {
 export class ObservabilityService {
   private readonly logger = new Logger('CLAW_OBSERVATORY');
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
+  ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ── Fingerprinting (groups identical errors) ───────────────────────────────
 
@@ -58,9 +67,9 @@ export class ObservabilityService {
     const fingerprint = this.fingerprint(input);
     const now = new Date();
 
-    const existing = await (this.prisma as any).errorEvent.findUnique({ where: { fingerprint } });
+    const existing = await (this.platform as any).errorEvent.findUnique({ where: { fingerprint } });
     if (existing) {
-      await (this.prisma as any).errorEvent.update({
+      await (this.platform as any).errorEvent.update({
         where: { fingerprint },
         data: {
           count: { increment: 1 },
@@ -74,7 +83,7 @@ export class ObservabilityService {
       return { fingerprint, isNew: false };
     }
 
-    await (this.prisma as any).errorEvent.create({
+    await (this.platform as any).errorEvent.create({
       data: {
         fingerprint,
         source: input.source || 'backend',
@@ -111,7 +120,7 @@ export class ObservabilityService {
     const apiKey = process.env.GROQ_API_KEY;
     if (!apiKey) return;
 
-    const ev = await (this.prisma as any).errorEvent.findUnique({ where: { fingerprint } });
+    const ev = await (this.platform as any).errorEvent.findUnique({ where: { fingerprint } });
     if (!ev) return;
 
     const prompt = `You are CLAW, the reliability engineer for FlowOps (a NestJS + React logistics SaaS).
@@ -137,7 +146,7 @@ Stack (top): ${String(ev.stack || '').slice(0, 800)}`;
       const match = text.match(/\{[\s\S]*\}/);
       if (!match) return;
       const parsed = JSON.parse(match[0]);
-      await (this.prisma as any).errorEvent.update({
+      await (this.platform as any).errorEvent.update({
         where: { fingerprint },
         data: {
           aiSeverity: ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'].includes(String(parsed.severity).toUpperCase())
@@ -159,7 +168,7 @@ Stack (top): ${String(ev.stack || '').slice(0, 800)}`;
     const where: any = {};
     if (opts.resolved !== undefined) where.resolved = opts.resolved;
     if (opts.source) where.source = opts.source;
-    return (this.prisma as any).errorEvent.findMany({
+    return (this.platform as any).errorEvent.findMany({
       where,
       orderBy: [{ resolved: 'asc' }, { lastSeenAt: 'desc' }],
       // `opts.limit || 100` read an explicit 0 as "not supplied" and returned a
@@ -172,11 +181,11 @@ Stack (top): ${String(ev.stack || '').slice(0, 800)}`;
   }
 
   async get(id: string) {
-    return (this.prisma as any).errorEvent.findUnique({ where: { id } });
+    return (this.platform as any).errorEvent.findUnique({ where: { id } });
   }
 
   async setResolved(id: string, resolved: boolean) {
-    return (this.prisma as any).errorEvent.update({
+    return (this.platform as any).errorEvent.update({
       where: { id },
       data: { resolved, resolvedAt: resolved ? new Date() : null },
     });
@@ -193,10 +202,10 @@ Stack (top): ${String(ev.stack || '').slice(0, 800)}`;
   async stats() {
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const [openGroups, totalGroups, last24h, bySeverity] = await Promise.all([
-      (this.prisma as any).errorEvent.count({ where: { resolved: false } }),
-      (this.prisma as any).errorEvent.count(),
-      (this.prisma as any).errorEvent.count({ where: { lastSeenAt: { gte: since } } }),
-      (this.prisma as any).errorEvent.groupBy({
+      (this.platform as any).errorEvent.count({ where: { resolved: false } }),
+      (this.platform as any).errorEvent.count(),
+      (this.platform as any).errorEvent.count({ where: { lastSeenAt: { gte: since } } }),
+      (this.platform as any).errorEvent.groupBy({
         by: ['aiSeverity'],
         where: { resolved: false },
         _count: { _all: true },

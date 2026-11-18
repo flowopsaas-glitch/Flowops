@@ -1,8 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { ConfigService } from '@nestjs/config';
 import { v4 as uuid } from 'uuid';
-import type { Prisma } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 
 /**
  * CUSTOMER LIVE TRACKING — "Your driver is 3 stops away"
@@ -64,7 +65,12 @@ export class LiveTrackingLinkService {
   constructor(
     private prisma: PrismaService,
     private config: ConfigService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /**
    * One format, one place. The token is a bearer capability — anyone holding
@@ -224,7 +230,7 @@ export class LiveTrackingLinkService {
     // absent input is not a capability check.
     if (typeof token !== 'string' || token.trim() === '') return null;
 
-    return this.prisma.waybill.findFirst({
+    return this.platform.waybill.findFirst({
       where: { liveTrackingToken: token },
       select: {
         id: true,
@@ -237,7 +243,7 @@ export class LiveTrackingLinkService {
   }
 
   async getTrackingData(token: string): Promise<LiveTrackingData | null> {
-    const waybill = await this.prisma.waybill.findFirst({
+    const waybill = await this.platform.waybill.findFirst({
       where: { liveTrackingToken: token },
       select: {
         id: true, trackingNumber: true, status: true,
@@ -260,7 +266,7 @@ export class LiveTrackingLinkService {
     if (!waybill) return null;
 
     // Get company branding
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: waybill.companyId },
       select: { name: true, logoUrl: true, primaryColor: true, phone: true },
     });

@@ -82,9 +82,9 @@ function parseModels(schema) {
  * spot is closed here rather than papered over with a re-baseline.
  */
 const DELEGATE_PATTERNS = [
-  /this\.prisma\s+as\s+any\)\.\[?(\w+)\]?[.?]\w+\(/g,
-  /prisma\.\w+\s+as\s+any\)\.(\w+)\.\w+\(/g,
-  /this\.prisma\.(\w+)\.\w+\(/g,
+  /this\.(?:prisma|platform|platformPrisma)\s+as\s+any\)\.\[?(\w+)\]?[.?]\w+\(/g,
+  /(?:prisma|platform|platformPrisma)\.\w+\s+as\s+any\)\.(\w+)\.\w+\(/g,
+  /this\.(?:prisma|platform|platformPrisma)\.(\w+)\.\w+\(/g,
 ];
 
 /**
@@ -110,7 +110,7 @@ function txClientNames(source) {
   // An explicit annotation is an unambiguous statement of what the value is.
   add(/(\w+)\s*:\s*(?:Prisma\.)?TransactionClient\b/g);
   // A client threaded in by hand: recordMovement(..., db: any = this.prisma).
-  add(/(\w+)\s*:\s*any\s*=\s*this\.prisma\b/g);
+  add(/(\w+)\s*:\s*any\s*=\s*this\.(?:prisma|platform|platformPrisma)\b/g);
   return [...names];
 }
 

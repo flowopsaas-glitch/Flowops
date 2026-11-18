@@ -1,6 +1,8 @@
-import { Controller, Get, Param, Query, Res, NotFoundException } from '@nestjs/common';
+import { Controller, Get, Param, Query, Res, NotFoundException, Optional } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { Public } from '../common/decorators/public.decorator';
 import { escapeHtml, safeCssColor, safeHexForSuffix } from '../common/security/html.util';
 
@@ -13,7 +15,14 @@ import { escapeHtml, safeCssColor, safeHexForSuffix } from '../common/security/h
 @Public()
 @Controller('portal/invoices')
 export class PublicInvoiceController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
+  ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   @Get(':id/view')
   async viewInvoice(@Param('id') id: string, @Query('token') token: string, @Res() res: any) {
@@ -22,7 +31,7 @@ export class PublicInvoiceController {
     // amounts, company banking details) by its id alone. The share link the
     // tenant generates includes ?token=<publicToken>.
     if (!token) throw new NotFoundException('Invoice not found');
-    const inv = await this.prisma.invoice.findFirst({
+    const inv = await this.platform.invoice.findFirst({
       where: { id, publicToken: token },
       include: { items: true },
     });

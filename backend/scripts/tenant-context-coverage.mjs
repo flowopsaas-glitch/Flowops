@@ -91,7 +91,12 @@ const OPS = [
 // tenant table. A coverage figure that omits the calls it cannot see is worse
 // than no figure, because it reports a module as done when it is not.
 const CLIENT = String.raw`(?:this\.)?(?:__RECEIVERS__)(?:\s+as\s+any\s*\))?\.(\w+)(?:\s+as\s+any\s*\))?\.(?:${OPS.join('|')})\s*\(`;
-const BASE_RECEIVERS = ['prisma', 'tx', 'trx', 'db'];
+const BASE_RECEIVERS = ['prisma', 'platform', 'platformPrisma', 'tx', 'trx', 'db'];
+
+// Tables governed by `app_tenant_guard_shared` ("companyId" = app_tenant() OR
+// "companyId" IS NULL). Queries against shared NULL presets legitimately work
+// on `flowops_app` even with app.rls_strict = 'on' and no active tenant.
+const SHARED_RLS_MODELS = new Set(['railNetwork', 'railScheduleImport', 'railScheduleRow']);
 
 /**
  * The call matcher for one file.
@@ -179,9 +184,8 @@ function walk(dir) {
  * designed usage. Only `withTenant` inside `withTenant` deadlocks, and that is
  * rls-nesting-check.mjs's job, not this file's.
  */
-function tenantContextSpans(source) {
+function callSpans(source, re) {
   const spans = [];
-  const re = /\.(?:withTenant|scoped)\s*\(/g;
   for (let m = re.exec(source); m; m = re.exec(source)) {
     const open = m.index + m[0].length - 1; // m[0] ends at the call's '('
     let depth = 0;
@@ -200,6 +204,14 @@ function tenantContextSpans(source) {
     if (close > open) spans.push([open, close]);
   }
   return spans;
+}
+
+function tenantContextSpans(source) {
+  return callSpans(source, /\.(?:withTenant|scoped)\s*\(/g);
+}
+
+function platformTransactionSpans(source) {
+  return callSpans(source, /\b(?:this\.)?(?:platform|platformPrisma)\s*\.\s*\$transaction\s*\(/g);
 }
 
 // ── Scan ───────────────────────────────────────────────────────────────────
@@ -285,6 +297,7 @@ for (const file of files) {
   // snippet a developer sees is the real line of code.
   const scan = blankComments(source);
   const spans = tenantContextSpans(scan);
+  const platformSpans = platformTransactionSpans(scan);
   const exemptReason = platformByFile.get(rel);
   // Method name for the declaration enclosing each match, so the two exemption
   // lists resolve against the same operation.
@@ -317,10 +330,10 @@ for (const file of files) {
     const owner = methodSpans.find(([a, b]) => match.index >= a && match.index <= b);
     const ownMethodText = owner ? source.slice(owner[0], owner[1]) : '';
     const methodExemptReason = owner ? platformByMethod.get(`${rel}::${owner[2]}`) : undefined;
-    // `this.prisma.x.op(` -> 'this.prisma'; `db.x.op(` -> 'db'.
-    const receiver = match[0].startsWith('this.')
-      ? 'this.prisma'
-      : match[0].slice(0, match[0].indexOf('.'));
+    // `this.prisma.x.op(` -> 'this.prisma'; `this.platform.x.op(` -> 'this.platform'; `db.x.op(` -> 'db'.
+    const receiver =
+      match[0].replace(/\s+as\s+any\s*\).*$/, '').match(/^((?:this\.)?[A-Za-z_$][\w$]*)/)?.[1] ??
+      'this.prisma';
     const viaTxParam = txClientParams.has(receiver) && callerTxIsTenantBound(receiver, ownMethodText);
     // Computed once: it is used by both the branch below and its detail line.
     const identityLookup = identityOf(source, match.index);
@@ -361,12 +374,20 @@ for (const file of files) {
       detail = 'no tenant context: isolation depends on the application filter alone';
     }
 
+    const inPlatformTx = platformSpans.some(([a, b]) => match.index >= a && match.index <= b);
+    const role =
+      receiver === 'this.platform' || receiver === 'this.platformPrisma' || (inPlatformTx && !inSpan)
+        ? 'platform'
+        : 'app';
+
     findings.push({
       file: rel,
       line,
       module: moduleOf(rel),
       model,
       op,
+      role,
+      inContext: inSpan || viaTxParam,
       class: cls,
       detail,
       snippet: (source.split('\n')[line - 1] || '').trim().slice(0, 100),
@@ -607,6 +628,34 @@ if (checking) {
       `bare tenant operations rose from ${baseline.total} (recorded ${baseline.recorded}) ` +
         `to ${summary.bare}. New tenant queries must run inside prisma.withTenant(). ` +
         'If coverage genuinely improved, re-record with --update-baseline.',
+    );
+  }
+
+  // Phase 2 role-split invariants:
+  // 1. No non-contextualised (exempt/identity) operation on a strict-RLS model
+  //    may still use the app role (`this.prisma`): under flowops_app with
+  //    app.rls_strict = 'on', it fails closed. It must use PlatformPrismaService.
+  // 2. No operation inside a withTenant/scoped span may use `this.platform`,
+  //    which would defeat RLS inside a tenant-scoped transaction.
+  const appRoleWithoutContext = findings.filter(
+    (x) => (x.class === 'exempt' || x.class === 'identity') && x.role === 'app' && !SHARED_RLS_MODELS.has(x.model),
+  );
+  if (appRoleWithoutContext.length) {
+    problems.push(
+      `${appRoleWithoutContext.length} pre-tenant/platform operation(s) still use PrismaService instead of PlatformPrismaService:\n` +
+        appRoleWithoutContext
+          .map((x) => `  ${x.file}:${x.line} ${x.model}.${x.op} (${x.class})`)
+          .join('\n'),
+    );
+  }
+
+  const platformInTenantContext = findings.filter((x) => x.role === 'platform' && x.inContext);
+  if (platformInTenantContext.length) {
+    problems.push(
+      `${platformInTenantContext.length} operation(s) use PlatformPrismaService inside a withTenant/scoped context:\n` +
+        platformInTenantContext
+          .map((x) => `  ${x.file}:${x.line} ${x.model}.${x.op}`)
+          .join('\n'),
     );
   }
 

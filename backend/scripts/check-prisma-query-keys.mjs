@@ -158,7 +158,7 @@ function parseJsonFields(schema) {
  * silently checking the wrong model, and therefore passing code it should
  * reject.
  */
-const DELEGATE_CALL = /this\.prisma\s+as\s+any\)\.\[?\w+\]?[.?]\w+\(|prisma\.\w+\s+as\s+any\)\.\w+\(|this\.prisma\.\w+\.\w+\(|\(\s*tx\s+as\s+any\)\s*\.\w+\.\w+\(|\btx\.\w+\.\w+\(/g;
+const DELEGATE_CALL = /this\.(?:prisma|platform|platformPrisma)\s+as\s+any\)\.\[?\w+\]?[.?]\w+\(|(?:prisma|platform|platformPrisma)\.\w+\s+as\s+any\)\.\w+\(|this\.(?:prisma|platform|platformPrisma)\.\w+\.\w+\(|\(\s*tx\s+as\s+any\)\s*\.\w+\.\w+\(|\btx\.\w+\.\w+\(/g;
 
 /**
  * The model a delegate call targets. Returns null for a dynamic model name
@@ -169,7 +169,7 @@ function callModel(text) {
   // it matches on `as any).<model>` regardless of what precedes it.
   const cast = /as\s+any\)\.\[?(\w+)\]?[.?]\w+\(/.exec(text);
   if (cast) return cast[1];
-  const plain = /this\.prisma\.(\w+)\.\w+\(/.exec(text);
+  const plain = /this\.(?:prisma|platform|platformPrisma)\.(\w+)\.\w+\(/.exec(text);
   if (plain) return plain[1];
   const tx = /\btx\.(\w+)\.\w+\(/.exec(text);
   return tx ? tx[1] : null;

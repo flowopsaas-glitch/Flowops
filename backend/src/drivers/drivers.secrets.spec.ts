@@ -263,7 +263,9 @@ describe('DriversService credential redaction', () => {
     });
 
     it('driver PIN verification reads the driver row straight from Prisma', () => {
-      expect(authSource).toMatch(/const candidates = await this\.prisma\.driver\.findMany\(/);
+      // Pre-tenant phone lookup runs on `this.platform` (PlatformPrismaService,
+      // `flowops_platform`) rather than `DriversService` or `this.prisma`.
+      expect(authSource).toMatch(/const candidates = await this\.platform\.driver\.findMany\(/);
       expect(authSource).toMatch(/if \(!\(driver as any\)\.driverPin\)/);
     });
   });

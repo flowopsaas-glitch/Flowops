@@ -54,6 +54,10 @@ describe('PaystackService webhook idempotency', () => {
         }),
       },
       company: { update: jest.fn(async () => ({})) },
+      withTenant: jest.fn(async (_companyId: string, fn: any) => fn(prisma)),
+      scoped: jest.fn(async (companyId: string, txArg: any, fn: any) =>
+        txArg ? fn(txArg) : prisma.withTenant(companyId, fn),
+      ),
       $transaction: jest.fn(async (fn: any) => fn(prisma)),
     };
 
@@ -264,6 +268,10 @@ describe('PaystackService.verifyPayment (HTTP callback path)', () => {
         }),
       },
       company: { update: jest.fn(async () => ({})) },
+      withTenant: jest.fn(async (_companyId: string, fn: any) => fn(prisma)),
+      scoped: jest.fn(async (companyId: string, txArg: any, fn: any) =>
+        txArg ? fn(txArg) : prisma.withTenant(companyId, fn),
+      ),
       $transaction: jest.fn(async (fn: any) => fn(prisma)),
     };
 

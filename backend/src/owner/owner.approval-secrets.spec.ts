@@ -102,7 +102,7 @@ describe('OwnerService approval requests keep the stored password hash server-si
      */
     const source = fs.readFileSync(path.join(__dirname, 'owner.service.ts'), 'utf8');
     expect(source).toMatch(
-      /const req = await this\.prisma\.approvalRequest\.findUniqueOrThrow\(\{ where: \{ id: requestId \} \}\);/,
+      /const req = await this\.platform\.approvalRequest\.findUniqueOrThrow\(\{ where: \{ id: requestId \} \}\);/,
     );
     expect(source).toMatch(/if \(req\.passwordHash\) \{/);
   });

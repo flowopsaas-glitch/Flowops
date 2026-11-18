@@ -1,7 +1,9 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { ConfigService } from '@nestjs/config';
 
 /**
@@ -429,7 +431,12 @@ export class AirCargoIntelligenceService {
     private prisma: PrismaService,
     private config: ConfigService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ══════════════════════════════════════════════════════════════════════════
   // 1. FLIGHT TRACKING — position + predicted ETA for air shipment files
@@ -939,7 +946,7 @@ export class AirCargoIntelligenceService {
       // Like the vessel sweep, this reads across tenants by design — one airport
       // congestion feed serves everyone and a cron has no tenant to scope by.
       // Each write below re-enters the tenant of the file it is updating.
-      const airFiles = await this.prisma.shipmentFile.findMany({
+      const airFiles = await this.platform.shipmentFile.findMany({
         where: { mode: 'AIR', status: { in: ['DEPARTED', 'LOADED', 'CARGO_RECEIVED'] } },
         select: { id: true, companyId: true, fileNumber: true, vesselVoyage: true, pod: true, eta: true, etd: true },
       });

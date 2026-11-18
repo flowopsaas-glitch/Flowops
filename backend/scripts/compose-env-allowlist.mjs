@@ -109,6 +109,19 @@ export const REQUIRED_API_ENV = [
       pattern: /loadKey\('INTEGRATIONS_ENC_KEY'\)/,
     },
   },
+  {
+    // RLS Phase 2 platform connection (`flowops_platform`, app.rls_strict = 'off').
+    // Must pass through the api allowlist so Phase 2 role-split deploys do not
+    // silently fall back to `flowops_app` and fail pre-tenant/platform queries.
+    key: 'PLATFORM_DATABASE_URL',
+    raw: '${PLATFORM_DATABASE_URL:-}',
+    renders: { unset: '', empty: '' },
+    documentedIn: ['.env.example', '.env.production.example'],
+    consumedBy: {
+      file: 'backend/src/prisma/platform-prisma.service.ts',
+      pattern: /PLATFORM_DATABASE_URL/,
+    },
+  },
 ];
 
 // ── Compose interpolation (the subset this repo uses) ────────────────────────
@@ -138,7 +151,7 @@ export function interpolate(value, env) {
   // Resolve innermost ${...} first so nested defaults fall out naturally.
   for (let guard = 0; guard < 10 && out.includes('${'); guard += 1) {
     const next = out.replace(
-      /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}/g,
+      /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])((?:(?!\$\{)[^}])*))?\}/g,
       (_match, name, op, arg) => {
         const set = Object.prototype.hasOwnProperty.call(env, name);
         const raw = set ? String(env[name]) : undefined;

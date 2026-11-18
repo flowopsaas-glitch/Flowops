@@ -1,7 +1,8 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional, UnauthorizedException } from '@nestjs/common';
 import { createHash, randomBytes } from 'crypto';
-import { Prisma, RailAlertStatus, RailTelemetryAlertKind } from '@prisma/client';
+import { Prisma, PrismaClient, RailAlertStatus, RailTelemetryAlertKind } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { AuditService } from '../audit/audit.service';
 import { OutboxService } from '../webhooks/outbox.service';
@@ -39,7 +40,12 @@ export class RailTelemetryService {
     private readonly billing: BillingService,
     private readonly audit: AuditService,
     private readonly outbox: OutboxService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   private async assertEntitled(companyId: string): Promise<void> {
     if (!(await this.billing.hasFeature(companyId, 'rail'))) {
@@ -215,7 +221,7 @@ export class RailTelemetryService {
    * an inline query indistinguishable from a scoping mistake.
    */
   private async lookupByTokenHash(hash: string) {
-    return this.prisma.railDevice.findUnique({ where: { tokenHash: hash } });
+    return this.platform.railDevice.findUnique({ where: { tokenHash: hash } });
   }
 
   // ── Ingest ───────────────────────────────────────────────────────────────

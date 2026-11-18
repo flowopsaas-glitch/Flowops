@@ -1,11 +1,12 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, ShipmentStatus } from '@prisma/client';
+import { Prisma, PrismaClient, ShipmentStatus } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { OnboardingService } from '../onboarding/onboarding.service';
 import { EmailService } from '../email/email.service';
 import { AuditService } from '../audit/audit.service';
@@ -56,7 +57,12 @@ export class OwnerService {
     // numbering) so it is usable immediately rather than after a settings hunt.
     private onboarding: OnboardingService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ── Tenants ───────────────────────────────────────────────────────────
 
@@ -64,7 +70,7 @@ export class OwnerService {
     const page = Number(query?.page) || 1;
     const limit = Number(query?.limit) || 50;
     const [companies, total] = await Promise.all([
-      this.prisma.company.findMany({
+      this.platform.company.findMany({
         skip: (page - 1) * limit, take: limit,
         select: {
           id: true, name: true, isActive: true, plan: true,
@@ -73,7 +79,7 @@ export class OwnerService {
         },
         orderBy: { createdAt: 'desc' },
       }),
-      this.prisma.company.count(),
+      this.platform.company.count(),
     ]);
     return { data: companies, total, page, limit };
   }
@@ -120,7 +126,7 @@ export class OwnerService {
     const RECENT_MS = 24 * 60 * 60 * 1000; // amber: active in last 24h
     const now = Date.now();
 
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       select: {
         id: true, name: true, isActive: true, plan: true,
         users: {
@@ -182,7 +188,7 @@ export class OwnerService {
   }
 
   async getTenant(id: string) {
-    return this.prisma.company.findUniqueOrThrow({
+    return this.platform.company.findUniqueOrThrow({
       where: { id },
       include: {
         users: { where: { role: 'ADMIN' }, select: { id: true, email: true, name: true } },
@@ -193,7 +199,7 @@ export class OwnerService {
 
   /** Draft a new tenant (creates Company without users). */
   async draftTenant(dto: any) {
-    return this.prisma.company.create({ data: { ...dto, isActive: false } });
+    return this.platform.company.create({ data: { ...dto, isActive: false } });
   }
 
   /** Approve/reject/suspend a tenant. */
@@ -203,7 +209,7 @@ export class OwnerService {
     opts?: { reason?: string },
     actor?: OwnerActor,
   ) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { id: true, name: true },
     });
@@ -221,7 +227,7 @@ export class OwnerService {
 
     if (action === 'approve') {
       // Find the ApprovalRequest, create the admin user
-      const req = await this.prisma.approvalRequest.findFirst({ where: { companyId: tenantId } });
+      const req = await this.platform.approvalRequest.findFirst({ where: { companyId: tenantId } });
       if (req) {
         let passwordHash: string;
         // Use the dedicated passwordHash field (set during registration).
@@ -232,7 +238,7 @@ export class OwnerService {
         } else {
           passwordHash = await bcrypt.hash('ChangeMe123!', 12);
         }
-        await this.prisma.user.create({
+        await this.platform.user.create({
           data: {
             email: req.email.toLowerCase(),
             passwordHash,
@@ -243,7 +249,7 @@ export class OwnerService {
             emailVerified: true, // owner-approved accounts are pre-verified
           },
         });
-        await this.prisma.approvalRequest.update({
+        await this.platform.approvalRequest.update({
           where: { id: req.id },
           data: { status: 'APPROVED' },
         });
@@ -259,7 +265,7 @@ export class OwnerService {
           trialEndsAt: trialEnd,
         });
       }
-      const updated = await this.prisma.company.update({
+      const updated = await this.platform.company.update({
         where: { id: tenantId },
         data: {
           isActive: true,
@@ -272,17 +278,17 @@ export class OwnerService {
     }
 
     if (action === 'reject') {
-      await this.prisma.approvalRequest.updateMany({
+      await this.platform.approvalRequest.updateMany({
         where: { companyId: tenantId },
         data: { status: 'REJECTED', notes: opts?.reason },
       });
-      const updated = await this.prisma.company.update({ where: { id: tenantId }, data: { isActive: false } });
+      const updated = await this.platform.company.update({ where: { id: tenantId }, data: { isActive: false } });
       await audit('tenant.reject', { reason: opts?.reason ?? null });
       return updated;
     }
 
     if (action === 'suspend') {
-      const updated = await this.prisma.company.update({ where: { id: tenantId }, data: { isActive: false } });
+      const updated = await this.platform.company.update({ where: { id: tenantId }, data: { isActive: false } });
       await audit('tenant.suspend', { reason: opts?.reason ?? null });
       return updated;
     }
@@ -297,7 +303,7 @@ export class OwnerService {
   // they see it. The token carries an `impersonatedBy` claim and a 30-minute
   // expiry, and every issuance is written to the audit trail.
   async impersonate(tenantId: string, actor?: OwnerActor) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { id: true, name: true, isActive: true },
     });
@@ -305,11 +311,11 @@ export class OwnerService {
 
     // Prefer an active admin; fall back to any active user of the tenant.
     const target =
-      (await this.prisma.user.findFirst({
+      (await this.platform.user.findFirst({
         where: { companyId: tenantId, role: 'ADMIN', isActive: true },
         select: { id: true, email: true, role: true },
       })) ??
-      (await this.prisma.user.findFirst({
+      (await this.platform.user.findFirst({
         where: { companyId: tenantId, isActive: true },
         select: { id: true, email: true, role: true },
       }));
@@ -355,7 +361,7 @@ export class OwnerService {
 
   /** Generate a temporary view-as-tenant context. */
   async viewModeContext(tenantId: string) {
-    return this.prisma.company.findUniqueOrThrow({
+    return this.platform.company.findUniqueOrThrow({
       where: { id: tenantId },
       select: { id: true, name: true, logoUrl: true, primaryColor: true },
     });
@@ -365,11 +371,11 @@ export class OwnerService {
 
   async platformMetrics() {
     const [tenants, users, waybills, collections, revenue] = await Promise.all([
-      this.prisma.company.count({ where: { isActive: true } }),
-      this.prisma.user.count(),
-      this.prisma.waybill.count(),
-      this.prisma.collection.count(),
-      this.prisma.payment.aggregate({ where: { status: 'SUCCESS' }, _sum: { amount: true } }),
+      this.platform.company.count({ where: { isActive: true } }),
+      this.platform.user.count(),
+      this.platform.waybill.count(),
+      this.platform.collection.count(),
+      this.platform.payment.aggregate({ where: { status: 'SUCCESS' }, _sum: { amount: true } }),
     ]);
     return { tenants, users, waybills, collections, totalRevenue: revenue._sum.amount ?? 0 };
   }
@@ -405,7 +411,7 @@ export class OwnerService {
     const pct = (cur: number, prev: number) =>
       prev > 0 ? ((cur - prev) / prev) * 100 : cur > 0 ? 100 : 0;
 
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       select: {
         id: true, name: true, plan: true, priceOverrideZar: true, isActive: true, createdAt: true, country: true,
         _count: { select: { users: true, waybills: true } },
@@ -456,17 +462,17 @@ export class OwnerService {
 
     // ── Cross-tenant operations ──
     const [totalWaybills, deliveries30, delivered, failed, returned] = await Promise.all([
-      this.prisma.waybill.count(),
-      this.prisma.waybill.count({ where: { createdAt: { gt: d30 } } }),
-      this.prisma.waybill.count({ where: { status: 'DELIVERED' } }),
-      this.prisma.waybill.count({ where: { status: 'FAILED_DELIVERY' } }),
-      this.prisma.waybill.count({ where: { status: 'RETURNED' } }),
+      this.platform.waybill.count(),
+      this.platform.waybill.count({ where: { createdAt: { gt: d30 } } }),
+      this.platform.waybill.count({ where: { status: 'DELIVERED' } }),
+      this.platform.waybill.count({ where: { status: 'FAILED_DELIVERY' } }),
+      this.platform.waybill.count({ where: { status: 'RETURNED' } }),
     ]);
     const outcomes = delivered + failed + returned;
     const deliverySuccess = outcomes ? (delivered / outcomes) * 100 : 0;
     const exceptionRate = outcomes ? ((failed + returned) / outcomes) * 100 : 0;
 
-    const shipDelivered = await this.prisma.shipment.findMany({
+    const shipDelivered = await this.platform.shipment.findMany({
       where: {
         status: 'DELIVERED',
         deliveredAt: { not: null },
@@ -485,13 +491,13 @@ export class OwnerService {
 
     // ── Collected revenue (payments) — total + 30-day window ──
     const [revAll, rev30, rev60] = await Promise.all([
-      this.prisma.payment.aggregate({ where: { status: 'SUCCESS' }, _sum: { amount: true } }),
-      this.prisma.payment.aggregate({ where: { status: 'SUCCESS', createdAt: { gt: d30 } }, _sum: { amount: true } }),
-      this.prisma.payment.aggregate({ where: { status: 'SUCCESS', createdAt: { gt: d60, lte: d30 } }, _sum: { amount: true } }),
+      this.platform.payment.aggregate({ where: { status: 'SUCCESS' }, _sum: { amount: true } }),
+      this.platform.payment.aggregate({ where: { status: 'SUCCESS', createdAt: { gt: d30 } }, _sum: { amount: true } }),
+      this.platform.payment.aggregate({ where: { status: 'SUCCESS', createdAt: { gt: d60, lte: d30 } }, _sum: { amount: true } }),
     ]);
 
     // ── Tenant-health leaderboard (0–100 composite) ──
-    const wbByCompany = await this.prisma.waybill.groupBy({
+    const wbByCompany = await this.platform.waybill.groupBy({
       by: ['companyId'],
       _count: { _all: true },
       where: { createdAt: { gt: d30 } },
@@ -550,7 +556,7 @@ export class OwnerService {
     // ShipmentStatus enum: PENDING | IN_TRANSIT | DELIVERED | FAILED
     const activeStatuses: ShipmentStatus[] = [ShipmentStatus.PENDING, ShipmentStatus.IN_TRANSIT];
 
-    const shipments = await this.prisma.shipment.findMany({
+    const shipments = await this.platform.shipment.findMany({
       where: {
         status: { in: activeStatuses },
         currentLat: { not: null },
@@ -579,7 +585,7 @@ export class OwnerService {
       destLng: s.waybill?.recipientLng ?? null,
     }));
 
-    const exceptionWaybills = await this.prisma.waybill.findMany({
+    const exceptionWaybills = await this.platform.waybill.findMany({
       where: {
         status: { in: ['FAILED_DELIVERY', 'RETURNED'] as any },
         recipientLat: { not: null },
@@ -624,7 +630,7 @@ export class OwnerService {
     const now = new Date();
     const d30 = new Date(now); d30.setDate(d30.getDate() - 30);
 
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: {
         id: true, name: true, tradingName: true, email: true, phone: true,
@@ -637,11 +643,11 @@ export class OwnerService {
     if (!company) throw new NotFoundException('Tenant not found');
 
     const [delivered, failed, returned, waybills30, shipments] = await Promise.all([
-      this.prisma.waybill.count({ where: { companyId: tenantId, status: 'DELIVERED' } }),
-      this.prisma.waybill.count({ where: { companyId: tenantId, status: 'FAILED_DELIVERY' } }),
-      this.prisma.waybill.count({ where: { companyId: tenantId, status: 'RETURNED' } }),
-      this.prisma.waybill.count({ where: { companyId: tenantId, createdAt: { gt: d30 } } }),
-      this.prisma.shipment.findMany({
+      this.platform.waybill.count({ where: { companyId: tenantId, status: 'DELIVERED' } }),
+      this.platform.waybill.count({ where: { companyId: tenantId, status: 'FAILED_DELIVERY' } }),
+      this.platform.waybill.count({ where: { companyId: tenantId, status: 'RETURNED' } }),
+      this.platform.waybill.count({ where: { companyId: tenantId, createdAt: { gt: d30 } } }),
+      this.platform.shipment.findMany({
         where: { companyId: tenantId, status: 'DELIVERED', deliveredAt: { not: null }, estimatedDelivery: { not: null } },
         select: { deliveredAt: true, estimatedDelivery: true },
         take: 5000,
@@ -655,12 +661,12 @@ export class OwnerService {
     const onTimeObservations = shipments.length;
 
     const [revAll, rev30] = await Promise.all([
-      this.prisma.payment.aggregate({ where: { companyId: tenantId, status: 'SUCCESS' }, _sum: { amount: true } }),
-      this.prisma.payment.aggregate({ where: { companyId: tenantId, status: 'SUCCESS', createdAt: { gt: d30 } }, _sum: { amount: true } }),
+      this.platform.payment.aggregate({ where: { companyId: tenantId, status: 'SUCCESS' }, _sum: { amount: true } }),
+      this.platform.payment.aggregate({ where: { companyId: tenantId, status: 'SUCCESS', createdAt: { gt: d30 } }, _sum: { amount: true } }),
     ]);
 
     // 6-month waybill volume trend for this tenant
-    const allWaybills = await this.prisma.waybill.findMany({
+    const allWaybills = await this.platform.waybill.findMany({
       where: { companyId: tenantId },
       select: { createdAt: true },
     });
@@ -674,7 +680,7 @@ export class OwnerService {
       });
     }
 
-    const recentWaybills = await this.prisma.waybill.findMany({
+    const recentWaybills = await this.platform.waybill.findMany({
       where: { companyId: tenantId },
       select: { id: true, trackingNumber: true, status: true, createdAt: true },
       orderBy: { createdAt: 'desc' },
@@ -730,7 +736,7 @@ export class OwnerService {
 
   /** Capture today's MRR snapshot (idempotent: one row per calendar day). */
   async captureMrrSnapshot() {
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       where: { isActive: true },
       select: { id: true, plan: true, priceOverrideZar: true },
     });
@@ -747,7 +753,7 @@ export class OwnerService {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    return this.prisma.mrrSnapshot.upsert({
+    return this.platform.mrrSnapshot.upsert({
       where: { date: today },
       create: {
         date: today,
@@ -777,12 +783,12 @@ export class OwnerService {
   async mrrMovement() {
     // Ensure there is at least a snapshot for today so the console isn't empty
     // before the first cron run.
-    const todayCount = await this.prisma.mrrSnapshot.count();
+    const todayCount = await this.platform.mrrSnapshot.count();
     if (todayCount === 0) {
       await this.captureMrrSnapshot();
     }
 
-    const snapshots = await this.prisma.mrrSnapshot.findMany({
+    const snapshots = await this.platform.mrrSnapshot.findMany({
       orderBy: { date: 'desc' },
       take: 30,
     });
@@ -833,7 +839,7 @@ export class OwnerService {
   // ── Tenant user management (owner-level) ─────────────────────────────
 
   async listTenantUsers(tenantId: string) {
-    return this.prisma.user.findMany({
+    return this.platform.user.findMany({
       where: { companyId: tenantId },
       select: { id: true, email: true, name: true, role: true, isActive: true, createdAt: true },
       orderBy: { createdAt: 'desc' },
@@ -842,7 +848,7 @@ export class OwnerService {
 
   async resetTenantUserPassword(userId: string, newPassword: string, actor?: OwnerActor) {
     const passwordHash = await bcrypt.hash(newPassword, 12);
-    const user = await this.prisma.user.update({
+    const user = await this.platform.user.update({
       where: { id: userId },
       data: { passwordHash },
       select: { id: true, email: true, companyId: true },
@@ -859,11 +865,11 @@ export class OwnerService {
   }
 
   async createTenantAdmin(tenantId: string, dto: { name: string; email: string; password: string }, actor?: OwnerActor) {
-    const company = await this.prisma.company.findUnique({ where: { id: tenantId }, select: { name: true } });
+    const company = await this.platform.company.findUnique({ where: { id: tenantId }, select: { name: true } });
     const passwordHash = await bcrypt.hash(dto.password, 12);
     let user;
     try {
-      user = await this.prisma.user.create({
+      user = await this.platform.user.create({
         data: {
           email: dto.email.toLowerCase(),
           name: dto.name,
@@ -893,7 +899,7 @@ export class OwnerService {
   }
 
   async activateTenant(tenantId: string, actor?: OwnerActor) {
-    const updated = await this.prisma.company.update({ where: { id: tenantId }, data: { isActive: true } });
+    const updated = await this.platform.company.update({ where: { id: tenantId }, data: { isActive: true } });
     await this.audit.record({
       action: 'tenant.activate',
       actorId: actor?.id ?? null,
@@ -912,7 +918,7 @@ export class OwnerService {
    * The frontend requires the owner to type the tenant name to confirm.
    */
   async deleteTenant(tenantId: string, actor?: OwnerActor) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { id: true, name: true, plan: true, _count: { select: { users: true, waybills: true } } },
     });
@@ -929,13 +935,13 @@ export class OwnerService {
       metadata: { plan: company.plan, users: company._count.users, waybills: company._count.waybills },
     });
 
-    await this.prisma.company.delete({ where: { id: tenantId } });
+    await this.platform.company.delete({ where: { id: tenantId } });
     return { deleted: true, id: tenantId, name: company.name };
   }
 
   // ── AI alerts (critical events across all tenants) ────────────────────
   async getPlatformAlerts() {
-    return this.prisma.aiEvent.findMany({
+    return this.platform.aiEvent.findMany({
       where: { severity: 'critical', resolved: false },
       include: { company: { select: { name: true } } },
       orderBy: { createdAt: 'desc' },
@@ -1015,11 +1021,11 @@ export class OwnerService {
   }
 
   async updateTenantPlan(tenantId: string, plan: string, actor?: OwnerActor) {
-    const before = await this.prisma.company.findUnique({
+    const before = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { name: true, plan: true },
     });
-    const updated = await this.prisma.company.update({ where: { id: tenantId }, data: { plan } });
+    const updated = await this.platform.company.update({ where: { id: tenantId }, data: { plan } });
     await this.audit.record({
       action: 'tenant.plan_change',
       actorId: actor?.id ?? null,
@@ -1141,7 +1147,7 @@ export class OwnerService {
     body: { plan?: string; featureOverrides?: Record<string, boolean>; priceOverrideZar?: number | null },
     actor?: OwnerActor,
   ) {
-    const before = await this.prisma.company.findUnique({
+    const before = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { name: true, plan: true, featureOverrides: true, priceOverrideZar: true },
     });
@@ -1167,7 +1173,7 @@ export class OwnerService {
           : Math.max(0, Number(body.priceOverrideZar));
     }
 
-    const updated = await this.prisma.company.update({ where: { id: tenantId }, data });
+    const updated = await this.platform.company.update({ where: { id: tenantId }, data });
 
     await this.audit.record({
       action: 'tenant.subscription_change',
@@ -1193,7 +1199,7 @@ export class OwnerService {
   // ── Approval requests ─────────────────────────────────────────────────
 
   async getApprovalRequests(query?: any) {
-    const rows = await this.prisma.approvalRequest.findMany({
+    const rows = await this.platform.approvalRequest.findMany({
       where: query?.status ? { status: query.status } : {},
       orderBy: { createdAt: 'desc' },
     });
@@ -1201,7 +1207,7 @@ export class OwnerService {
   }
 
   async approveRequest(requestId: string, actor?: OwnerActor) {
-    const req = await this.prisma.approvalRequest.findUniqueOrThrow({ where: { id: requestId } });
+    const req = await this.platform.approvalRequest.findUniqueOrThrow({ where: { id: requestId } });
     // Fail fast on an already-decided request. This is a courtesy check — the
     // authoritative guard is the conditional UPDATE inside the transaction,
     // which is the only one that holds under concurrency.
@@ -1239,7 +1245,7 @@ export class OwnerService {
     // back with it. There is no partial tenant left to clean up.
     let company: { id: string; name: string };
     try {
-      company = await this.prisma.$transaction(async (tx) => {
+      company = await this.platform.$transaction(async (tx) => {
         const created = await tx.company.create({
           data: { name: req.company, email: req.email, isActive: true, plan: 'starter', trialEndsAt },
         });
@@ -1292,7 +1298,7 @@ export class OwnerService {
   }
 
   async rejectRequest(requestId: string, reason?: string, actor?: OwnerActor) {
-    const updated = await this.prisma.approvalRequest.update({
+    const updated = await this.platform.approvalRequest.update({
       where: { id: requestId },
       data: { status: 'REJECTED', notes: reason },
     });
@@ -1312,7 +1318,7 @@ export class OwnerService {
 
   /** List tenant plan-upgrade requests (optionally filter by ?status=PENDING). */
   async getUpgradeRequests(query?: any) {
-    return this.prisma.planUpgradeRequest.findMany({
+    return this.platform.planUpgradeRequest.findMany({
       where: query?.status ? { status: query.status } : {},
       include: { company: { select: { name: true, email: true, plan: true } } },
       orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
@@ -1326,7 +1332,7 @@ export class OwnerService {
    * the tenant. Mirrors updateTenantPlan's write + audit.
    */
   async approveUpgradeRequest(requestId: string, actor?: OwnerActor) {
-    const req = await this.prisma.planUpgradeRequest.findUniqueOrThrow({
+    const req = await this.platform.planUpgradeRequest.findUniqueOrThrow({
       where: { id: requestId },
       include: { company: { select: { id: true, name: true, email: true, plan: true } } },
     });
@@ -1351,7 +1357,7 @@ export class OwnerService {
     // contradictory email.
     let updated: any;
     try {
-      updated = await this.prisma.$transaction(async (tx) => {
+      updated = await this.platform.$transaction(async (tx) => {
         const claimed = await tx.planUpgradeRequest.updateMany({
           where: { id: requestId, status: 'PENDING' },
           data: {
@@ -1413,7 +1419,7 @@ export class OwnerService {
 
   /** Decline a plan-upgrade request (records reason, resolves the alert). */
   async declineUpgradeRequest(requestId: string, reason?: string, actor?: OwnerActor) {
-    const req = await this.prisma.planUpgradeRequest.findUniqueOrThrow({
+    const req = await this.platform.planUpgradeRequest.findUniqueOrThrow({
       where: { id: requestId },
       include: { company: { select: { name: true, email: true } } },
     });
@@ -1423,7 +1429,7 @@ export class OwnerService {
 
     // Same claim pattern as approveUpgradeRequest: the conditional UPDATE is
     // what actually decides, so an Approve racing a Decline cannot both land.
-    const claimed = await this.prisma.planUpgradeRequest.updateMany({
+    const claimed = await this.platform.planUpgradeRequest.updateMany({
       where: { id: requestId, status: 'PENDING' },
       data: {
         status: 'REJECTED',
@@ -1436,9 +1442,9 @@ export class OwnerService {
     if (claimed.count === 0) {
       throw new ConflictException('This request has just been decided by someone else.');
     }
-    const updated = await this.prisma.planUpgradeRequest.findUnique({ where: { id: requestId } });
+    const updated = await this.platform.planUpgradeRequest.findUnique({ where: { id: requestId } });
 
-    await this.prisma.aiEvent.updateMany({
+    await this.platform.aiEvent.updateMany({
       where: { sourceType: 'plan_upgrade_request', sourceId: requestId },
       data: { resolved: true, resolvedAt: new Date() },
     });
@@ -1546,21 +1552,21 @@ export class OwnerService {
   }) {
     const [latestQuote, latestInvoice, latestCommercialNote, notes, quotes, invoices] =
       await Promise.all([
-        this.prisma.quote.findFirst({
+        this.platform.quote.findFirst({
           where: { companyId: company.id },
           orderBy: { createdAt: 'desc' },
         }),
-        this.prisma.invoice.findFirst({
+        this.platform.invoice.findFirst({
           where: { companyId: company.id },
           orderBy: { createdAt: 'desc' },
         }),
-        this.prisma.commercialNote.findFirst({
+        this.platform.commercialNote.findFirst({
           where: { companyId: company.id },
           orderBy: { createdAt: 'desc' },
         }),
-        this.prisma.commercialNote.count({ where: { companyId: company.id } }),
-        this.prisma.quote.count({ where: { companyId: company.id } }),
-        this.prisma.invoice.count({ where: { companyId: company.id } }),
+        this.platform.commercialNote.count({ where: { companyId: company.id } }),
+        this.platform.quote.count({ where: { companyId: company.id } }),
+        this.platform.invoice.count({ where: { companyId: company.id } }),
       ]);
 
     const overrides = company.featureOverrides ?? null;
@@ -1595,7 +1601,7 @@ export class OwnerService {
 
   /** Every tenant's commercial picture, for the owner console list. */
   async listTenantCommercial() {
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       select: OwnerService.COMMERCIAL_SELECT,
       orderBy: { name: 'asc' },
     });
@@ -1604,7 +1610,7 @@ export class OwnerService {
 
   /** One tenant's commercial picture. */
   async getTenantCommercialSummary(tenantId: string) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: OwnerService.COMMERCIAL_SELECT,
     });
@@ -1623,7 +1629,7 @@ export class OwnerService {
     dto: { note?: unknown; tags?: unknown },
     actor?: OwnerActor,
   ) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { id: true, name: true },
     });
@@ -1636,7 +1642,7 @@ export class OwnerService {
       ? dto.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
       : [];
 
-    const created = await this.prisma.commercialNote.create({
+    const created = await this.platform.commercialNote.create({
       data: { companyId: tenantId, note, tags, createdByEmail: actor?.email ?? null },
     });
 
@@ -1665,7 +1671,7 @@ export class OwnerService {
     dto: { status?: unknown; reason?: unknown },
     actor?: OwnerActor,
   ) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { id: true, name: true, commercialStatus: true, commercialStatusReason: true },
     });
@@ -1682,7 +1688,7 @@ export class OwnerService {
     const reason = typeof dto?.reason === 'string' ? dto.reason.trim() : '';
     if (!reason) throw new BadRequestException('A commercial status needs a reason');
 
-    const updated = await this.prisma.company.update({
+    const updated = await this.platform.company.update({
       where: { id: tenantId },
       data: {
         commercialStatus: status,
@@ -1716,7 +1722,7 @@ export class OwnerService {
    * let an owner write arbitrary Company columns from the console.
    */
   async updateSubscriptionOverride(tenantId: string, dto: unknown, actor?: OwnerActor) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { id: true, name: true, featureOverrides: true, priceOverrideZar: true },
     });
@@ -1759,7 +1765,7 @@ export class OwnerService {
       throw new BadRequestException('Supply featureOverrides and/or priceOverrideZar');
     }
 
-    const updated = await this.prisma.company.update({
+    const updated = await this.platform.company.update({
       where: { id: tenantId },
       data: {
         ...data,
@@ -1793,7 +1799,7 @@ export class OwnerService {
    * they did not name.
    */
   async createTenantQuote(tenantId: string, dto: unknown, actor?: OwnerActor) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { id: true, name: true },
     });
@@ -1813,7 +1819,7 @@ export class OwnerService {
 
     const breakdown = input.breakdown;
 
-    const created = await this.prisma.quote.create({
+    const created = await this.platform.quote.create({
       data: {
         companyId: tenantId,
         fromAddress,
@@ -1847,7 +1853,7 @@ export class OwnerService {
    * numbering and totals stay server-authoritative in exactly one place.
    */
   async createTenantInvoice(tenantId: string, dto: unknown, actor?: OwnerActor) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.platform.company.findUnique({
       where: { id: tenantId },
       select: { id: true, name: true },
     });

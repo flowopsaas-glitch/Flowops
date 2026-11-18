@@ -1,8 +1,10 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 /**
  * FlowOps Platform Protection Engine (PPE)
@@ -26,7 +28,12 @@ export class PlatformProtectionService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ═══════════════════════════════════════════════════════════════════════
   // MAIN PROTECTION SWEEP (runs every 30 minutes)
@@ -65,11 +72,11 @@ export class PlatformProtectionService {
     try {
       // Guard: skip if WMS models aren't migrated yet
       // (inventoryItem table may not exist in the DB)
-      const hasWms = await (this.prisma as any).inventoryItem?.count?.().catch(() => null);
+      const hasWms = await (this.platform as any).inventoryItem?.count?.().catch(() => null);
       if (hasWms === null || hasWms === undefined) return; // WMS not deployed — skip silently
 
       // Check for negative inventory (should never happen)
-      const negativeStock = await this.prisma.inventoryItem.count({
+      const negativeStock = await this.platform.inventoryItem.count({
         where: { quantityOnHand: { lt: 0 } },
       });
 
@@ -90,7 +97,7 @@ export class PlatformProtectionService {
 
       // Check for massive single adjustments (potential fraud)
       const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
-      const largeAdjustments = await this.prisma.stockMovement.findMany({
+      const largeAdjustments = await this.platform.stockMovement.findMany({
         where: {
           type: 'ADJUSTMENT',
           performedAt: { gte: oneHourAgo },
@@ -119,7 +126,7 @@ export class PlatformProtectionService {
   private async checkInventoryIntegrity(): Promise<void> {
     try {
       // quantityAvailable should always = quantityOnHand - quantityAllocated
-      const mismatched = await this.prisma.$queryRaw`
+      const mismatched = await this.platform.$queryRaw`
         SELECT id, sku, "companyId", "quantityOnHand", "quantityAllocated", "quantityAvailable"
         FROM inventory_items
         WHERE "quantityAvailable" != "quantityOnHand" - "quantityAllocated"
@@ -133,12 +140,14 @@ export class PlatformProtectionService {
           { count: mismatched.length, sample: mismatched.slice(0, 3) }
         );
 
-        // Auto-heal: fix the mismatch
+        // Auto-heal: fix the mismatch inside the item's own tenant context
         for (const item of mismatched) {
-          await this.prisma.inventoryItem.update({
-            where: { id: item.id },
-            data: { quantityAvailable: item.quantityOnHand - item.quantityAllocated },
-          });
+          await this.prisma.withTenant(item.companyId, (tx) =>
+            tx.inventoryItem.update({
+              where: { id: item.id },
+              data: { quantityAvailable: item.quantityOnHand - item.quantityAllocated },
+            }),
+          );
         }
         this.logger.log(`🔧 Auto-healed ${mismatched.length} inventory quantity mismatches.`);
       }
@@ -155,7 +164,7 @@ export class PlatformProtectionService {
   private async checkTenantIsolation(): Promise<void> {
     try {
       // Verify that no waybill exists without a companyId (data leak vector)
-      const orphanedWaybills = await this.prisma.waybill.count({
+      const orphanedWaybills = await this.platform.waybill.count({
         where: { companyId: '' },
       });
 
@@ -168,7 +177,7 @@ export class PlatformProtectionService {
       }
 
       // Verify no users exist without a company (except owner_users)
-      const orphanedUsers = await this.prisma.user.count({
+      const orphanedUsers = await this.platform.user.count({
         where: { companyId: '' },
       });
 
@@ -181,7 +190,7 @@ export class PlatformProtectionService {
       }
 
       // Verify inventory items are properly scoped
-      const orphanedInventory = await this.prisma.inventoryItem.count({
+      const orphanedInventory = await this.platform.inventoryItem.count({
         where: { companyId: '' },
       });
 
@@ -207,7 +216,7 @@ export class PlatformProtectionService {
       const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
 
       // COD anomaly: large collections that haven't been settled
-      const unsettledCOD = await this.prisma.driverWallet.findMany({
+      const unsettledCOD = await this.platform.driverWallet.findMany({
         where: { balance: { gt: 5000 } }, // Over R5,000 unsettled
         select: { driverId: true, balance: true, totalCollected: true, lastSettledAt: true },
       });
@@ -227,7 +236,7 @@ export class PlatformProtectionService {
       }
 
       // Invoice anomaly: invoices marked PAID without a payment record
-      const suspiciousPaid = await this.prisma.invoice.count({
+      const suspiciousPaid = await this.platform.invoice.count({
         where: {
           status: 'PAID',
           paidAt: { gte: oneHourAgo },
@@ -244,7 +253,7 @@ export class PlatformProtectionService {
       }
 
       // Bulk delete detection: large numbers of waybills deleted/cancelled
-      const bulkCancelled = await this.prisma.waybill.count({
+      const bulkCancelled = await this.platform.waybill.count({
         where: { status: 'CANCELLED', updatedAt: { gte: oneHourAgo } },
       });
 
@@ -269,7 +278,7 @@ export class PlatformProtectionService {
     try {
       // Database connectivity check
       const dbStart = Date.now();
-      await this.prisma.$queryRaw`SELECT 1`;
+      await this.platform.$queryRaw`SELECT 1`;
       const dbLatency = Date.now() - dbStart;
 
       if (dbLatency > 2000) {
@@ -282,13 +291,13 @@ export class PlatformProtectionService {
 
       // Check for stuck/stale sessions (active sessions older than 30 days)
       const thirtyDaysAgo = new Date(Date.now() - 30 * 86400000);
-      const staleSessions = await this.prisma.refreshToken.count({
+      const staleSessions = await this.platform.refreshToken.count({
         where: { createdAt: { lt: thirtyDaysAgo } },
       });
 
       if (staleSessions > 100) {
         // Auto-heal: clean up stale refresh tokens
-        const deleted = await this.prisma.refreshToken.deleteMany({
+        const deleted = await this.platform.refreshToken.deleteMany({
           where: { createdAt: { lt: thirtyDaysAgo } },
         });
         this.logger.log(`🔧 Auto-cleaned ${deleted.count} stale refresh tokens (>30 days).`);
@@ -308,7 +317,7 @@ export class PlatformProtectionService {
       }
 
       // Check for zombie companies (active but no users)
-      const zombieCompanies = await this.prisma.company.count({
+      const zombieCompanies = await this.platform.company.count({
         where: { isActive: true, users: { none: {} } },
       });
 
@@ -331,7 +340,7 @@ export class PlatformProtectionService {
 
       // Detect multiple failed login attempts (brute force indicators)
       // This works alongside the AccountLockoutService for a second layer
-      const recentFailures = await this.prisma.auditLog.count({
+      const recentFailures = await this.platform.auditLog.count({
         where: {
           action: 'auth.login_failed',
           createdAt: { gte: fiveMinAgo },
@@ -347,12 +356,12 @@ export class PlatformProtectionService {
       }
 
       // Check for expired driver sessions that haven't been cleaned
-      const expiredDriverTokens = await this.prisma.driverRefreshToken.count({
+      const expiredDriverTokens = await this.platform.driverRefreshToken.count({
         where: { expiresAt: { lt: new Date() } },
       });
 
       if (expiredDriverTokens > 50) {
-        const deleted = await this.prisma.driverRefreshToken.deleteMany({
+        const deleted = await this.platform.driverRefreshToken.deleteMany({
           where: { expiresAt: { lt: new Date() } },
         });
         this.logger.log(`🔧 Auto-cleaned ${deleted.count} expired driver refresh tokens.`);
@@ -375,7 +384,7 @@ export class PlatformProtectionService {
     const dedupeKey = `ppe:${type}:${new Date().toISOString().slice(0, 13)}`; // dedup per hour
 
     try {
-      await this.prisma.platformAlert.upsert({
+      await this.platform.platformAlert.upsert({
         where: { dedupeKey },
         create: {
           type, severity, title, message, metadata, dedupeKey,
@@ -414,9 +423,9 @@ export class PlatformProtectionService {
     const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
 
     const [recentAlerts, criticalAlerts, unresolvedAlerts] = await Promise.all([
-      this.prisma.platformAlert.count({ where: { createdAt: { gte: oneHourAgo } } }),
-      this.prisma.platformAlert.count({ where: { severity: 'critical', resolved: false } }),
-      this.prisma.platformAlert.findMany({
+      this.platform.platformAlert.count({ where: { createdAt: { gte: oneHourAgo } } }),
+      this.platform.platformAlert.count({ where: { severity: 'critical', resolved: false } }),
+      this.platform.platformAlert.findMany({
         where: { resolved: false },
         orderBy: { createdAt: 'desc' },
         take: 10,

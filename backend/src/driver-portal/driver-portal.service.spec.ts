@@ -58,6 +58,7 @@ describe("DriverPortalService", () => {
         findUnique: jest.fn(),
       },
       driverChatMessage: {
+        findUnique: jest.fn(),
         findMany: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
@@ -322,9 +323,10 @@ describe("DriverPortalService", () => {
       prisma.driver.findUnique.mockResolvedValue({ id: "driver-1" });
       prisma.driverChatMessage.updateMany.mockResolvedValue({ count: 3 });
 
-      const result = await service.markRead("driver-1");
+      const result = await service.markRead("driver-1", "company-1");
 
       expect(result).toEqual({ ok: true, marked: 3 });
+      expect(prisma.withTenant).toHaveBeenCalledWith("company-1", expect.any(Function));
       expect(prisma.driverChatMessage.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: {
@@ -340,8 +342,9 @@ describe("DriverPortalService", () => {
       prisma.driver.findUnique.mockResolvedValue(null);
       prisma.driverChatMessage.update.mockResolvedValue({ id: "m1" });
 
-      await service.markRead("m1");
+      await service.markRead("m1", "company-1");
 
+      expect(prisma.withTenant).toHaveBeenCalledWith("company-1", expect.any(Function));
       expect(prisma.driverChatMessage.update).toHaveBeenCalledWith({
         where: { id: "m1" },
         data: { readAt: expect.any(Date) },

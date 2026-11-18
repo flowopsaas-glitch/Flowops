@@ -136,14 +136,16 @@ export class CodService {
   // ── List all driver wallets ────────────────────────────────────────────────
 
   async listWallets(companyId: string) {
-    return this.prisma.driverWallet.findMany({
-      where: { driver: { companyId } },
-      include: {
-        driver: { select: { id: true, name: true, phone: true, vehicleReg: true, status: true } },
-        _count: { select: { transactions: true } },
-      },
-      orderBy: { balance: 'desc' },
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.driverWallet.findMany({
+        where: { driver: { companyId } },
+        include: {
+          driver: { select: { id: true, name: true, phone: true, vehicleReg: true, status: true } },
+          _count: { select: { transactions: true } },
+        },
+        orderBy: { balance: 'desc' },
+      }),
+    );
   }
 
   // ── Geofence auto-trigger ─────────────────────────────────────────────────
@@ -263,14 +265,17 @@ export class CodService {
   async getWallet(driverId: string, companyId: string) {
     // Tenant safety: only expose a wallet whose driver belongs to the caller's
     // company (was previously an unscoped findUnique by driverId → any tenant
-    // could read any driver's cash ledger).
-    const wallet = await this.prisma.driverWallet.findFirst({
-      where: { driverId, driver: { companyId } },
-      include: {
-        driver: { select: { id: true, name: true, phone: true, vehicleReg: true, status: true } },
-        transactions: { orderBy: { createdAt: 'desc' }, take: 100 },
-      },
-    });
+    // could read any driver's cash ledger). Wrapped in withTenant so RLS on
+    // `drivers` succeeds under flowops_app (app.rls_strict = 'on').
+    const wallet = await this.prisma.withTenant(companyId, (tx) =>
+      tx.driverWallet.findFirst({
+        where: { driverId, driver: { companyId } },
+        include: {
+          driver: { select: { id: true, name: true, phone: true, vehicleReg: true, status: true } },
+          transactions: { orderBy: { createdAt: 'desc' }, take: 100 },
+        },
+      }),
+    );
     if (!wallet) throw new NotFoundException('Wallet not found');
     return wallet;
   }

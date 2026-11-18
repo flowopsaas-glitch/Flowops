@@ -291,4 +291,44 @@ describe('CodService', () => {
       expect(res.triggered).toHaveLength(0);
     });
   });
+
+  describe('wallets (RLS-scoped reads)', () => {
+    it('listWallets queries driverWallets inside withTenant with driver company filter and orderBy', async () => {
+      const expected = [{ id: 'wal1', driverId: 'drv1', balance: 450 }];
+      (prisma.driverWallet.findMany as jest.Mock).mockResolvedValueOnce(expected);
+
+      const res = await svc.listWallets('co1');
+
+      expect(prisma.withTenant).toHaveBeenCalledWith('co1', expect.any(Function));
+      expect(prisma.driverWallet.findMany).toHaveBeenCalledWith({
+        where: { driver: { companyId: 'co1' } },
+        include: {
+          driver: { select: { id: true, name: true, phone: true, vehicleReg: true, status: true } },
+          _count: { select: { transactions: true } },
+        },
+        orderBy: { balance: 'desc' },
+      });
+      expect(res).toEqual(expected);
+    });
+
+    it('getWallet queries inside withTenant with companyId join and returns wallet or throws NotFound', async () => {
+      const expected = { id: 'wal1', driverId: 'drv1', balance: 450, transactions: [] };
+      (prisma.driverWallet.findFirst as jest.Mock).mockResolvedValueOnce(expected);
+
+      const res = await svc.getWallet('drv1', 'co1');
+
+      expect(prisma.withTenant).toHaveBeenCalledWith('co1', expect.any(Function));
+      expect(prisma.driverWallet.findFirst).toHaveBeenCalledWith({
+        where: { driverId: 'drv1', driver: { companyId: 'co1' } },
+        include: {
+          driver: { select: { id: true, name: true, phone: true, vehicleReg: true, status: true } },
+          transactions: { orderBy: { createdAt: 'desc' }, take: 100 },
+        },
+      });
+      expect(res).toEqual(expected);
+
+      (prisma.driverWallet.findFirst as jest.Mock).mockResolvedValueOnce(null);
+      await expect(svc.getWallet('drv-other', 'co1')).rejects.toThrow(NotFoundException);
+    });
+  });
 });

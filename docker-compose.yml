@@ -133,7 +133,11 @@ services:
       RBAC_STRICT: ${RBAC_STRICT:-false}
 
       # ── Database + Cache ─────────────────────────────────────────────
-      DATABASE_URL: postgresql://${POSTGRES_USER:-flowops}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-flowops}?schema=public
+      # Phase 1 default uses POSTGRES_USER; Phase 2 role-split overrides
+      # DATABASE_URL -> flowops_app (app.rls_strict = 'on') and sets
+      # PLATFORM_DATABASE_URL -> flowops_platform (app.rls_strict = 'off').
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-flowops}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-flowops}?schema=public}
+      PLATFORM_DATABASE_URL: ${PLATFORM_DATABASE_URL:-}
       REDIS_HOST: redis
       REDIS_PORT: 6379
 

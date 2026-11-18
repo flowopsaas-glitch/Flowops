@@ -3,12 +3,15 @@ import {
   Logger,
   BadRequestException,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
 import axios from 'axios';
 import { v4 as uuid } from 'uuid';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 const PAYSTACK_BASE = 'https://api.paystack.co';
 
@@ -21,10 +24,15 @@ export class PaystackService {
   constructor(
     private prisma: PrismaService,
     private config: ConfigService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {
     this.secretKey = config.get<string>('PAYSTACK_SECRET_KEY', '');
     this.webhookIps = config.get<string>('PAYSTACK_WEBHOOK_IPS', '').split(',').map(s => s.trim()).filter(Boolean);
     this.warnIfWebhookIpsUnset();
+  }
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
   }
 
   private get headers() {
@@ -79,18 +87,20 @@ export class PaystackService {
     if (!data.status) throw new BadRequestException(data.message);
 
     // Save pending payment record
-    await this.prisma.payment.create({
-      data: {
-        reference,
-        amount: params.amount / 100, // store in ZAR
-        currency: 'ZAR',
-        description: params.description,
-        invoiceId: params.invoiceId,
-        customerEmail: params.email,
-        companyId: params.companyId,
-        status: 'PENDING',
-      },
-    });
+    await this.prisma.withTenant(params.companyId, (tx) =>
+      tx.payment.create({
+        data: {
+          reference,
+          amount: params.amount / 100, // store in ZAR
+          currency: 'ZAR',
+          description: params.description,
+          invoiceId: params.invoiceId,
+          customerEmail: params.email,
+          companyId: params.companyId,
+          status: 'PENDING',
+        },
+      }),
+    );
 
     return {
       reference,
@@ -142,51 +152,53 @@ export class PaystackService {
     const success = tx.status === 'success';
 
     if (success) {
-      const payment = await this.prisma.payment.findFirst({
-        where: { reference, companyId },
-        select: { id: true, status: true, invoiceId: true, companyId: true },
+      await this.prisma.withTenant(companyId, async (txDb) => {
+        const payment = await txDb.payment.findFirst({
+          where: { reference, companyId },
+          select: { id: true, status: true, invoiceId: true, companyId: true },
+        });
+        if (!payment) {
+          // Fail closed. A reference that does not belong to this company is
+          // indistinguishable here from one that does not exist, and answering
+          // "not found" leaks nothing either way.
+          throw new NotFoundException(
+            `No payment with reference ${reference} for this company.`,
+          );
+        }
+
+        // Cheap early-out: an already-SUCCESS payment needs no write at all.
+        // The write itself is still a conditional one, not the plain update this
+        // used to be. The guard above only reads, so two callback deliveries
+        // arriving together both saw PENDING and both wrote - and the one that
+        // lost the race still moved paidAt. Now the loser matches nothing, and
+        // only the write that actually moves the row stamps the time.
+        if (payment.status !== 'SUCCESS') {
+          await txDb.payment.updateMany({
+            where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
+            data: {
+              status: 'SUCCESS',
+              paystackReference: tx.reference,
+              paystackChannel: tx.channel,
+              customerEmail: tx.customer?.email,
+              customerName: tx.customer?.name,
+              paidAt: new Date(),
+            },
+          });
+        }
+
+        // Mark the linked invoice paid — but never resurrect a CANCELLED one,
+        // and never rewrite paidAt on one that is already PAID.
+        if (payment.invoiceId) {
+          await txDb.invoice.updateMany({
+            where: {
+              id: payment.invoiceId,
+              companyId: payment.companyId,
+              status: { notIn: ['PAID', 'CANCELLED'] },
+            },
+            data: { status: 'PAID', paidAt: new Date() },
+          });
+        }
       });
-      if (!payment) {
-        // Fail closed. A reference that does not belong to this company is
-        // indistinguishable here from one that does not exist, and answering
-        // "not found" leaks nothing either way.
-        throw new NotFoundException(
-          `No payment with reference ${reference} for this company.`,
-        );
-      }
-
-      // Cheap early-out: an already-SUCCESS payment needs no write at all.
-      // The write itself is still a conditional one, not the plain update this
-      // used to be. The guard above only reads, so two callback deliveries
-      // arriving together both saw PENDING and both wrote - and the one that
-      // lost the race still moved paidAt. Now the loser matches nothing, and
-      // only the write that actually moves the row stamps the time.
-      if (payment.status !== 'SUCCESS') {
-        await this.prisma.payment.updateMany({
-          where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
-          data: {
-            status: 'SUCCESS',
-            paystackReference: tx.reference,
-            paystackChannel: tx.channel,
-            customerEmail: tx.customer?.email,
-            customerName: tx.customer?.name,
-            paidAt: new Date(),
-          },
-        });
-      }
-
-      // Mark the linked invoice paid — but never resurrect a CANCELLED one,
-      // and never rewrite paidAt on one that is already PAID.
-      if (payment.invoiceId) {
-        await this.prisma.invoice.updateMany({
-          where: {
-            id: payment.invoiceId,
-            companyId: payment.companyId,
-            status: { notIn: ['PAID', 'CANCELLED'] },
-          },
-          data: { status: 'PAID', paidAt: new Date() },
-        });
-      }
     }
 
     return { reference, status: tx.status, amount: tx.amount / 100, paid: success };
@@ -236,7 +248,7 @@ export class PaystackService {
       case 'charge.failed':
         // Idempotent + safe: never downgrade an already-SUCCESS payment to
         // FAILED (a late/replayed failed event must not clobber a real success).
-        await this.prisma.payment.updateMany({
+        await this.platform.payment.updateMany({
           where: { reference: data.reference, status: { not: 'SUCCESS' } },
           data: { status: 'FAILED', webhookPayload: rawPayload },
         });
@@ -267,7 +279,7 @@ export class PaystackService {
     // IDEMPOTENCY: Paystack can deliver charge.success more than once (retries
     // / replays). If the payment is already SUCCESS we've processed it — skip
     // re-marking the invoice and (below) re-promoting the plan.
-    const existing = await this.prisma.payment.findFirst({
+    const existing = await this.platform.payment.findFirst({
       where: { reference },
       select: { id: true, status: true, invoiceId: true, companyId: true },
     });
@@ -288,7 +300,7 @@ export class PaystackService {
     // Making the status change conditional turns the whole handler into
     // exactly-once: whichever writer flips PENDING -> SUCCESS wins, and the
     // loser gets count 0 and stops before touching paidAt.
-    const claimed = await this.prisma.payment.updateMany({
+    const claimed = await this.platform.payment.updateMany({
       where: { reference, status: { not: 'SUCCESS' } },
       data: {
         status: 'SUCCESS',
@@ -305,12 +317,14 @@ export class PaystackService {
       return;
     }
 
-    const payment = await this.prisma.payment.findFirst({ where: { reference } });
+    const payment = await this.platform.payment.findFirst({ where: { reference } });
     if (payment?.invoiceId) {
-      await this.prisma.invoice.update({
-        where: { id: payment.invoiceId },
-        data: { status: 'PAID', paidAt: new Date() },
-      });
+      await this.prisma.withTenant(payment.companyId, (txDb) =>
+        txDb.invoice.update({
+          where: { id: payment.invoiceId! },
+          data: { status: 'PAID', paidAt: new Date() },
+        }),
+      );
       this.logger.log(`Invoice ${payment.invoiceId} marked PAID via webhook`);
     }
 
@@ -332,7 +346,7 @@ export class PaystackService {
     // A raw company.findFirst({ email }) was a cross-tenant hazard: a shared or
     // spoofed company email could promote the wrong tenant's plan.
     const emailLower = email.toLowerCase();
-    const payment = await this.prisma.payment.findFirst({
+    const payment = await this.platform.payment.findFirst({
       where: { customerEmail: emailLower },
       orderBy: { createdAt: 'desc' },
       select: { companyId: true },
@@ -345,7 +359,7 @@ export class PaystackService {
     // Fallback: only promote by company email when it maps to EXACTLY ONE
     // company (no ambiguity). If multiple companies share the email, refuse
     // rather than risk promoting the wrong tenant.
-    const matches = await this.prisma.company.findMany({
+    const matches = await this.platform.company.findMany({
       where: { email: emailLower },
       select: { id: true },
       take: 2,
@@ -367,7 +381,7 @@ export class PaystackService {
     };
     const plan = planMap[planCode];
     if (!plan) return;
-    await this.prisma.company.update({
+    await this.platform.company.update({
       where: { id: companyId },
       data: { plan, trialEndsAt: null }, // clear trial — they're now on a paid plan
     });
@@ -442,17 +456,19 @@ export class PaystackService {
     if (!data.status) throw new BadRequestException(data.message);
 
     // Record the pending payment
-    await this.prisma.payment.create({
-      data: {
-        reference,
-        amount: planInfo.amountZar,
-        currency: 'ZAR',
-        description: `FlowOps ${planInfo.name.charAt(0).toUpperCase() + planInfo.name.slice(1)} subscription`,
-        customerEmail: params.email,
-        companyId: params.companyId,
-        status: 'PENDING',
-      },
-    });
+    await this.prisma.withTenant(params.companyId, (tx) =>
+      tx.payment.create({
+        data: {
+          reference,
+          amount: planInfo.amountZar,
+          currency: 'ZAR',
+          description: `FlowOps ${planInfo.name.charAt(0).toUpperCase() + planInfo.name.slice(1)} subscription`,
+          customerEmail: params.email,
+          companyId: params.companyId,
+          status: 'PENDING',
+        },
+      }),
+    );
 
     this.logger.log(
       `Subscription checkout initialized: ${params.email} → ${planInfo.name} (ref: ${reference})`,
@@ -490,7 +506,7 @@ export class PaystackService {
     const success = tx.status === 'success';
 
     // Update payment record
-    await this.prisma.payment.updateMany({
+    await this.platform.payment.updateMany({
       where: { reference },
       data: {
         status: success ? 'SUCCESS' : 'FAILED',
@@ -507,7 +523,7 @@ export class PaystackService {
 
     if (success) {
       // Promote the company plan
-      const payment = await this.prisma.payment.findFirst({ where: { reference } });
+      const payment = await this.platform.payment.findFirst({ where: { reference } });
       if (payment?.companyId) {
         const planCode = tx.plan?.plan_code || (tx.metadata?.planCode as string);
         if (planCode) {
@@ -515,7 +531,7 @@ export class PaystackService {
         }
 
         // Re-activate the company if it was suspended (trial expired)
-        await this.prisma.company.update({
+        await this.platform.company.update({
           where: { id: payment.companyId },
           data: { isActive: true },
         });
@@ -595,7 +611,7 @@ export class PaystackService {
       'PLN_l3kobthzahnkpf3': 'professional',
       'PLN_9at9kn2ra8jtae0': 'enterprise',
     };
-    await this.prisma.company.update({
+    await this.platform.company.update({
       where: { id: params.companyId },
       data: { plan: planMap[params.planCode] ?? params.planCode },
     });
@@ -634,7 +650,7 @@ export class PaystackService {
       }
     }
 
-    await this.prisma.company.update({
+    await this.platform.company.update({
       where: { id: companyId },
       data: { plan: 'starter' },
     });
@@ -686,10 +702,12 @@ export class PaystackService {
   // ── Company billing balance ────────────────────────────────────────────
 
   async getCompanyPayments(companyId: string) {
-    return this.prisma.payment.findMany({
-      where: { companyId },
-      orderBy: { createdAt: 'desc' },
-      take: 100,
-    });
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.payment.findMany({
+        where: { companyId },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+    );
   }
 }

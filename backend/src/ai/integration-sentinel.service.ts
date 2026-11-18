@@ -1,8 +1,10 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 // The Groq model the platform actually calls — single source of truth in
 // ai/groq-model.ts (overridable via GROQ_MODEL env). The sentinel verifies this
 // exact model is still live so a silent decommission/Enterprise-gating is
@@ -31,7 +33,12 @@ export class IntegrationSentinelService {
     private readonly config: ConfigService,
     private readonly prisma: PrismaService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ── HTTP helper with timeout ─────────────────────────────────────────────
 
@@ -180,7 +187,7 @@ export class IntegrationSentinelService {
   private async checkDatabase(): Promise<IntegrationCheck> {
     const start = Date.now();
     try {
-      await this.prisma.$queryRawUnsafe('SELECT 1');
+      await this.platform.$queryRawUnsafe('SELECT 1');
       return this.mk('database', 'PostgreSQL', 'Core', true, 'ok', 'Connected.', Date.now() - start);
     } catch (e: any) {
       return this.mk('database', 'PostgreSQL', 'Core', true, 'failing', `DB query failed: ${e.message}`, Date.now() - start);
@@ -216,7 +223,7 @@ export class IntegrationSentinelService {
   async runAndPersist(): Promise<{ ranAt: string; checks: IntegrationCheck[]; problems: number }> {
     const checks = await this.runChecks();
 
-    const carrier = await this.prisma.company.findFirst({
+    const carrier = await this.platform.company.findFirst({
       where: { isActive: true },
       select: { id: true },
       orderBy: { createdAt: 'asc' },
@@ -227,19 +234,19 @@ export class IntegrationSentinelService {
         const sourceId = `integration:${c.key}`;
         if (c.status === 'ok') {
           // Recovery: close any open alert for this integration.
-          await (this.prisma.aiEvent as any).updateMany({
+          await (this.platform.aiEvent as any).updateMany({
             where: { type: 'INTEGRATION_HEALTH', sourceId, resolved: false, dismissed: false },
             data: { resolved: true, resolvedAt: new Date() },
           });
           continue;
         }
         // Problem: ensure exactly one open alert exists (dedupe).
-        const existing = await (this.prisma.aiEvent as any).findFirst({
+        const existing = await (this.platform.aiEvent as any).findFirst({
           where: { type: 'INTEGRATION_HEALTH', sourceId, resolved: false, dismissed: false },
           select: { id: true },
         });
         if (existing) continue;
-        await (this.prisma.aiEvent as any).create({
+        await (this.platform.aiEvent as any).create({
           data: {
             companyId: carrier.id,
             type: 'INTEGRATION_HEALTH',

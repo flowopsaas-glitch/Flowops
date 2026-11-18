@@ -1,5 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 /**
  * Resolving a booking link by its token — the step that happens BEFORE a tenant
@@ -45,13 +47,20 @@ export interface ResolvedBookingLink {
 
 @Injectable()
 export class BookingPortalLinkResolver {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
+  ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   async resolveByToken(token: string): Promise<ResolvedBookingLink | null> {
     const trimmed = typeof token === 'string' ? token.trim() : '';
     if (!trimmed) return null;
 
-    return this.prisma.bookingPortalLink.findUnique({
+    return this.platform.bookingPortalLink.findUnique({
       where: { token: trimmed },
       select: {
         id: true,

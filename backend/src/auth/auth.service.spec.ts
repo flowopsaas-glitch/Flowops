@@ -20,6 +20,10 @@ function makeHarness() {
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     refreshToken: { deleteMany: jest.fn().mockResolvedValue({ count: 2 }) },
+    withTenant: jest.fn(async (_companyId: string, fn: (client: any) => unknown) => fn(prisma)),
+    scoped: jest.fn(async (companyId: string, txArg: any, fn: any) =>
+      txArg ? fn(txArg) : prisma.withTenant(companyId, fn),
+    ),
     $transaction: jest.fn(async (callback: (client: any) => unknown) => callback(tx)),
   };
   const email = {

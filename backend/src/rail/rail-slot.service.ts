@@ -1,10 +1,11 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import {
-  BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException,
+  BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { Prisma, RailCapacityUnit, RailSlotApplicationStatus } from '@prisma/client';
+import { Prisma, PrismaClient, RailCapacityUnit, RailSlotApplicationStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { AuditService } from '../audit/audit.service';
 import { OutboxService } from '../webhooks/outbox.service';
@@ -65,7 +66,12 @@ export class RailSlotService {
     private readonly outbox: OutboxService,
     private readonly cronLock: CronLockService,
     private readonly networks: RailNetworkService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ── plumbing ───────────────────────────────────────────────────────────────
 
@@ -1121,36 +1127,40 @@ export class RailSlotService {
     let forfeitureFlagged = 0;
     let expired = 0;
 
-    const overdue = await this.prisma.railSlotApplication.findMany({
+    const overdue = await this.platform.railSlotApplication.findMany({
       where: { status: 'ALLOCATED', firstOperatedAt: null, forfeitureFlaggedAt: null, mobilizeBy: { lt: now } },
     });
     for (const app of overdue) {
       if (!isForfeitureDue(app, now)) continue;
-      await this.prisma.railSlotApplication.update({ where: { id: app.id }, data: { forfeitureFlaggedAt: now } });
+      await this.prisma.withTenant(app.companyId, async (tx) => {
+        await tx.railSlotApplication.update({ where: { id: app.id }, data: { forfeitureFlaggedAt: now } });
+        try {
+          await tx.aiEvent.create({
+            data: {
+              companyId: app.companyId, type: 'RAIL_SLOT_FORFEITURE_FLAG', severity: 'high', sourceType: 'RAIL_SLOT', sourceId: app.id,
+              title: `${app.applicationNumber}: slot unoperated past the 60-day mobilisation window`,
+              body: `Allocated ${app.allocatedAt?.toISOString().slice(0, 10)}, mobilise-by ${app.mobilizeBy?.toISOString().slice(0, 10)}. The slot is flagged for forfeiture.`,
+            },
+          });
+        } catch { /* best-effort */ }
+      });
       forfeitureFlagged += 1;
       await this.recordSystem(app.companyId, RAIL_AUDIT_ACTION.SLOT_FORFEITURE_FLAGGED, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id: app.id, name: app.applicationNumber },
         { mobilizeBy: app.mobilizeBy?.toISOString() ?? null, allocatedAt: app.allocatedAt?.toISOString() ?? null });
-      try {
-        await this.prisma.aiEvent.create({
-          data: {
-            companyId: app.companyId, type: 'RAIL_SLOT_FORFEITURE_FLAG', severity: 'high', sourceType: 'RAIL_SLOT', sourceId: app.id,
-            title: `${app.applicationNumber}: slot unoperated past the 60-day mobilisation window`,
-            body: `Allocated ${app.allocatedAt?.toISOString().slice(0, 10)}, mobilise-by ${app.mobilizeBy?.toISOString().slice(0, 10)}. The slot is flagged for forfeiture.`,
-          },
-        });
-      } catch { /* best-effort */ }
     }
 
-    const ended = await this.prisma.railSlotApplication.findMany({ where: { status: 'ALLOCATED', validUntil: { lt: now } } });
+    const ended = await this.platform.railSlotApplication.findMany({ where: { status: 'ALLOCATED', validUntil: { lt: now } } });
     for (const app of ended) {
       if (!isValidityEnded(app, now)) continue;
       // Pin ALLOCATED: the row was read as ALLOCATED, and an operator may have
-      // marked it OPERATED since. Without the guard the sweep would expire a
-      // slot that was legitimately used.
-      const moved = await this.prisma.railSlotApplication.updateMany({
-        where: { id: app.id, status: 'ALLOCATED' },
-        data: { status: 'EXPIRED', expiredAt: now },
-      });
+      // marked it OPERATED since. Executed inside withTenant so strict RLS
+      // guards the write.
+      const moved = await this.prisma.withTenant(app.companyId, (tx) =>
+        tx.railSlotApplication.updateMany({
+          where: { id: app.id, status: 'ALLOCATED' },
+          data: { status: 'EXPIRED', expiredAt: now },
+        }),
+      );
       if (moved.count === 0) continue;
       expired += 1;
       await this.recordSystem(app.companyId, RAIL_AUDIT_ACTION.SLOT_EXPIRED, { type: RAIL_AUDIT_TARGET.SLOT_APPLICATION, id: app.id, name: app.applicationNumber },
@@ -1162,14 +1172,15 @@ export class RailSlotService {
   /** Persist EXPIRED on documents whose last valid day has passed (enforcement never relies on this — see effectiveDocStatus). */
   async runComplianceExpirySweep(now = new Date()) {
     const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const stale = await this.prisma.railOperatorComplianceDoc.findMany({ where: { status: { in: ['VALID', 'PENDING_REVIEW'] }, validUntil: { lt: today } } });
+    const stale = await this.platform.railOperatorComplianceDoc.findMany({ where: { status: { in: ['VALID', 'PENDING_REVIEW'] }, validUntil: { lt: today } } });
     for (const d of stale) {
-      // Pin the status read. An operator may have re-uploaded or withdrawn the
-      // document while the sweep was walking the batch.
-      const moved = await this.prisma.railOperatorComplianceDoc.updateMany({
-        where: { id: d.id, status: d.status },
-        data: { status: 'EXPIRED' },
-      });
+      // Pin the status read AND execute the update inside the operator's tenant context.
+      const moved = await this.prisma.withTenant(d.companyId, (tx) =>
+        tx.railOperatorComplianceDoc.updateMany({
+          where: { id: d.id, status: d.status },
+          data: { status: 'EXPIRED' },
+        }),
+      );
       if (moved.count === 0) continue;
       await this.recordSystem(d.companyId, RAIL_AUDIT_ACTION.COMPLIANCE_DOC_EXPIRED, { type: RAIL_AUDIT_TARGET.COMPLIANCE_DOC, id: d.id, name: d.docType }, { docType: d.docType, validUntil: d.validUntil.toISOString() });
     }

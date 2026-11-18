@@ -1,8 +1,9 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { Prisma, RailPossessionStatus } from '@prisma/client';
+import { Prisma, PrismaClient, RailPossessionStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { AuditService } from '../audit/audit.service';
 import { OutboxService } from '../webhooks/outbox.service';
@@ -31,7 +32,12 @@ export class RailPossessionService {
     private readonly outbox: OutboxService,
     private readonly cronLock: CronLockService,
     private readonly networks: RailNetworkService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   private async assertEntitled(companyId: string): Promise<void> {
     if (!(await this.billing.hasFeature(companyId, 'rail'))) {
@@ -233,28 +239,21 @@ export class RailPossessionService {
 
   /** PLANNED → ACTIVE when its time arrives, ACTIVE/PLANNED → COMPLETED once it has passed. Hourly, platform-wide. */
   async runStatusSweep(now = new Date()) {
-    const due = await this.prisma.railPossessionWindow.findMany({ where: { status: { in: ['PLANNED', 'ACTIVE'] }, startsAt: { lt: now } } });
+    const due = await this.platform.railPossessionWindow.findMany({ where: { status: { in: ['PLANNED', 'ACTIVE'] }, startsAt: { lt: now } } });
     let activated = 0;
     let completed = 0;
     for (const w of due) {
       const to: RailPossessionStatus = w.endsAt.getTime() < now.getTime() ? 'COMPLETED' : 'ACTIVE';
       if (to === w.status) continue;
-      // Pin the status this sweep read. `setStatus` already compares-and-sets,
-      // but this path did not, and the gap is a real one: the sweep reads every
-      // PLANNED/ACTIVE window and writes them one at a time, so an operator who
-      // cancels a window while the sweep is mid-run has that cancellation
-      // overwritten. A window cancelled and then swept back to ACTIVE is a
-      // safety signal reversing itself, which is worse than a missed sweep —
-      // the next hour tries again.
-      const moved = await this.prisma.railPossessionWindow.updateMany({
-        // `companyId` is named even though this sweep runs across every tenant
-        // and the id alone is unique. It costs nothing and it is the whole
-        // difference if that ever stops being true — an id reused across
-        // tenants, or a sweep rewritten to run inside one — at which point a
-        // bare `where: { id }` reaches into another tenant's safety boundary.
-        where: { id: w.id, companyId: w.companyId, status: w.status },
-        data: { status: to },
-      });
+      // Pin the status this sweep read AND execute the write inside the row's
+      // own tenant context (`flowops_app` with `app.company_id` set) so strict
+      // Phase 2 RLS policies enforce isolation on every update.
+      const moved = await this.prisma.withTenant(w.companyId, (tx) =>
+        tx.railPossessionWindow.updateMany({
+          where: { id: w.id, companyId: w.companyId, status: w.status },
+          data: { status: to },
+        }),
+      );
       if (moved.count === 0) continue; // someone moved it first — theirs wins
       to === 'ACTIVE' ? (activated += 1) : (completed += 1);
       await recordRailAudit(this.audit, this.logger, railSystemAuditEntry(w.companyId, to === 'ACTIVE' ? RAIL_AUDIT_ACTION.POSSESSION_ACTIVATED : RAIL_AUDIT_ACTION.POSSESSION_COMPLETED,

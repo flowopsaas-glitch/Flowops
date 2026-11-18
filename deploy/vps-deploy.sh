@@ -172,7 +172,26 @@ for i in $(seq 1 30); do
 done
 
 log "Applying Prisma migrations (migrate deploy — non-destructive)"
-$COMPOSE exec -T api ./node_modules/.bin/prisma migrate deploy || die "prisma migrate deploy failed"
+# Always run migrations as the schema owner (MIGRATION_DATABASE_URL or
+# POSTGRES_USER), never as flowops_app (which is NOSUPERUSER/non-owner once
+# Phase 2 role-split is active).
+MIGRATE_URL="$(grep '^MIGRATION_DATABASE_URL=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
+PG_USER="$(grep '^POSTGRES_USER=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
+PG_PASS="$(grep '^POSTGRES_PASSWORD=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
+PG_DB="$(grep '^POSTGRES_DB=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
+$COMPOSE exec -T \
+  -e MIGRATE_URL="$MIGRATE_URL" \
+  -e PG_USER="${PG_USER:-flowops}" \
+  -e PG_PASS="$PG_PASS" \
+  -e PG_DB="${PG_DB:-flowops}" \
+  api sh -c '
+    if [ -n "$MIGRATE_URL" ]; then
+      DATABASE_URL="$MIGRATE_URL" ./node_modules/.bin/prisma migrate deploy
+    else
+      DB_URL="$(node -e "process.stdout.write(\"postgresql://\"+encodeURIComponent(process.env.PG_USER)+\":\"+encodeURIComponent(process.env.PG_PASS)+\"@postgres:5432/\"+encodeURIComponent(process.env.PG_DB)+\"?schema=public\")")"
+      DATABASE_URL="$DB_URL" ./node_modules/.bin/prisma migrate deploy
+    fi
+  ' || die "prisma migrate deploy failed"
 ok "Schema in sync"
 
 # ── 4b. Plan-limit pre-flight (entitlement enforcement is live as of #140) ───

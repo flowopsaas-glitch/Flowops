@@ -1,9 +1,10 @@
-import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException, ConflictException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
 import { guardTransition, isLegalTransition } from '../waybills/waybill-status.machine';
-import { WaybillStatus, FailedDeliveryReason } from '@prisma/client';
+import { WaybillStatus, FailedDeliveryReason, PrismaClient } from '@prisma/client';
 import { withCompanyId } from '../common/security/tenant.util';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
 
@@ -53,7 +54,12 @@ export class LogisticsOpsService {
     private prisma: PrismaService,
     private notifications: NotificationsService,
     private compliance: DriverComplianceService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   // ══════════════════════════════════════════════════════════════════════════
   // 1. PROOF OF COLLECTION (3-Signature Chain)
@@ -411,7 +417,7 @@ export class LogisticsOpsService {
     // be found by its tracking number first. That makes this lookup the one
     // unavoidable unscoped read, the same shape as a Paystack callback
     // arriving with a reference.
-    const wb = await this.prisma.waybill.findFirst({
+    const wb = await this.platform.waybill.findFirst({
       where: { trackingNumber },
       select: {
         // Carried through so everything AFTER this lookup can be scoped: the

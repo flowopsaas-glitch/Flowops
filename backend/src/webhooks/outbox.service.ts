@@ -1,8 +1,9 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { OutboxStatus, Prisma } from '@prisma/client';
+import { OutboxStatus, Prisma, PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { WebhooksService } from './webhooks.service';
 import { CronMutex } from '../common/utils/cron-mutex';
 import type { FlowOpsEvent } from './event-catalog';
@@ -49,7 +50,12 @@ export class OutboxService {
     private readonly prisma: PrismaService,
     private readonly webhooks: WebhooksService,
     private readonly cronLock: CronLockService,
+    @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  private get platform(): PrismaClient {
+    return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
+  }
 
   /**
    * Record a domain event. Pass the surrounding `withTenant` transaction client
@@ -114,7 +120,9 @@ export class OutboxService {
       try {
         let due: Array<{ id: string; companyId: string; event: string; payload: string; attempts: number }> = [];
         try {
-          due = await this.prisma.outboxEvent.findMany({
+          // Cross-tenant queue discovery uses the platform role (`app.rls_strict = off`);
+          // every claim and status update inside `process()` re-enters `withTenant(companyId)`.
+          due = await this.platform.outboxEvent.findMany({
             where: {
               status: { in: ['PENDING', 'RETRYING'] },
               attempts: { lt: 5 },

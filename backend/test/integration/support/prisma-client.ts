@@ -137,9 +137,7 @@ export function nativeEngineFile(): string | undefined {
     .find((file) => /^libquery_engine-.*\.(node|so\.node|dylib\.node|dll\.node)$/.test(file));
 }
 
-export async function createIntegrationDatabase(): Promise<IntegrationDatabase> {
-  const url = resolveIntegrationDatabaseUrl();
-
+export async function createIntegrationClientForUrl(url: string): Promise<IntegrationDatabase> {
   if (nativeEngineFile()) {
     const prisma = withTenantContext(new PrismaClient({ datasources: { db: { url } } }));
     return {
@@ -169,4 +167,8 @@ export async function createIntegrationDatabase(): Promise<IntegrationDatabase> 
       await pool.end();
     },
   };
+}
+
+export async function createIntegrationDatabase(): Promise<IntegrationDatabase> {
+  return createIntegrationClientForUrl(resolveIntegrationDatabaseUrl());
 }

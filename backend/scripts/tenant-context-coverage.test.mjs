@@ -650,3 +650,89 @@ export class BadLookup {
   assert.equal(valueOnly.findings[0].class, 'bare');
   assert.equal(valueOnly.summary.bare, 1);
 });
+
+test('Phase 2 role split: --check rejects strict-RLS identity ops on this.prisma and accepts this.platform', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tenant-role-split-'));
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  const baselinePath = join(dir, 'baseline.json');
+  writeFileSync(
+    baselinePath,
+    JSON.stringify({ recorded: '2026-10-28', total: 0, byModule: {} }),
+  );
+  try {
+    writeFileSync(
+      join(dir, 'src', 'bad.resolver.ts'),
+      `export class BadResolver {
+        async resolve(token: string) {
+          return this.prisma.bookingPortalLink.findUnique({ where: { token } });
+        }
+      }`,
+    );
+    assert.throws(
+      () => run(['--root', join(dir, 'src'), '--baseline', baselinePath, '--check']),
+      /PlatformPrismaService/,
+    );
+
+    writeFileSync(
+      join(dir, 'src', 'bad.resolver.ts'),
+      `export class GoodResolver {
+        async resolve(token: string) {
+          return this.platform.bookingPortalLink.findUnique({ where: { token } });
+        }
+        async consume(token: string) {
+          return this.platform.$transaction(async (tx) => {
+            return tx.bookingPortalLink.update({ where: { token }, data: { usedAt: new Date() } });
+          });
+        }
+      }`,
+    );
+    const out = run(['--root', join(dir, 'src'), '--baseline', baselinePath, '--check']);
+    assert.match(out, /0 bare/);
+
+    // Same tx callback on this.prisma.$transaction (flowops_app) must still fail --check
+    writeFileSync(
+      join(dir, 'src', 'bad.resolver.ts'),
+      `export class AppTxResolver {
+        async consume(token: string) {
+          return this.prisma.$transaction(async (tx) => {
+            return tx.bookingPortalLink.update({ where: { token }, data: { usedAt: new Date() } });
+          });
+        }
+      }`,
+    );
+    assert.throws(
+      () => run(['--root', join(dir, 'src'), '--baseline', baselinePath, '--check']),
+      /PlatformPrismaService/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2 role split: --check rejects this.platform used inside a withTenant context', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tenant-role-leak-'));
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  const baselinePath = join(dir, 'baseline.json');
+  writeFileSync(
+    baselinePath,
+    JSON.stringify({ recorded: '2026-10-28', total: 0, byModule: {} }),
+  );
+  try {
+    writeFileSync(
+      join(dir, 'src', 'leak.service.ts'),
+      `export class LeakService {
+        async read(companyId: string) {
+          return this.prisma.withTenant(companyId, () =>
+            this.platform.waybill.findMany({ where: { companyId } }),
+          );
+        }
+      }`,
+    );
+    assert.throws(
+      () => run(['--root', join(dir, 'src'), '--baseline', baselinePath, '--check']),
+      /inside a withTenant\/scoped context/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
