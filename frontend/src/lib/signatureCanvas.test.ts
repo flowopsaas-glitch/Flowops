@@ -28,15 +28,14 @@ describe("trimSignatureCanvas", () => {
         return { data: new Uint8ClampedArray(sw * sh * 4), width: sw, height: sh } as ImageData;
       }),
     };
-    const origGetContext = src.getContext.bind(src);
-    src.getContext = ((type: string) =>
-      type === "2d" ? (srcCtx as unknown as CanvasRenderingContext2D) : origGetContext(type)) as typeof src.getContext;
+    vi.spyOn(src, "getContext").mockImplementation(((type: string) =>
+      type === "2d" ? (srcCtx as unknown as CanvasRenderingContext2D) : null) as unknown as typeof src.getContext);
 
     const origCreate = document.createElement.bind(document);
     const createSpy = vi.spyOn(document, "createElement").mockImplementation((tag: string) => {
       const el = origCreate(tag);
       if (tag === "canvas") {
-        el.getContext = (() => ({ putImageData: putSpy }) as unknown as CanvasRenderingContext2D) as typeof el.getContext;
+        vi.spyOn(el, "getContext").mockReturnValue({ putImageData: putSpy } as unknown as CanvasRenderingContext2D);
       }
       return el;
     });
@@ -60,9 +59,9 @@ describe("trimSignatureCanvas", () => {
     const blank = document.createElement("canvas");
     blank.width = 4;
     blank.height = 4;
-    blank.getContext = (() => ({
+    vi.spyOn(blank, "getContext").mockReturnValue({
       getImageData: () => ({ data: new Uint8ClampedArray(4 * 4 * 4) }),
-    }) as unknown as CanvasRenderingContext2D) as typeof blank.getContext;
+    } as unknown as CanvasRenderingContext2D);
     expect(trimSignatureCanvas(blank)).toBe(blank);
   });
 });
