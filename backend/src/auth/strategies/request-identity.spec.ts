@@ -279,9 +279,15 @@ describe('request identity carries no credentials', () => {
       expect(h.txOps).toEqual(['driver.findFirst']);
     });
 
-    it('rejects a driver token missing companyId with 401 before touching Prisma', async () => {
-      for (const bad of [undefined, null, '', '   ']) {
+    it('rejects a driver token missing companyId or sub with 401 before touching Prisma', async () => {
+      for (const bad of [undefined, null, '', '   ', 123]) {
         const h = makeGuardHarness(driverRow(), { companyId: bad });
+        await expect(h.guard.canActivate(h.context)).rejects.toThrow(UnauthorizedException);
+        expect(h.prisma.withTenant).not.toHaveBeenCalled();
+        expect(h.bareOps).toEqual([]);
+      }
+      for (const badSub of [undefined, null, '', '   ', 42]) {
+        const h = makeGuardHarness(driverRow(), { sub: badSub });
         await expect(h.guard.canActivate(h.context)).rejects.toThrow(UnauthorizedException);
         expect(h.prisma.withTenant).not.toHaveBeenCalled();
         expect(h.bareOps).toEqual([]);

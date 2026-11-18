@@ -63,7 +63,12 @@ export class DriverComplianceService {
     companyId: string,
     tx?: Prisma.TransactionClient,
   ): Promise<DriverComplianceSnapshot> {
-    if (!driverId || !companyId) {
+    if (
+      typeof driverId !== 'string' ||
+      !driverId.trim() ||
+      typeof companyId !== 'string' ||
+      !companyId.trim()
+    ) {
       throw new NotFoundException('Driver not found');
     }
 
@@ -121,10 +126,22 @@ export class DriverComplianceService {
     db: Prisma.TransactionClient,
   ): Promise<Map<string, number> | null> {
     if (!driverIds.length) return new Map();
+    // Older schemas or minimal test doubles may not carry the model at all;
+    // that is unavailability, not a clean record.
+    if (typeof (db as any)?.safetyAlert?.groupBy !== 'function') return null;
+
+    // On PostgreSQL, a failing statement inside an active transaction aborts
+    // the entire transaction (25P02). Wrap in a SAVEPOINT when the tx exposes
+    // `$executeRawUnsafe` so a degraded safety-alert check rolls back only to
+    // the savepoint rather than poisoning subsequent writes on the same `tx`
+    // (such as `recordEvidence` or `CollectionsService#confirmCollected`).
+    const canSavepoint = typeof (db as any)?.$executeRawUnsafe === 'function';
+    let savepointOpen = false;
     try {
-      // Older schemas or minimal test doubles may not carry the model at all;
-      // that is unavailability, not a clean record.
-      if (typeof (db as any)?.safetyAlert?.groupBy !== 'function') return null;
+      if (canSavepoint) {
+        await (db as any).$executeRawUnsafe('SAVEPOINT flowops_compliance_alerts');
+        savepointOpen = true;
+      }
       const rows = await db.safetyAlert.groupBy({
         by: ['driverId'],
         where: { companyId, driverId: { in: driverIds }, riskLevel: 'CRITICAL', acknowledged: false },
@@ -137,8 +154,19 @@ export class DriverComplianceService {
         ]),
       );
     } catch (err: any) {
+      if (savepointOpen) {
+        await (db as any)
+          .$executeRawUnsafe('ROLLBACK TO SAVEPOINT flowops_compliance_alerts')
+          .catch(() => undefined);
+      }
       this.logger.warn(`Safety-alert check unavailable for company ${companyId}: ${err?.message ?? err}`);
       return null;
+    } finally {
+      if (savepointOpen) {
+        await (db as any)
+          .$executeRawUnsafe('RELEASE SAVEPOINT flowops_compliance_alerts')
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -348,7 +376,12 @@ export class DriverComplianceService {
     },
     actor?: { id?: string; email?: string; name?: string; role?: string },
   ) {
-    if (!driverId || !companyId) {
+    if (
+      typeof driverId !== 'string' ||
+      !driverId.trim() ||
+      typeof companyId !== 'string' ||
+      !companyId.trim()
+    ) {
       throw new NotFoundException('Driver not found');
     }
     if (!patch || Object.keys(patch).length === 0) {
@@ -417,15 +450,21 @@ export class DriverComplianceService {
         data.complianceHoldReason = reason;
         changes.complianceHoldReason = { from: before.complianceHoldReason ?? null, to: reason };
       }
-      // A hold without a reason is unactionable for the next person on shift.
-      if (data.complianceHold === true && !('complianceHoldReason' in patch) && !before.complianceHoldReason) {
-        throw new BadRequestException('A compliance hold requires a reason (complianceHoldReason)');
-      }
       if (data.complianceHold === false && data.complianceHoldReason === undefined) {
         // Lifting a hold clears the stale reason, so the driver card is not left
         // showing why they were suspended after they were reinstated.
         data.complianceHoldReason = null;
         changes.complianceHoldReason = { from: before.complianceHoldReason ?? null, to: null };
+      }
+      // A hold without a reason is unactionable for the next person on shift —
+      // reject both placing a hold with a blank reason and clearing the reason
+      // while a hold remains active.
+      const resultingHold =
+        'complianceHold' in data ? (data.complianceHold as boolean) : Boolean(before.complianceHold);
+      const resultingReason =
+        'complianceHoldReason' in data ? data.complianceHoldReason : before.complianceHoldReason;
+      if (resultingHold && !resultingReason) {
+        throw new BadRequestException('A compliance hold requires a reason (complianceHoldReason)');
       }
 
       if (Object.keys(data).length === 0) {

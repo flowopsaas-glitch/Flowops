@@ -48,7 +48,8 @@ export class DriverAuthGuard implements CanActivate {
     const companyId = payload?.companyId;
     if (
       payload?.type !== 'driver' ||
-      !payload?.sub ||
+      typeof payload?.sub !== 'string' ||
+      payload.sub.trim() === '' ||
       typeof companyId !== 'string' ||
       companyId.trim() === ''
     ) {

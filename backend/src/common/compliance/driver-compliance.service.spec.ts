@@ -426,10 +426,16 @@ describe('DriverComplianceService.recordEvidence', () => {
     expect(result.compliance.unverifiedDocuments).toContain('licenseExpiry');
   });
 
-  it('requires a reason before placing a hold', async () => {
+  it('requires a reason before placing a hold (including blank whitespace reasons)', async () => {
     const { svc, driverUpdate } = makeHarness();
     await expect(
       svc.recordEvidence('drv-1', 'co-1', { complianceHold: true }),
+    ).rejects.toThrow(/requires a reason/);
+    await expect(
+      svc.recordEvidence('drv-1', 'co-1', { complianceHold: true, complianceHoldReason: '   ' }),
+    ).rejects.toThrow(/requires a reason/);
+    await expect(
+      svc.recordEvidence('drv-2', 'co-1', { complianceHoldReason: '' }),
     ).rejects.toThrow(/requires a reason/);
     expect(driverUpdate).not.toHaveBeenCalled();
   });
@@ -540,5 +546,51 @@ describe('DriverComplianceService — the safety-alert count is evidence, not a 
     const compliance = await svc.evaluate('drv-1', 'co-1');
     expect(compliance.dispatchable).toBe(false);
     expect(compliance.blockers.map((b) => b.code)).toContain('SAFETY_ALERT_CHECK_UNAVAILABLE');
+  });
+
+  it('wraps criticalAlertCounts in a PostgreSQL SAVEPOINT so a SQL failure does not abort caller tx (25P02)', async () => {
+    const { svc, tx, safetyAlertGroupBy, driverUpdate } = makeHarness();
+    const rawSql: string[] = [];
+    let aborted = false;
+    (tx as any).$executeRawUnsafe = jest.fn(async (sql: string) => {
+      rawSql.push(sql);
+      if (sql.startsWith('ROLLBACK TO SAVEPOINT')) aborted = false;
+      return 0;
+    });
+    // Simulate Postgres aborting the transaction if a query fails without SAVEPOINT:
+    safetyAlertGroupBy
+      .mockImplementationOnce(async () => {
+        aborted = true;
+        throw new Error('canceling statement due to statement timeout');
+      })
+      .mockResolvedValueOnce([{ driverId: 'drv-1', _count: { _all: 1 } }]);
+    const origUpdate = tx.driver.update;
+    tx.driver.update = jest.fn(async (args: any) => {
+      if (aborted) throw new Error('25P02: current transaction is aborted');
+      return origUpdate(args);
+    });
+
+    const out = await svc.recordEvidence('drv-1', 'co-1', { licenseExpiry: '2028-06-30' });
+
+    expect(driverUpdate).toHaveBeenCalledTimes(1);
+    expect(out.compliance.compliant).toBe(false);
+    expect(out.compliance.blockers.map((b) => b.code)).toContain('CRITICAL_SAFETY_ALERT');
+    expect(rawSql).toEqual([
+      'SAVEPOINT flowops_compliance_alerts',
+      'ROLLBACK TO SAVEPOINT flowops_compliance_alerts',
+      'RELEASE SAVEPOINT flowops_compliance_alerts',
+      'SAVEPOINT flowops_compliance_alerts',
+      'RELEASE SAVEPOINT flowops_compliance_alerts',
+    ]);
+  });
+
+  it('rejects whitespace-only driverId or companyId with NotFoundException instead of 500 assertCompanyId', async () => {
+    const { svc, prisma } = makeHarness();
+    await expect(svc.snapshot('drv-1', '   ')).rejects.toThrow(NotFoundException);
+    await expect(svc.snapshot('   ', 'co-1')).rejects.toThrow(NotFoundException);
+    await expect(svc.recordEvidence('drv-1', '   ', { licenseExpiry: '2028-06-30' })).rejects.toThrow(
+      NotFoundException,
+    );
+    expect(prisma.withTenant).not.toHaveBeenCalled();
   });
 });

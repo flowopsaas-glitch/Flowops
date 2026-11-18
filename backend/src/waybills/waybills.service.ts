@@ -375,47 +375,46 @@ export class WaybillsService {
    * it disappears from the "unassigned" queue and the driver can pick it up.
    */
   async assignDriver(waybillId: string, companyId: string, driverId: string) {
-    const waybill = await this.prisma.withTenant(companyId, (tx) =>
-      tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
-    if (!waybill) throw new NotFoundException('Waybill not found');
+    // ONE tenant context / pooled connection for the waybill lookup, tenant-scoped
+    // driver & fleet-maintenance checks, shared DriverComplianceService dispatch
+    // gate (joining `tx`), compare-and-set waybill claim, and shipment upsert.
+    // Closes the TOCTOU window where compliance status could change between the
+    // read check and the shipment write, and keeps the post-commit dispatch
+    // notification cleanly outside the transaction.
+    const { waybill, driver, result } = await this.prisma.withTenant(companyId, async (tx) => {
+      const waybill = await tx.waybill.findFirst({ where: { id: waybillId, companyId } });
+      if (!waybill) throw new NotFoundException('Waybill not found');
 
-    // Get driver details for the dispatch notification
-    // Tenant-scoped: the driver being assigned MUST belong to the same company
-    // as the waybill (was findUnique by id only → could attach another tenant's
-    // driver and leak their name/phone via the dispatch notification).
-    const driver = await this.prisma.withTenant(companyId, (tx) =>
-      tx.driver.findFirst({
+      // Terminal/closed waybills cannot receive a driver.
+      if (['DELIVERED', 'CANCELLED', 'RETURNED'].includes(waybill.status)) {
+        throw new BadRequestException(
+          `Waybill ${waybill.trackingNumber} is ${waybill.status} and cannot be assigned`,
+        );
+      }
+
+      // Get driver details for the dispatch notification.
+      // Tenant-scoped: the driver being assigned MUST belong to the same company
+      // as the waybill (cannot attach another tenant's driver or leak their
+      // name/phone via the dispatch notification).
+      const driver = await tx.driver.findFirst({
         where: { id: driverId, companyId },
         select: {
           id: true, companyId: true, name: true, phone: true, vehicleType: true, vehicleReg: true,
           currentKm: true, nextServiceKm: true, nextServiceDate: true,
         },
-      }));
-    if (!driver) throw new NotFoundException('Driver not found in your company');
-    assertFleetDispatchAllowed(driver);
+      });
+      if (!driver) throw new NotFoundException('Driver not found in your company');
+      assertFleetDispatchAllowed(driver);
 
-    // ── Compliance gate ──────────────────────────────────────────────────────
-    // Manual assignment is a dispatch decision, so it must obey the SAME policy
-    // as auto-dispatch. Without this, a non-compliant driver could always be
-    // assigned by hand — the single most likely way to bypass the rule.
-    await this.compliance.assertDispatchable(driverId, companyId);
+      // ── Compliance gate ────────────────────────────────────────────────────
+      // Manual assignment is a dispatch decision, so it obeys the SAME policy
+      // as auto-dispatch and joins this transaction via `tx`.
+      await this.compliance.assertDispatchable(driverId, companyId, {}, tx);
 
-    // Terminal/closed waybills cannot receive a driver.
-    if (['DELIVERED', 'CANCELLED', 'RETURNED'].includes(waybill.status)) {
-      throw new BadRequestException(
-        `Waybill ${waybill.trackingNumber} is ${waybill.status} and cannot be assigned`,
-      );
-    }
+      const newStatus: WaybillStatus = waybill.status === 'PENDING' ? 'IN_TRANSIT' : waybill.status;
 
-    const newStatus: WaybillStatus = waybill.status === 'PENDING' ? 'IN_TRANSIT' : waybill.status;
-
-    // withTenant, not a bare $transaction: this writes the waybill and its
-    // shipment, both of which carry companyId, and a plain transaction sets no
-    // app.company_id — so RLS would judge them against no tenant at all.
-    const result = await this.prisma.withTenant(companyId, async (tx) => {
       // Compare-and-set: only advance the waybill if nobody changed its status
-      // between the read above and this write. Concurrent assignment jobs then
-      // cannot both "succeed" — the loser gets a clear 409 from the count check.
+      // concurrently. Concurrent assignment calls cannot both "succeed".
       const claimed = await tx.waybill.updateMany({
         where: { id: waybillId, companyId, status: waybill.status },
         data: { status: newStatus },
@@ -440,21 +439,13 @@ export class WaybillsService {
             data: { waybillId, companyId, driverId, status: 'IN_TRANSIT' },
           });
 
-      return { success: true, shipmentId: shipment.id };
+      return { waybill, driver, result: { success: true, shipmentId: shipment.id } };
     });
 
     // ── DISPATCH NOTIFICATION — notify recipient a driver is on the way ──
-    // Fired after the COMMIT, which is what this comment always claimed and is
-    // only now true. The call used to sit inside the withTenant block, so it
-    // ran while the transaction was still open: a notification could go out
-    // for an assignment that then rolled back, which is the exact coupling to
-    // a notification outage the comment was written to rule out.
-    //
-    // It also has to move now that the notification writes are themselves
-    // scoped. Calling one here would nest an interactive transaction inside
-    // another, and Prisma pins each interactive transaction to its own pooled
-    // connection — under pool saturation the inner waits for a connection the
-    // outer is still holding, and the request deadlocks.
+    // Fired after the COMMIT, so a notification outage never rolls back a
+    // valid assignment and notifications never run while `tx` pins a pool
+    // connection.
     void this.notifications.notifyDriverDispatched(waybill, driver);
     return result;
   }
