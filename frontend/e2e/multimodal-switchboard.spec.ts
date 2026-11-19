@@ -35,6 +35,8 @@ const SAMPLE_OVERVIEW = {
       maxDraftMeters: 2.5,
       currentWaterDepthMeters: 3.1,
       lockDelayMinutes: 20,
+      berthCapacityTeu: 40,
+      craneCapacityTonnes: 45,
       railConnected: true,
       roadGateAvailable: true,
       electrifiedShorePower: true,
@@ -67,11 +69,16 @@ const SAMPLE_OVERVIEW = {
       toMode: "RAIL",
       propulsion: "ELECTRIC_RENEWABLE",
       terminalName: "Cato Ridge Electric Hub",
+      waterwayTerminalId: null,
+      waterwayTerminal: null,
+      railCorridorCode: "ZA-CORRIDOR",
       carrierName: "Green Freight Rail",
       serviceFrequency: "Every 4h",
       capacityTeu: 12,
       reservedTeu: 0,
       availableTeu: 12,
+      maxWeightKg: 50000,
+      requiredDraftMeters: null,
       allowsDangerousGoods: false,
       baseFreightRate: 7200,
       modalTransferFee: 450,
@@ -103,6 +110,14 @@ const SAMPLE_OVERVIEW = {
   ],
 };
 
+function fulfillJson(route: Parameters<Parameters<Page["route"]>[1]>[0], payload: unknown, status = 200) {
+  return route.fulfill({
+    status,
+    contentType: "application/json",
+    body: JSON.stringify({ data: payload }),
+  });
+}
+
 async function setupMockedMultimodal(page: Page) {
   let overview = structuredClone(SAMPLE_OVERVIEW);
 
@@ -116,81 +131,74 @@ async function setupMockedMultimodal(page: Page) {
     const pathname = new URL(req.url()).pathname.replace(/^\/api\/v1/, "");
 
     if (pathname === "/auth/me") {
-      return route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          id: "u-1",
-          email: "ops@flowops.local",
-          name: "Ops Lead",
-          role: "ADMIN",
-          companyId: "c-1",
-        }),
+      return fulfillJson(route, {
+        id: "u-1",
+        email: "ops@flowops.local",
+        name: "Ops Lead",
+        role: "ADMIN",
+        companyId: "c-1",
       });
     }
     if (pathname === "/companies/my-company") {
-      return route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ id: "c-1", name: "FlowOps QA", country: "ZA", currency: "ZAR" }),
+      return fulfillJson(route, {
+        id: "c-1",
+        name: "FlowOps QA",
+        brandName: "FlowOps QA",
+        country: "ZA",
+        currency: "ZAR",
       });
     }
     if (pathname === "/billing/entitlements") {
-      return route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          plan: "enterprise",
-          effectivePlan: "enterprise",
-          features: { rail: true },
-          limits: { waybillsPerMonth: 1000, drivers: 100, users: 100, branches: 100 },
-          usage: {},
-        }),
+      return fulfillJson(route, {
+        plan: "enterprise",
+        effectivePlan: "enterprise",
+        planName: "Enterprise",
+        onTrial: false,
+        trialEndsAt: null,
+        trialDaysLeft: 0,
+        features: { rail: true },
+        limits: { waybillsPerMonth: 1000, drivers: 100, users: 100, branches: 100 },
+        usage: {},
       });
     }
     if (pathname === "/multimodal/overview") {
-      return route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(overview),
-      });
+      return fulfillJson(route, overview);
     }
     if (pathname === "/multimodal/switches/simulate") {
-      return route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          cargo: {
-            targetKind: "SHIPMENT_FILE",
-            targetId: "sf-1",
-            targetReference: "IMP-2026-0091",
-            teuCount: 1,
-          },
-          slot: overview.standbySlots[0],
-          waterwayTerminal: null,
-          dieselShockPct: 24.5,
-          electricityShockPct: 2.1,
-          fuelProvenance: "TENANT_OBSERVED",
-          outcome: {
-            canExecute: true,
-            classification: "DIESEL_STERILIZED",
-            dieselSterilized: true,
-            dieselExposureReductionPct: 100,
-            baselineCost: 19850,
-            switchedCost: 7650,
-            netSavingsAmount: 12200,
-            co2DeltaKg: 492,
-            drayageWindowStart: "2026-11-20T06:00:00.000Z",
-            drayageWindowEnd: "2026-11-20T09:00:00.000Z",
-            hedgeExplanation: "Electric rail corridor removes 100% of diesel shock pass-through.",
-            warnings: [],
-            gates: [
-              { gate: "CAPACITY", status: "PASS", message: "12 TEU available" },
-              { gate: "CUTOFF_WINDOW", status: "PASS", message: "Handoff within departure cutoff" },
-              { gate: "WATERWAY_DRAFT", status: "PASS", message: "Not a waterway slot" },
-            ],
-          },
-        }),
+      return fulfillJson(route, {
+        cargo: {
+          targetKind: "SHIPMENT_FILE",
+          targetId: "sf-1",
+          targetReference: "IMP-2026-0091",
+          teuCount: 1,
+          distanceKm: 420,
+          baselineFreightCost: 19850,
+        },
+        slot: overview.standbySlots[0],
+        waterwayTerminal: null,
+        dieselShockPct: 24.5,
+        electricityShockPct: 2.1,
+        fuelProvenance: "TENANT_OBSERVED",
+        outcome: {
+          canExecute: true,
+          classification: "DIESEL_STERILIZED",
+          dieselSterilized: true,
+          dieselExposureReductionPct: 100,
+          baselineCost: 19850,
+          switchedCost: 7650,
+          netSavingsAmount: 12200,
+          co2DeltaKg: 492,
+          drayageWindowStart: "2026-11-20T06:00:00.000Z",
+          drayageWindowEnd: "2026-11-20T09:00:00.000Z",
+          hedgeExplanation: "Electric rail corridor removes 100% of diesel shock pass-through.",
+          blockReasons: [],
+          warnings: [],
+          gates: [
+            { gate: "SLOT_CAPACITY", status: "PASS", code: "OK", message: "12 TEU available" },
+            { gate: "GATE_CUTOFF", status: "PASS", code: "OK", message: "Handoff within departure cutoff" },
+            { gate: "WATERWAY_DRAFT", status: "PASS", code: "OK", message: "Not a waterway slot" },
+          ],
+        },
       });
     }
     if (pathname === "/multimodal/switches/execute" && req.method() === "POST") {
@@ -198,44 +206,45 @@ async function setupMockedMultimodal(page: Page) {
         id: "sw-1",
         switchNumber: "MSW-2026-0001",
         targetKind: "SHIPMENT_FILE",
+        targetId: "sf-1",
         targetReference: "IMP-2026-0091",
         fromMode: "ROAD",
         toMode: "RAIL",
         status: "EXECUTED",
         teuCount: 1,
+        baselineFreightCost: 19850,
+        switchedFreightCost: 7650,
         netSavingsAmount: 12200,
         costCurrency: "ZAR",
         dieselExposureReductionPct: 100,
         co2DeltaKg: 492,
         documentPackSynced: true,
         executedAt: "2026-11-19T10:00:00.000Z",
-        standbySlot: { code: "PO-RAIL-01" },
+        standbySlot: overview.standbySlots[0],
+        waterwayTerminal: null,
       };
       overview = {
         ...overview,
         kpis: { ...overview.kpis, availableStandbyTeu: 11, executedSwitchesCount: 1 },
         recentSwitches: [order],
       };
-      return route.fulfill({
-        status: 201,
-        contentType: "application/json",
-        body: JSON.stringify({ order, evaluation: { canExecute: true } }),
-      });
+      return fulfillJson(route, { order, evaluation: { canExecute: true } }, 201);
     }
     if (pathname === "/multimodal/switches/sw-1/rollback" && req.method() === "POST") {
+      const rolled = {
+        ...overview.recentSwitches[0],
+        status: "ROLLED_BACK",
+        documentPackSynced: false,
+      };
       overview = {
         ...overview,
         kpis: { ...overview.kpis, availableStandbyTeu: 12, executedSwitchesCount: 0 },
-        recentSwitches: [{ ...overview.recentSwitches[0], status: "ROLLED_BACK", documentPackSynced: false }],
+        recentSwitches: [rolled],
       };
-      return route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(overview.recentSwitches[0]),
-      });
+      return fulfillJson(route, rolled);
     }
 
-    return route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+    return fulfillJson(route, {});
   });
 }
 
