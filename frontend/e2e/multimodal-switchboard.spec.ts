@@ -1,17 +1,22 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
+import type {
+  ModalSwitchOrder,
+  MultimodalOverview,
+  SimulationResponse,
+} from "../src/api/multimodalApi";
 
-const SAMPLE_OVERVIEW = {
+const SAMPLE_OVERVIEW: MultimodalOverview = {
   kpis: {
     activeStandbySlots: 1,
     availableStandbyTeu: 12,
     activeWaterwayTerminals: 1,
     lowWaterRiskTerminals: 0,
     latestDieselShockPct: 24.5,
-    latestElectricShockPct: 2.1,
-    executedSwitchesCount: 0,
-    totalNetSavingsAmount: 0,
+    latestElectricityShockPct: 2.1,
+    triggeredAutoSwitchCount: 1,
+    executedSwitchCount: 0,
+    totalProjectedSavings: 0,
     totalCo2SavedKg: 0,
-    avgDieselExposureCutPct: 0,
   },
   fuelAlerts: [
     {
@@ -19,8 +24,9 @@ const SAMPLE_OVERVIEW = {
       slotCode: "PO-RAIL-01",
       corridorName: "Durban–Gauteng Electrified Shuttle",
       toMode: "RAIL",
-      triggerThresholdPct: 15,
-      observedDieselShockPct: 24.5,
+      propulsion: "ELECTRIC_RENEWABLE",
+      thresholdPct: 15,
+      observedShockPct: 24.5,
       availableTeu: 12,
       dieselSterilized: true,
     },
@@ -41,6 +47,7 @@ const SAMPLE_OVERVIEW = {
       roadGateAvailable: true,
       electrifiedShorePower: true,
       isActive: true,
+      depthObservedAt: "2026-11-19T08:00:00.000Z",
     },
   ],
   fuelIndices: [
@@ -110,24 +117,43 @@ const SAMPLE_OVERVIEW = {
   ],
 };
 
-function fulfillJson(route: Parameters<Parameters<Page["route"]>[1]>[0], payload: unknown, status = 200) {
+function corsHeaders(pageOrigin: string) {
+  return {
+    "access-control-allow-origin": pageOrigin || "http://localhost:5173",
+    "access-control-allow-credentials": "true",
+    "access-control-allow-methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
+    "access-control-allow-headers": "content-type, authorization",
+  };
+}
+
+function fulfillJson(route: Route, payload: unknown, status = 200) {
+  const origin = route.request().headers().origin ?? "http://localhost:5173";
   return route.fulfill({
     status,
+    headers: corsHeaders(origin),
     contentType: "application/json",
-    body: JSON.stringify({ data: payload }),
+    body: JSON.stringify({ data: payload, statusCode: status, message: "success" }),
   });
 }
 
 async function setupMockedMultimodal(page: Page) {
-  let overview = structuredClone(SAMPLE_OVERVIEW);
+  let overview: MultimodalOverview = structuredClone(SAMPLE_OVERVIEW);
 
   await page.addInitScript(() => {
     localStorage.setItem("flowops.access_token", "msw-e2e-token");
     localStorage.setItem("flowops.login_mode", "tenant");
+    localStorage.setItem(
+      "flowops.user",
+      JSON.stringify({ id: "u-1", email: "ops@flowops.local", name: "Ops Lead", role: "ADMIN", companyId: "c-1" }),
+    );
   });
 
   await page.route("**/api/v1/**", async (route) => {
     const req = route.request();
+    if (req.method() === "OPTIONS") {
+      const origin = req.headers().origin ?? "http://localhost:5173";
+      return route.fulfill({ status: 204, headers: corsHeaders(origin) });
+    }
     const pathname = new URL(req.url()).pathname.replace(/^\/api\/v1/, "");
 
     if (pathname === "/auth/me") {
@@ -165,11 +191,14 @@ async function setupMockedMultimodal(page: Page) {
       return fulfillJson(route, overview);
     }
     if (pathname === "/multimodal/switches/simulate") {
-      return fulfillJson(route, {
+      const sim: SimulationResponse = {
         cargo: {
           targetKind: "SHIPMENT_FILE",
           targetId: "sf-1",
           targetReference: "IMP-2026-0091",
+          fromMode: "ROAD",
+          fromPropulsion: "DIESEL",
+          weightKg: 18000,
           teuCount: 1,
           distanceKm: 420,
           baselineFreightCost: 19850,
@@ -199,10 +228,11 @@ async function setupMockedMultimodal(page: Page) {
             { gate: "WATERWAY_DRAFT", status: "PASS", code: "OK", message: "Not a waterway slot" },
           ],
         },
-      });
+      };
+      return fulfillJson(route, sim);
     }
     if (pathname === "/multimodal/switches/execute" && req.method() === "POST") {
-      const order = {
+      const order: ModalSwitchOrder = {
         id: "sw-1",
         switchNumber: "MSW-2026-0001",
         targetKind: "SHIPMENT_FILE",
@@ -210,35 +240,65 @@ async function setupMockedMultimodal(page: Page) {
         targetReference: "IMP-2026-0091",
         fromMode: "ROAD",
         toMode: "RAIL",
-        status: "EXECUTED",
-        teuCount: 1,
-        baselineFreightCost: 19850,
-        switchedFreightCost: 7650,
-        netSavingsAmount: 12200,
-        costCurrency: "ZAR",
-        dieselExposureReductionPct: 100,
-        co2DeltaKg: 492,
-        documentPackSynced: true,
-        executedAt: "2026-11-19T10:00:00.000Z",
+        fromPropulsion: "DIESEL",
+        toPropulsion: "ELECTRIC_RENEWABLE",
+        standbySlotId: "slot-1",
         standbySlot: overview.standbySlots[0],
         waterwayTerminal: null,
+        cargoWeightKg: 18000,
+        teuCount: 1,
+        distanceKm: 420,
+        triggerKind: "FUEL_SHOCK",
+        triggerReason: "Diesel hedge execution",
+        fuelDeltaPct: 24.5,
+        baselineCost: 19850,
+        switchedCost: 7650,
+        netSavingsAmount: 12200,
+        dieselExposureReductionPct: 100,
+        co2DeltaKg: 492,
+        costCurrency: "ZAR",
+        drayageWindowStart: "2026-11-20T06:00:00.000Z",
+        drayageWindowEnd: "2026-11-20T09:00:00.000Z",
+        createdIntermodalLegId: null,
+        createdTripDocumentId: "doc-1",
+        documentPackSynced: true,
+        gatesJson: [],
+        warningsJson: [],
+        status: "EXECUTED",
+        executedAt: "2026-11-19T10:00:00.000Z",
+        rolledBackAt: null,
+        rollbackReason: null,
       };
       overview = {
         ...overview,
-        kpis: { ...overview.kpis, availableStandbyTeu: 11, executedSwitchesCount: 1 },
+        kpis: {
+          ...overview.kpis,
+          availableStandbyTeu: 11,
+          executedSwitchCount: 1,
+          totalProjectedSavings: 12200,
+          totalCo2SavedKg: 492,
+        },
         recentSwitches: [order],
       };
       return fulfillJson(route, { order, evaluation: { canExecute: true } }, 201);
     }
     if (pathname === "/multimodal/switches/sw-1/rollback" && req.method() === "POST") {
-      const rolled = {
+      const rolled: ModalSwitchOrder = {
         ...overview.recentSwitches[0],
         status: "ROLLED_BACK",
         documentPackSynced: false,
+        rolledBackAt: "2026-11-19T10:05:00.000Z",
+        rollbackReason: "Operator rollback",
       };
       overview = {
         ...overview,
-        kpis: { ...overview.kpis, availableStandbyTeu: 12, executedSwitchesCount: 0 },
+        kpis: {
+          ...overview.kpis,
+          availableStandbyTeu: 12,
+          executedSwitchCount: 0,
+          totalProjectedSavings: 0,
+          totalCo2SavedKg: 0,
+        },
         recentSwitches: [rolled],
       };
       return fulfillJson(route, rolled);
