@@ -52,7 +52,11 @@ services:
     ports:
       - "9090:9090"       # Prometheus UI (http://localhost:9090)
     volumes:
-      - ./prometheus-config.yaml:/etc/prometheus/prometheus.yml
+      - ./prometheus-config.yaml:/etc/prometheus/prometheus.yml:ro
+      # Alert rules referenced by rule_files in prometheus-config.yaml. Mounted
+      # read-only: a rules file that the container can rewrite is a rules file
+      # nobody can audit.
+      - ./flowops-alerts.yml:/etc/prometheus/flowops-alerts.yml:ro
       - prometheus-data:/prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"

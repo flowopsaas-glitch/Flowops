@@ -111,6 +111,15 @@ services:
       # against an unknown version, which makes a regression impossible to
       # tie back to a deploy. Set it in .env at release time.
       APP_VERSION: ${APP_VERSION:-}
+      # ── Logging ───────────────────────────────────────────────────────
+      # JSON logs with an x-request-id on every line. LOG_LEVEL is carried
+      # explicitly for the same reason RBAC_STRICT is: this service uses an
+      # allowlist and no env_file, so a value set only in the host .env never
+      # reaches the container. Defaults to info, which is the safe default.
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Pretty (ANSI, human) output. Forced off in containers regardless of
+      # how it is set: ANSI escapes make logs unparseable for a shipper.
+      LOG_PRETTY: ${LOG_PRETTY:-false}
 
       # ── Security posture ──────────────────────────────────────────────
       # RBAC_STRICT makes RolesGuard reject (403) any route that carries no

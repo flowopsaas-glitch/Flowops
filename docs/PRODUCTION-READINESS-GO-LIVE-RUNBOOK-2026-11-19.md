@@ -49,6 +49,7 @@ same reverse proxy). Every command below exists in the repo today.
 | 1.7 | Backup | `./deploy/backup-to-r2.sh` | Exit 0; object present in R2; size sane. |
 | 1.8 | **Restore rehearsal** | `./deploy/restore-verify.sh` | Restored DB passes row-count + policy checks. **This is the gate most often skipped — do not skip it.** |
 | 1.9 | Soak | drive the stack for 1–2 h (E2E loop or scripted load) | No memory growth trend, no cron-lock starvation, no webhook retry backlog growth. |
+| 1.10 | Observability live | `docker compose -f docker-compose.yml -f docker-compose.otel.yml up -d`, then the five checks in `docs/OBSERVABILITY.md` §7 | `/metrics` answers un-prefixed, Prometheus reports `up{job="flowops-backend"} 1`, alert rules loaded, and the `x-request-id` returned to a client matches a log line. **A green deploy you cannot see is a deploy you cannot operate.** |
 
 > **Why 1.8 is non-negotiable:** the backup script and its test prove the
 > *upload* works. Only a restore proves the *data* is recoverable. A restore
@@ -70,7 +71,9 @@ same reverse proxy). Every command below exists in the repo today.
 7. Log in as a seeded tenant; create one waybill, one driver chat message, one
    AfCFTA compliance record. Each must persist and appear in its list view.
 8. Watch logs for 30 min: no RLS denials, no `P2002` conflicts on
-   `AFC-`/`PWR-` numbers, no outbox backlog.
+   `AFC-`/`PWR-` numbers, no outbox backlog. Confirm Prometheus shows the API
+   being scraped (`up{job="flowops-backend"} == 1`) and that no alert is firing
+   — see `docs/OBSERVABILITY.md` §5 for what each rule means.
 
 **Rollback:** redeploy the previous image tag and the pre-cutover backup. The
 schema is forward-only; if a migration must be undone, the restore in step 3 is
@@ -113,6 +116,7 @@ Recorded so these do not creep into the critical path:
 | Deploy scripts | Green — proven by `deploy/*.test.sh` in CI (16 assertions in the RLS deploy suite) |
 | Tenant isolation | Complete — 0 bare tenant-scoped operations; role split enforced |
 | Migration safety | 48 migrations, forward-only, verified by `Schema SQL` artifact job |
+| Observability | Metrics (`/metrics`), structured JSON logs with `x-request-id`, 16 alert rules — see `docs/OBSERVABILITY.md` |
 | **Remaining** | **§1 executed on a real staging host; §3 credentials.** No open code blockers. |
 
 ---

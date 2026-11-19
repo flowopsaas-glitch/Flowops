@@ -67,6 +67,11 @@ export const PLATFORM_SCOPE = [
       'Identity is resolved here, so there is no tenant yet. Login, token verification and password reset look up by email or token before any company is known.',
   },
   {
+    file: 'src/observability/queue-depth.collector.ts',
+    reason:
+      'Platform-wide queue telemetry. `flowops_queue_depth` and `flowops_queue_oldest_age_seconds` describe the platform, not a customer: a per-tenant version would leak tenant identity through the unauthenticated /metrics endpoint and multiply the series count by the customer list. Only COUNT(*) and the oldest row timestamp are read — no row content, no tenant filter, and the queue gauges are documented as `max by (...)` at query time precisely because every replica reports the same platform-wide number.',
+  },
+  {
     file: 'src/webhooks/webhooks.service.ts',
     reason:
       'Deliveries are dispatched by the platform and keyed by endpoint. A webhook carries no tenant JWT, so the endpoint record is the scope.',

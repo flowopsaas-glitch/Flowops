@@ -1,9 +1,13 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { RedisModule } from './redis/redis.module';
+import { ObservabilityModule } from './observability/observability.module';
+import { MetricsModule } from './observability/metrics.module';
 import { CronLockModule } from './common/cron-lock/cron-lock.module';
 import { ScheduleModule } from '@nestjs/schedule';
 import { EventEmitterModule } from '@nestjs/event-emitter';
+import { LoggerModule } from 'nestjs-pino';
+import { buildLoggerParams } from './observability/logging';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
 import { AppController } from './app.controller';
@@ -73,7 +77,6 @@ import { DisbursementsModule } from './disbursements/disbursements.module';
 import { AccountingIntegrationsModule } from './accounting-integrations/accounting-integrations.module';
 import { AutopilotModule } from './autopilot/autopilot.module';
 import { SsoModule } from './sso/sso.module';
-import { ObservabilityModule } from './observability/observability.module';
 import { ReturnsModule } from './returns/returns.module';
 import { AccountingModule } from './accounting/accounting.module';
 import { SupportModule } from './support/support.module';
@@ -114,8 +117,17 @@ import { AfcftaComplianceModule } from './afcfta-compliance/afcfta-compliance.mo
     // Config loaded globally — all modules can inject ConfigService
     ConfigModule.forRoot({ isGlobal: true, envFilePath: '.env' }),
 
+    // Structured JSON logs + x-request-id correlation. First in the list so
+    // pino-http's middleware is mounted before the guards and controllers that
+    // log; see observability/logging.ts.
+    LoggerModule.forRoot(buildLoggerParams()),
+
     // Shared Redis connection for distributed one-time and idempotency state.
     RedisModule,
+    // Global: Prometheus registry, /metrics, HTTP recorder, queue gauges.
+    // Distinct from ObservabilityModule below, which is the CLAW error
+    // intelligence console.
+    MetricsModule,
 
     // Cron scheduling
     ScheduleModule.forRoot(),
@@ -189,6 +201,8 @@ import { AfcftaComplianceModule } from './afcfta-compliance/afcfta-compliance.mo
     AccountingIntegrationsModule,
     AutopilotModule,
     SsoModule,
+    // CLAW error intelligence (the /observability routes + capture interceptor).
+    // Not to be confused with MetricsModule above.
     ObservabilityModule,
     SupportModule,
     SlaModule,

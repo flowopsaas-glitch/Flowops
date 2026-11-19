@@ -7,6 +7,7 @@
  * tests pin concurrency and the release rules rather than the happy path.
  */
 import { CronLockService } from './cron-lock.service';
+import { MetricsService } from '../../observability/metrics.service';
 
 /** Minimal ioredis stand-in: only the commands the lock actually issues. */
 function fakeRedis(overrides: Partial<Record<'set' | 'eval', any>> = {}) {
@@ -228,6 +229,125 @@ describe('CronLockService', () => {
         .catch(() => undefined);
 
       expect(await svc.run('sweep', 60_000, async () => 'ok')).toBe('ok');
+    });
+  });
+  // ── Metrics (why a cron that STOPS is visible) ─────────────────────────────
+  //
+  // A cron that errors is loud. A cron that stops being elected is silent: the
+  // lock is held, or Redis is down with CRON_LOCK_STRICT=1, and the job simply
+  // never happens again. Nothing throws, no alert had anything to fire on, and
+  // the first symptom is a customer asking why invoices stopped. These tests
+  // pin the outcome label for every path through `run`.
+
+  describe('outcome metrics', () => {
+    let metrics: MetricsService;
+
+    const buildWithMetrics = (redis: any) => {
+      const svc = new CronLockService(redis, metrics);
+      (svc as any).logger = { debug: jest.fn(), warn: jest.fn(), log: jest.fn() };
+      return svc;
+    };
+
+    const count = async (job: string, outcome: string) => {
+      const text = await metrics.render();
+      const match = text.match(
+        new RegExp(`flowops_cron_runs_total\\{job="${job}",outcome="${outcome}"\\} (\\d+)`),
+      );
+      return match ? Number(match[1]) : 0;
+    };
+
+    beforeEach(() => {
+      metrics = new MetricsService();
+      metrics.reset();
+    });
+
+    it('records success and stamps last-success', async () => {
+      const svc = buildWithMetrics(fakeRedis());
+      await svc.run('invoices:auto', 60_000, async () => 'ok');
+
+      expect(await count('invoices:auto', 'success')).toBe(1);
+      expect(await metrics.render()).toContain(
+        'flowops_cron_last_success_timestamp_seconds{job="invoices:auto"}',
+      );
+    });
+
+    it('records an error and still rethrows', async () => {
+      const svc = buildWithMetrics(fakeRedis());
+
+      await expect(
+        svc.run('invoices:auto', 60_000, async () => {
+          throw new Error('sweep exploded');
+        }),
+      ).rejects.toThrow('sweep exploded');
+
+      // The caller decides what the failure means; the metric exists so the
+      // failure is visible even when the caller swallows it.
+      expect(await count('invoices:auto', 'error')).toBe(1);
+      expect(await metrics.render()).not.toContain(
+        'flowops_cron_last_success_timestamp_seconds{job="invoices:auto"}',
+      );
+    });
+
+    it('records a run skipped because another replica holds the lock', async () => {
+      const redis = fakeRedis();
+      redis.store.set('flowops:cronlock:sla:sweep', 'someone-else');
+      const svc = buildWithMetrics(redis);
+
+      expect(await svc.run('sla:sweep', 60_000, async () => 'ran')).toBeUndefined();
+      expect(await count('sla:sweep', 'skipped_held')).toBe(1);
+    });
+
+    it('records a run skipped because the previous one is still in this process', async () => {
+      const svc = buildWithMetrics(fakeRedis());
+      let release: (v: string) => void = () => undefined;
+      const first = svc.run('slow:sweep', 60_000, () => new Promise<string>((res) => (release = res)));
+
+      // The job body starts only after the lock round-trip, so the second call
+      // would race the FIRST one out of the gate if it were issued immediately.
+      // Wait until the first run is genuinely in flight.
+      await new Promise<void>((resolve) => {
+        const tick = () => {
+          if ((svc as any).localRunning.size === 1) resolve();
+          else setTimeout(tick, 1);
+        };
+        tick();
+      });
+
+      await svc.run('slow:sweep', 60_000, async () => 'second');
+
+      expect(await count('slow:sweep', 'skipped_local')).toBe(1);
+      release('done');
+      expect(await first).toBe('done');
+    });
+
+    it('records a run skipped because Redis is unreachable and strict mode is on', async () => {
+      process.env.CRON_LOCK_STRICT = '1';
+      const redis = fakeRedis({
+        set: () => {
+          throw new Error('ECONNREFUSED');
+        },
+      });
+      const svc = buildWithMetrics(redis);
+
+      expect(await svc.run('outbox:drain', 60_000, async () => 'ran')).toBeUndefined();
+      expect(await count('outbox:drain', 'skipped_redis_unavailable')).toBe(1);
+    });
+
+    it('records success when Redis is unreachable but fail-open is in effect', async () => {
+      const redis = fakeRedis({
+        set: () => {
+          throw new Error('ECONNREFUSED');
+        },
+      });
+      const svc = buildWithMetrics(redis);
+
+      expect(await svc.run('outbox:drain', 60_000, async () => 'ran')).toBe('ran');
+      expect(await count('outbox:drain', 'success')).toBe(1);
+    });
+
+    it('works without a metrics service at all (the constructor is optional by design)', async () => {
+      const svc = new CronLockService(fakeRedis());
+      await expect(svc.run('x', 1000, async () => 'ok')).resolves.toBe('ok');
     });
   });
 });

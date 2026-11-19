@@ -18,6 +18,12 @@
 export const GLOBAL_PREFIX_EXCLUDE = [
   /** Internal probe: Docker HEALTHCHECK, compose, deploy script, CI. */
   '/health',
+  /**
+   * Prometheus scrape target. Internal for the same reason as `/health`:
+   * nginx proxies only `/api/`, so this is reachable from the compose network
+   * and from a host-side scraper, and from nowhere else.
+   */
+  '/metrics',
   /** Public probe: the only health URL nginx proxies. */
   '/api/v1/health',
   /** Webhooks declare their own full path; the prefix would double it. */
