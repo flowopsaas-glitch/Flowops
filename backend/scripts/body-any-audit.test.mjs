@@ -20,6 +20,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -286,4 +287,22 @@ test('every shipped exemption carries a written reason', () => {
       );
     }
   }
+});
+
+/**
+ * The ratchet on the REAL tree.
+ *
+ * Everything above tests the scanner. None of it proves the repo passes, which
+ * is how a guard can sit red (or silently drift) while its own suite is green.
+ * `guard-inventory.test.mjs` requires each `--check` script to be executed
+ * somewhere; this is that execution for this guard.
+ */
+test('the real repo passes --check — the command CI would run', () => {
+  const script = new URL('./body-any-audit.mjs', import.meta.url).pathname;
+  assert.doesNotThrow(() => {
+    execFileSync(process.execPath, [script, '--check'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  }, 'body-any audit regressed: an untyped @Body() was added without a decision');
 });
