@@ -52,8 +52,6 @@ export interface MultimodalActor {
   role: UserRole;
 }
 
-const MULTIMODAL_LOCK_NS = 641910;
-
 export interface ResolvedCargoContext {
   targetKind: ModalSwitchTargetKind;
   targetId: string;
@@ -736,8 +734,8 @@ export class MultimodalService {
     actor: MultimodalActor,
   ) {
     const executed = await this.prisma.withTenant(companyId, async (tx) => {
-      // Serialise per-tenant sequence numbers cleanly (void fn -> $executeRaw)
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${MULTIMODAL_LOCK_NS}, hashtext(${companyId}))`;
+      // Serialise per-tenant sequence numbers cleanly (literal int4 matches pg_advisory_xact_lock(int4, int4))
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(641910, hashtext(${companyId}))`;
 
       const evalResult = await this.evaluateInsideTx(tx, companyId, dto);
       const { outcome, cargo, slot, waterwayTerminal, dieselShockPct, electricityShockPct } =
@@ -755,9 +753,9 @@ export class MultimodalService {
       const claimedRows = await tx.$executeRaw`
         UPDATE "standby_slots"
         SET
-          "reservedTeu" = "reservedTeu" + ${cargo.teuCount},
+          "reservedTeu" = "reservedTeu" + CAST(${cargo.teuCount} AS integer),
           "status" = CASE
-            WHEN ("reservedTeu" + ${cargo.teuCount}) >= "capacityTeu"
+            WHEN ("reservedTeu" + CAST(${cargo.teuCount} AS integer)) >= "capacityTeu"
             THEN 'EXHAUSTED'::"StandbySlotStatus"
             ELSE "status"
           END,
@@ -765,7 +763,7 @@ export class MultimodalService {
         WHERE "id" = ${slot.id}
           AND "companyId" = ${companyId}
           AND "status" = 'ACTIVE'::"StandbySlotStatus"
-          AND ("reservedTeu" + ${cargo.teuCount}) <= "capacityTeu"
+          AND ("reservedTeu" + CAST(${cargo.teuCount} AS integer)) <= "capacityTeu"
       `;
       if (Number(claimedRows) === 0) {
         throw new ConflictException(
@@ -1067,10 +1065,10 @@ export class MultimodalService {
       await tx.$executeRaw`
         UPDATE "standby_slots"
         SET
-          "reservedTeu" = GREATEST(0, "reservedTeu" - ${existing.teuCount}),
+          "reservedTeu" = GREATEST(0, "reservedTeu" - CAST(${existing.teuCount} AS integer)),
           "status" = CASE
             WHEN "status" = 'EXHAUSTED'::"StandbySlotStatus"
-             AND GREATEST(0, "reservedTeu" - ${existing.teuCount}) < "capacityTeu"
+             AND GREATEST(0, "reservedTeu" - CAST(${existing.teuCount} AS integer)) < "capacityTeu"
             THEN 'ACTIVE'::"StandbySlotStatus"
             ELSE "status"
           END,
