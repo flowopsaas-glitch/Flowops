@@ -74,6 +74,7 @@ export const EXPECTED = {
   "rail/rail-truck-appointments.controller.ts": "rail",
   "rail/rail-truck-window-changes.controller.ts": "rail",
   "multimodal/multimodal.controller.ts": "rail",
+  "afcfta-compliance/afcfta-compliance.controller.ts": "afcftaCompliance",
   // Core features (true on every plan incl. starter) — safe to enforce:
   "waybills/waybills.controller.ts": "waybills",
   "collections/collections.controller.ts": "collections",

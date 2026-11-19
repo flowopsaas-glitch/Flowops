@@ -231,7 +231,21 @@ export async function flush(
   };
 }
 
-export function __resetForTest(): void {
+function syncFromStorage(): void {
+  queue = loadAll();
+  seq = queue.reduce((max, item) => Math.max(max, item.seq || 0), 0);
+  notify();
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e: StorageEvent) => {
+    if (e.key === null || e.key === STORAGE_KEY) {
+      syncFromStorage();
+    }
+  });
+}
+
+export function clearAll(): void {
   queue = [];
   seq = 0;
   try {
@@ -240,4 +254,8 @@ export function __resetForTest(): void {
     /* ignore */
   }
   notify();
+}
+
+export function __resetForTest(): void {
+  clearAll();
 }

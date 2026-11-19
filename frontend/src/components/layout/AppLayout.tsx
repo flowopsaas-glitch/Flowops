@@ -422,6 +422,8 @@ export default function AppLayout() {
     { section: "OPS", label: "Freight Forwarding", desc: "Import/export shipments (Enterprise)", to: "/forwarding", icon: Ship, adminOnly: true, entitlement: "freightForwarding" },
     { section: "OPS", label: "SARS EDI Setup", desc: "Customs transmission config", to: "/forwarding/sars-edi", icon: Globe, adminOnly: true, entitlement: "freightForwarding" },
     { section: "OPS", label: "Border Dwell", desc: "Border dwell sessions & dwell monitoring", to: "/border-dwell", icon: MapPin, perm: "borderDwell" },
+    { section: "OPS", label: "AfCFTA Compliance", desc: "Certificates of Origin & tariff preference", to: "/afcfta/compliance", icon: Globe, perm: "afcftaCompliance", entitlement: "afcftaCompliance" },
+    { section: "OPS", label: "Outage Resilience", desc: "Load-shedding, generator & offline continuity", to: "/afcfta/outage", icon: Zap, perm: "afcftaCompliance", entitlement: "afcftaCompliance" },
     // Claims are operational before they are financial: the person who sees the
     // damage raises the claim, finance decides it. Gated on `claims`, which the
     // role matrix grants to ADMIN, COMPANY_ADMIN, MANAGER, DISPATCH, WAREHOUSE

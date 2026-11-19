@@ -314,6 +314,10 @@ model Company {
   fxRateSnapshots            FxRateSnapshot[]
   standbyModalSlots          StandbyModalSlot[]
   modalSwitchOrders          ModalSwitchOrder[]
+
+  // AfCFTA trade compliance & power-outage corridor resilience
+  afcftaComplianceRecords    AfcftaComplianceRecord[]
+  powerOutageEvents          PowerOutageEvent[]
 }
 
 // ─── Integration credentials (per-tenant, encrypted) ────────────────────────
@@ -970,6 +974,7 @@ model ShipmentFile {
   @@index([companyId, status])
   @@map("shipment_files")
   generalAverageContributions GeneralAverageContributor[]
+  afcftaComplianceRecords     AfcftaComplianceRecord[]
 }
 
 model ShipmentContainer {
@@ -7275,7 +7280,8 @@ model Trip {
   capturedBy           String?
   capturedAt           DateTime?
 
-  legs        TripLeg[]
+  legs                    TripLeg[]
+  afcftaComplianceRecords AfcftaComplianceRecord[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -8246,5 +8252,118 @@ model FxRateSnapshot {
   @@index([companyId, baseCurrency, quoteCurrency, effectiveAt], map: "fx_rate_snapshots_tenant_pair_eff_idx")
   @@index([companyId, effectiveAt])
   @@map("fx_rate_snapshots")
+}
+
+// ─── AfCFTA Trade Compliance & Power-Outage Resilience (#404) ──────────────
+
+enum AfcftaDocumentKind {
+  CERTIFICATE_OF_ORIGIN
+  SUPPLIER_DECLARATION
+  MOVEMENT_CERTIFICATE
+  ORIGIN_RULING
+  TRANSIT_BOND
+  CUSTOMS_EXEMPTION
+}
+
+enum AfcftaOriginRegime {
+  AFCFTA_PREFERENTIAL
+  SADC_PROTOCOL
+  SACU_COMMON
+  COMESA_PREFERENTIAL
+  EAC_PROTOCOL
+  ECOWAS_ETLS
+  MFN_STANDARD
+}
+
+enum AfcftaComplianceStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+  EXPIRED
+}
+
+enum PowerOutageSeverity {
+  LOW
+  MODERATE
+  CRITICAL
+}
+
+enum PowerOutageStatus {
+  ACTIVE
+  MITIGATED
+  RESOLVED
+}
+
+model AfcftaComplianceRecord {
+  id                    String                 @id @default(cuid())
+  companyId             String
+  company               Company                @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  recordNumber          String
+  documentKind          AfcftaDocumentKind     @default(CERTIFICATE_OF_ORIGIN)
+  originRegime          AfcftaOriginRegime     @default(AFCFTA_PREFERENTIAL)
+  status                AfcftaComplianceStatus @default(PENDING)
+
+  originCountry         String
+  destinationCountry    String
+  corridorCode          String?
+  hsCode                String?
+  certificateRef        String?
+  documentUrl           String
+  ruleOfOriginMet       Boolean                @default(true)
+  valueAddedPct         Float?
+  tariffStandardPct     Float?
+  tariffPreferentialPct Float?
+  estimatedDutySaving   Float?
+  currency              String                 @default("ZAR")
+
+  shipmentFileId        String?
+  shipmentFile          ShipmentFile?          @relation(fields: [shipmentFileId], references: [id], onDelete: SetNull)
+  tripId                String?
+  trip                  Trip?                  @relation(fields: [tripId], references: [id], onDelete: SetNull)
+
+  verifiedByUserId      String?
+  verifiedAt            DateTime?
+  rejectionReason       String?
+  expiresAt             DateTime?
+  notes                 String?
+  createdByUserId       String?
+
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+
+  @@unique([companyId, recordNumber])
+  @@index([companyId, status, createdAt])
+  @@index([companyId, originCountry, destinationCountry], map: "afcfta_compliance_records_tenant_corridor_idx")
+  @@map("afcfta_compliance_records")
+}
+
+model PowerOutageEvent {
+  id                   String              @id @default(cuid())
+  companyId            String
+  company              Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  eventCode            String
+  siteName             String
+  borderPostCode       String?
+  regionCountry        String              @default("ZA")
+  utilityStage         String?
+  severity             PowerOutageSeverity @default(MODERATE)
+  status               PowerOutageStatus   @default(ACTIVE)
+  backupPowerMode      String?
+  offlineQueueFallback Boolean             @default(true)
+  affectedSystemsJson  Json?
+  startTime            DateTime            @default(now())
+  expectedRestoreAt    DateTime?
+  endTime              DateTime?
+  description          String?
+  mitigationNotes      String?
+  reportedByUserId     String?
+  resolvedByUserId     String?
+
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+
+  @@unique([companyId, eventCode])
+  @@index([companyId, status, startTime])
+  @@map("power_outage_events")
 }
 

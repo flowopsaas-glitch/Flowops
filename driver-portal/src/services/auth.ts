@@ -7,6 +7,7 @@
 import axios from 'axios';
 import { clearDriverCaches } from './offlineDB';
 import { setDriverCurrency } from './currency';
+import { clearAll as clearChatOutbox } from './chatOutbox';
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api/v1';
 const TOKEN_KEY = 'flowops.driver.token';
@@ -48,6 +49,7 @@ export function clearSession(): void {
   localStorage.removeItem(REFRESH_KEY);
   localStorage.removeItem(DRIVER_KEY);
   setDriverCurrency(null);
+  clearChatOutbox();
   void clearDriverCaches();
 }
 
@@ -63,6 +65,7 @@ export async function login(phone: string, pin: string): Promise<Driver> {
   if (!body?.access_token || !body?.driver) throw new Error('Login failed');
   const driver: Driver = { ...body.driver, id: body.driver.id || (body.driver as any).driverId };
   if (prev?.id && prev.id !== driver.id) {
+    clearChatOutbox();
     await clearDriverCaches();
   }
   localStorage.setItem(TOKEN_KEY, body.access_token);

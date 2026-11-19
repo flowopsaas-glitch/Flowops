@@ -24,6 +24,9 @@
  * transparently on the first read, then the legacy keys never come back.
  */
 
+import { clearAll as clearChatOutbox } from "../services/chatOutbox";
+import { clearAll as clearAfcftaResilienceQueue } from "../services/afcftaResilienceQueue";
+
 export type LoginMode = "tenant" | "owner" | "driver";
 
 const ACCESS_TOKEN_KEY = "flowops.access_token";
@@ -268,12 +271,14 @@ export function clearStoredUser(): void {
 // Lifecycle
 // ─────────────────────────────────────────────────────────────────────────
 
-/** Atomic logout: clear the access token, login mode, cached user, and any leftover legacy aux keys. */
+/** Atomic logout: clear the access token, login mode, cached user, outbox, and any leftover legacy aux keys. */
 export function clearSession(): void {
   clearAccessToken();
   clearRefreshToken();
   clearLoginMode();
   clearStoredUser();
+  clearChatOutbox();
+  clearAfcftaResilienceQueue();
   for (const key of LEGACY_AUX_KEYS) safeRemove(key);
 }
 

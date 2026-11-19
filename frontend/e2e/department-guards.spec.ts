@@ -14,6 +14,8 @@ const PROTECTED_ROUTES = [
   '/warehouse', '/wms', '/wms/slotting', '/wms/waves', '/process-book', '/product-master',
   // Rail & forwarding
   '/rail', '/forwarding',
+  // AfCFTA & resilience
+  '/afcfta/compliance', '/afcfta/outage',
   // Finance & billing
   '/finance', '/invoices', '/accounting', '/billing/plans', '/cod', '/quotes',
   // Communications & support

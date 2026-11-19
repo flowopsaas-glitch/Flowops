@@ -31,6 +31,7 @@ export const FEATURE_KEYS = [
   'logisticsAnalytics', 'commercialAnalytics', 'warehouseManagement',
   'deliveryNotes', 'digitalPayments', 'epod', 'liveTracking',
   'marketTrends', 'orderFlowIntegration', 'smartRouting', 'rail',
+  'afcftaCompliance',
 ] as const;
 export type FeatureKey = (typeof FEATURE_KEYS)[number];
 
@@ -46,7 +47,7 @@ const PRO: Partial<Record<FeatureKey, boolean>> = {
   aiControlTower: true, copilot: true, api: true, ecommerce: true,
   commercialAnalytics: true,
   deliveryNotes: true, digitalPayments: true, epod: true, liveTracking: true,
-  smartRouting: true,
+  smartRouting: true, afcftaCompliance: true,
 };
 
 const ENTERPRISE: Partial<Record<FeatureKey, boolean>> = {
@@ -161,6 +162,7 @@ export const FEATURE_LABELS: Record<string, string> = {
   marketTrends: 'Market Trends Intelligence (AI)',
   orderFlowIntegration: 'Auto Order Flow Integration',
   smartRouting: 'Smart Route Planning & Scheduling',
+  afcftaCompliance: 'AfCFTA Compliance & Power-Outage Resilience',
 };
 
 // ── Add-on list prices (ZAR / month) ────────────────────────────────────────

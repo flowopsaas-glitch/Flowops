@@ -138,6 +138,8 @@ const DriversManagement = lazy(() => import("./pages/DriversManagement"));
 const HighRiskQueuePage = lazy(() => import("./pages/HighRiskQueuePage"));
 const AIRouteOptimization = lazy(() => import("./pages/AIRouteOptimization"));
 const DeliveryNotes = lazy(() => import("./pages/DeliveryNotes"));
+const AfcftaCompliance = lazy(() => import("./pages/AfcftaCompliance"));
+const PowerOutageStatus = lazy(() => import("./pages/PowerOutageStatus"));
 const OrderFlowIntegrations = lazy(() => import("./pages/OrderFlowIntegrations"));
 const SmartRouting = lazy(() => import("./pages/SmartRouting"));
 const MarketTrends = lazy(() => import("./pages/MarketTrends"));
@@ -357,6 +359,8 @@ export default function App() {
               <Route path="/settings/billing" element={<RequirePermission perm="invoices"><BillingPlans /></RequirePermission>} />
               <Route path="/rail" element={<RequirePermission perm="rail"><RequireFeature feature="rail" name="Rail & Intermodal"><RailOperations /></RequireFeature></RequirePermission>} />
               <Route path="/multimodal" element={<RequirePermission perm="rail"><RequireFeature feature="rail" name="Multimodal & Waterways"><MultimodalSwitchboard /></RequireFeature></RequirePermission>} />
+              <Route path="/afcfta/compliance" element={<RequirePermission perm="afcftaCompliance"><RequireFeature feature="afcftaCompliance" name="AfCFTA Trade Compliance"><AfcftaCompliance /></RequireFeature></RequirePermission>} />
+              <Route path="/afcfta/outage" element={<RequirePermission perm="afcftaCompliance"><RequireFeature feature="afcftaCompliance" name="Power-Outage Resilience"><PowerOutageStatus /></RequireFeature></RequirePermission>} />
               <Route path="/rail/handshake" element={<RequirePermission perm="railHandshake"><RequireFeature feature="rail" name="Rail & Intermodal"><RailHandshake /></RequireFeature></RequirePermission>} />
               <Route path="/rail/timetable" element={<RequirePermission perm="rail"><RequireFeature feature="rail" name="Rail & Intermodal"><RailTimetable /></RequireFeature></RequirePermission>} />
               <Route path="/rail/kpis" element={<RequirePermission perm="rail"><RequireFeature feature="rail" name="Rail & Intermodal"><RailKpis /></RequireFeature></RequirePermission>} />
