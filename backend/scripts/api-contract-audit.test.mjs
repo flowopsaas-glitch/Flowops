@@ -377,3 +377,63 @@ test('the client module that defines the helpers is not read as a call site', ()
   assert.equal(report.summary.missingRoute, 0);
   assert.equal(report.summary.dynamicSkipped, 1);
 });
+
+test('a decorator form the parser cannot read fails loudly instead of narrowing coverage', () => {
+  // `@Controller({ path, version })` is valid Nest. The parser does not read it,
+  // so it must not silently skip the route and keep claiming a clean bill.
+  const objectForm = `
+import { Controller, Get } from '@nestjs/common';
+@Controller({ path: 'customs', version: '1' })
+export class CustomsController {
+  @Get('entries')
+  list() {}
+}
+`;
+  const report = audit({
+    backend: { 'customs.controller.ts': objectForm },
+    frontend: { 'page.ts': page(`export const a = () => api.get('/customs/entries');`) },
+  });
+  assert.ok(report.summary.unparsedDecorators > 0);
+  // The controller and its inner route both go unread, so both are reported.
+  assert.ok(report.summary.unparsed.length >= 1);
+  assert.ok(report.summary.unparsed.every((u) => /customs\.controller\.ts$/.test(u.file)));
+  assert.equal(checkFails({
+    backend: { 'customs.controller.ts': objectForm },
+    frontend: { 'page.ts': page(`export const a = () => api.get('/customs/entries');`) },
+  }), true);
+});
+
+test('a commented-out route is not a route', () => {
+  const withComment = `
+import { Controller, Get } from '@nestjs/common';
+@Controller('waybills')
+export class WaybillsController {
+  // @Get('archived')
+  @Get()
+  list() {}
+}
+`;
+  const report = audit({
+    backend: { 'waybills.controller.ts': withComment },
+    frontend: { 'page.ts': page(`export const a = () => api.get('/waybills/archived');`) },
+  });
+  assert.equal(report.summary.missingRoute, 1);
+  assert.equal(report.summary.unparsedDecorators, 0, 'a comment is not missing coverage');
+});
+
+test('a JSDoc example mentioning a route does not fake coverage', () => {
+  const withJsdoc = `
+import { Controller } from '@nestjs/common';
+/**
+ * Usage:
+ *   @Get('waybills')
+ */
+export class DocsOnly {}
+`;
+  const report = audit({
+    backend: { 'docs.ts': withJsdoc },
+    frontend: { 'page.ts': page(`export const a = () => api.get('/waybills');`) },
+  });
+  assert.equal(report.summary.missingRoute, 1);
+  assert.equal(report.summary.unparsedDecorators, 0);
+});

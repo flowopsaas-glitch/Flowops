@@ -49,6 +49,14 @@
  * A module-level `const ENDPOINT = '/path'` IS followed, because that idiom is
  * common and refusing to read it would leave real call sites unchecked.
  *
+ * Route decorators are also reconciled against the file they came from: Nest
+ * accepts `@Controller({ path, version })`, `@Sse()` and arguments on the next
+ * line, none of which this parser reads. If one ever appears, the count of
+ * decorators seen and the count parsed stop matching and the run FAILS with the
+ * file named — because the alternative is announcing "every call resolves"
+ * while a route it never looked at serves them. JSDoc examples are stripped
+ * first, so `@Get('me')` in a comment neither counts nor fakes a route.
+ *
  * Usage:
  *   node scripts/api-contract-audit.mjs                 # human report
  *   node scripts/api-contract-audit.mjs --check         # exit 1 on any finding
@@ -138,19 +146,47 @@ const pathOf = (segments) => '/' + segments.join('/');
 
 // ── Backend: decorators → route table ───────────────────────────────────────
 
-function parseBackend(routes) {
+function parseBackend(routes, unparsed) {
   for (const file of walk(BACKEND_ROOT)) {
-    const lines = readFileSync(file, 'utf8').split('\n');
+    const source = readFileSync(file, 'utf8');
+    const lines = source.split('\n');
+
+    // Reconcile what was read against what is actually in the file. Nest also
+    // accepts `@Controller({ path: 'x', version: '1' })`, `@Sse()` and
+    // decorators whose argument sits on the next line. None of those appear in
+    // this codebase today; if one ever does, the parser would skip the route
+    // and the audit would quietly claim coverage it does not have. Counting
+    // tokens per file turns that into a failure with a file name attached.
+    //
+    // Comments are stripped first: JSDoc examples like `@Get('me')` are
+    // documentation, not routes, and counting them would fail the build on a
+    // file that has no controller in it at all.
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+    const controllerTokens = (code.match(/@Controller\s*\(/g) ?? []).length;
+    const verbTokens = (
+      code.match(/@(?:Get|Post|Put|Patch|Delete|Options|Head|All|Sse)\s*\(/g) ?? []
+    ).length;
+    let controllersParsed = 0;
+    let routesParsed = 0;
+
     let controller = null;
     let controllerLine = 0;
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
 
+      // A commented-out route is not a route. Parsing one would make the audit
+      // accept a call site nothing actually serves.
+      const trimmed = line.trim();
+      if (trimmed.startsWith('*') || trimmed.startsWith('//') || trimmed.startsWith('/*')) continue;
+
       const ctrl = line.match(/@Controller\(\s*(?:'([^']*)'|"([^"]*)")?\s*\)/);
       if (ctrl) {
         controller = ctrl[1] ?? ctrl[2] ?? '';
         controllerLine = i + 1;
+        controllersParsed += 1;
         continue;
       }
       if (controller === null) continue;
@@ -170,6 +206,16 @@ function parseBackend(routes) {
         line: i + 1,
         controllerLine,
       });
+      routesParsed += 1;
+    }
+
+    for (const [kind, seen, parsed] of [
+      ['@Controller', controllerTokens, controllersParsed],
+      ['route decorator', verbTokens, routesParsed],
+    ]) {
+      if (seen > parsed) {
+        unparsed.push({ kind, seen, parsed, file: relative(REPO_ROOT, file), missing: seen - parsed });
+      }
     }
   }
   return routes;
@@ -479,7 +525,8 @@ function loadBaseline() {
 // ── Report ──────────────────────────────────────────────────────────────────
 
 function main() {
-  const routes = parseBackend([]);
+  const unparsed = [];
+  const routes = parseBackend([], unparsed);
   const dynamics = [];
   const { calls, opaqueCount, dynamicCount, clients } = parseFrontend([], dynamics);
   const findings = compare(routes, calls);
@@ -508,6 +555,8 @@ function main() {
     opaqueSkipped: opaqueCount,
     dynamicSkipped: dynamicCount,
     dynamicSites: dynamics,
+    unparsedDecorators: unparsed.reduce((n, u) => n + u.missing, 0),
+    unparsed,
     clients,
     missingRoute: unexplained.filter((f) => f.kind === 'MISSING_ROUTE').length,
     methodMismatch: unexplained.filter((f) => f.kind === 'METHOD_MISMATCH').length,
@@ -516,7 +565,8 @@ function main() {
     uncalledRoutes: uncalledRoutes.length,
   };
 
-  const failed = summary.missingRoute + summary.methodMismatch + summary.staleBaseline > 0;
+  const failed =
+    summary.missingRoute + summary.methodMismatch + summary.staleBaseline + summary.unparsedDecorators > 0;
 
   if (FORMAT === 'json') {
     process.stdout.write(
@@ -559,6 +609,12 @@ function main() {
         }
         console.log(`                     ${f.file}:${f.line}`);
       }
+    }
+
+    if (summary.unparsedDecorators > 0) {
+      console.log('');
+      console.log(`  ${summary.unparsedDecorators} route decorator(s) could not be parsed — coverage is incomplete:`);
+      for (const u of unparsed) console.log(`    ${u.file}: ${u.missing} ${u.kind}(s) not read`);
     }
 
     if (staleBaseline.length) {
