@@ -594,6 +594,11 @@ export default function MultimodalSwitchboard() {
                 value={kpis.executedSwitchCount}
                 sub={`Net ${kpis.totalProjectedSavings.toLocaleString()}${kpis.savingsCurrency ? ` ${kpis.savingsCurrency}` : ""} saved`}
                 tone="text-emerald-300"
+                badge={
+                  (kpis.unconvertedSavingsCount ?? 0) > 0
+                    ? `${kpis.unconvertedSavingsCount} switch${(kpis.unconvertedSavingsCount ?? 0) === 1 ? "" : "es"} excluded (no FX)`
+                    : undefined
+                }
               />
             </TiltCard>
             <TiltCard>
@@ -1522,12 +1527,18 @@ function KpiTile({
   value,
   sub,
   tone = "text-white",
+  badge,
 }: {
   icon: typeof Gauge;
   label: string;
   value: string | number;
   sub?: string;
   tone?: string;
+  /**
+   * Honesty badge. Rendered as an amber pill under the value so a KPI can never
+   * quietly under-report: "this total is incomplete, and here is by how much".
+   */
+  badge?: string;
 }) {
   return (
     <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-3.5">
@@ -1539,6 +1550,15 @@ function KpiTile({
       </div>
       <div className={`mt-1.5 text-xl font-black ${tone}`}>{value}</div>
       {sub && <div className="mt-0.5 text-[11px] text-white/45 truncate">{sub}</div>}
+      {badge && (
+        <div
+          className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-bold text-amber-200"
+          title="Excluded from the savings total because no FX quote was available — not an estimate."
+        >
+          <AlertTriangle className="h-3 w-3 shrink-0" />
+          {badge}
+        </div>
+      )}
     </div>
   );
 }

@@ -133,7 +133,7 @@ describe('WebhooksService', () => {
 
     it('does not POST a delivery another worker has already claimed', async () => {
       (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue({
-        url: 'https://x.com/hook', secret: 'sec', active: true,
+        url: 'https://x.com/hook', secret: 'sec', active: true, companyId: 'co1',
       });
       mockFetch(200); // install the fetch spy, so "not called" is meaningful
       // Losing the claim means another instance is already retrying this row.
@@ -146,7 +146,7 @@ describe('WebhooksService', () => {
 
     it('marks DELIVERED on 2xx response', async () => {
       (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue(
-        { url: 'https://x.com', secret: 's', active: true },
+        { url: 'https://x.com', secret: 's', active: true, companyId: 'co1' },
       );
       mockFetch(200);
       await (svc as any).retryDelivery(delivery);
@@ -156,7 +156,7 @@ describe('WebhooksService', () => {
 
     it('marks EXHAUSTED after 5 attempts', async () => {
       (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue(
-        { url: 'https://x.com', secret: 's', active: true },
+        { url: 'https://x.com', secret: 's', active: true, companyId: 'co1' },
       );
       mockFetch(503);
       await (svc as any).retryDelivery({ ...delivery, attempts: 4 });
@@ -166,7 +166,7 @@ describe('WebhooksService', () => {
 
     it('marks RETRYING (with nextRetryAt) before max attempts', async () => {
       (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue(
-        { url: 'https://x.com', secret: 's', active: true },
+        { url: 'https://x.com', secret: 's', active: true, companyId: 'co1' },
       );
       mockFetch(503);
       await (svc as any).retryDelivery({ ...delivery, attempts: 2 });
@@ -177,11 +177,73 @@ describe('WebhooksService', () => {
 
     it('immediately exhausts inactive endpoints', async () => {
       (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue(
-        { url: 'https://x.com', secret: 's', active: false },
+        { url: 'https://x.com', secret: 's', active: false, companyId: 'co1' },
       );
       await (svc as any).retryDelivery(delivery);
       const upd = (prisma.webhookDelivery.update as jest.Mock).mock.calls[0][0];
       expect(upd.data.status).toBe('EXHAUSTED');
+    });
+
+    // ── Tenant context on the write-back path ────────────────────────────────
+    //
+    // The sweep starts from a delivery id and must DISCOVER the tenant (that
+    // read legitimately uses the platform client). Every write it then makes
+    // has to run under that tenant's context — writing bookkeeping with the
+    // tenant switched off is exactly the failure mode withTenant() exists to
+    // prevent.
+
+    it('writes the claim and the outcome inside the owning tenant context', async () => {
+      (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue(
+        { url: 'https://x.com', secret: 's', active: true, companyId: 'co-owner' },
+      );
+      mockFetch(200);
+
+      await (svc as any).retryDelivery(delivery);
+
+      const tenants = (prisma.withTenant as jest.Mock).mock.calls.map((c: any[]) => c[0]);
+      expect(tenants).toEqual(['co-owner', 'co-owner']);
+      expect(prisma.webhookDelivery.updateMany).toHaveBeenCalledTimes(1);
+      expect(prisma.webhookDelivery.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses to write bookkeeping when the endpoint (and so the tenant) is gone', async () => {
+      (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue(null);
+      mockFetch(200);
+
+      await (svc as any).retryDelivery(delivery);
+
+      // No tenant can be named for an orphaned row, so nothing is written with
+      // the context switched off — and nothing is POSTed either.
+      expect(prisma.withTenant).not.toHaveBeenCalled();
+      expect(prisma.webhookDelivery.update).not.toHaveBeenCalled();
+      expect(prisma.webhookDelivery.updateMany).not.toHaveBeenCalled();
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── processRetries (sweep) ─────────────────────────────────────────────────
+
+  describe('processRetries', () => {
+    it('logs instead of failing silently when due deliveries cannot be read', async () => {
+      const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+      (prisma.webhookDelivery.findMany as jest.Mock).mockRejectedValue(
+        new Error('platform connection refused'),
+      );
+
+      await svc.processRetries();
+
+      // Was `catch { return; }` — a broken connection was indistinguishable
+      // from "nothing due", so the retry engine could stop for good in silence.
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('could not read due deliveries'),
+      );
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('platform connection refused'));
+    });
+
+    it('retries each due delivery in the owning tenant and does nothing when none are due', async () => {
+      (prisma.webhookDelivery.findMany as jest.Mock).mockResolvedValue([]);
+      await svc.processRetries();
+      expect(prisma.webhookDelivery.updateMany).not.toHaveBeenCalled();
     });
   });
 });

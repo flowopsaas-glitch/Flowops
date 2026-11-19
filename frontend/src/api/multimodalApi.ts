@@ -240,6 +240,13 @@ export interface MultimodalOverview {
     triggeredAutoSwitchCount: number;
     executedSwitchCount: number;
     totalProjectedSavings: number;
+    /**
+     * Executed switches whose savings could NOT be converted into
+     * `savingsCurrency` because no usable FX quote was on hand. They are
+     * deliberately excluded from `totalProjectedSavings` rather than silently
+     * added at 1:1, so the console can say so instead of overstating savings.
+     */
+    unconvertedSavingsCount?: number;
     savingsCurrency?: string;
     totalCo2SavedKg: number;
   };
