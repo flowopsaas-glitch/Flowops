@@ -151,22 +151,46 @@ export interface ResolvePowerOutagePayload {
   endTime?: string;
 }
 
-export const getAfcftaOverview = () => get<AfcftaOverview>("/afcfta/overview");
+function unwrap<T>(res: unknown): T {
+  if (res && typeof res === "object" && "data" in res && (res as { data?: unknown }).data !== undefined) {
+    return (res as { data: T }).data;
+  }
+  return res as T;
+}
 
-export const listAfcftaCompliance = (status?: AfcftaComplianceStatus) =>
-  get<AfcftaComplianceRecord[]>("/afcfta/compliance", status ? { status } : undefined);
+export const getAfcftaOverview = async (): Promise<AfcftaOverview> =>
+  unwrap<AfcftaOverview>(await get("/afcfta/overview"));
 
-export const createAfcftaCompliance = (payload: CreateAfcftaCompliancePayload) =>
-  post<AfcftaComplianceRecord>("/afcfta/compliance", payload);
+export const listAfcftaCompliance = async (
+  status?: AfcftaComplianceStatus,
+): Promise<AfcftaComplianceRecord[]> =>
+  unwrap<AfcftaComplianceRecord[]>(
+    await get("/afcfta/compliance", status ? { status } : undefined),
+  );
 
-export const verifyAfcftaCompliance = (id: string, payload: VerifyAfcftaCompliancePayload) =>
-  patch<AfcftaComplianceRecord>(`/afcfta/compliance/${id}/verify`, payload);
+export const createAfcftaCompliance = async (
+  payload: CreateAfcftaCompliancePayload,
+): Promise<AfcftaComplianceRecord> =>
+  unwrap<AfcftaComplianceRecord>(await post("/afcfta/compliance", payload));
 
-export const listPowerOutages = (activeOnly = false) =>
-  get<PowerOutageEvent[]>("/afcfta/outage", activeOnly ? { activeOnly: "true" } : undefined);
+export const verifyAfcftaCompliance = async (
+  id: string,
+  payload: VerifyAfcftaCompliancePayload,
+): Promise<AfcftaComplianceRecord> =>
+  unwrap<AfcftaComplianceRecord>(await patch(`/afcfta/compliance/${id}/verify`, payload));
 
-export const logPowerOutage = (payload: LogPowerOutagePayload) =>
-  post<PowerOutageEvent>("/afcfta/outage", payload);
+export const listPowerOutages = async (activeOnly = false): Promise<PowerOutageEvent[]> =>
+  unwrap<PowerOutageEvent[]>(
+    await get("/afcfta/outage", activeOnly ? { activeOnly: "true" } : undefined),
+  );
 
-export const resolvePowerOutage = (id: string, payload: ResolvePowerOutagePayload) =>
-  patch<PowerOutageEvent>(`/afcfta/outage/${id}/resolve`, payload);
+export const logPowerOutage = async (
+  payload: LogPowerOutagePayload,
+): Promise<PowerOutageEvent> =>
+  unwrap<PowerOutageEvent>(await post("/afcfta/outage", payload));
+
+export const resolvePowerOutage = async (
+  id: string,
+  payload: ResolvePowerOutagePayload,
+): Promise<PowerOutageEvent> =>
+  unwrap<PowerOutageEvent>(await patch(`/afcfta/outage/${id}/resolve`, payload));
