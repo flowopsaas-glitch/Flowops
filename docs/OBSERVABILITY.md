@@ -3,9 +3,9 @@
 What the platform exposes, how to scrape it, and what to do when a rule fires.
 Read with `docs/PRODUCTION-READINESS-GO-LIVE-RUNBOOK-2026-11-19.md` §1.
 
-**Status:** metrics, structured logs and alert rules are implemented and tested.
-Tracing (the Jaeger side of `docker-compose.otel.yml`) is wired but has no
-producer yet — see §6.
+**Status:** metrics, structured logs, alert rules and HTTP tracing are
+implemented and tested. Tracing is off until an OTLP endpoint is configured —
+see §6 for what that gives you and what it deliberately excludes.
 
 ---
 
@@ -15,7 +15,7 @@ producer yet — see §6.
 |---|---|---|
 | **Metrics** | `GET /metrics` (internal) | Rates, latencies, queue depth. Cheap, always on, aggregated. |
 | **Logs** | stdout, JSON | One line per event, with an `x-request-id` tying a request together. |
-| **Traces** | OTel collector → Jaeger | Not yet produced by the API. Planned. |
+| **Traces** | OTel collector → Jaeger | Where the time went inside one request, and the spine that joins a log line to it. One SERVER span per request. |
 
 ---
 
@@ -168,16 +168,117 @@ that fires during normal operation trains the on-call to ignore the channel.
 
 ---
 
-## 6. Known gap: traces
+## 6. Traces
 
-`docker-compose.otel.yml` runs a collector and Jaeger, and the collector accepts
-OTLP on 4317/4318 — but **the API does not emit spans yet**, and neither does the
-frontend. Traces are the next step, not a current capability: `nestjs-pino`
-gives correlation within a process, and `x-request-id` gives it across the
-proxy, but neither shows where time went inside a slow request.
+The API emits one SERVER span per HTTP request over OTLP/HTTP. The collector
+forwards them to Jaeger, which is the only place to answer "the invoice list is
+slow for this tenant — where is the time going?" with a picture instead of a
+guess.
 
-Do not describe tracing as available. When it is added, the collector config
-already exists and needs no change.
+### Turning it on
+
+Tracing is **off without configuration**, deliberately: with no endpoint no
+tracer provider is registered, no connection is opened and nothing is exported,
+so a developer without a collector, a CI run and a self-hosted install all work
+unchanged, and a collector being down can never stop the API booting.
+
+```bash
+# the whole stack, API included, pointed at the collector
+docker compose -f docker-compose.yml -f docker-compose.otel.yml up -d
+```
+
+The overlay sets `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318`,
+`OTEL_SERVICE_NAME=flowops-api` and `OTEL_TRACES_SAMPLER_ARG=1` on the `api`
+service. In production, set the endpoint yourself and sample:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | *(empty)* | Empty = tracing off. Set to the collector's OTLP/HTTP base or its `/v1/traces` URL. |
+| `OTEL_SERVICE_NAME` | `flowops-api` | The name Jaeger indexes by. |
+| `OTEL_TRACES_SAMPLER_ARG` | `1` outside production, `0.1` in production | Fraction of requests traced. Unparseable or out of range falls back — a typo never silently disables tracing. |
+| `OTEL_SDK_DISABLED` | `false` | Standard kill switch, honoured even when an endpoint is set. |
+
+Sampling is head-based and parent-respecting: an inbound `traceparent` decides,
+so a caller that already sampled the request gets a complete trace rather than a
+second, unrelated decision.
+
+### What a span carries
+
+| Attribute | Example | Why |
+|---|---|---|
+| name | `GET /api/v1/waybills/:id` | The **registered route**, not the URL. The URL would make one span name per waybill — the same cardinality trap the metrics layer documents. |
+| `http.request.method` | `GET` | |
+| `http.route` | `/api/v1/waybills/:id` | Identical to the metrics `route` label, so a slow metric series and a slow trace are the same name. |
+| `http.response.status_code` | `200` | |
+| `flowops.request_id` | `a6f1…` | The id echoed in `x-request-id`. A support ticket gives you a trace. |
+| `client.address`, `server.address` | | |
+
+### What a span never carries
+
+**No query string, bodies, headers or exception messages.** A public tracking
+link puts its token in `?token=…`; exception messages on this API embed ids,
+amounts and user input. A trace lives in a store with different access controls
+and longer retention than the log pipeline, so it carries `error.type` (the
+exception class) and a status, and the trace id is the key to the redacted log
+line for the detail. This is a deliberate trade, not an oversight.
+
+Database spans are **not** instrumented: Prisma would need its `tracing`
+preview feature and `@prisma/instrumentation`, which changes the schema and the
+generated client. Request-level spans came first because they answer the
+question ops actually asks; query-level spans are a separate, justified change.
+
+### Log ↔ trace correlation
+
+`buildLoggerParams()` installs a pino `mixin` that adds `trace_id` and `span_id`
+to **every** line written while a request is in flight. From a slow trace, jump
+to the logs; from a log line, jump to the trace:
+
+```bash
+# a trace id from a log line, against Jaeger
+curl -s 'http://localhost:16686/api/traces/<trace_id>' | head -c 400
+```
+
+Nothing is added when tracing is off or a span was sampled out — the all-zero
+ids would make every unsampled request look identical in a search.
+
+### Why the collector config changed
+
+The collector pipeline used the `jaeger` exporter, which the collector
+distribution **removed** (deprecated in v0.85, then dropped). With
+`otel/opentelemetry-collector:latest` the container started, found a pipeline
+naming a component it does not contain, and exited — so every span was dropped
+with nothing in the application to show it. The pipeline now uses the `otlp`
+exporter against Jaeger's OTLP receiver (`COLLECTOR_OTLP_ENABLED=true`), and
+`backend/scripts/otel-config.test.mjs` fails the build if a pipeline names an
+undefined or removed component again.
+
+The `attributes` processor that stamped a hard-coded `service.version: "3.5.0"`
+on every span is gone. It overwrote the version the API actually sends, so the
+one field used to tie a regression to a deploy was reliably wrong. The emitter
+owns service identity now.
+
+### Verifying the chain
+
+```bash
+# 1. The API says what it did at boot
+docker compose logs api | grep -i tracing        # "Tracing ON → http://otel-collector:4318/v1/traces …"
+
+# 2. A request produces a trace
+curl -s -o /dev/null -w '%{http_code}\n' https://api.<domain>/api/v1/health   # health is NOT traced
+curl -s -o /dev/null -w '%{http_code}\n' https://api.<domain>/api/v1/waybills
+
+# 3. Jaeger has it, by service name
+curl -s 'http://localhost:16686/api/services' | grep flowops-api
+curl -s 'http://localhost:16686/api/traces?service=flowops-api&limit=1' | head -c 400
+
+# 4. The log line for that request carries the same trace id
+docker compose logs api | grep '"msg":"GET /api/v1/waybills'
+```
+
+Steps 1–4 are covered by `src/observability/tracing.integration.spec.ts` and
+`src/observability/tracing-otlp.spec.ts`, which assert the span name, the
+attributes, the absence of the query string and of exception text, the log
+correlation, and the OTLP/JSON envelope a collector parses.
 
 ---
 
@@ -198,5 +299,8 @@ curl -s http://localhost:9090/api/v1/rules | grep -o '"name":"FlowOps[^"]*"'
 
 # 5. Correlation: the id in the response matches the id in the log
 curl -si https://api.<domain>/api/v1/health | grep -i x-request-id
+
+# 6. Traces, when an OTLP endpoint is configured (see §6)
+curl -s 'http://localhost:16686/api/services' | grep -o 'flowops-api'
 docker compose logs api --since 1m | grep '<that id>'
 ```

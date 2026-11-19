@@ -3,6 +3,7 @@ import { ConfigModule } from '@nestjs/config';
 import { RedisModule } from './redis/redis.module';
 import { ObservabilityModule } from './observability/observability.module';
 import { MetricsModule } from './observability/metrics.module';
+import { TracingModule } from './observability/tracing.module';
 import { CronLockModule } from './common/cron-lock/cron-lock.module';
 import { ScheduleModule } from '@nestjs/schedule';
 import { EventEmitterModule } from '@nestjs/event-emitter';
@@ -128,6 +129,9 @@ import { AfcftaComplianceModule } from './afcfta-compliance/afcfta-compliance.mo
     // Distinct from ObservabilityModule below, which is the CLAW error
     // intelligence console.
     MetricsModule,
+    // HTTP spans. Independent of MetricsModule: traces push to a collector,
+    // metrics are scraped, and either can be absent without the other failing.
+    TracingModule,
 
     // Cron scheduling
     ScheduleModule.forRoot(),

@@ -11,10 +11,21 @@ import { GLOBAL_PREFIX_EXCLUDE } from './common/health/health-routes';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { initSentry } from './common/sentry';
+import { startTracing, shutdownTracing, tracingConfig } from './observability/tracing';
 import { Logger as PinoLogger } from 'nestjs-pino';
 import { multipartAggregateLimitMiddleware } from './common/middleware/multipart-aggregate-limit.middleware';
 
 async function bootstrap() {
+  // Tracing FIRST, error tracking second. @sentry/node v10 is OpenTelemetry
+  // based: when a tracer provider is already registered it attaches to it
+  // instead of creating its own. Registering ours first is what keeps one
+  // provider in the process — two would each export their own spans and both
+  // backends would show half a system, silently.
+  //
+  // With no OTLP endpoint this is a no-op: no provider, no exporter, no
+  // network, and the API still boots.
+  const tracing = startTracing();
+
   // Initialise error tracking before anything else so early failures are caught.
   initSentry();
 
@@ -136,6 +147,23 @@ async function bootstrap() {
   // Let in-flight requests and cron bookkeeping finish on SIGTERM instead of
   // being cut off mid-transaction by the orchestrator's kill.
   app.enableShutdownHooks();
+
+  // Spans sit in a batch processor for up to a few seconds. Without this, every
+  // deploy and every restart drops the traces for the requests that were in
+  // flight — which are exactly the ones worth looking at.
+  const flushTraces = () => {
+    void shutdownTracing();
+  };
+  process.once('SIGTERM', flushTraces);
+  process.once('SIGINT', flushTraces);
+
+  const tracingState = tracingConfig();
+  Logger.log(
+    tracing
+      ? `Tracing ON → ${tracingState?.tracesUrl} (service=${tracingState?.serviceName}, sample=${tracingState?.sampleRatio}${tracing.owned ? '' : ', attached to existing provider'})`
+      : `Tracing off (${tracingState?.disabledReason ?? 'not configured'})`,
+    'Bootstrap',
+  );
 
   await app.listen(port);
   Logger.log(

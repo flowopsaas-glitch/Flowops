@@ -1,6 +1,24 @@
 version: '3.8'
 
 services:
+  # 🔭 The API, pointed at the collector.
+  #
+  # An overlay merges `environment:` key-by-key, so adding these three keys does
+  # NOT discard the base allowlist (a `!reset`/`!override` would, and would drop
+  # RBAC_STRICT and the rest with it). Bringing this file up is the one way to
+  # get traces: the base file deliberately leaves the endpoint empty so that
+  # `docker compose up` without the observability stack stays a no-op.
+  api:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-flowops-api}
+      # Full sampling by default in the dev stack: one request should produce a
+      # trace you can find, without waiting for the tenth.
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-1}
+    depends_on:
+      otel-collector:
+        condition: service_healthy
+
   # ✨ OpenTelemetry Collector - Receives traces from both backend and frontend
   otel-collector:
     image: otel/opentelemetry-collector:latest

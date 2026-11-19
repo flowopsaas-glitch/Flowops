@@ -121,6 +121,26 @@ services:
       # how it is set: ANSI escapes make logs unparseable for a shipper.
       LOG_PRETTY: ${LOG_PRETTY:-false}
 
+      # ── Tracing ───────────────────────────────────────────────────────
+      # OTLP/HTTP endpoint of the collector. EMPTY MEANS OFF: with no endpoint
+      # the API registers no tracer provider, opens no connection and emits
+      # nothing — a missing collector can never stop the API booting. Set it
+      # (e.g. http://otel-collector:4318) to emit spans; the
+      # docker-compose.otel.yml overlay does that for you.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      # Service name the collector and Jaeger index by. Changing it strands
+      # existing traces under the old name rather than merging them.
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-flowops-api}
+      # Fraction of requests traced, 0..1. Unset falls back to 1.0 outside
+      # production and 0.1 in production. An unparseable value also falls back:
+      # a typo must not silently disable tracing.
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-}
+      # The standard OpenTelemetry kill switch. Carried for the same reason as
+      # LOG_LEVEL: this service uses an allowlist and no env_file, so a value
+      # set only in the host .env would never reach the container. Setting it
+      # to "true" disables tracing even when an endpoint is configured.
+      OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
+
       # ── Security posture ──────────────────────────────────────────────
       # RBAC_STRICT makes RolesGuard reject (403) any route that carries no
       # deliberate access decision (@Roles / @AnyAuthenticated / @Public /

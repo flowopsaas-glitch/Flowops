@@ -49,7 +49,7 @@ same reverse proxy). Every command below exists in the repo today.
 | 1.7 | Backup | `./deploy/backup-to-r2.sh` | Exit 0; object present in R2; size sane. |
 | 1.8 | **Restore rehearsal** | `./deploy/restore-verify.sh` | Restored DB passes row-count + policy checks. **This is the gate most often skipped — do not skip it.** |
 | 1.9 | Soak | drive the stack for 1–2 h (E2E loop or scripted load) | No memory growth trend, no cron-lock starvation, no webhook retry backlog growth. |
-| 1.10 | Observability live | `docker compose -f docker-compose.yml -f docker-compose.otel.yml up -d`, then the five checks in `docs/OBSERVABILITY.md` §7 | `/metrics` answers un-prefixed, Prometheus reports `up{job="flowops-backend"} 1`, alert rules loaded, and the `x-request-id` returned to a client matches a log line. **A green deploy you cannot see is a deploy you cannot operate.** |
+| 1.10 | Observability live | `docker compose -f docker-compose.yml -f docker-compose.otel.yml up -d`, then the six checks in `docs/OBSERVABILITY.md` §7 | `/metrics` answers un-prefixed, Prometheus reports `up{job="flowops-backend"} 1`, alert rules loaded, the `x-request-id` returned to a client matches a log line, and Jaeger lists `flowops-api` with a trace for a request you just made. **A green deploy you cannot see is a deploy you cannot operate.** |
 
 > **Why 1.8 is non-negotiable:** the backup script and its test prove the
 > *upload* works. Only a restore proves the *data* is recoverable. A restore
