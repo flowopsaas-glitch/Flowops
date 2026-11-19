@@ -1,7 +1,13 @@
 import 'reflect-metadata';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
-import { LogDriverCostDto } from './driver-portal.dto';
+import {
+  DispatchSendMessageDto,
+  FollowUpChatMessageDto,
+  LogDriverCostDto,
+  MarkChatDeliveredDto,
+  SendDriverMessageDto,
+} from './driver-portal.dto';
 
 /**
  * Driver-submitted trip costs.
@@ -86,5 +92,48 @@ describe('logCost', () => {
     for (const k of ['driverId', 'companyId', 'id', 'approved']) {
       expect(dto[k]).toBeUndefined();
     }
+  });
+});
+
+describe('chat DTO validation', () => {
+  const uuid = '0c8575cb-5f06-43e7-8a32-78124ccab528';
+
+  it('accepts a valid SendDriverMessageDto with uppercase UUID v4 and stage label', async () => {
+    const dto = await through(SendDriverMessageDto, {
+      message: 'Queued at Chirundu southbound',
+      attachmentUrl: 'https://cdn.example.com/gate.jpg',
+      attachmentType: 'image',
+      clientMessageId: uuid.toUpperCase(),
+      journeyStageLabel: 'border-crossing-2',
+    });
+    expect(await errorsFor(dto)).toEqual([]);
+  });
+
+  it('rejects non-v4 clientMessageId and invalid attachmentType', async () => {
+    const dto = await through(SendDriverMessageDto, {
+      message: 'Hello',
+      attachmentType: 'video',
+      clientMessageId: '0c8575cb-5f06-13e7-8a32-78124ccab528',
+    });
+    const props = await errorsFor(dto);
+    expect(props).toContain('attachmentType');
+    expect(props).toContain('clientMessageId');
+  });
+
+  it('validates DispatchSendMessageDto, MarkChatDeliveredDto, and FollowUpChatMessageDto', async () => {
+    const sendOk = await through(DispatchSendMessageDto, {
+      message: 'Proceed to bay 4',
+      clientMessageId: uuid,
+      journeyStageLabel: 'hub-arrival',
+    });
+    expect(await errorsFor(sendOk)).toEqual([]);
+
+    const delBad = await through(MarkChatDeliveredDto, {
+      messageIds: Array.from({ length: 101 }, (_, i) => `m-${i}`),
+    });
+    expect(await errorsFor(delBad)).toContain('messageIds');
+
+    const fuBad = await through(FollowUpChatMessageDto, { action: 'IGNORE' });
+    expect(await errorsFor(fuBad)).toContain('action');
   });
 });

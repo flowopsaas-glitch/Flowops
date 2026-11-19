@@ -59,6 +59,7 @@ describe("DriverPortalService", () => {
       },
       driverChatMessage: {
         findUnique: jest.fn(),
+        findFirst: jest.fn(),
         findMany: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
@@ -121,7 +122,11 @@ describe("DriverPortalService", () => {
           return [];
         }),
         driver: {
-          findFirst: jest.fn(async () => p.driver?.currentResult ?? { id: "driver-1", companyId: "company-1", allowedModes: ['BAKKIE','TRUCK'], vehicleReg: 'CA-123' }),
+          findFirst: jest.fn(async () =>
+            'currentResult' in (p.driver ?? {})
+              ? p.driver.currentResult
+              : { id: "driver-1", companyId: "company-1", allowedModes: ['BAKKIE','TRUCK'], vehicleReg: 'CA-123' },
+          ),
           updateMany: jest.fn(async () => ({ count: 1 })),
         },
         driverDuty: {
@@ -354,6 +359,145 @@ describe("DriverPortalService", () => {
       expect(prisma.driverChatMessage.update).toHaveBeenCalledWith({
         where: { id: "m1" },
         data: { readAt: expect.any(Date) },
+      });
+    });
+
+    it("returns the latest chat page in chronological order for both driver and dispatch", async () => {
+      const newest = { id: "m2", createdAt: new Date("2026-11-22T09:02:00Z") };
+      const oldest = { id: "m1", createdAt: new Date("2026-11-22T09:01:00Z") };
+      prisma.driverChatMessage.findMany.mockResolvedValueOnce([newest, oldest]);
+
+      expect(await service.getMessages("driver-1", 50, 0)).toEqual([oldest, newest]);
+      expect(prisma.driverChatMessage.findMany).toHaveBeenLastCalledWith({
+        where: { driverId: "driver-1" },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 50,
+        skip: 0,
+      });
+
+      prisma.driverChatMessage.findMany.mockResolvedValueOnce([newest, oldest]);
+      expect(await service.getMessagesForCompany("driver-1", "company-1", 500, -1)).toEqual([oldest, newest]);
+      expect(prisma.driverChatMessage.findMany).toHaveBeenLastCalledWith({
+        where: { driverId: "driver-1", companyId: "company-1" },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 100,
+        skip: 0,
+      });
+    });
+
+    it("sendMessage reconciles identical concurrent retries via P2002 and rejects conflicting payloads", async () => {
+      const key = "0c8575cb-5f06-43e7-8a32-78124ccab528";
+      const existing = {
+        id: "m1",
+        message: "ETA 10 min",
+        senderType: "driver",
+        attachmentUrl: null,
+        attachmentType: null,
+        journeyStageLabel: "border-crossing-1",
+      };
+      prisma.driverChatMessage.create.mockRejectedValue({ code: "P2002" });
+      prisma.driverChatMessage.findFirst.mockResolvedValue(existing);
+
+      await expect(
+        service.sendMessage("driver-1", "company-1", "ETA 10 min", "driver", undefined, undefined, key.toUpperCase(), "border-crossing-1"),
+      ).resolves.toBe(existing);
+      expect(prisma.driverChatMessage.findFirst).toHaveBeenCalledWith({
+        where: { driverId: "driver-1", companyId: "company-1", clientMessageId: key },
+      });
+
+      await expect(
+        service.sendMessage("driver-1", "company-1", "Different text", "driver", undefined, undefined, key, "border-crossing-1"),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it("sendMessage validates blank, overlong, and invalid senderType before touching DB", async () => {
+      await expect(service.sendMessage("driver-1", "company-1", "   ", "driver")).rejects.toThrow(BadRequestException);
+      await expect(service.sendMessage("driver-1", "company-1", "x".repeat(4001), "driver")).rejects.toThrow(BadRequestException);
+      await expect(service.sendMessage("driver-1", "company-1", "Hi", "system" as any)).rejects.toThrow(BadRequestException);
+      expect(prisma.driverChatMessage.create).not.toHaveBeenCalled();
+    });
+
+    it("dispatchSend trims text, enforces tenant active-driver check, and supports idempotent retry", async () => {
+      const key = "0c8575cb-5f06-43e7-8a32-78124ccab528";
+      prisma.driverChatMessage.create.mockResolvedValue({ id: "m-disp" });
+
+      await expect(service.dispatchSend("driver-1", "company-1", "   ")).rejects.toThrow(BadRequestException);
+      prisma.driver.currentResult = null;
+      await expect(service.dispatchSend("driver-999", "company-1", "hi")).rejects.toThrow(NotFoundException);
+
+      prisma.driver.currentResult = { id: "driver-1", companyId: "company-1" };
+      await expect(service.dispatchSend("driver-1", "company-1", "  hi  ", key, "hub-gate")).resolves.toEqual({ id: "m-disp" });
+      expect(prisma.driverChatMessage.create).toHaveBeenLastCalledWith({
+        data: {
+          driverId: "driver-1",
+          companyId: "company-1",
+          message: "hi",
+          senderType: "dispatch",
+          journeyStageLabel: "hub-gate",
+          clientMessageId: key,
+        },
+      });
+
+      const existing = { id: "m-disp", message: "hi", senderType: "dispatch", attachmentUrl: null, attachmentType: null, journeyStageLabel: null };
+      prisma.driverChatMessage.create.mockRejectedValueOnce({ code: "P2002" });
+      prisma.driverChatMessage.create.mockRejectedValueOnce({ code: "P2002" });
+      prisma.driverChatMessage.findFirst.mockResolvedValue(existing);
+      await expect(service.dispatchSend("driver-1", "company-1", "hi", key)).resolves.toBe(existing);
+      await expect(service.dispatchSend("driver-1", "company-1", "Other", key)).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it("markAsDelivered scopes by driver, company, and opposite senderType", async () => {
+      prisma.driverChatMessage.updateMany.mockResolvedValue({ count: 2 });
+      await expect(service.markAsDelivered("driver-1", "company-1", ["m1", "m2"], "dispatch")).resolves.toEqual({ ok: true, marked: 2 });
+      expect(prisma.driverChatMessage.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: { in: ["m1", "m2"] },
+          driverId: "driver-1",
+          companyId: "company-1",
+          senderType: "dispatch",
+          deliveredAt: null,
+        },
+        data: { deliveredAt: expect.any(Date) },
+      });
+
+      await service.markAsDelivered("driver-1", "company-1", ["m3"], "driver");
+      expect(prisma.driverChatMessage.updateMany).toHaveBeenLastCalledWith({
+        where: {
+          id: { in: ["m3"] },
+          driverId: "driver-1",
+          companyId: "company-1",
+          senderType: "driver",
+          deliveredAt: null,
+        },
+        data: { deliveredAt: expect.any(Date) },
+      });
+
+      await expect(service.markAsDelivered("driver-1", "company-1", [], "dispatch")).resolves.toEqual({ ok: true, marked: 0 });
+    });
+
+    it("markDriverMessagesReadByDispatch and updateMessageFollowUp persist audit metadata inside tenant context", async () => {
+      prisma.driverChatMessage.updateMany.mockResolvedValue({ count: 1 });
+      await expect(service.markDriverMessagesReadByDispatch("driver-1", "company-1")).resolves.toEqual({ ok: true, marked: 1 });
+      expect(prisma.driverChatMessage.updateMany).toHaveBeenCalledWith({
+        where: { driverId: "driver-1", companyId: "company-1", senderType: "driver", readAt: null },
+        data: { readAt: expect.any(Date) },
+      });
+
+      prisma.driverChatMessage.findFirst.mockResolvedValueOnce(null);
+      await expect(service.updateMessageFollowUp("driver-1", "company-1", "missing", "REQUEST", "ops@co")).rejects.toThrow(NotFoundException);
+
+      prisma.driverChatMessage.findFirst
+        .mockResolvedValueOnce({ id: "m1" })
+        .mockResolvedValueOnce({ id: "m1", followUpStatus: "REQUESTED", followUpRequestedBy: "ops@co" });
+      const updated = await service.updateMessageFollowUp("driver-1", "company-1", "m1", "REQUEST", "ops@co");
+      expect(updated).toMatchObject({ id: "m1", followUpStatus: "REQUESTED" });
+      expect(prisma.driverChatMessage.updateMany).toHaveBeenLastCalledWith({
+        where: { id: "m1", driverId: "driver-1", companyId: "company-1" },
+        data: expect.objectContaining({
+          followUpStatus: "REQUESTED",
+          followUpRequestedBy: "ops@co",
+          followUpResolvedAt: null,
+        }),
       });
     });
   });
