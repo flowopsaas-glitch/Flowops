@@ -195,7 +195,7 @@ if [[ -n "$APP_DB_URL" && "$APP_DB_USER" == "flowops_app" && -z "$PLAT_DB_URL" ]
   die "DATABASE_URL connects as 'flowops_app' (app.rls_strict=on) but PLATFORM_DATABASE_URL is empty.\n       PlatformPrismaService will refuse startup because pre-tenant/platform queries fail closed.\n       Fix: set PLATFORM_DATABASE_URL=postgresql://flowops_platform:<pw>@postgres:5432/${PG_DB}?schema=public\n            or run ./deploy/rls-provision.sh --init-env"
 fi
 
-if [[ -n "$PLAT_DB_URL" ]]; then
+if [[ -n "$PLAT_DB_URL" ]] && ! $ENFORCE_RLS; then
   if [[ -z "$APP_DB_URL" || "$APP_DB_USER" != "flowops_app" ]]; then
     die "PLATFORM_DATABASE_URL is set, so DATABASE_URL must use non-superuser 'flowops_app' (found '${APP_DB_USER:-$PG_USER}').\n       Leaving DATABASE_URL on superuser '${PG_USER}' silently bypasses all 112+ RLS policies."
   fi
@@ -243,7 +243,7 @@ done
 
 if $PHASE2_RLS_ACTIVE; then
   log "Provisioning Phase-2 RLS role split before starting API"
-  if $ENFORCE_RLS && [[ -z "$APP_DB_URL" || -z "$PLAT_DB_URL" ]]; then
+  if $ENFORCE_RLS && [[ -z "$APP_DB_URL" || -z "$PLAT_DB_URL" || "$APP_DB_USER" != "flowops_app" ]]; then
     FLOWOPS_COMPOSE_CMD="$COMPOSE" "$SCRIPT_DIR/rls-provision.sh" --init-env
   else
     FLOWOPS_COMPOSE_CMD="$COMPOSE" "$SCRIPT_DIR/rls-provision.sh" --apply

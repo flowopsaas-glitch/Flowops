@@ -152,9 +152,23 @@ PG_DB="${PG_DB:-flowops}"
 APP_URL_VAL="$(env_val DATABASE_URL)"
 PLAT_URL_VAL="$(env_val PLATFORM_DATABASE_URL)"
 MIG_URL_VAL="$(env_val MIGRATION_DATABASE_URL)"
+APP_ROLE_USER="$(extract_url_user "$APP_URL_VAL")"
 
 if $INIT_ENV; then
   changed=false
+  if [[ -n "$APP_URL_VAL" && "$APP_ROLE_USER" != "flowops_app" ]]; then
+    if [[ "$APP_ROLE_USER" == "$PG_USER" ]]; then
+      if [[ -z "$MIG_URL_VAL" ]]; then
+        MIG_URL_VAL="$APP_URL_VAL"
+        set_env_kv "MIGRATION_DATABASE_URL" "$MIG_URL_VAL"
+        ok "Promoted legacy '${PG_USER}' DATABASE_URL to MIGRATION_DATABASE_URL"
+      fi
+      APP_URL_VAL=""
+      changed=true
+    else
+      die "Cannot auto-promote DATABASE_URL owned by unexpected role '${APP_ROLE_USER:-<unknown>}' (expected '${PG_USER}' or 'flowops_app')"
+    fi
+  fi
   if [[ -z "$APP_URL_VAL" ]]; then
     gen_app_pw="${FLOWOPS_APP_PASSWORD:-$(rand_secret)}"
     APP_URL_VAL="postgresql://flowops_app:$(urlencode "$gen_app_pw")@postgres:5432/${PG_DB}?schema=public"
@@ -209,7 +223,7 @@ if [[ "$MODE" != "check" ]]; then
     plat_pw="${FLOWOPS_PLATFORM_PASSWORD:-$(extract_url_pass "$PLAT_URL_VAL")}"
 
     if [[ -n "$app_pw" ]]; then
-      printf "ALTER ROLE flowops_app WITH LOGIN PASSWORD '%s';\n" "$(sql_escape "$app_pw")" \
+      printf "SET standard_conforming_strings = on;\nALTER ROLE flowops_app WITH LOGIN PASSWORD '%s';\n" "$(sql_escape "$app_pw")" \
         | run_psql_stdin -f - >/dev/null
       ok "Synced flowops_app password with .env"
     else
@@ -217,7 +231,7 @@ if [[ "$MODE" != "check" ]]; then
     fi
 
     if [[ -n "$plat_pw" ]]; then
-      printf "ALTER ROLE flowops_platform WITH LOGIN PASSWORD '%s';\n" "$(sql_escape "$plat_pw")" \
+      printf "SET standard_conforming_strings = on;\nALTER ROLE flowops_platform WITH LOGIN PASSWORD '%s';\n" "$(sql_escape "$plat_pw")" \
         | run_psql_stdin -f - >/dev/null
       ok "Synced flowops_platform password with .env"
     else

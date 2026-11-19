@@ -335,6 +335,33 @@ else
   no "rls-provision --check failed on clean roles: $out"
 fi
 
+section "5. Legacy superuser DATABASE_URL auto-promotion under --enforce-rls / --init-env"
+
+c7="$(new_sandbox)"
+write_base_env "$c7/repo/.env"
+printf 'DATABASE_URL=postgresql://flowops:legacy_owner_pw@postgres:5432/flowops?schema=public\n' >>"$c7/repo/.env"
+out="$(PATH="$c7/bin:$PATH" STUB_LOG="$c7/docker.log" STUB_REPO="$c7/repo" STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$c7/none" bash "$c7/repo/deploy/vps-deploy.sh" --enforce-rls --yes 2>&1)"
+rc=$?
+if [[ $rc -eq 0 ]] \
+   && grep -q '^DATABASE_URL=postgresql://flowops_app:' "$c7/repo/.env" \
+   && grep -q '^PLATFORM_DATABASE_URL=postgresql://flowops_platform:' "$c7/repo/.env" \
+   && grep -q '^MIGRATION_DATABASE_URL=postgresql://flowops:legacy_owner_pw@postgres:5432/flowops?schema=public$' "$c7/repo/.env" \
+   && grep -q '^RLS_ENFORCE=true$' "$c7/repo/.env"; then
+  ok "--enforce-rls promotes legacy superuser DATABASE_URL to MIGRATION_DATABASE_URL and rotates to flowops_app"
+else
+  no "--enforce-rls did not auto-promote legacy DATABASE_URL cleanly (rc=$rc): $out"
+fi
+
+c8="$(new_sandbox)"
+write_base_env "$c8/repo/.env"
+printf 'DATABASE_URL=postgresql://custom_dba:otherpw@postgres:5432/flowops?schema=public\n' >>"$c8/repo/.env"
+out="$(PATH="$c8/bin:$PATH" STUB_LOG="$c8/docker.log" bash "$c8/repo/deploy/rls-provision.sh" --init-env 2>&1)"
+if [[ $? -ne 0 ]] && [[ "$out" == *"unexpected role 'custom_dba'"* ]]; then
+  ok "rls-provision --init-env fails closed when DATABASE_URL belongs to an unexpected custom role"
+else
+  no "rls-provision --init-env did not reject unexpected custom role: $out"
+fi
+
 echo ""
 echo "Results: $PASSED passed, $FAILED failed"
 [[ $FAILED -eq 0 ]]
