@@ -15,9 +15,11 @@ services:
       # Full sampling by default in the dev stack: one request should produce a
       # trace you can find, without waiting for the tenth.
       OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-1}
-    depends_on:
-      otel-collector:
-        condition: service_healthy
+    # Deliberately NOT `depends_on: otel-collector: service_healthy`: that
+    # would gate the API's startup on a probe running inside the collector image
+    # (the healthcheck shells out to curl, which the collector image may not
+    # ship). Tracing already tolerates a collector that is not up yet — the
+    # batch processor retries — so the API must not be held hostage by it.
 
   # ✨ OpenTelemetry Collector - Receives traces from both backend and frontend
   otel-collector:

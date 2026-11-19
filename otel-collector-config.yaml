@@ -68,21 +68,28 @@ exporters:
       environment: "development"
       cluster: "local"
 
-  # Optional: logging exporter (useful for debugging)
-  logging:
-    loglevel: debug
+  # NO stdout exporter.
+  #
+  # There used to be a `logging` exporter in both pipelines. Two problems: it
+  # writes every span and every metric sample to the collector's stdout, which
+  # at real volume fills a disk to re-state what Jaeger already has; and it is
+  # the same drift risk that broke this file before — `logging` is deprecated in
+  # favour of `debug`, and a component that disappears from the image takes the
+  # whole pipeline down with it. If someone needs to debug collector output,
+  # `docker compose logs otel-collector` plus a temporary `debug` exporter is a
+  # deliberate act, not a permanent tax.
 
 service:
   pipelines:
     traces:
       receivers: [otlp]
       processors: [memory_limiter, batch]
-      exporters: [otlp, logging]
+      exporters: [otlp]
 
     metrics:
       receivers: [prometheus, otlp]
       processors: [memory_limiter, batch]
-      exporters: [prometheus, logging]
+      exporters: [prometheus]
 
   telemetry:
     logs:

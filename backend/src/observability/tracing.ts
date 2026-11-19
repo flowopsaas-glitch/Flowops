@@ -1,4 +1,5 @@
-import { propagation, trace } from '@opentelemetry/api';
+import { diag, DiagConsoleLogger, DiagLogLevel, propagation, trace } from '@opentelemetry/api';
+import { Logger } from '@nestjs/common';
 import type { Tracer } from '@opentelemetry/api';
 import {
   CompositePropagator,
@@ -16,7 +17,7 @@ import {
   ParentBasedSampler,
   TraceIdRatioBasedSampler,
 } from '@opentelemetry/sdk-trace-base';
-import type { SpanExporter } from '@opentelemetry/sdk-trace-base';
+import type { SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 
@@ -177,10 +178,12 @@ interface TracingState {
   provider: NodeTracerProvider | null;
   /** False when a provider already existed and we only attached a processor. */
   owned: boolean;
+  /** Our batch processor, so it can be flushed and stopped on its own. */
+  processor: SpanProcessor | null;
   config: TracingConfig | null;
 }
 
-const state: TracingState = { provider: null, owned: false, config: null };
+const state: TracingState = { provider: null, owned: false, processor: null, config: null };
 
 /**
  * Start the tracer provider.
@@ -206,16 +209,37 @@ export function startTracing(
     return null;
   }
 
+  // Export failures are otherwise SILENT: the batch processor retries, gives up
+  // and drops the span, and the only symptom is an empty Jaeger. That is the
+  // same shape as the collector pipeline this change fixes — a component that
+  // cannot work with nothing anywhere saying so. Warnings go to the app log.
+  enableExportDiagnostics();
+
   const exporter = exporterOverride ?? new OTLPTraceExporter({ url: config.tracesUrl });
   const processor = new BatchSpanProcessor(exporter);
 
-  const existing = existingProvider();
-  if (existing && Array.isArray(existing._activeSpanProcessor?._spanProcessors)) {
-    existing._activeSpanProcessor._spanProcessors.push(processor);
+  const existing = inspectProvider();
+
+  if (existing.kind === 'composable') {
+    // Compose rather than replace. Sentry (and anything else OTel-aware) may
+    // already own the global provider; registering a second one would take the
+    // global away from it and silently drop whichever exporter lost the race.
+    existing.provider._activeSpanProcessor._spanProcessors.push(processor);
     state.config = config;
-    state.provider = existing as NodeTracerProvider;
+    state.provider = existing.provider as NodeTracerProvider;
+    state.processor = processor;
     state.owned = false;
-    return { provider: existing as NodeTracerProvider, owned: false };
+    return { provider: existing.provider as NodeTracerProvider, owned: false };
+  }
+
+  if (existing.kind === 'foreign') {
+    new Logger('Tracing').warn(
+      'tracing: a global tracer provider is already registered and cannot be composed with; ' +
+        'spans will not be exported to the collector. Unset the other instrumentation or remove ' +
+        'OTEL_EXPORTER_OTLP_ENDPOINT.',
+    );
+    state.config = config;
+    return null;
   }
 
   const provider = new NodeTracerProvider({
@@ -242,19 +266,31 @@ export function startTracing(
   );
 
   state.provider = provider;
+  state.processor = processor;
   state.owned = true;
   state.config = config;
   return { provider, owned: true };
 }
 
-/** Tear down on SIGTERM so buffered spans are not lost on every deploy. */
+/**
+ * Tear down on SIGTERM so buffered spans are not lost on every deploy.
+ *
+ * OWNERSHIP MATTERS HERE. If the provider was created by this module, shut it
+ * down. If it was already there (Sentry, or anything else OTel-aware), shut
+ * down only OUR processor — shutting down the shared provider would take
+ * tracing away from the library that owns it, mid-flight, on every deploy.
+ */
 export async function shutdownTracing(): Promise<void> {
   const provider = state.provider;
+  const processor = state.processor;
+  const owned = state.owned;
   state.provider = null;
+  state.processor = null;
   state.owned = false;
-  if (!provider) return;
+
   try {
-    await provider.shutdown();
+    if (owned && provider) await provider.shutdown();
+    else if (processor) await processor.shutdown();
   } catch {
     /* a failed flush must never block process exit */
   }
@@ -277,10 +313,44 @@ export function tracingConfig(): TracingConfig | null {
  * provider is registered, and that proxy is truthy — checking it naively
  * reports "a provider exists" in a bare process.
  */
-function existingProvider(): Record<string, any> | null {
+export type ProviderInspection =
+  | { kind: 'none' }
+  | { kind: 'composable'; provider: Record<string, any> }
+  | { kind: 'foreign'; provider: Record<string, any> };
+
+/**
+ * What, if anything, already owns the global tracer provider.
+ *
+ * Three states, and getting the first two backwards silently disables tracing:
+ *
+ *   none       nothing registered. `getDelegate()` still returns a SHARED
+ *              NoopTracerProvider — truthy, and easy to mistake for "a provider
+ *              exists". A first attempt at this did exactly that and recorded
+ *              zero spans while reporting tracing on.
+ *   composable an SDK provider: its span-processor list can be appended to,
+ *              which is the same thing `@sentry/node` does with it.
+ *   foreign    a provider we cannot add to. Export nothing rather than take the
+ *              global away from something that works.
+ *
+ * The processor list is private to the SDK, but it is the only composition
+ * interface that exists in 2.x (`addSpanProcessor` was removed) and it is what
+ * Sentry relies on, so using it is the interoperable choice, not a shortcut.
+ */
+export function classifyProvider(delegate: any): ProviderInspection {
+  if (!delegate || delegate?.constructor?.name === 'NoopTracerProvider') return { kind: 'none' };
+
+  if (Array.isArray(delegate?._activeSpanProcessor?._spanProcessors)) {
+    return { kind: 'composable', provider: delegate };
+  }
+
+  return { kind: 'foreign', provider: delegate };
+}
+
+function inspectProvider(): ProviderInspection {
   const current: any = trace.getTracerProvider();
-  const delegate = typeof current?.getDelegate === 'function' ? current.getDelegate() : current;
-  return delegate && delegate !== current ? delegate : null;
+  const delegate: any =
+    typeof current?.getDelegate === 'function' ? current.getDelegate() : current;
+  return classifyProvider(delegate);
 }
 
 /**
@@ -300,6 +370,31 @@ export function traceContextFields(): { trace_id?: string; span_id?: string } {
   return { trace_id: spanContext.traceId, span_id: spanContext.spanId };
 }
 
+let diagnosticsEnabled = false;
+
+/**
+ * Route the OTel SDK's own warnings into the application log.
+ *
+ * Set once per process: `diag.setLogger` replaces the global logger, so calling
+ * it on every start would stack handlers in tests.
+ */
+function enableExportDiagnostics(): void {
+  if (diagnosticsEnabled) return;
+  diagnosticsEnabled = true;
+  const logger = new Logger('Tracing');
+  diag.setLogger(
+    {
+      error: (...args: unknown[]) => logger.error(args.map(String).join(' ')),
+      warn: (...args: unknown[]) => logger.warn(args.map(String).join(' ')),
+      info: () => undefined,
+      debug: () => undefined,
+      verbose: () => undefined,
+    },
+    DiagLogLevel.WARN,
+  );
+  void DiagConsoleLogger; // keep the import honest: this file replaces the default
+}
+
 /** The tracer used by the interceptor. No-op when tracing is off. */
 export function getTracer(version?: string): Tracer {
   return trace.getTracer('flowops-api', version ?? state.config?.version ?? 'unknown');
@@ -308,6 +403,7 @@ export function getTracer(version?: string): Tracer {
 /** Test-only: forget the previous provider so specs can start fresh. */
 export function __resetTracingForTests(): void {
   state.provider = null;
+  state.processor = null;
   state.owned = false;
   state.config = null;
 }
