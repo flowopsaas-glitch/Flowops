@@ -211,6 +211,7 @@ CREATE TABLE "modal_switches" (
   "documentPackSynced"         BOOLEAN NOT NULL DEFAULT false,
   "gatesJson"                  JSONB NOT NULL,
   "warningsJson"               JSONB NOT NULL,
+  "previousSnapshotJson"       JSONB,
   "status"                     "ModalSwitchStatus" NOT NULL DEFAULT 'EXECUTED',
   "executedByUserId"           TEXT,
   "executedAt"                 TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

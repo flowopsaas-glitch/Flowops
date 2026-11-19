@@ -43,7 +43,9 @@ function makeHarness() {
         pod: 'Mantova Hub',
         grossWeightKg: 24000,
         goodsDescription: 'Automotive parts',
-        charges: [{ amount: 18500 }],
+        charges: [{ cost: 18500, sell: 21000, currency: 'EUR' }],
+        containers: [],
+        cargo: [],
         updatedAt: new Date('2026-11-20T07:00:00Z'),
       },
     ] as any[],
@@ -128,6 +130,12 @@ function makeHarness() {
       }
       return 0;
     }),
+    company: {
+      findFirst: jest.fn(async ({ where }: any) => ({
+        id: where?.id ?? 'co-a',
+        currency: 'EUR',
+      })),
+    },
     waterwayTerminal: {
       findMany: jest.fn(async ({ where }: any) =>
         state.waterwayTerminals.filter((t) => t.companyId === where.companyId),
@@ -394,6 +402,13 @@ function makeHarness() {
         state.tripDocuments.push(row);
         return row;
       }),
+      deleteMany: jest.fn(async ({ where }: any) => {
+        const before = state.tripDocuments.length;
+        state.tripDocuments = state.tripDocuments.filter(
+          (d) => !(d.id === where.id && d.companyId === where.companyId),
+        );
+        return { count: before - state.tripDocuments.length };
+      }),
     },
   };
 
@@ -528,7 +543,13 @@ describe('MultimodalService end-to-end procedures', () => {
       ACTOR,
     );
     expect(rolled.status).toBe(ModalSwitchStatus.ROLLED_BACK);
+    expect(rolled.documentPackSynced).toBe(false);
     expect(state.shipmentFiles[0].mode).toBe(FreightMode.ROAD);
+    expect(state.shipmentFiles[0].carrierName).toBe('TruckLine A');
+    expect(state.shipmentFiles[0].pol).toBe('Milano Hub');
+    expect(state.shipmentFiles[0].pod).toBe('Mantova Hub');
+    expect(state.shipmentFiles[0].loadType).toBe(LoadType.FCL);
+    expect(state.tripDocuments).toHaveLength(0);
     expect(state.standbySlots[0].reservedTeu).toBe(0);
     expect(state.standbySlots[0].status).toBe(StandbySlotStatus.ACTIVE);
     expect(state.outbox.some((o) => o.event === 'multimodal.switch_rolled_back')).toBe(true);

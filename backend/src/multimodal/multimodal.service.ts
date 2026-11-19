@@ -48,8 +48,6 @@ export interface MultimodalActor {
   role: UserRole;
 }
 
-type ActorRoleRef = MultimodalActor;
-
 const MULTIMODAL_LOCK_NS = 641910;
 
 export interface ResolvedCargoContext {
@@ -60,13 +58,16 @@ export interface ResolvedCargoContext {
   fromMode: IntermodalLegMode;
   fromPropulsion: PropulsionFuelSource;
   baselineFreightCost: number;
+  baselineCurrency: string;
   weightKg: number;
   teuCount: number;
   distanceKm: number;
   isDangerousGoods: boolean;
   hasDgDeclaration: boolean;
+  weighbridgeHoldReason?: string | null;
   loadType?: LoadType;
   freightMode?: FreightMode;
+  previousSnapshot: Record<string, unknown>;
 }
 
 @Injectable()
@@ -958,6 +959,7 @@ export class MultimodalService {
           documentPackSynced,
           gatesJson: outcome.gates as unknown as Prisma.InputJsonValue,
           warningsJson: outcome.warnings as unknown as Prisma.InputJsonValue,
+          previousSnapshotJson: cargo.previousSnapshot as unknown as Prisma.InputJsonValue,
           status: ModalSwitchStatus.EXECUTED,
           executedByUserId: this.actorId(actor),
         },
@@ -1068,19 +1070,50 @@ export class MultimodalService {
           AND "companyId" = ${companyId}
       `;
 
-      // Revert cargo entity cleanly
+      const snap =
+        existing.previousSnapshotJson &&
+        typeof existing.previousSnapshotJson === 'object' &&
+        !Array.isArray(existing.previousSnapshotJson)
+          ? (existing.previousSnapshotJson as Record<string, unknown>)
+          : null;
+
+      // Remove synthetic modal switch authorisation doc created during execution
+      if (existing.createdTripDocumentId) {
+        await tx.tripDocument.deleteMany({
+          where: {
+            id: existing.createdTripDocumentId,
+            companyId,
+          },
+        });
+      }
+
+      // Revert cargo entity cleanly using exact pre-switch snapshot
       if (existing.targetKind === ModalSwitchTargetKind.SHIPMENT_FILE) {
         const sf = await tx.shipmentFile.findFirst({
           where: { id: existing.targetId, companyId },
           select: { id: true, status: true },
         });
         if (sf) {
+          const prevLoadType =
+            snap?.loadType && Object.values(LoadType).includes(snap.loadType as LoadType)
+              ? (snap.loadType as LoadType)
+              : existing.fromMode !== IntermodalLegMode.INLAND_WATERWAY
+              ? LoadType.FCL
+              : undefined;
+
           await tx.shipmentFile.updateMany({
             where: { id: sf.id, companyId, status: sf.status },
             data: {
               mode: this.legModeToFreightMode(existing.fromMode),
-              ...(existing.fromMode !== IntermodalLegMode.INLAND_WATERWAY
-                ? { loadType: LoadType.FCL }
+              ...(prevLoadType ? { loadType: prevLoadType } : {}),
+              ...(snap
+                ? {
+                    carrierName: (snap.carrierName as string | null | undefined) ?? null,
+                    pol: (snap.pol as string | null | undefined) ?? null,
+                    pod: (snap.pod as string | null | undefined) ?? null,
+                    vesselVoyage: (snap.vesselVoyage as string | null | undefined) ?? null,
+                    eta: snap.eta ? new Date(String(snap.eta)) : null,
+                  }
                 : {}),
             },
           });
@@ -1107,6 +1140,22 @@ export class MultimodalService {
           select: { id: true, status: true },
         });
         if (rc) {
+          if (snap) {
+            await tx.railConsignment.updateMany({
+              where: { id: rc.id, companyId, status: rc.status },
+              data: {
+                railOperator: (snap.railOperator as string | null | undefined) ?? null,
+                serviceRef: (snap.serviceRef as string | null | undefined) ?? null,
+                interchangePoint: (snap.interchangePoint as string | null | undefined) ?? null,
+                plannedDeparture: snap.plannedDeparture
+                  ? new Date(String(snap.plannedDeparture))
+                  : null,
+                plannedArrival: snap.plannedArrival
+                  ? new Date(String(snap.plannedArrival))
+                  : null,
+              },
+            });
+          }
           await tx.railConsignmentEvent.create({
             data: {
               consignmentId: rc.id,
@@ -1115,6 +1164,26 @@ export class MultimodalService {
             },
           });
         }
+      } else if (existing.targetKind === ModalSwitchTargetKind.WAYBILL && snap) {
+        const wb = await tx.waybill.findFirst({
+          where: { id: existing.targetId, companyId },
+          select: { id: true, status: true },
+        });
+        if (wb) {
+          await tx.waybill.updateMany({
+            where: { id: wb.id, companyId, status: wb.status },
+            data: {
+              description: (snap.description as string | null | undefined) ?? null,
+            },
+          });
+        }
+      }
+
+      if (existing.createdTripDocumentId) {
+        await tx.modalSwitchOrder.updateMany({
+          where: { id: switchId, companyId },
+          data: { documentPackSynced: false },
+        });
       }
 
       const updated = await tx.modalSwitchOrder.findFirstOrThrow({
@@ -1169,6 +1238,44 @@ export class MultimodalService {
     );
   }
 
+  private async findPreferredFuelIndex(
+    tx: Prisma.TransactionClient,
+    companyId: string,
+    fuelTypes: PropulsionFuelSource[],
+    corridorHints: Array<string | null | undefined>,
+  ) {
+    const hints = [...new Set(corridorHints.map((h) => h?.trim().toUpperCase()).filter(Boolean))] as string[];
+    if (hints.length > 0) {
+      const corridorHit = await tx.fuelPriceIndex.findFirst({
+        where: {
+          companyId,
+          fuelType: { in: fuelTypes },
+          corridorCode: { in: hints },
+        },
+        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+      });
+      if (corridorHit) return corridorHit;
+    }
+
+    const globalAllHit = await tx.fuelPriceIndex.findFirst({
+      where: {
+        companyId,
+        fuelType: { in: fuelTypes },
+        corridorCode: 'ALL',
+      },
+      orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+    });
+    if (globalAllHit) return globalAllHit;
+
+    return tx.fuelPriceIndex.findFirst({
+      where: {
+        companyId,
+        fuelType: { in: fuelTypes },
+      },
+      orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+    });
+  }
+
   // ── Internal evaluator shared identically by simulate & execute ──────────
 
   private async evaluateInsideTx(
@@ -1184,23 +1291,15 @@ export class MultimodalService {
 
     const cargo = await this.resolveCargoInsideTx(tx, companyId, dto);
 
+    const corridorHints = [slot.railCorridorCode, slot.code, slot.waterwayTerminal?.code];
     const [latestDiesel, latestElec] = await Promise.all([
-      tx.fuelPriceIndex.findFirst({
-        where: { companyId, fuelType: PropulsionFuelSource.DIESEL },
-        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
-      }),
-      tx.fuelPriceIndex.findFirst({
-        where: {
-          companyId,
-          fuelType: {
-            in: [
-              PropulsionFuelSource.ELECTRIC_GRID,
-              PropulsionFuelSource.ELECTRIC_RENEWABLE,
-            ],
-          },
-        },
-        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
-      }),
+      this.findPreferredFuelIndex(tx, companyId, [PropulsionFuelSource.DIESEL], corridorHints),
+      this.findPreferredFuelIndex(
+        tx,
+        companyId,
+        [PropulsionFuelSource.ELECTRIC_GRID, PropulsionFuelSource.ELECTRIC_RENEWABLE],
+        corridorHints,
+      ),
     ]);
 
     const dieselShockPct =
@@ -1229,6 +1328,7 @@ export class MultimodalService {
         fromMode: cargo.fromMode,
         fromPropulsion: cargo.fromPropulsion,
         baselineFreightCost: cargo.baselineFreightCost,
+        baselineCurrency: cargo.baselineCurrency,
         fromFuelComponentRatio: DEFAULT_FUEL_RATIO_BY_MODE[cargo.fromMode],
         fromCo2GramsPerTonneKm: defaultCo2PerTkm(
           cargo.fromMode,
@@ -1239,6 +1339,7 @@ export class MultimodalService {
         distanceKm: cargo.distanceKm,
         isDangerousGoods: cargo.isDangerousGoods,
         hasDgDeclaration: cargo.hasDgDeclaration,
+        weighbridgeHoldReason: cargo.weighbridgeHoldReason,
       },
       slot,
       waterwayTerminal: slot.waterwayTerminal,
@@ -1266,18 +1367,44 @@ export class MultimodalService {
     companyId: string,
     dto: SimulateModalSwitchDto,
   ): Promise<ResolvedCargoContext> {
+    const company = await tx.company.findFirst({
+      where: { id: companyId },
+      select: { currency: true },
+    });
+    const companyCurrency = company?.currency ?? 'ZAR';
+
     if (dto.targetKind === ModalSwitchTargetKind.SHIPMENT_FILE) {
       const sf = await tx.shipmentFile.findFirst({
         where: { id: dto.targetId, companyId },
-        include: { charges: true },
+        include: {
+          charges: { select: { cost: true, sell: true, currency: true } },
+          containers: { select: { isoType: true } },
+          cargo: { select: { unNumber: true, dgClass: true } },
+        },
       });
       if (!sf) throw new NotFoundException('Shipment file not found');
       const fromMode = dto.fromModeOverride ?? this.freightModeToLegMode(sf.mode);
       const fromPropulsion =
         dto.fromPropulsionOverride ?? this.defaultPropulsionForMode(fromMode);
       const weightKg = sf.grossWeightKg ?? 18000;
-      const teuCount = dto.teuCount ?? Math.max(1, Math.ceil(weightKg / 18000));
-      const chargesSum = sf.charges.reduce((acc, c) => acc + Number(c.amount || 0), 0);
+      const containerTeu = (sf.containers ?? []).reduce(
+        (acc, ctr) => acc + (String(ctr.isoType || '').startsWith('4') ? 2 : 1),
+        0,
+      );
+      const teuCount =
+        dto.teuCount ??
+        (containerTeu > 0 ? containerTeu : Math.max(1, Math.ceil(weightKg / 18000)));
+
+      const charges = sf.charges ?? [];
+      const chargesSum = charges.reduce(
+        (acc, c) => acc + Number(c.cost > 0 ? c.cost : c.sell || 0),
+        0,
+      );
+      const firstChargeCurrency = charges.find((c) => c.currency)?.currency;
+      const dgLines = (sf.cargo ?? []).filter((l) => l.unNumber || l.dgClass);
+      const isDg = dgLines.length > 0;
+      const hasDgDecl = !isDg || dgLines.every((l) => Boolean(l.unNumber && l.dgClass));
+
       return {
         targetKind: ModalSwitchTargetKind.SHIPMENT_FILE,
         targetId: sf.id,
@@ -1285,14 +1412,25 @@ export class MultimodalService {
         currentStatus: sf.status,
         fromMode,
         fromPropulsion,
-        baselineFreightCost: dto.baselineFreightCost ?? (chargesSum > 0 ? chargesSum : 16500 * teuCount),
+        baselineFreightCost:
+          dto.baselineFreightCost ?? (chargesSum > 0 ? chargesSum : 16500 * teuCount),
+        baselineCurrency: firstChargeCurrency ?? companyCurrency,
         weightKg,
         teuCount,
         distanceKm: dto.distanceKm ?? 420,
-        isDangerousGoods: false,
-        hasDgDeclaration: true,
+        isDangerousGoods: isDg,
+        hasDgDeclaration: hasDgDecl,
         loadType: sf.loadType,
         freightMode: sf.mode,
+        previousSnapshot: {
+          mode: sf.mode,
+          loadType: sf.loadType,
+          carrierName: sf.carrierName ?? null,
+          pol: sf.pol ?? null,
+          pod: sf.pod ?? null,
+          vesselVoyage: sf.vesselVoyage ?? null,
+          eta: sf.eta ? sf.eta.toISOString() : null,
+        },
       };
     }
 
@@ -1320,11 +1458,23 @@ export class MultimodalService {
         fromMode,
         fromPropulsion,
         baselineFreightCost: dto.baselineFreightCost ?? 18000 * teuCount,
+        baselineCurrency: companyCurrency,
         weightKg,
         teuCount,
         distanceKm: dto.distanceKm ?? 520,
         isDangerousGoods: rc.isDangerousGoods,
         hasDgDeclaration: hasDgDecl,
+        weighbridgeHoldReason:
+          rc.holdStatus === 'HOLD_FOR_LOAD_ADJUSTMENT'
+            ? rc.holdReason || 'Axle/wagon weight exceedance'
+            : null,
+        previousSnapshot: {
+          railOperator: rc.railOperator ?? null,
+          serviceRef: rc.serviceRef ?? null,
+          interchangePoint: rc.interchangePoint ?? null,
+          plannedDeparture: rc.plannedDeparture ? rc.plannedDeparture.toISOString() : null,
+          plannedArrival: rc.plannedArrival ? rc.plannedArrival.toISOString() : null,
+        },
       };
     }
 
@@ -1347,11 +1497,15 @@ export class MultimodalService {
       baselineFreightCost:
         dto.baselineFreightCost ??
         (wb.totalAmount && wb.totalAmount > 0 ? wb.totalAmount : 15500 * teuCount),
+      baselineCurrency: companyCurrency,
       weightKg,
       teuCount,
       distanceKm: dto.distanceKm ?? 360,
       isDangerousGoods: false,
       hasDgDeclaration: true,
+      previousSnapshot: {
+        description: wb.description ?? null,
+      },
     };
   }
 }

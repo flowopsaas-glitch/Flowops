@@ -237,4 +237,47 @@ describe('Multimodal switching physics & readiness gates', () => {
       availableTeu: 8,
     });
   });
+
+  it('blocks RAIL -> INLAND_WATERWAY when barge terminal has no rail siding, blocks weighbridge hold, and prevents window inversion on cutoff override', () => {
+    const blockedRailToBarge = evaluateModalSwitchReadiness({
+      now: NOW,
+      cargo: baseCargo({
+        fromMode: IntermodalLegMode.RAIL,
+        weighbridgeHoldReason: 'Axle overweight 4.2t',
+      }),
+      slot: baseSlot({
+        fromMode: IntermodalLegMode.RAIL,
+        toMode: IntermodalLegMode.INLAND_WATERWAY,
+        propulsion: PropulsionFuelSource.MARINE_GAS_OIL,
+        requiredDraftMeters: 2.3,
+        cutoffLeadHours: 4,
+        nextWindowStart: new Date('2026-11-20T10:00:00Z'), // 2h away (< 4h cutoff)
+      }),
+      waterwayTerminal: {
+        code: 'IT-NORAIL',
+        name: 'Road-Only Canal Berth',
+        isActive: true,
+        maxDraftMeters: 2.8,
+        currentWaterDepthMeters: 3.1,
+        lockDelayMinutes: 15,
+        roadGateAvailable: true,
+        railConnected: false,
+        electrifiedShorePower: false,
+      },
+      triggerKind: SwitchTriggerKind.FUEL_SHOCK,
+      dieselShockPct: 25,
+      forceCutoffOverride: true,
+    });
+
+    expect(blockedRailToBarge.canExecute).toBe(false);
+    expect(blockedRailToBarge.gates.find((g) => g.gate === 'CARGO_ELIGIBILITY')?.code).toBe(
+      'WEIGHBRIDGE_HOLD_ACTIVE',
+    );
+    expect(blockedRailToBarge.gates.find((g) => g.gate === 'TERMINAL_HANDOFF')?.code).toBe(
+      'NO_RAIL_SIDING_AT_BARGE_TERMINAL',
+    );
+    expect(
+      blockedRailToBarge.drayageWindowStart.getTime(),
+    ).toBeLessThanOrEqual(blockedRailToBarge.drayageWindowEnd.getTime());
+  });
 });

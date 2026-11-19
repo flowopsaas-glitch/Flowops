@@ -8185,6 +8185,7 @@ model ModalSwitchOrder {
   documentPackSynced          Boolean               @default(false)
   gatesJson                   Json
   warningsJson                Json
+  previousSnapshotJson        Json?
   status                      ModalSwitchStatus     @default(EXECUTED)
   executedByUserId            String?
   executedAt                  DateTime              @default(now())

@@ -215,8 +215,17 @@ describe('MultimodalService (PostgreSQL)', () => {
       actorA,
     );
     expect(rolled.status).toBe(ModalSwitchStatus.ROLLED_BACK);
+    expect(rolled.documentPackSynced).toBe(false);
     const revertedSf = await db.prisma.shipmentFile.findUniqueOrThrow({ where: { id: sfA.id } });
     expect(revertedSf.mode).toBe(FreightMode.ROAD);
+    expect(revertedSf.loadType).toBe(LoadType.FCL);
+    expect(revertedSf.carrierName).toBe('Road Haulier Alpha');
+    expect(revertedSf.pol).toBe('Milano Gate');
+    expect(revertedSf.pod).toBe('Mantova Hub');
+    const docsAfterRollback = await db.prisma.tripDocument.findMany({
+      where: { companyId: tenantA.companyId, tripId: sfA.id, documentType: 'MODAL_SWITCH_AUTH' },
+    });
+    expect(docsAfterRollback).toHaveLength(0);
 
     const reopenedSlot = await db.prisma.standbyModalSlot.findUniqueOrThrow({ where: { id: slot.id } });
     expect(reopenedSlot.reservedTeu).toBe(0);

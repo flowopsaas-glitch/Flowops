@@ -127,6 +127,7 @@ export interface EvaluateSwitchInput {
     fromMode: IntermodalLegMode;
     fromPropulsion: PropulsionFuelSource;
     baselineFreightCost: number;
+    baselineCurrency?: string | null;
     fromFuelComponentRatio?: number | null;
     fromCo2GramsPerTonneKm?: number | null;
     weightKg: number;
@@ -134,6 +135,7 @@ export interface EvaluateSwitchInput {
     distanceKm: number;
     isDangerousGoods: boolean;
     hasDgDeclaration?: boolean;
+    weighbridgeHoldReason?: string | null;
   };
   slot: {
     code: string;
@@ -218,6 +220,13 @@ export function evaluateModalSwitchReadiness(
       status: 'BLOCK',
       code: 'CARGO_TERMINAL_STATUS',
       message: `Cargo ${cargo.targetReference} is already ${cargo.currentStatus} and cannot switch modes.`,
+    });
+  } else if (cargo.weighbridgeHoldReason) {
+    pushGate({
+      gate: 'CARGO_ELIGIBILITY',
+      status: 'BLOCK',
+      code: 'WEIGHBRIDGE_HOLD_ACTIVE',
+      message: `Cargo ${cargo.targetReference} is on weighbridge load-adjustment hold (${cargo.weighbridgeHoldReason}) — clear hold before switching modes.`,
     });
   } else if (cargo.fromMode !== slot.fromMode) {
     pushGate({
@@ -354,6 +363,13 @@ export function evaluateModalSwitchReadiness(
           code: 'NO_ROAD_GATE_AT_BARGE_TERMINAL',
           message: `Waterway terminal ${waterwayTerminal.name} does not have an active truck drop-off gate.`,
         });
+      } else if (cargo.fromMode === IntermodalLegMode.RAIL && !waterwayTerminal.railConnected) {
+        pushGate({
+          gate: 'TERMINAL_HANDOFF',
+          status: 'BLOCK',
+          code: 'NO_RAIL_SIDING_AT_BARGE_TERMINAL',
+          message: `Waterway terminal ${waterwayTerminal.name} has no rail-to-barge transload siding.`,
+        });
       } else {
         pushGate({
           gate: 'TERMINAL_HANDOFF',
@@ -466,6 +482,14 @@ export function evaluateModalSwitchReadiness(
       'No diesel baseline vs current index delta supplied — fuel shock treated as 0% advisory baseline.',
     );
   }
+  if (
+    cargo.baselineCurrency &&
+    cargo.baselineCurrency.toUpperCase() !== slot.currency.toUpperCase()
+  ) {
+    warnings.push(
+      `Cargo baseline currency (${cargo.baselineCurrency.toUpperCase()}) differs from standby slot currency (${slot.currency.toUpperCase()}) — review FX parity before arbitrage decision.`,
+    );
+  }
 
   let classification: SwitchHedgeClassification;
   let hedgeExplanation: string;
@@ -508,11 +532,19 @@ export function evaluateModalSwitchReadiness(
     });
   }
 
-  // Reserve terminal gate drayage delivery window immediately ahead of cutoff
+  // Reserve terminal gate drayage delivery window immediately ahead of cutoff;
+  // when a dispatcher overrides cutoff inside the buffer, bound inside [now, nextWindowStart].
   const cutoffMs = Math.max(0.5, slot.cutoffLeadHours) * 3_600_000;
-  const drayageWindowEnd = new Date(slot.nextWindowStart.getTime() - cutoffMs);
+  const rawWindowEnd = new Date(slot.nextWindowStart.getTime() - cutoffMs);
+  const drayageWindowEnd =
+    rawWindowEnd.getTime() <= now.getTime()
+      ? new Date(Math.max(now.getTime(), slot.nextWindowStart.getTime()))
+      : rawWindowEnd;
   const drayageWindowStart = new Date(
-    Math.max(now.getTime(), drayageWindowEnd.getTime() - 2 * 3_600_000),
+    Math.min(
+      drayageWindowEnd.getTime(),
+      Math.max(now.getTime(), drayageWindowEnd.getTime() - 2 * 3_600_000),
+    ),
   );
 
   return {

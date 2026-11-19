@@ -762,6 +762,17 @@ export default function MultimodalSwitchboard() {
                         </div>
                       </div>
 
+                      {sim.outcome.warnings.length > 0 && (
+                        <div className="rounded-xl border border-amber-400/25 bg-amber-500/10 p-2.5 text-xs text-amber-100 space-y-1">
+                          {sim.outcome.warnings.map((w, idx) => (
+                            <div key={idx} className="flex items-start gap-2">
+                              <AlertTriangle className="h-3.5 w-3.5 text-amber-300 shrink-0 mt-0.5" />
+                              <span>{w}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
                       {/* 7 Gates */}
                       <div className="grid sm:grid-cols-2 gap-2">
                         {sim.outcome.gates.map((g) => (
@@ -914,6 +925,20 @@ export default function MultimodalSwitchboard() {
                 <input type="number" step="0.1" placeholder="Max Draft (m)" value={wtForm.maxDraftMeters} onChange={(e) => setWtForm({ ...wtForm, maxDraftMeters: e.target.value })} className={clsInput} />
                 <input type="number" step="0.1" placeholder="Observed Depth (m)" value={wtForm.currentWaterDepthMeters} onChange={(e) => setWtForm({ ...wtForm, currentWaterDepthMeters: e.target.value })} className={clsInput} />
                 <input type="number" placeholder="Lock Delay (min)" value={wtForm.lockDelayMinutes} onChange={(e) => setWtForm({ ...wtForm, lockDelayMinutes: e.target.value })} className={clsInput} />
+                <div className="sm:col-span-3 flex flex-wrap items-center gap-4 text-xs text-white/80 px-1">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={wtForm.roadGateAvailable} onChange={(e) => setWtForm({ ...wtForm, roadGateAvailable: e.target.checked })} />
+                    <span>Road truck gate</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={wtForm.railConnected} onChange={(e) => setWtForm({ ...wtForm, railConnected: e.target.checked })} />
+                    <span>Rail transload siding</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={wtForm.electrifiedShorePower} onChange={(e) => setWtForm({ ...wtForm, electrifiedShorePower: e.target.checked })} />
+                    <span>Electrified shore power</span>
+                  </label>
+                </div>
                 <button
                   onClick={() => void handleCreateTerminal()}
                   disabled={busy === "create-wt"}
@@ -1095,13 +1120,21 @@ export default function MultimodalSwitchboard() {
                         </p>
                       </div>
                       <button
-                        onClick={() =>
-                          void updateStandbySlotStatus(
-                            slot.id,
-                            slot.status === "ACTIVE" ? "PAUSED" : "ACTIVE",
-                          ).then(load)
-                        }
-                        className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-bold text-white/70 hover:bg-white/10"
+                        disabled={busy === `slot-${slot.id}`}
+                        onClick={async () => {
+                          setBusy(`slot-${slot.id}`);
+                          try {
+                            const next = slot.status === "ACTIVE" ? "PAUSED" : "ACTIVE";
+                            await updateStandbySlotStatus(slot.id, next);
+                            showToast(`Standby slot ${slot.code} marked ${next}`, "success");
+                            await load();
+                          } catch (e) {
+                            showToast(errorMessageOf(e) || "Could not update slot status", "error");
+                          } finally {
+                            setBusy(null);
+                          }
+                        }}
+                        className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-bold text-white/70 hover:bg-white/10 disabled:opacity-50"
                       >
                         {slot.status === "ACTIVE" ? (
                           <><PauseCircle className="inline h-3.5 w-3.5 mr-1" />Pause</>
