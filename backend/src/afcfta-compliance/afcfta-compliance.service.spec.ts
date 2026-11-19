@@ -1,4 +1,9 @@
-import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   AfcftaComplianceStatus,
   AfcftaDocumentKind,
@@ -257,5 +262,125 @@ describe('AfcftaComplianceService', () => {
     );
 
     expect(created.recordNumber).toBe(`AFC-${year}-0010`);
+  });
+});
+
+describe('AfcftaComplianceService — number allocation (P2002 retry)', () => {
+  const companyId = 'comp-za-1';
+  const actor = { id: 'user-1', email: 'ops@flowops.africa' };
+  const complianceDto = {
+    originCountry: 'ZA',
+    destinationCountry: 'KE',
+    documentUrl: 'https://cdn.flowops.africa/co/afc-retry.pdf',
+  };
+  const outageDto = { siteName: 'Beitbridge Gate North' };
+
+  function makeHarness() {
+    const tx = {
+      afcftaComplianceRecord: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn().mockResolvedValue(null),
+        count: jest.fn().mockResolvedValue(0),
+        create: jest.fn(),
+        update: jest.fn(),
+      },
+      powerOutageEvent: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn().mockResolvedValue(null),
+        count: jest.fn().mockResolvedValue(0),
+        create: jest.fn(),
+        update: jest.fn(),
+      },
+      shipmentFile: { findFirst: jest.fn().mockResolvedValue(null) },
+      trip: { findFirst: jest.fn().mockResolvedValue(null) },
+    };
+    const prisma = {
+      withTenant: jest.fn((_cid: string, fn: (t: typeof tx) => unknown) => fn(tx)),
+    };
+    const billing = {
+      hasFeature: jest.fn().mockResolvedValue(true),
+      getEntitlements: jest.fn().mockResolvedValue({ effectivePlan: 'professional' }),
+    };
+    const gateway = { broadcastToCompany: jest.fn() };
+    const audit = { record: jest.fn().mockResolvedValue('audit-1') };
+    const outbox = { enqueue: jest.fn().mockResolvedValue('outbox-1') };
+    const service = new AfcftaComplianceService(
+      prisma as any,
+      billing as any,
+      gateway as any,
+      audit as any,
+      outbox as any,
+    );
+    return { service, tx };
+  }
+
+  it('retries a collided recordNumber instead of failing the request', async () => {
+    const { service, tx } = makeHarness();
+    tx.afcftaComplianceRecord.create
+      .mockRejectedValueOnce(Object.assign(new Error('unique'), { code: 'P2002' }))
+      .mockResolvedValueOnce({
+        id: 'afc-1',
+        companyId,
+        recordNumber: `AFC-${new Date().getUTCFullYear()}-0001`,
+        status: AfcftaComplianceStatus.PENDING,
+      });
+
+    const created = await service.createComplianceRecord(companyId, complianceDto as any, actor);
+    expect(created.recordNumber).toBe(`AFC-${new Date().getUTCFullYear()}-0001`);
+    expect(tx.afcftaComplianceRecord.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives up with a 409 rather than looping when every recordNumber attempt collides', async () => {
+    const { service, tx } = makeHarness();
+    tx.afcftaComplianceRecord.create.mockRejectedValue(
+      Object.assign(new Error('unique'), { code: 'P2002' }),
+    );
+    await expect(
+      service.createComplianceRecord(companyId, complianceDto as any, actor),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('does not swallow a real compliance write failure', async () => {
+    const { service, tx } = makeHarness();
+    tx.afcftaComplianceRecord.create.mockRejectedValue(
+      Object.assign(new Error('fk'), { code: 'P2003' }),
+    );
+    await expect(
+      service.createComplianceRecord(companyId, complianceDto as any, actor),
+    ).rejects.toThrow(/fk/);
+    expect(tx.afcftaComplianceRecord.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a collided eventCode instead of failing the request', async () => {
+    const { service, tx } = makeHarness();
+    tx.powerOutageEvent.create
+      .mockRejectedValueOnce(Object.assign(new Error('unique'), { code: 'P2002' }))
+      .mockResolvedValueOnce({
+        id: 'out-1',
+        companyId,
+        eventCode: `PWR-${new Date().getUTCFullYear()}-0001`,
+        status: PowerOutageStatus.ACTIVE,
+      });
+
+    const created = await service.logOutageEvent(companyId, outageDto as any, actor);
+    expect(created.eventCode).toBe(`PWR-${new Date().getUTCFullYear()}-0001`);
+    expect(tx.powerOutageEvent.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives up with a 409 rather than looping when every eventCode attempt collides', async () => {
+    const { service, tx } = makeHarness();
+    tx.powerOutageEvent.create.mockRejectedValue(
+      Object.assign(new Error('unique'), { code: 'P2002' }),
+    );
+    await expect(service.logOutageEvent(companyId, outageDto as any, actor)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+  });
+
+  it('does not swallow a real outage write failure', async () => {
+    const { service, tx } = makeHarness();
+    tx.powerOutageEvent.create.mockRejectedValue(Object.assign(new Error('fk'), { code: 'P2003' }));
+    await expect(service.logOutageEvent(companyId, outageDto as any, actor)).rejects.toThrow(/fk/);
+    expect(tx.powerOutageEvent.create).toHaveBeenCalledTimes(1);
   });
 });
