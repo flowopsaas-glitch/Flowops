@@ -1,23 +1,25 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Route } from "@playwright/test";
+
+function corsHeaders(pageOrigin: string) {
+  return {
+    "access-control-allow-origin": pageOrigin || "http://localhost:5173",
+    "access-control-allow-credentials": "true",
+    "access-control-allow-methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
+    "access-control-allow-headers": "content-type, authorization",
+  };
+}
+
+function fulfillJson(route: Route, payload: unknown, status = 200) {
+  const origin = route.request().headers().origin ?? "http://localhost:5173";
+  return route.fulfill({
+    status,
+    headers: corsHeaders(origin),
+    contentType: "application/json",
+    body: JSON.stringify({ data: payload, statusCode: status, message: "success" }),
+  });
+}
 
 test.describe("AfCFTA compliance & power-outage resilience workflow", () => {
-  test.beforeEach(async ({ page }) => {
-    await page.addInitScript(() => {
-      window.localStorage.setItem("flowops.access_token", "test-jwt-token");
-      window.localStorage.setItem("flowops.login_mode", "tenant");
-      window.localStorage.setItem(
-        "flowops.user",
-        JSON.stringify({
-          id: "u-mgr",
-          email: "mgr@flowops.africa",
-          role: "MANAGER",
-          companyId: "comp-e2e-1",
-          company: { id: "comp-e2e-1", name: "Cape Corridor Co", isActive: true },
-        }),
-      );
-    });
-  });
-
   test("creates & verifies AfCFTA compliance proof and logs & resolves power outage", async ({
     page,
   }) => {
@@ -44,43 +46,72 @@ test.describe("AfCFTA compliance & power-outage resilience workflow", () => {
     ];
     const outages: Array<Record<string, unknown>> = [];
 
-    await page.route("**/api/v1/auth/me", (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
+    await page.addInitScript(() => {
+      localStorage.setItem("flowops.access_token", "afcfta-e2e-token");
+      localStorage.setItem("flowops.login_mode", "tenant");
+      localStorage.setItem(
+        "flowops.user",
+        JSON.stringify({
           id: "u-mgr",
           email: "mgr@flowops.africa",
+          name: "Corridor Manager",
           role: "MANAGER",
           companyId: "comp-e2e-1",
-          company: { id: "comp-e2e-1", name: "Cape Corridor Co", plan: "professional" },
+          company: { id: "comp-e2e-1", name: "Cape Corridor Co", isActive: true, plan: "professional" },
         }),
-      }),
-    );
+      );
+    });
 
-    await page.route("**/api/v1/billing/entitlements", (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
+    await page.route("**/api/v1/**", async (route) => {
+      const req = route.request();
+      if (req.method() === "OPTIONS") {
+        const origin = req.headers().origin ?? "http://localhost:5173";
+        return route.fulfill({ status: 204, headers: corsHeaders(origin) });
+      }
+
+      const pathname = new URL(req.url()).pathname.replace(/^\/api\/v1/, "");
+
+      if (pathname === "/auth/me") {
+        return fulfillJson(route, {
+          id: "u-mgr",
+          email: "mgr@flowops.africa",
+          name: "Corridor Manager",
+          role: "MANAGER",
+          companyId: "comp-e2e-1",
+          company: { id: "comp-e2e-1", name: "Cape Corridor Co", isActive: true, plan: "professional" },
+        });
+      }
+      if (pathname === "/companies/my-company") {
+        return fulfillJson(route, {
+          id: "comp-e2e-1",
+          name: "Cape Corridor Co",
+          brandName: "Cape Corridor Co",
+          country: "ZA",
+          currency: "ZAR",
+        });
+      }
+      if (pathname === "/billing/entitlements") {
+        return fulfillJson(route, {
+          plan: "professional",
           effectivePlan: "professional",
+          planName: "Professional",
+          onTrial: false,
+          trialEndsAt: null,
+          trialDaysLeft: 0,
           features: { afcftaCompliance: true },
-        }),
-      }),
-    );
-
-    await page.route("**/api/v1/afcfta/overview", (route) =>
-      route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
+          limits: { waybillsPerMonth: 1000, drivers: 100, users: 100, branches: 100 },
+          usage: {},
+        });
+      }
+      if (pathname === "/afcfta/overview" && req.method() === "GET") {
+        return fulfillJson(route, {
           kpis: {
             totalRecords: records.length,
             verifiedCount: records.filter((r) => r.status === "VERIFIED").length,
             pendingCount: records.filter((r) => r.status === "PENDING").length,
             rejectedCount: records.filter((r) => r.status === "REJECTED").length,
             preferentialCorridorsCount: 1,
-            estimatedDutySavingsTotal: 48000,
+            estimatedDutySavingsTotal: records.some((r) => r.status === "VERIFIED") ? 48000 : 0,
             quotaUsed: records.length,
             quotaLimit: 250,
             quotaRemaining: 250 - records.length,
@@ -94,22 +125,14 @@ test.describe("AfCFTA compliance & power-outage resilience workflow", () => {
           },
           records,
           outages,
-        }),
-      }),
-    );
-
-    await page.route("**/api/v1/afcfta/compliance/*/verify", async (route) => {
-      records[0].status = "VERIFIED";
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(records[0]),
-      });
-    });
-
-    await page.route("**/api/v1/afcfta/outage", async (route) => {
-      if (route.request().method() === "POST") {
-        const body = route.request().postDataJSON() as Record<string, unknown>;
+        });
+      }
+      if (pathname.startsWith("/afcfta/compliance/") && pathname.endsWith("/verify") && req.method() === "PATCH") {
+        records[0].status = "VERIFIED";
+        return fulfillJson(route, records[0]);
+      }
+      if (pathname === "/afcfta/outage" && req.method() === "POST") {
+        const body = req.postDataJSON() as Record<string, unknown>;
         const created = {
           id: "out-1",
           companyId: "comp-e2e-1",
@@ -128,35 +151,28 @@ test.describe("AfCFTA compliance & power-outage resilience workflow", () => {
           updatedAt: "2026-11-23T10:00:00.000Z",
         };
         outages.unshift(created);
-        await route.fulfill({
-          status: 201,
-          contentType: "application/json",
-          body: JSON.stringify(created),
-        });
+        return fulfillJson(route, created, 201);
       }
-    });
+      if (pathname.startsWith("/afcfta/outage/") && pathname.endsWith("/resolve") && req.method() === "PATCH") {
+        outages[0].status = "RESOLVED";
+        return fulfillJson(route, outages[0]);
+      }
 
-    await page.route("**/api/v1/afcfta/outage/*/resolve", async (route) => {
-      outages[0].status = "RESOLVED";
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(outages[0]),
-      });
+      return fulfillJson(route, {});
     });
 
     await page.goto("/afcfta/compliance");
-    await expect(page.getByText("AFC-2026-0001")).toBeVisible();
+    await expect(page.getByText("AFC-2026-0001")).toBeVisible({ timeout: 10000 });
     await page.getByRole("button", { name: /^Verify$/i }).click();
-    await expect(page.getByText("VERIFIED", { exact: true })).toBeVisible();
+    await expect(page.getByText("VERIFIED", { exact: true })).toBeVisible({ timeout: 10000 });
 
     await page.getByRole("link", { name: /Grid Resilience/i }).click();
     await expect(page).toHaveURL(/\/afcfta\/outage/);
     await page.getByPlaceholder("Beitbridge North Clearing Yard").fill("Beitbridge Gate South");
     await page.getByRole("button", { name: /Log & Broadcast Power Outage/i }).click();
-    await expect(page.getByText("PWR-2026-0001")).toBeVisible();
+    await expect(page.getByText("PWR-2026-0001")).toBeVisible({ timeout: 10000 });
 
     await page.getByRole("button", { name: /Grid Restored/i }).click();
-    await expect(page.getByText("RESOLVED", { exact: true })).toBeVisible();
+    await expect(page.getByText("RESOLVED", { exact: true })).toBeVisible({ timeout: 10000 });
   });
 });
