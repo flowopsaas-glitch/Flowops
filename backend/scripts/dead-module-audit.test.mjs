@@ -27,6 +27,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -224,4 +225,23 @@ test('the configured projects actually resolve their entry points', (t) => {
     assert.deepEqual(scan.missingExtraRoots, [], `${p.id} declared extra roots must exist`);
     assert.ok(scan.prodReachable > 50, `${p.id} reached only ${scan.prodReachable} files — resolution is probably broken`);
   }
+});
+
+/**
+ * The ratchet, actually ran.
+ *
+ * Everything above tests the SCANNER. None of it tests the repo, which is how
+ * this guard sat red on `main` while the suite stayed green: two test doubles
+ * had drifted into the unresolved list and nothing ever executed `--check`.
+ * A ratchet whose only assertions are about its own internals is a number
+ * nobody reads.
+ */
+test('the real repo passes the ratchet — the same command CI runs', () => {
+  const script = new URL('./dead-module-audit.mjs', import.meta.url).pathname;
+  assert.doesNotThrow(() => {
+    execFileSync(process.execPath, [script, '--check'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  }, 'dead-module-audit --check failed: wire the module up, or exempt it with a reason');
 });

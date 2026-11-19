@@ -16,6 +16,7 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   collectEnvReads,
   collectComposeApiEnv,
@@ -188,4 +189,22 @@ describe('the shipped tree', () => {
       );
     }
   });
+});
+
+/**
+ * The ratchet on the REAL tree.
+ *
+ * Everything above tests the scanner. None of it proves the repo passes, which
+ * is how a guard can sit red (or silently drift) while its own suite is green.
+ * `guard-inventory.test.mjs` requires each `--check` script to be executed
+ * somewhere; this is that execution for this guard.
+ */
+test('the real repo passes --check — the command CI would run', () => {
+  const script = new URL('./compose-env-sweep.mjs', import.meta.url).pathname;
+  assert.doesNotThrow(() => {
+    execFileSync(process.execPath, [script, '--check'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  }, 'compose-env-sweep failed: a production env key no longer reaches the api container');
 });
