@@ -1,13 +1,16 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import {
+  AfcftaComplianceRecord,
   AfcftaComplianceStatus,
   AfcftaDocumentKind,
   AfcftaOriginRegime,
+  PowerOutageEvent,
   PowerOutageSeverity,
   PowerOutageStatus,
 } from '@prisma/client';
@@ -30,6 +33,17 @@ import {
   ResolvePowerOutageDto,
   VerifyAfcftaComplianceDto,
 } from './dto/afcfta-compliance.dto';
+
+/**
+ * Bounded retries for sequential number allocation (`AFC-YYYY-NNNN` /
+ * `PWR-YYYY-NNNN`). Two clerks creating in the same millisecond can compute
+ * the same `latestSeq + 1`; the `@unique([companyId, recordNumber])` /
+ * `@unique([companyId, eventCode])` constraint then raises P2002 and aborts
+ * the transaction. Each retry runs in a fresh `withTenant` transaction and
+ * recomputes the sequence, so the loser transparently gets the next number.
+ * Matches the Claims number-allocation pattern (`MAX_NUMBER_ATTEMPTS = 5`).
+ */
+const MAX_NUMBER_ATTEMPTS = 5;
 
 @Injectable()
 export class AfcftaComplianceService {
@@ -140,85 +154,103 @@ export class AfcftaComplianceService {
       valueAddedPct: dto.valueAddedPct,
     });
 
-    const created = await this.prisma.withTenant(companyId, async (tx) => {
-      const existingCount = await tx.afcftaComplianceRecord.count({ where: { companyId } });
-      if (quotaLimit !== -1 && existingCount >= quotaLimit) {
-        throw new ForbiddenException(
-          `AfCFTA compliance record quota reached (${existingCount}/${quotaLimit}). Upgrade plan for higher capacity.`,
-        );
-      }
+    let created: AfcftaComplianceRecord | undefined;
+    for (let attempt = 1; attempt <= MAX_NUMBER_ATTEMPTS; attempt += 1) {
+      try {
+        created = await this.prisma.withTenant(companyId, async (tx) => {
+          const existingCount = await tx.afcftaComplianceRecord.count({ where: { companyId } });
+          if (quotaLimit !== -1 && existingCount >= quotaLimit) {
+            throw new ForbiddenException(
+              `AfCFTA compliance record quota reached (${existingCount}/${quotaLimit}). Upgrade plan for higher capacity.`,
+            );
+          }
 
-      if (dto.shipmentFileId) {
-        const sf = await tx.shipmentFile.findFirst({
-          where: { id: dto.shipmentFileId, companyId },
-          select: { id: true },
+          if (dto.shipmentFileId) {
+            const sf = await tx.shipmentFile.findFirst({
+              where: { id: dto.shipmentFileId, companyId },
+              select: { id: true },
+            });
+            if (!sf) throw new NotFoundException('Linked shipment file not found in tenant');
+          }
+
+          if (dto.tripId) {
+            const trip = await tx.trip.findFirst({
+              where: { id: dto.tripId, companyId },
+              select: { id: true },
+            });
+            if (!trip) throw new NotFoundException('Linked trip not found in tenant');
+          }
+
+          const year = new Date().getUTCFullYear();
+          const prefix = `AFC-${year}-`;
+          const latest = await tx.afcftaComplianceRecord.findFirst({
+            where: { companyId, recordNumber: { startsWith: prefix } },
+            orderBy: { recordNumber: 'desc' },
+            select: { recordNumber: true },
+          });
+          const latestSeq = latest?.recordNumber
+            ? Number.parseInt(latest.recordNumber.slice(prefix.length), 10) || 0
+            : 0;
+          const recordNumber = `${prefix}${String(latestSeq + 1).padStart(4, '0')}`;
+
+          const row = await tx.afcftaComplianceRecord.create({
+            data: {
+              companyId,
+              recordNumber,
+              documentKind,
+              originRegime,
+              status: AfcftaComplianceStatus.PENDING,
+              originCountry,
+              destinationCountry,
+              corridorCode: dto.corridorCode?.trim() || null,
+              hsCode: dto.hsCode?.trim() || null,
+              certificateRef: dto.certificateRef?.trim() || null,
+              documentUrl: dto.documentUrl.trim(),
+              ruleOfOriginMet: dto.ruleOfOriginMet ?? eligibility.eligibleForPreference,
+              valueAddedPct: dto.valueAddedPct ?? null,
+              tariffStandardPct: dto.tariffStandardPct ?? null,
+              tariffPreferentialPct: dto.tariffPreferentialPct ?? null,
+              estimatedDutySaving: dto.estimatedDutySaving ?? null,
+              currency: (dto.currency || 'ZAR').toUpperCase(),
+              shipmentFileId: dto.shipmentFileId || null,
+              tripId: dto.tripId || null,
+              expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
+              notes: dto.notes?.trim() || null,
+              createdByUserId: actor?.id ?? null,
+            },
+          });
+
+          await this.outbox.enqueue(
+            tx,
+            companyId,
+            'afcfta.compliance.created',
+            {
+              id: row.id,
+              recordNumber: row.recordNumber,
+              originCountry: row.originCountry,
+              destinationCountry: row.destinationCountry,
+              originRegime: row.originRegime,
+              status: row.status,
+            },
+          );
+
+          return row;
         });
-        if (!sf) throw new NotFoundException('Linked shipment file not found in tenant');
+        break;
+      } catch (error: any) {
+        // Unique violation on (companyId, recordNumber) — two records created
+        // at once computed the same latestSeq + 1. Recompute in a fresh
+        // transaction and retry; anything else is a real failure.
+        if (error?.code === 'P2002' && attempt < MAX_NUMBER_ATTEMPTS) continue;
+        if (error?.code === 'P2002') {
+          throw new ConflictException('Could not allocate a compliance record number. Please retry.');
+        }
+        throw error;
       }
-
-      if (dto.tripId) {
-        const trip = await tx.trip.findFirst({
-          where: { id: dto.tripId, companyId },
-          select: { id: true },
-        });
-        if (!trip) throw new NotFoundException('Linked trip not found in tenant');
-      }
-
-      const year = new Date().getUTCFullYear();
-      const prefix = `AFC-${year}-`;
-      const latest = await tx.afcftaComplianceRecord.findFirst({
-        where: { companyId, recordNumber: { startsWith: prefix } },
-        orderBy: { recordNumber: 'desc' },
-        select: { recordNumber: true },
-      });
-      const latestSeq = latest?.recordNumber
-        ? Number.parseInt(latest.recordNumber.slice(prefix.length), 10) || 0
-        : 0;
-      const recordNumber = `${prefix}${String(latestSeq + 1).padStart(4, '0')}`;
-
-      const row = await tx.afcftaComplianceRecord.create({
-        data: {
-          companyId,
-          recordNumber,
-          documentKind,
-          originRegime,
-          status: AfcftaComplianceStatus.PENDING,
-          originCountry,
-          destinationCountry,
-          corridorCode: dto.corridorCode?.trim() || null,
-          hsCode: dto.hsCode?.trim() || null,
-          certificateRef: dto.certificateRef?.trim() || null,
-          documentUrl: dto.documentUrl.trim(),
-          ruleOfOriginMet: dto.ruleOfOriginMet ?? eligibility.eligibleForPreference,
-          valueAddedPct: dto.valueAddedPct ?? null,
-          tariffStandardPct: dto.tariffStandardPct ?? null,
-          tariffPreferentialPct: dto.tariffPreferentialPct ?? null,
-          estimatedDutySaving: dto.estimatedDutySaving ?? null,
-          currency: (dto.currency || 'ZAR').toUpperCase(),
-          shipmentFileId: dto.shipmentFileId || null,
-          tripId: dto.tripId || null,
-          expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
-          notes: dto.notes?.trim() || null,
-          createdByUserId: actor?.id ?? null,
-        },
-      });
-
-      await this.outbox.enqueue(
-        tx,
-        companyId,
-        'afcfta.compliance.created',
-        {
-          id: row.id,
-          recordNumber: row.recordNumber,
-          originCountry: row.originCountry,
-          destinationCountry: row.destinationCountry,
-          originRegime: row.originRegime,
-          status: row.status,
-        },
-      );
-
-      return row;
-    });
+    }
+    if (!created) {
+      throw new ConflictException('Could not allocate a compliance record number. Please retry.');
+    }
 
     await this.audit.record({
       action: 'AFCFTA_COMPLIANCE_CREATED',
@@ -341,55 +373,73 @@ export class AfcftaComplianceService {
       );
     }
 
-    const created = await this.prisma.withTenant(companyId, async (tx) => {
-      const year = new Date().getUTCFullYear();
-      const prefix = `PWR-${year}-`;
-      const latest = await tx.powerOutageEvent.findFirst({
-        where: { companyId, eventCode: { startsWith: prefix } },
-        orderBy: { eventCode: 'desc' },
-        select: { eventCode: true },
-      });
-      const latestSeq = latest?.eventCode
-        ? Number.parseInt(latest.eventCode.slice(prefix.length), 10) || 0
-        : 0;
-      const eventCode = `${prefix}${String(latestSeq + 1).padStart(4, '0')}`;
+    let created: PowerOutageEvent | undefined;
+    for (let attempt = 1; attempt <= MAX_NUMBER_ATTEMPTS; attempt += 1) {
+      try {
+        created = await this.prisma.withTenant(companyId, async (tx) => {
+          const year = new Date().getUTCFullYear();
+          const prefix = `PWR-${year}-`;
+          const latest = await tx.powerOutageEvent.findFirst({
+            where: { companyId, eventCode: { startsWith: prefix } },
+            orderBy: { eventCode: 'desc' },
+            select: { eventCode: true },
+          });
+          const latestSeq = latest?.eventCode
+            ? Number.parseInt(latest.eventCode.slice(prefix.length), 10) || 0
+            : 0;
+          const eventCode = `${prefix}${String(latestSeq + 1).padStart(4, '0')}`;
 
-      const row = await tx.powerOutageEvent.create({
-        data: {
-          companyId,
-          eventCode,
-          siteName: dto.siteName.trim(),
-          borderPostCode: dto.borderPostCode?.trim() || null,
-          regionCountry: normalizeCountryCode(dto.regionCountry || 'ZA'),
-          utilityStage: dto.utilityStage?.trim() || null,
-          severity: dto.severity ?? PowerOutageSeverity.MODERATE,
-          status: PowerOutageStatus.ACTIVE,
-          backupPowerMode: dto.backupPowerMode || 'UPS',
-          offlineQueueFallback: dto.offlineQueueFallback ?? true,
-          affectedSystemsJson: dto.affectedSystems?.length ? dto.affectedSystems : undefined,
-          startTime: dto.startTime ? new Date(dto.startTime) : new Date(),
-          expectedRestoreAt: dto.expectedRestoreAt ? new Date(dto.expectedRestoreAt) : null,
-          description: dto.description?.trim() || null,
-          reportedByUserId: actor?.id ?? null,
-        },
-      });
+          const row = await tx.powerOutageEvent.create({
+            data: {
+              companyId,
+              eventCode,
+              siteName: dto.siteName.trim(),
+              borderPostCode: dto.borderPostCode?.trim() || null,
+              regionCountry: normalizeCountryCode(dto.regionCountry || 'ZA'),
+              utilityStage: dto.utilityStage?.trim() || null,
+              severity: dto.severity ?? PowerOutageSeverity.MODERATE,
+              status: PowerOutageStatus.ACTIVE,
+              backupPowerMode: dto.backupPowerMode || 'UPS',
+              offlineQueueFallback: dto.offlineQueueFallback ?? true,
+              affectedSystemsJson: dto.affectedSystems?.length ? dto.affectedSystems : undefined,
+              startTime: dto.startTime ? new Date(dto.startTime) : new Date(),
+              expectedRestoreAt: dto.expectedRestoreAt ? new Date(dto.expectedRestoreAt) : null,
+              description: dto.description?.trim() || null,
+              reportedByUserId: actor?.id ?? null,
+            },
+          });
 
-      await this.outbox.enqueue(
-        tx,
-        companyId,
-        'afcfta.outage.logged',
-        {
-          id: row.id,
-          eventCode: row.eventCode,
-          siteName: row.siteName,
-          severity: row.severity,
-          status: row.status,
-          offlineQueueFallback: row.offlineQueueFallback,
-        },
-      );
+          await this.outbox.enqueue(
+            tx,
+            companyId,
+            'afcfta.outage.logged',
+            {
+              id: row.id,
+              eventCode: row.eventCode,
+              siteName: row.siteName,
+              severity: row.severity,
+              status: row.status,
+              offlineQueueFallback: row.offlineQueueFallback,
+            },
+          );
 
-      return row;
-    });
+          return row;
+        });
+        break;
+      } catch (error: any) {
+        // Unique violation on (companyId, eventCode) — two outages logged at
+        // once computed the same latestSeq + 1. Recompute in a fresh
+        // transaction and retry; anything else is a real failure.
+        if (error?.code === 'P2002' && attempt < MAX_NUMBER_ATTEMPTS) continue;
+        if (error?.code === 'P2002') {
+          throw new ConflictException('Could not allocate an outage event code. Please retry.');
+        }
+        throw error;
+      }
+    }
+    if (!created) {
+      throw new ConflictException('Could not allocate an outage event code. Please retry.');
+    }
 
     await this.audit.record({
       action: 'POWER_OUTAGE_LOGGED',
