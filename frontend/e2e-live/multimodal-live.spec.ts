@@ -65,6 +65,22 @@ test.describe("Live Multimodal & Inland Waterway Switchboard E2E", () => {
     await createFuelPromise;
     await expect(page.getByText("SAPREF Durban Diesel Index").first()).toBeVisible({ timeout: 10000 });
 
+    // 2b. Record real Treasury FX Rate quote (ZAR -> EUR @ 0.052) in FX Parity Desk
+    await page.getByRole("button", { name: /Record FX Rate/i }).click();
+    await page.getByPlaceholder("Base Currency (ZAR)").fill("ZAR");
+    await page.getByPlaceholder("Quote Currency (EUR)").fill("EUR");
+    await page.getByPlaceholder("FX Rate (e.g. 0.052)").fill("0.052");
+    await page.getByPlaceholder("FX Source Label").fill("PG16 Live Treasury Quote");
+    const createFxPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes("/api/v1/multimodal/fx-rates") &&
+        res.request().method() === "POST" &&
+        res.status() === 201,
+    );
+    await page.getByRole("button", { name: "Save FX Rate", exact: true }).click();
+    await createFxPromise;
+    await expect(page.getByText(/1 ZAR = 0\.052000 EUR/i).first()).toBeVisible({ timeout: 10000 });
+
     // 3. Publish pre-wired inland waterway barge standby slot linked to ZA-NAT-CANAL
     await page.getByRole("button", { name: /Standby Corridors/i }).click();
     await page.getByRole("button", { name: /Publish Standby Corridor/i }).click();

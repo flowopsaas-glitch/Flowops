@@ -8,6 +8,7 @@ import {
 import {
   FreightMode,
   FuelIndexProvenance,
+  FxRateProvenance,
   IntermodalLegMode,
   IntermodalLegStatus,
   LoadType,
@@ -32,8 +33,10 @@ import {
   CreateWaterwayTerminalDto,
   ExecuteModalSwitchDto,
   RecordFuelIndexDto,
+  RecordFxRateDto,
   RollbackModalSwitchDto,
   SimulateModalSwitchDto,
+  SyncLiveFxRatesDto,
   UpdateStandbySlotStatusDto,
   UpdateWaterwayDepthDto,
 } from './dto/multimodal.dto';
@@ -43,6 +46,7 @@ import {
   defaultCo2PerTkm,
   evaluateModalSwitchReadiness,
   evaluateStandbyFuelAlerts,
+  resolveFxQuoteFromSnapshots,
 } from './multimodal-switch.rules';
 
 export interface MultimodalActor {
@@ -385,6 +389,182 @@ export class MultimodalService {
     };
   }
 
+  // ── Live & Treasury FX parity rates ──────────────────────────────────────
+
+  async listFxRates(companyId: string, limit = 40) {
+    const take = Math.min(200, Math.max(1, limit));
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.fxRateSnapshot.findMany({
+        where: { companyId },
+        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+        take,
+      }),
+    );
+  }
+
+  async recordFxRate(
+    companyId: string,
+    dto: RecordFxRateDto,
+    actor: MultimodalActor,
+  ) {
+    const baseCurrency = dto.baseCurrency.trim().toUpperCase();
+    const quoteCurrency = dto.quoteCurrency.trim().toUpperCase();
+    if (!/^[A-Z]{3,6}$/.test(baseCurrency) || !/^[A-Z]{3,6}$/.test(quoteCurrency)) {
+      throw new BadRequestException('Currencies must be valid ISO-4217 codes (e.g. ZAR, EUR, USD).');
+    }
+    if (baseCurrency === quoteCurrency) {
+      throw new BadRequestException('baseCurrency and quoteCurrency must differ.');
+    }
+    const effectiveAt = dto.effectiveAt ? new Date(dto.effectiveAt) : new Date();
+    if (Number.isNaN(effectiveAt.getTime())) {
+      throw new BadRequestException('Invalid effectiveAt timestamp');
+    }
+    const expiresAt = dto.expiresAt ? new Date(dto.expiresAt) : null;
+    if (expiresAt && Number.isNaN(expiresAt.getTime())) {
+      throw new BadRequestException('Invalid expiresAt timestamp');
+    }
+
+    const row = await this.prisma.withTenant(companyId, (tx) =>
+      tx.fxRateSnapshot.create({
+        data: {
+          companyId,
+          baseCurrency,
+          quoteCurrency,
+          rate: Number(dto.rate.toFixed(6)),
+          provenance: dto.provenance ?? FxRateProvenance.TENANT_OBSERVED,
+          sourceLabel: dto.sourceLabel.trim(),
+          effectiveAt,
+          expiresAt,
+          recordedByUserId: this.actorId(actor),
+        },
+      }),
+    );
+
+    await this.bestEffortAudit(
+      companyId,
+      actor,
+      'multimodal.fx_rate.recorded',
+      'fx_rate_snapshot',
+      row.id,
+      `${row.baseCurrency}/${row.quoteCurrency}`,
+      { rate: row.rate, provenance: row.provenance, sourceLabel: row.sourceLabel },
+    );
+
+    return row;
+  }
+
+  async syncLiveFxRates(
+    companyId: string,
+    dto: SyncLiveFxRatesDto,
+    actor: MultimodalActor,
+  ) {
+    const baseCurrency = (dto.baseCurrency ?? 'EUR').trim().toUpperCase();
+    const requested = (
+      dto.currencies?.length
+        ? dto.currencies
+        : ['ZAR', 'USD', 'EUR', 'GBP', 'KES', 'ZMW', 'MZN', 'NAD', 'BWP']
+    )
+      .map((c) => c.trim().toUpperCase())
+      .filter((c) => /^[A-Z]{3,6}$/.test(c) && c !== baseCurrency);
+    const symbols = [...new Set(requested)];
+    if (symbols.length === 0) {
+      throw new BadRequestException('Specify at least one target currency distinct from baseCurrency.');
+    }
+
+    const url = `https://api.frankfurter.dev/v1/latest?base=${encodeURIComponent(baseCurrency)}&symbols=${encodeURIComponent(symbols.join(','))}`;
+    let payload: { base?: string; date?: string; rates?: Record<string, number> } | null = null;
+    try {
+      // HTTP happens OUTSIDE any DB transaction so network latency never pins a pool connection.
+      const res = await fetch(url, {
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) {
+        return {
+          syncedCount: 0,
+          provider: 'ECB / Frankfurter (api.frankfurter.dev)',
+          degraded: true,
+          reason: `Live ECB FX feed returned HTTP ${res.status} — retaining stored tenant/treasury FX snapshots.`,
+          baseCurrency,
+          effectiveDate: null,
+          rates: [],
+        };
+      }
+      payload = (await res.json()) as { base?: string; date?: string; rates?: Record<string, number> };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Live ECB FX feed unavailable for ${companyId}: ${msg}`);
+      return {
+        syncedCount: 0,
+        provider: 'ECB / Frankfurter (api.frankfurter.dev)',
+        degraded: true,
+        reason: 'Live ECB FX feed unreachable — retaining stored tenant/treasury FX snapshots or manual input.',
+        baseCurrency,
+        effectiveDate: null,
+        rates: [],
+      };
+    }
+
+    const validEntries = Object.entries(payload?.rates ?? {}).filter(
+      ([code, value]) =>
+        code !== baseCurrency && typeof value === 'number' && Number.isFinite(value) && value > 0,
+    );
+    if (validEntries.length === 0) {
+      return {
+        syncedCount: 0,
+        provider: 'ECB / Frankfurter (api.frankfurter.dev)',
+        degraded: true,
+        reason: 'Live ECB FX feed returned no usable currency pairs — retaining stored FX snapshots.',
+        baseCurrency,
+        effectiveDate: payload?.date ?? null,
+        rates: [],
+      };
+    }
+
+    const effectiveAt = payload?.date ? new Date(`${payload.date}T16:00:00Z`) : new Date();
+    const validEff = Number.isNaN(effectiveAt.getTime()) ? new Date() : effectiveAt;
+
+    const created = await this.prisma.withTenant(companyId, async (tx) => {
+      const out = [];
+      for (const [quote, rate] of validEntries) {
+        const snap = await tx.fxRateSnapshot.create({
+          data: {
+            companyId,
+            baseCurrency,
+            quoteCurrency: quote.toUpperCase(),
+            rate: Number(rate.toFixed(6)),
+            provenance: FxRateProvenance.LIVE_ECB_FEED,
+            sourceLabel: `ECB / Frankfurter (${payload?.date ?? 'latest'})`,
+            effectiveAt: validEff,
+            recordedByUserId: this.actorId(actor),
+          },
+        });
+        out.push(snap);
+      }
+      return out;
+    });
+
+    await this.bestEffortAudit(
+      companyId,
+      actor,
+      'multimodal.fx_rate.synced',
+      'fx_rate_snapshot',
+      baseCurrency,
+      `ECB ${baseCurrency} basket`,
+      { syncedCount: created.length, effectiveDate: payload?.date ?? null },
+    );
+
+    return {
+      syncedCount: created.length,
+      provider: 'ECB / Frankfurter (api.frankfurter.dev)',
+      degraded: false,
+      reason: null,
+      baseCurrency,
+      effectiveDate: payload?.date ?? validEff.toISOString(),
+      rates: created,
+    };
+  }
+
   // ── Pre-wired standby modal capacity slots ───────────────────────────────
 
   async listStandbySlots(companyId: string) {
@@ -656,13 +836,20 @@ export class MultimodalService {
   }
 
   async getOverview(companyId: string) {
-    const [terminals, fuelIndices, slots, switches, targets] = await Promise.all([
+    const [terminals, fuelIndices, fxRates, slots, switches, targets, company] = await Promise.all([
       this.listWaterwayTerminals(companyId),
       this.listFuelIndices(companyId, 20),
+      this.listFxRates(companyId, 40),
       this.listStandbySlots(companyId),
       this.listSwitches(companyId, 25),
       this.listEligibleTargets(companyId),
+      this.prisma.withTenant(companyId, (tx) =>
+        tx.company.findFirst({ where: { id: companyId }, select: { currency: true } }),
+      ),
     ]);
+
+    const savingsCurrency = (company?.currency ?? 'ZAR').trim().toUpperCase();
+    const now = new Date();
 
     const latestDiesel = fuelIndices.find(
       (f) => f.fuelType === PropulsionFuelSource.DIESEL,
@@ -682,6 +869,23 @@ export class MultimodalService {
       (s) => s.status === ModalSwitchStatus.EXECUTED,
     );
 
+    let totalProjectedSavings = 0;
+    let unconvertedSavingsCount = 0;
+    for (const s of executedSwitches) {
+      const amount = Number(s.netSavingsAmount || 0);
+      const cur = (s.costCurrency || savingsCurrency).trim().toUpperCase();
+      if (cur === savingsCurrency) {
+        totalProjectedSavings += amount;
+      } else {
+        const fx = resolveFxQuoteFromSnapshots(cur, savingsCurrency, fxRates, now);
+        if (fx) {
+          totalProjectedSavings += amount * fx.rate;
+        } else {
+          unconvertedSavingsCount++;
+        }
+      }
+    }
+
     const kpis = {
       activeStandbySlots: slots.filter((s) => s.status === StandbySlotStatus.ACTIVE).length,
       availableStandbyTeu: slots
@@ -697,11 +901,9 @@ export class MultimodalService {
       latestElectricityShockPct: latestElectric?.shockDeltaPct ?? null,
       triggeredAutoSwitchCount: fuelAlerts.length,
       executedSwitchCount: executedSwitches.length,
-      totalProjectedSavings: Number(
-        executedSwitches
-          .reduce((acc, s) => acc + Number(s.netSavingsAmount || 0), 0)
-          .toFixed(2),
-      ),
+      totalProjectedSavings: Number(totalProjectedSavings.toFixed(2)),
+      savingsCurrency,
+      unconvertedSavingsCount,
       totalCo2SavedKg: Number(
         executedSwitches
           .reduce((acc, s) => acc + Number(s.co2DeltaKg || 0), 0)
@@ -713,6 +915,7 @@ export class MultimodalService {
       kpis,
       waterwayTerminals: terminals,
       fuelIndices,
+      fxRates,
       standbySlots: slots,
       fuelAlerts,
       recentSwitches: switches,
@@ -959,6 +1162,12 @@ export class MultimodalService {
           dieselExposureReductionPct: outcome.dieselExposureReductionPct,
           co2DeltaKg: outcome.co2DeltaKg,
           costCurrency: slot.currency,
+          baselineCurrency: outcome.fxParity.baseCurrency,
+          baselineCostNative: outcome.fxParity.baselineCostNative,
+          fxRateApplied: outcome.fxParity.rate,
+          fxRateProvenance: outcome.fxParity.provenance,
+          fxSourceLabel: outcome.fxParity.sourceLabel,
+          fxEffectiveAt: outcome.fxParity.effectiveAt,
           drayageWindowStart: outcome.drayageWindowStart,
           drayageWindowEnd: outcome.drayageWindowEnd,
           createdIntermodalLegId,
@@ -988,6 +1197,10 @@ export class MultimodalService {
         toPropulsion: order.toPropulsion,
         standbySlotCode: slot.code,
         netSavingsAmount: order.netSavingsAmount,
+        costCurrency: order.costCurrency,
+        baselineCurrency: order.baselineCurrency,
+        fxRateApplied: order.fxRateApplied,
+        fxRateProvenance: order.fxRateProvenance,
         dieselExposureReductionPct: order.dieselExposureReductionPct,
         co2DeltaKg: order.co2DeltaKg,
         drayageWindowStart: order.drayageWindowStart,
@@ -1297,9 +1510,9 @@ export class MultimodalService {
     if (!slot) throw new NotFoundException('Standby modal slot not found');
 
     const cargo = await this.resolveCargoInsideTx(tx, companyId, dto);
-
+    const now = new Date();
     const corridorHints = [slot.railCorridorCode, slot.code, slot.waterwayTerminal?.code];
-    const [latestDiesel, latestElec] = await Promise.all([
+    const [latestDiesel, latestElec, fxSnapshots] = await Promise.all([
       this.findPreferredFuelIndex(tx, companyId, [PropulsionFuelSource.DIESEL], corridorHints),
       this.findPreferredFuelIndex(
         tx,
@@ -1307,7 +1520,25 @@ export class MultimodalService {
         [PropulsionFuelSource.ELECTRIC_GRID, PropulsionFuelSource.ELECTRIC_RENEWABLE],
         corridorHints,
       ),
+      tx.fxRateSnapshot.findMany({
+        where: { companyId },
+        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+        take: 100,
+      }),
     ]);
+
+    const effectiveBaselineCurrency = (
+      dto.baselineCurrencyOverride?.trim() ||
+      cargo.baselineCurrency ||
+      slot.currency
+    ).toUpperCase();
+    const fxQuote = resolveFxQuoteFromSnapshots(
+      effectiveBaselineCurrency,
+      slot.currency,
+      fxSnapshots,
+      now,
+      dto.fxRateOverride,
+    );
 
     const dieselShockPct =
       dto.fuelShockPctOverride ??
@@ -1328,14 +1559,14 @@ export class MultimodalService {
         : 0);
 
     const outcome = evaluateModalSwitchReadiness({
-      now: new Date(),
+      now,
       cargo: {
         targetReference: cargo.targetReference,
         currentStatus: cargo.currentStatus,
         fromMode: cargo.fromMode,
         fromPropulsion: cargo.fromPropulsion,
         baselineFreightCost: cargo.baselineFreightCost,
-        baselineCurrency: cargo.baselineCurrency,
+        baselineCurrency: effectiveBaselineCurrency,
         fromFuelComponentRatio: DEFAULT_FUEL_RATIO_BY_MODE[cargo.fromMode],
         fromCo2GramsPerTonneKm: defaultCo2PerTkm(
           cargo.fromMode,
@@ -1354,12 +1585,17 @@ export class MultimodalService {
       dieselShockPct,
       electricityShockPct,
       fuelProvenance: latestDiesel?.provenance ?? null,
+      fxQuote,
+      fxSpotOverride: dto.fxRateOverride,
       forceCutoffOverride: dto.forceCutoffOverride,
       forceUnfavorableEconomics: dto.forceUnfavorableEconomics,
     });
 
     return {
-      cargo,
+      cargo: {
+        ...cargo,
+        baselineCurrency: outcome.fxParity.baseCurrency,
+      },
       slot,
       waterwayTerminal: slot.waterwayTerminal,
       dieselShockPct,

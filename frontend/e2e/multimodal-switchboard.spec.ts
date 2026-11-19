@@ -282,6 +282,35 @@ async function setupMockedMultimodal(page: Page) {
       };
       return fulfillJson(route, { order, evaluation: { canExecute: true } }, 201);
     }
+    if (pathname === "/multimodal/fx-rates" && req.method() === "POST") {
+      const body = JSON.parse(req.postData() ?? "{}");
+      const snap = {
+        id: "fx-snap-1",
+        baseCurrency: String(body.baseCurrency ?? "ZAR").toUpperCase(),
+        quoteCurrency: String(body.quoteCurrency ?? "EUR").toUpperCase(),
+        rate: Number(body.rate ?? 0.052),
+        provenance: body.provenance ?? "TREASURY_CONTRACT",
+        sourceLabel: body.sourceLabel ?? "RMB Desk",
+        effectiveAt: "2026-11-19T10:00:00.000Z",
+        expiresAt: null,
+      };
+      overview = {
+        ...overview,
+        fxRates: [snap, ...(overview.fxRates ?? [])],
+      };
+      return fulfillJson(route, snap, 201);
+    }
+    if (pathname === "/multimodal/fx-rates/sync" && req.method() === "POST") {
+      return fulfillJson(route, {
+        syncedCount: 0,
+        provider: "ECB / Frankfurter (api.frankfurter.dev)",
+        degraded: true,
+        reason: "Offline fallback",
+        baseCurrency: "EUR",
+        effectiveDate: null,
+        rates: [],
+      });
+    }
     if (pathname === "/multimodal/switches/sw-1/rollback" && req.method() === "POST") {
       const rolled: ModalSwitchOrder = {
         ...overview.recentSwitches[0],
@@ -329,6 +358,12 @@ test.describe("Multimodal Switchboard UI (mocked API)", () => {
     await page.getByRole("button", { name: /Publish Standby Corridor/i }).click();
     await expect(page.getByPlaceholder("Currency (e.g. EUR, ZAR)")).toBeVisible();
     await expect(page.getByPlaceholder("Required Draft (m)")).toBeVisible();
+
+    await page.getByRole("button", { name: /Fuel & Grid Telemetry/i }).click();
+    await page.getByRole("button", { name: /Record FX Rate/i }).click();
+    await page.getByPlaceholder("FX Rate (e.g. 0.052)").fill("0.052");
+    await page.getByRole("button", { name: "Save FX Rate", exact: true }).click();
+    await expect(page.getByText(/1 ZAR = 0\.052000 EUR/i).first()).toBeVisible();
 
     await page.getByRole("button", { name: /1-Click Switchboard/i }).click();
     await page.getByRole("button", { name: /Rollback Switch/i }).click();

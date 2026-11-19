@@ -15,12 +15,14 @@ import { CustomsEdiTransportFactory } from './customs-edi/customs-edi-transport.
  * paths keep the declaration honest and explain the next step.
  */
 /**
- * Advisory-lock namespace for SAD submission. Two intents share the 64190x
- * block with invoice numbering (`charges`, `invoices` both use 641902); this
- * one keys on the declaration id, so two different declarations never
- * serialise against each other.
+ * Advisory-lock namespace for SAD submission: 641905 (in the 64190x block
+ * shared with invoice numbering in `charges` / `invoices` = 641902). Keyed on
+ * the declaration id so two different declarations never serialise against
+ * each other. Written as an int4 SQL literal (`641905`) rather than an
+ * interpolated JS number because Prisma binds numeric parameters without a
+ * cast as `int8`/`bigint`, and Postgres has no `pg_advisory_xact_lock(bigint,
+ * integer)` overload.
  */
-const SUBMIT_LOCK_NAMESPACE = 641905;
 
 @Injectable()
 export class CustomsDeclarationService {
@@ -146,7 +148,8 @@ export class CustomsDeclarationService {
     // a transaction across an HTTP request to SARS would tie up a pooled
     // connection for the duration.
     const inFlight = await this.prisma.withTenant(companyId, async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SUBMIT_LOCK_NAMESPACE}, hashtext(${id}))`;
+      // Namespace 641905 (int4 SQL literal matches pg_advisory_xact_lock(int4, int4))
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(641905, hashtext(${id}))`;
 
       const d = await tx.customsDeclaration.findFirst({ where: { id, companyId } });
       if (!d) throw new NotFoundException('Declaration not found');

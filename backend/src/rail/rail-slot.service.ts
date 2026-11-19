@@ -128,15 +128,16 @@ export class RailSlotService {
    * Rows with a NULL network are still offered: those predate networks, and
    * excluding them would empty the catalogue for everyone.
    */
-  private async corridors(companyId?: string): Promise<ReferenceView[]> {
-    const where = await this.networks.scopeFor(companyId, { isActive: true });
-    const rows = await this.prisma.railCorridorNode.findMany({ where, orderBy: { sortOrder: 'asc' } });
+  private async corridors(companyId?: string, tx?: Prisma.TransactionClient): Promise<ReferenceView[]> {
+    const db = tx ?? this.prisma;
+    const where = await this.networks.scopeFor(companyId, { isActive: true }, tx);
+    const rows = await db.railCorridorNode.findMany({ where, orderBy: { sortOrder: 'asc' } });
     // Serve the catalog ONLY when the table is unseeded, for the same reason
     // as the weighbridge: falling back whenever this network has no corridors
     // would hand a tenant the whole catalog — and the gauge and axle-load
     // limits in it — the moment another network seeded the table.
     if (!rows.length) {
-      const seeded = await this.prisma.railCorridorNode.count({ where: { isActive: true } });
+      const seeded = await db.railCorridorNode.count({ where: { isActive: true } });
       if (seeded > 0) return [];
     }
     return rows.length ? rows.map((r) => this.toView(r)) : CORRIDOR_CATALOG.map((c) => this.toView(c, true));
@@ -148,8 +149,9 @@ export class RailSlotService {
   }
 
   /** Yards genuinely are platform data: rail_yard_specs has neither a companyId nor a networkId. */
-  private async yards(): Promise<ReferenceView[]> {
-    const rows = await this.prisma.railYardSpec.findMany({ where: { isActive: true }, orderBy: { name: 'asc' } });
+  private async yards(tx?: Prisma.TransactionClient): Promise<ReferenceView[]> {
+    const db = tx ?? this.prisma;
+    const rows = await db.railYardSpec.findMany({ where: { isActive: true }, orderBy: { name: 'asc' } });
     return rows.length ? rows.map((r) => this.toView(r)) : YARD_CATALOG.map((y) => this.toView(y, true));
   }
 
@@ -173,16 +175,20 @@ export class RailSlotService {
     };
   }
 
-  private async corridorOrThrow(code: string, companyId?: string): Promise<ReferenceView> {
-    const corridor = (await this.corridors(companyId)).find((c) => c.code === code);
+  private async corridorOrThrow(code: string, companyId?: string, tx?: Prisma.TransactionClient): Promise<ReferenceView> {
+    const corridor = (await this.corridors(companyId, tx)).find((c) => c.code === code);
     if (!corridor) throw new BadRequestException(`Unknown corridor "${code}". Use a code from the corridor catalog (e.g. COR-ORE).`);
     return corridor;
   }
 
-  private async assertYardCodes(...codes: Array<string | undefined | null>): Promise<void> {
-    const given = codes.filter((c): c is string => !!c);
+  private async assertYardCodes(
+    originYardCode: string | undefined | null,
+    destinationYardCode: string | undefined | null,
+    tx?: Prisma.TransactionClient,
+  ): Promise<void> {
+    const given = [originYardCode, destinationYardCode].filter((c): c is string => !!c);
     if (!given.length) return;
-    const yards = await this.yards();
+    const yards = await this.yards(tx);
     if (!yards.length) throw new BadRequestException('No transfer-yard reference data is loaded, so a yard code cannot be validated. Use the origin / destination name fields instead.');
     for (const c of given) if (!yards.some((y) => y.code === c)) throw new BadRequestException(`Unknown yard code "${c}".`);
   }
@@ -437,8 +443,8 @@ export class RailSlotService {
     const updated = await this.prisma.withTenant(companyId, async (tx) => {
       const app = await this.getOrThrow(companyId, id, tx);
       if (app.status !== 'DRAFT') throw new BadRequestException(`Only a DRAFT application can be edited (this one is ${app.status}).`);
-      if (dto.corridorCode) await this.corridorOrThrow(dto.corridorCode, companyId);
-      await this.assertYardCodes(dto.originYardCode, dto.destinationYardCode);
+      if (dto.corridorCode) await this.corridorOrThrow(dto.corridorCode, companyId, tx);
+      await this.assertYardCodes(dto.originYardCode, dto.destinationYardCode, tx);
       const from = dto.requestedFrom ? (this.toDate(dto.requestedFrom, 'requestedFrom') as Date) : app.requestedFrom;
       const until = dto.requestedUntil ? (this.toDate(dto.requestedUntil, 'requestedUntil') as Date) : app.requestedUntil;
       this.assertWindow(from, until);
@@ -988,7 +994,7 @@ export class RailSlotService {
         const app = await this.getOrThrow(companyId, id, tx);
         if (app.status !== 'ALLOCATED') throw new BadRequestException(`A consignment can only be linked to an ALLOCATED application (this one is ${app.status}).`);
         const { consignment, subjects } = await this.consignmentSubjects(companyId, dto.consignmentId, tx);
-        const corridor = (await this.corridors(companyId)).find((c) => c.code === app.corridorCode);
+        const corridor = (await this.corridors(companyId, tx)).find((c) => c.code === app.corridorCode);
         const envelope = checkEnvelope(corridor, subjects);
         if (envelope.status === 'INCOMPATIBLE') {
           throw new BadRequestException(`Consignment ${consignment.consignmentNumber} is not compatible with the ${corridor?.name ?? app.corridorCode} corridor: ${envelope.violations.map((v) => v.message).join(' ')}`);

@@ -864,3 +864,124 @@ export class SampleService {
   );
   assert.deepEqual(bogus, [], 'a Map is not a Prisma delegate');
 });
+
+// ── Security #592: Rule B receiver parity & tenant-model companyId early-exit ──
+
+test('Rule B rejects a tenant-bound helper whose client defaults to this.prisma even with companyId in where', () => {
+  // The exact Issue #592 acceptance mutation shape: a helper called from
+  // inside withTenant whose receiver defaults to `= this.prisma` and whose
+  // WHERE filters `{ id, companyId }` on a real tenant model (`disbursement`).
+  // Neither Rule B nor the `where && /companyId/` early-exit may waive it.
+  const result = auditSnippet(`
+import { Prisma, PrismaService } from '../prisma/prisma.service';
+
+export class SampleService {
+  async settle(companyId: string, id: string) {
+    return this.prisma.withTenant(companyId, async (tx) => {
+      return this.refuseStaleTransition(companyId, id, tx);
+    });
+  }
+
+  private async refuseStaleTransition(
+    companyId: string,
+    id: string,
+    client: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
+    return client.disbursement.findFirst({ where: { id, companyId } });
+  }
+}
+  `);
+
+  const finding = result.findings.find(
+    (f) => f.method === 'refuseStaleTransition' && f.model === 'disbursement',
+  );
+  assert.ok(finding, 'disbursement.findFirst on client = this.prisma must not be hidden by early-exit');
+  assert.notEqual(finding.class, 'rls-protected');
+  assert.equal(finding.class, 'tenant-in-method');
+});
+
+test('Rule B rejects a fallback receiver (`const db = tx ?? this.prisma`) inside a withTenant helper', () => {
+  const result = auditSnippet(`
+import { Prisma } from '@prisma/client';
+
+export class SampleService {
+  async run(companyId: string) {
+    return this.prisma.withTenant(companyId, (tx) => this.corridors(companyId, tx));
+  }
+
+  private async corridors(companyId?: string, tx?: Prisma.TransactionClient) {
+    const db = tx ?? this.prisma;
+    return db.railCorridorNode.count({ where: { isActive: true } });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.method === 'corridors' && f.model === 'railCorridorNode');
+  assert.ok(finding, 'expected railCorridorNode.count finding');
+  assert.notEqual(finding.class, 'rls-protected');
+});
+
+test('Rule B does not mark bare this.prisma calls inside a tx-accepting helper as rls-protected', () => {
+  const result = auditSnippet(`
+import { Prisma } from '@prisma/client';
+
+export class SampleService {
+  async calculate(companyId: string, dto: any) {
+    return this.prisma.withTenant(companyId, (tx) => this.build(companyId, dto, tx));
+  }
+
+  private async build(companyId: string, dto: any, db: Prisma.TransactionClient) {
+    await db.railConsignment.findFirst({ where: { id: dto.id, companyId } });
+    return this.prisma.railTariffSchedule.findMany({ where: { isActive: true } });
+  }
+}
+  `);
+
+  const bareSchedule = result.findings.find((f) => f.model === 'railTariffSchedule');
+  assert.ok(bareSchedule, 'expected bare this.prisma.railTariffSchedule.findMany to be reported');
+  assert.notEqual(bareSchedule.class, 'rls-protected');
+
+  const boundConsignment = result.findings.find((f) => f.model === 'railConsignment');
+  assert.ok(boundConsignment, 'expected db.railConsignment.findFirst to be reported');
+  assert.equal(boundConsignment.class, 'rls-protected');
+});
+
+test('Rule B disqualifies a helper when another caller in the file passes this.prisma', () => {
+  const result = auditSnippet(`
+import { Prisma, PrismaService } from '../prisma/prisma.service';
+
+export class SampleService {
+  async safe(companyId: string, id: string) {
+    return this.prisma.withTenant(companyId, (tx) => this.helper(companyId, id, tx));
+  }
+  async unsafe(companyId: string, id: string) {
+    return this.helper(companyId, id, this.prisma);
+  }
+  private async helper(companyId: string, id: string, db: Prisma.TransactionClient | PrismaService) {
+    return db.disbursement.findFirst({ where: { id, companyId } });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.method === 'helper' && f.model === 'disbursement');
+  assert.ok(finding, 'expected disbursement.findFirst finding');
+  assert.notEqual(finding.class, 'rls-protected');
+  assert.equal(finding.class, 'tenant-in-method');
+});
+
+test('comments with unmatched closing parentheses do not terminate a withTenant span early', () => {
+  const result = auditSnippet(`
+export class SampleService {
+  async create(companyId: string, id: string) {
+    return this.prisma.withTenant(companyId, async (tx) => {
+      // Half-open interval: [start, end) has an unmatched closing paren in a comment
+      return tx.waybill.update({ where: { id }, data: { status: 'SENT' } });
+    });
+  }
+}
+  `);
+
+  const finding = result.findings.find((f) => f.model === 'waybill');
+  assert.ok(finding, 'expected waybill.update finding');
+  assert.equal(finding.class, 'rls-protected');
+});

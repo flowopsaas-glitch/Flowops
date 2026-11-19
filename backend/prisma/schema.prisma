@@ -311,6 +311,7 @@ model Company {
   // Inland waterways, fuel-price telemetry & fast multimodal mode switching
   waterwayTerminals          WaterwayTerminal[]
   fuelPriceIndices           FuelPriceIndex[]
+  fxRateSnapshots            FxRateSnapshot[]
   standbyModalSlots          StandbyModalSlot[]
   modalSwitchOrders          ModalSwitchOrder[]
 }
@@ -8014,6 +8015,13 @@ enum FuelIndexProvenance {
   EXTERNAL_FEED
 }
 
+enum FxRateProvenance {
+  LIVE_ECB_FEED
+  TREASURY_CONTRACT
+  TENANT_OBSERVED
+  REFERENCE_BENCHMARK
+}
+
 enum StandbySlotStatus {
   ACTIVE
   EXHAUSTED
@@ -8178,6 +8186,12 @@ model ModalSwitchOrder {
   dieselExposureReductionPct  Float
   co2DeltaKg                  Float
   costCurrency                String                @default("ZAR")
+  baselineCurrency            String?
+  baselineCostNative          Float?
+  fxRateApplied               Float?
+  fxRateProvenance            String?
+  fxSourceLabel               String?
+  fxEffectiveAt               DateTime?
   drayageWindowStart          DateTime?
   drayageWindowEnd            DateTime?
   createdIntermodalLegId      String?
@@ -8199,5 +8213,29 @@ model ModalSwitchOrder {
   @@index([companyId, targetKind, targetId])
   @@index([companyId, status, executedAt])
   @@map("modal_switches")
+}
+
+/// Provenance-tagged FX spot/forward snapshot so cross-currency multimodal
+/// switch arbitrage compares cargo baselines against standby slots in one
+/// currency without ever subtracting un-converted values.
+model FxRateSnapshot {
+  id               String           @id @default(cuid())
+  companyId        String
+  company          Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  baseCurrency     String
+  quoteCurrency    String
+  rate             Float
+  provenance       FxRateProvenance @default(TENANT_OBSERVED)
+  sourceLabel      String
+  effectiveAt      DateTime         @default(now())
+  expiresAt        DateTime?
+  recordedByUserId String?
+
+  createdAt        DateTime         @default(now())
+
+  @@index([companyId, baseCurrency, quoteCurrency, effectiveAt], map: "fx_rate_snapshots_tenant_pair_eff_idx")
+  @@index([companyId, effectiveAt])
+  @@map("fx_rate_snapshots")
 }
 

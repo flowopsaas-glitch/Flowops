@@ -297,3 +297,107 @@ describe('void-returning SQL calls never use $queryRaw', () => {
     );
   });
 });
+
+function extractExecuteRawTemplates(content) {
+  const results = [];
+  const prefix = /\$executeRaw`/g;
+  let m;
+  while ((m = prefix.exec(content)) !== null) {
+    let i = m.index + m[0].length;
+    const chunks = [];
+    const exprs = [];
+    let chunkStart = i;
+    while (i < content.length) {
+      if (content[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (content[i] === '`') {
+        chunks.push(content.slice(chunkStart, i));
+        break;
+      }
+      if (content[i] === '$' && content[i + 1] === '{') {
+        chunks.push(content.slice(chunkStart, i));
+        i += 2;
+        const exprStart = i;
+        let braceDepth = 1;
+        while (i < content.length && braceDepth > 0) {
+          if (content[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (content[i] === '`') {
+            // Skip nested template literal inside ${...}
+            i += 1;
+            while (i < content.length && content[i] !== '`') {
+              if (content[i] === '\\') i += 2;
+              else i += 1;
+            }
+          } else if (content[i] === "'" || content[i] === '"') {
+            const q = content[i];
+            i += 1;
+            while (i < content.length && content[i] !== q) {
+              if (content[i] === '\\') i += 2;
+              else i += 1;
+            }
+          } else if (content[i] === '{') {
+            braceDepth += 1;
+          } else if (content[i] === '}') {
+            braceDepth -= 1;
+            if (braceDepth === 0) {
+              exprs.push(content.slice(exprStart, i));
+              i += 1;
+              chunkStart = i;
+              break;
+            }
+          }
+          i += 1;
+        }
+        continue;
+      }
+      i += 1;
+    }
+    const sql = chunks.reduce((acc, part, idx) => (idx === 0 ? part : `${acc}$${idx}${part}`), '');
+    if (/pg_advisory_(?:xact_)?lock/i.test(sql)) {
+      results.push({ sql, exprs });
+    }
+  }
+  return results;
+}
+
+describe('every production pg_advisory_xact_lock executes cleanly on real PostgreSQL', () => {
+  test('all production $executeRaw advisory locks resolve valid Postgres overloads (no bigint vs int4 mismatch)', async () => {
+    const srcRoot = join(HERE, '..', 'src');
+    const lockCalls = [];
+    for (const file of walkTs(srcRoot)) {
+      const content = readFileSync(file, 'utf8');
+      for (const extracted of extractExecuteRawTemplates(content)) {
+        lockCalls.push({ file, ...extracted });
+      }
+    }
+    assert.ok(lockCalls.length >= 9, `expected at least 9 production advisory lock sites, found ${lockCalls.length}`);
+
+    for (const { file, sql, exprs } of lockCalls) {
+      // Guard specifically against Prisma's int8/bigint trap on 2-arg pg_advisory_xact_lock:
+      // if an interpolation is passed outside hashtext(...)/CAST(...), simulate Prisma binding
+      // numeric constants as int8 (`1n`) so Postgres fails with 42883 just as in production.
+      const params = exprs.map((expr) => {
+        if (/NAMESPACE|LOCK_ID|\b\d+\b/i.test(expr) && !/hashtext/i.test(expr)) {
+          return BigInt(641905);
+        }
+        return `pglite-lock-${expr.replace(/[^a-zA-Z0-9_-]/g, '') || 'val'}`;
+      });
+
+      await begin();
+      try {
+        await db.query(sql, params);
+      } catch (err) {
+        assert.fail(
+          `Advisory lock in ${file} failed on real PostgreSQL:\nSQL: ${sql}\nParams: ${JSON.stringify(params.map(String))}\nError: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        await end('ROLLBACK');
+      }
+    }
+  });
+});
