@@ -123,7 +123,7 @@ test.describe("DriverChatPage — offline queue, reconnect flush, and follow-up"
   test("queues offline message with journey stage, flushes FIFO on reconnect, and persists follow-up", async ({
     page,
     context,
-  }) => {
+  }, testInfo) => {
     const { postedKeys } = await setupDriverChatMocks(page);
 
     await page.goto("/driver-chat");
@@ -140,7 +140,15 @@ test.describe("DriverChatPage — offline queue, reconnect flush, and follow-up"
     await expect(page.getByText("Proceed to customs lane 2")).toBeVisible();
     await expect(page.getByText("PENDING SYNC")).toBeVisible();
     await expect(page.getByText("Stage: border-crossing-3")).toBeVisible();
-    await expect(page.getByText("1 queued")).toBeVisible();
+
+    if (testInfo.project.name === "mobile") {
+      await page.getByRole("button", { name: "Drivers" }).click();
+      await expect(page.getByText("1 queued")).toBeVisible();
+      await page.getByText("Thabo Mokoena").click();
+      await expect(page.getByText("Proceed to customs lane 2")).toBeVisible();
+    } else {
+      await expect(page.getByText("1 queued")).toBeVisible();
+    }
 
     const storedOutbox = await page.evaluate(() => localStorage.getItem("flowops-chat-outbox"));
     expect(storedOutbox).toContain("Proceed to customs lane 2");
