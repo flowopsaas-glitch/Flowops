@@ -99,7 +99,13 @@ describe("TrackingPage", () => {
 
     renderTracking();
     expect(await screen.findByText("FO-12345")).toBeInTheDocument();
-    expect(refresh).toBeDefined();
+    // The 60s auto-refresh interval is registered by an effect that depends on
+    // `data`, so it is NOT guaranteed to have run by the time the record is on
+    // screen: `findByText` resolves from the commit that rendered the data, and
+    // under CPU contention (CI) the assertion could win the race. That made this
+    // test fail intermittently on `main` with `refresh` undefined — a flake in
+    // the assertion, not in the component. Waiting for the effect is the fix.
+    await waitFor(() => expect(refresh).toBeDefined());
 
     fetchMock.mockRejectedValueOnce(new Error("Network Error"));
     await act(async () => {
