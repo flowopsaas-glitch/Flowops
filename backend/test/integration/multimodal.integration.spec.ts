@@ -259,7 +259,6 @@ describe('MultimodalService (PostgreSQL)', () => {
         grossWeightKg: 20000,
         charges: {
           create: {
-            companyId: tenantA.companyId,
             description: 'Road linehaul ZAR',
             cost: 400000,
             sell: 440000,
