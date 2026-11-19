@@ -2283,19 +2283,28 @@ model Client {
 // ── Driver ↔ Dispatch real-time chat ─────────────────────────────────────────
 
 model DriverChatMessage {
-  id             String    @id @default(cuid())
-  driverId       String
-  driver         Driver    @relation(fields: [driverId], references: [id], onDelete: Cascade)
-  companyId      String
-  company        Company   @relation("CompanyDriverChats", fields: [companyId], references: [id], onDelete: Cascade)
+  id                  String    @id @default(cuid())
+  driverId            String
+  driver              Driver    @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  companyId           String
+  company             Company   @relation("CompanyDriverChats", fields: [companyId], references: [id], onDelete: Cascade)
+  /// Optional client-generated UUID v4 idempotency key for safe retries.
+  clientMessageId     String?
   /// 'driver' | 'dispatch'
-  senderType     String
-  message        String
-  attachmentUrl  String?
-  attachmentType String?   // 'image' | 'document'
-  readAt         DateTime? // null = unread
-  createdAt      DateTime  @default(now())
+  senderType          String
+  message             String
+  attachmentUrl       String?
+  attachmentType      String?   // 'image' | 'document'
+  journeyStageLabel   String?   // Optional stage tag e.g. 'border-crossing-3'
+  followUpStatus      String?   // 'REQUESTED' | 'RESOLVED'
+  followUpRequestedAt DateTime?
+  followUpRequestedBy String?
+  followUpResolvedAt  DateTime?
+  deliveredAt         DateTime? // null = not yet delivered to recipient device
+  readAt              DateTime? // null = unread
+  createdAt           DateTime  @default(now())
 
+  @@unique([companyId, driverId, clientMessageId])
   @@index([driverId, createdAt])
   @@index([companyId, createdAt])
   @@map("driver_chat_messages")

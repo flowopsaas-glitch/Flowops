@@ -21,6 +21,7 @@ import {
 } from './driver-mode.rules';
 import { CollectionStatus, PrismaClient, TripCostType, type DriverMode } from '@prisma/client';
 import { randomBytes } from 'crypto';
+import { chatMessageKey, verifyChatRetry } from './chat-idempotency';
 
 const CONFIRMABLE_COLLECTION_STATUSES: CollectionStatus[] = [
   CollectionStatus.PENDING,
@@ -968,14 +969,18 @@ export class DriverPortalService {
 
   async getMessages(driverId: string, limit = 50, skip = 0) {
     const companyId = await this.tenantFor(driverId);
+    const take = Math.min(Math.max(Number.isInteger(limit) ? limit : 50, 1), 100);
+    const offset = Math.max(Number.isInteger(skip) ? skip : 0, 0);
     const msgs = await this.prisma.withTenant(companyId, (tx) =>
       tx.driverChatMessage.findMany({
         where: { driverId },
-        orderBy: { createdAt: 'asc' },
-        take: limit,
-        skip,
-      }));
-    return msgs;
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take,
+        skip: offset,
+      }),
+    );
+    // Fetch the newest page, then render chronologically oldest-to-newest.
+    return msgs.reverse();
   }
 
   /**
@@ -984,22 +989,68 @@ export class DriverPortalService {
    * without this scope a tenant could read another tenant's driver chat).
    */
   async getMessagesForCompany(driverId: string, companyId: string, limit = 50, skip = 0) {
-    return this.prisma.withTenant(companyId, (tx) =>
+    const take = Math.min(Math.max(Number.isInteger(limit) ? limit : 50, 1), 100);
+    const offset = Math.max(Number.isInteger(skip) ? skip : 0, 0);
+    const msgs = await this.prisma.withTenant(companyId, (tx) =>
       tx.driverChatMessage.findMany({
         where: { driverId, companyId },
-        orderBy: { createdAt: 'asc' },
-        take: limit,
-        skip,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take,
+        skip: offset,
       }),
     );
+    return msgs.reverse();
   }
 
-  async sendMessage(driverId: string, companyId: string, message: string, senderType = 'driver', attachmentUrl?: string, attachmentType?: string) {
-    return this.prisma.withTenant(companyId, (tx) =>
-      tx.driverChatMessage.create({
-        data: { driverId, companyId, message, senderType, attachmentUrl, attachmentType },
-      }),
-    );
+  async sendMessage(
+    driverId: string,
+    companyId: string,
+    message: string,
+    senderType = 'driver',
+    attachmentUrl?: string,
+    attachmentType?: string,
+    clientMessageId?: unknown,
+    journeyStageLabel?: string,
+  ) {
+    if (!message || !message.trim()) throw new BadRequestException('Message is required');
+    if (message.length > 4000) throw new BadRequestException('Message is too long');
+    if (senderType !== 'driver' && senderType !== 'dispatch') {
+      throw new BadRequestException('Invalid senderType');
+    }
+
+    const key = chatMessageKey(clientMessageId);
+    const stage = journeyStageLabel?.trim() ? journeyStageLabel.trim().slice(0, 120) : undefined;
+    const payload = {
+      message: message.trim(),
+      senderType,
+      attachmentUrl,
+      attachmentType,
+      ...(stage ? { journeyStageLabel: stage } : {}),
+    };
+
+    try {
+      return await this.prisma.withTenant(companyId, (tx) =>
+        tx.driverChatMessage.create({
+          data: {
+            driverId,
+            companyId,
+            ...payload,
+            ...(key ? { clientMessageId: key } : {}),
+          },
+        }),
+      );
+    } catch (error) {
+      // Unique index violations abort the active PostgreSQL transaction; reconcile
+      // inside a fresh tenant transaction so identical retries succeed cleanly.
+      if (!key || (error as { code?: string })?.code !== 'P2002') throw error;
+      const existing = await this.prisma.withTenant(companyId, (tx) =>
+        tx.driverChatMessage.findFirst({
+          where: { driverId, companyId, clientMessageId: key },
+        }),
+      );
+      if (!existing) throw error;
+      return verifyChatRetry(existing, payload);
+    }
   }
 
   async markRead(id: string, companyId: string) {
@@ -1020,6 +1071,89 @@ export class DriverPortalService {
       return tx.driverChatMessage.update({
         where: { id },
         data: { readAt: new Date() },
+      });
+    });
+  }
+
+  /**
+   * Mark messages from the opposite party as delivered (`deliveredAt` stamped).
+   * Strictly tenant- and driver-scoped so a tenant cannot mark another tenant's rows.
+   */
+  async markAsDelivered(
+    driverId: string,
+    companyId: string,
+    messageIds: string[],
+    expectedSenderType: 'dispatch' | 'driver' = 'dispatch',
+  ) {
+    if (!Array.isArray(messageIds) || messageIds.length === 0) return { ok: true, marked: 0 };
+    const validIds = messageIds
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .slice(0, 100);
+    if (validIds.length === 0) return { ok: true, marked: 0 };
+
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const result = await tx.driverChatMessage.updateMany({
+        where: {
+          id: { in: validIds },
+          driverId,
+          companyId,
+          senderType: expectedSenderType,
+          deliveredAt: null,
+        },
+        data: { deliveredAt: new Date() },
+      });
+      return { ok: true, marked: result.count };
+    });
+  }
+
+  /** Dispatch marks unread driver→dispatch messages as read when opening the thread. */
+  async markDriverMessagesReadByDispatch(driverId: string, companyId: string) {
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const result = await tx.driverChatMessage.updateMany({
+        where: { driverId, companyId, senderType: 'driver', readAt: null },
+        data: { readAt: new Date() },
+      });
+      return { ok: true, marked: result.count };
+    });
+  }
+
+  /** Persist dispatcher/driver follow-up request or resolution against a tenant-scoped message. */
+  async updateMessageFollowUp(
+    driverId: string,
+    companyId: string,
+    messageId: string,
+    action: 'REQUEST' | 'RESOLVE',
+    actor: string,
+  ) {
+    if (action !== 'REQUEST' && action !== 'RESOLVE') {
+      throw new BadRequestException('action must be REQUEST or RESOLVE');
+    }
+    const cleanActor = actor?.trim() ? actor.trim().slice(0, 120) : 'dispatch';
+    const now = new Date();
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.driverChatMessage.findFirst({
+        where: { id: messageId, driverId, companyId },
+        select: { id: true },
+      });
+      if (!existing) throw new NotFoundException('Message not found');
+
+      await tx.driverChatMessage.updateMany({
+        where: { id: messageId, driverId, companyId },
+        data:
+          action === 'REQUEST'
+            ? {
+                followUpStatus: 'REQUESTED',
+                followUpRequestedAt: now,
+                followUpRequestedBy: cleanActor,
+                followUpResolvedAt: null,
+              }
+            : {
+                followUpStatus: 'RESOLVED',
+                followUpResolvedAt: now,
+              },
+      });
+      return tx.driverChatMessage.findFirst({
+        where: { id: messageId, driverId, companyId },
       });
     });
   }
@@ -1074,18 +1208,51 @@ export class DriverPortalService {
     });
   }
 
-  /** Dispatch sends a message to a specific driver, scoped to the tenant. */
-  async dispatchSend(driverId: string, companyId: string, message: string) {
-    return this.prisma.withTenant(companyId, async (tx) => {
-      const driver = await tx.driver.findFirst({
-        where: { id: driverId, companyId, isActive: true },
-        select: { id: true },
-      });
-      if (!driver) throw new NotFoundException('Driver not found');
+  /** Dispatch sends a message to a specific driver, scoped to the tenant. Idempotent via clientMessageId. */
+  async dispatchSend(
+    driverId: string,
+    companyId: string,
+    message: string,
+    clientMessageId?: unknown,
+    journeyStageLabel?: string,
+  ) {
+    if (!message || !message.trim()) throw new BadRequestException('Message is required');
+    if (message.length > 4000) throw new BadRequestException('Message is too long');
 
-      return tx.driverChatMessage.create({
-        data: { driverId: driver.id, companyId, message, senderType: 'dispatch' },
+    const key = chatMessageKey(clientMessageId);
+    const stage = journeyStageLabel?.trim() ? journeyStageLabel.trim().slice(0, 120) : undefined;
+    const payload = {
+      message: message.trim(),
+      senderType: 'dispatch',
+      ...(stage ? { journeyStageLabel: stage } : {}),
+    };
+
+    try {
+      return await this.prisma.withTenant(companyId, async (tx) => {
+        const driver = await tx.driver.findFirst({
+          where: { id: driverId, companyId, isActive: true },
+          select: { id: true },
+        });
+        if (!driver) throw new NotFoundException('Driver not found');
+
+        return tx.driverChatMessage.create({
+          data: {
+            driverId: driver.id,
+            companyId,
+            ...payload,
+            ...(key ? { clientMessageId: key } : {}),
+          },
+        });
       });
-    });
+    } catch (error) {
+      if (!key || (error as { code?: string })?.code !== 'P2002') throw error;
+      const existing = await this.prisma.withTenant(companyId, (tx) =>
+        tx.driverChatMessage.findFirst({
+          where: { driverId, companyId, clientMessageId: key },
+        }),
+      );
+      if (!existing) throw error;
+      return verifyChatRetry(existing, payload);
+    }
   }
 }

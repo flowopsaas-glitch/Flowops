@@ -9,13 +9,23 @@ export function chatMessageKey(value: unknown): string | undefined {
   return value.toLowerCase();
 }
 
-type ChatPayload = { message: string; senderType: string; attachmentUrl?: string | null; attachmentType?: string | null };
+type ChatPayload = {
+  message: string;
+  senderType: string;
+  attachmentUrl?: string | null;
+  attachmentType?: string | null;
+  journeyStageLabel?: string | null;
+};
 
 /** Only return the original row for a genuinely identical retry. */
 export function verifyChatRetry<T extends ChatPayload>(existing: T, incoming: ChatPayload): T {
-  if (existing.message !== incoming.message || existing.senderType !== incoming.senderType ||
-      (existing.attachmentUrl ?? null) !== (incoming.attachmentUrl ?? null) ||
-      (existing.attachmentType ?? null) !== (incoming.attachmentType ?? null)) {
+  if (
+    existing.message !== incoming.message ||
+    existing.senderType !== incoming.senderType ||
+    (existing.attachmentUrl ?? null) !== (incoming.attachmentUrl ?? null) ||
+    (existing.attachmentType ?? null) !== (incoming.attachmentType ?? null) ||
+    (existing.journeyStageLabel ?? null) !== (incoming.journeyStageLabel ?? null)
+  ) {
     throw new ConflictException('clientMessageId was already used for a different message');
   }
   return existing;

@@ -10,7 +10,13 @@ import type { DriverMode } from '@prisma/client';
 import { Roles } from '../common/decorators/roles.decorator';
 import { UserRole, TruckWindowAckSource } from '@prisma/client';
 import { RailTruckWindowChangesService } from '../rail/rail-truck-window-changes.service';
-import { LogDriverCostDto } from './dto/driver-portal.dto';
+import {
+  DispatchSendMessageDto,
+  FollowUpChatMessageDto,
+  LogDriverCostDto,
+  MarkChatDeliveredDto,
+  SendDriverMessageDto,
+} from './dto/driver-portal.dto';
 import { JourneyService } from '../journeys/journey.service';
 import { SendJourneyUpdateDto } from '../journeys/dto/journey.dto';
 
@@ -198,16 +204,23 @@ export class DriverPortalController {
     return this.svc.getMessages(req.driver.id, Number(limit) || 50, Number(skip) || 0);
   }
 
-  /** POST /driver-portal/chat/send — driver sends to dispatch. */
+  /** POST /driver-portal/chat/send — driver sends to dispatch (idempotent via clientMessageId). */
   @Public()
   @UseGuards(DriverAuthGuard)
   @Post('chat/send')
   sendMessage(
     @Req() req: any,
-    @Body() body: { message: string; attachmentUrl?: string; attachmentType?: string },
+    @Body() body: SendDriverMessageDto,
   ) {
     return this.svc.sendMessage(
-      req.driver.id, req.driver.companyId, body.message, 'driver', body.attachmentUrl, body.attachmentType,
+      req.driver.id,
+      req.driver.companyId,
+      body.message,
+      'driver',
+      body.attachmentUrl,
+      body.attachmentType,
+      body.clientMessageId,
+      body.journeyStageLabel,
     );
   }
 
@@ -217,6 +230,35 @@ export class DriverPortalController {
   @Post('chat/read')
   markRead(@Req() req: any) {
     return this.svc.markRead(req.driver.id, req.driver.companyId);
+  }
+
+  /** POST /driver-portal/chat/delivered — mark dispatch→driver messages delivered on the driver's device. */
+  @Public()
+  @UseGuards(DriverAuthGuard)
+  @Post('chat/delivered')
+  markDelivered(
+    @Req() req: any,
+    @Body() body: MarkChatDeliveredDto,
+  ) {
+    return this.svc.markAsDelivered(req.driver.id, req.driver.companyId, body.messageIds, 'dispatch');
+  }
+
+  /** POST /driver-portal/chat/messages/:messageId/follow-up — driver requests/resolves follow-up on a message. */
+  @Public()
+  @UseGuards(DriverAuthGuard)
+  @Post('chat/messages/:messageId/follow-up')
+  driverFollowUp(
+    @Req() req: any,
+    @Param('messageId') messageId: string,
+    @Body() body: FollowUpChatMessageDto,
+  ) {
+    return this.svc.updateMessageFollowUp(
+      req.driver.id,
+      req.driver.companyId,
+      messageId,
+      body.action,
+      req.driver.name ? `driver:${req.driver.name}` : `driver:${req.driver.id}`,
+    );
   }
 
   /** POST /driver-portal/chat/typing — driver typing indicator. */
@@ -328,15 +370,60 @@ export class DriverPortalController {
     return this.svc.getMessagesForCompany(driverId, u.companyId, Number(limit) || 50, Number(skip) || 0);
   }
 
-  /** POST /driver-portal/dispatch/messages/:driverId — dispatch sends to driver. */
+  /** POST /driver-portal/dispatch/messages/:driverId — dispatch sends to driver (idempotent via clientMessageId). */
   @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH)
   @Post('dispatch/messages/:driverId')
   dispatchSend(
     @Param('driverId') driverId: string,
     @CurrentUser() u: any,
-    @Body() body: { message: string },
+    @Body() body: DispatchSendMessageDto,
   ) {
-    return this.svc.dispatchSend(driverId, u.companyId, body.message);
+    return this.svc.dispatchSend(
+      driverId,
+      u.companyId,
+      body.message,
+      body.clientMessageId,
+      body.journeyStageLabel,
+    );
+  }
+
+  /** POST /driver-portal/dispatch/delivered/:driverId — mark driver→dispatch messages delivered on the dispatch screen. */
+  @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH)
+  @Post('dispatch/delivered/:driverId')
+  dispatchMarkDelivered(
+    @Param('driverId') driverId: string,
+    @CurrentUser() u: any,
+    @Body() body: MarkChatDeliveredDto,
+  ) {
+    return this.svc.markAsDelivered(driverId, u.companyId, body.messageIds, 'driver');
+  }
+
+  /** POST /driver-portal/dispatch/read/:driverId — mark unread driver→dispatch messages read by dispatch. */
+  @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH)
+  @Post('dispatch/read/:driverId')
+  dispatchMarkRead(
+    @Param('driverId') driverId: string,
+    @CurrentUser() u: any,
+  ) {
+    return this.svc.markDriverMessagesReadByDispatch(driverId, u.companyId);
+  }
+
+  /** POST /driver-portal/dispatch/messages/:driverId/:messageId/follow-up — dispatch requests/resolves follow-up. */
+  @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH)
+  @Post('dispatch/messages/:driverId/:messageId/follow-up')
+  dispatchFollowUp(
+    @Param('driverId') driverId: string,
+    @Param('messageId') messageId: string,
+    @CurrentUser() u: any,
+    @Body() body: FollowUpChatMessageDto,
+  ) {
+    return this.svc.updateMessageFollowUp(
+      driverId,
+      u.companyId,
+      messageId,
+      body.action,
+      u.email ?? u.name ?? u.id ?? 'dispatch',
+    );
   }
 
   // ── Journeys (WP2 slice) ─────────────────────────────────────────────────

@@ -1,5 +1,18 @@
 import { Type } from 'class-transformer';
-import { IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsEnum,
+  IsIn,
+  IsInt,
+  IsNumber,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
 /**
  * Driver-submitted trip costs (fuel, tolls, sundry).
@@ -29,4 +42,32 @@ export class LogDriverCostDto {
   @IsOptional() @IsString() @MaxLength(64) waybillId?: string;
 
   @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+export class SendDriverMessageDto {
+  @IsString() @MaxLength(4000) message: string;
+
+  @IsOptional() @IsString() @MaxLength(1000) attachmentUrl?: string;
+
+  @IsOptional() @IsIn(['image', 'document']) attachmentType?: 'image' | 'document';
+
+  @IsOptional() @IsUUID('4') clientMessageId?: string;
+
+  @IsOptional() @IsString() @MaxLength(120) journeyStageLabel?: string;
+}
+
+export class DispatchSendMessageDto {
+  @IsString() @MaxLength(4000) message: string;
+
+  @IsOptional() @IsUUID('4') clientMessageId?: string;
+
+  @IsOptional() @IsString() @MaxLength(120) journeyStageLabel?: string;
+}
+
+export class MarkChatDeliveredDto {
+  @IsArray() @ArrayMaxSize(100) @IsString({ each: true }) messageIds: string[];
+}
+
+export class FollowUpChatMessageDto {
+  @IsIn(['REQUEST', 'RESOLVE']) action: 'REQUEST' | 'RESOLVE';
 }
