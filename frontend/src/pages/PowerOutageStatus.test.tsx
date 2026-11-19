@@ -99,8 +99,11 @@ describe("PowerOutageStatus page", () => {
     expect(await screen.findByText("PWR-2026-0001")).toBeInTheDocument();
     expect(screen.getByText(/Current Resilience Posture: OFFLINE_CONTINUITY/)).toBeInTheDocument();
 
+    // Same class of race as TrackingPage.test.tsx: the Socket.IO subscription
+    // is registered in an effect, so the handler map is not guaranteed to be
+    // populated the instant the first record is on screen.
+    await waitFor(() => expect(socketHandlers.get("afcfta-power-outage")).toBeDefined());
     const handler = socketHandlers.get("afcfta-power-outage");
-    expect(handler).toBeDefined();
     await act(async () => {
       handler?.({
         type: "LOGGED",
