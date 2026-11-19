@@ -24,8 +24,10 @@ import {
   CreateWaterwayTerminalDto,
   ExecuteModalSwitchDto,
   RecordFuelIndexDto,
+  RecordFxRateDto,
   RollbackModalSwitchDto,
   SimulateModalSwitchDto,
+  SyncLiveFxRatesDto,
   UpdateStandbySlotStatusDto,
   UpdateWaterwayDepthDto,
 } from './dto/multimodal.dto';
@@ -103,6 +105,37 @@ export class MultimodalController {
     @Body() dto: RecordFuelIndexDto,
   ) {
     return this.multimodal.recordFuelIndex(u.companyId, dto, u);
+  }
+
+  // ── Live & Treasury FX parity rates ───────────────────────────────────────
+
+  @Get('fx-rates')
+  @ApiOperation({ summary: 'List tenant FX spot/forward parity snapshots' })
+  listFxRates(
+    @CurrentUser() u: AuthenticatedUser,
+    @Query('limit') limit?: string,
+  ) {
+    return this.multimodal.listFxRates(u.companyId, Number(limit) || 40);
+  }
+
+  @Post('fx-rates')
+  @Roles(...RAIL_WRITE_ROLES)
+  @ApiOperation({ summary: 'Record a treasury contract or tenant-observed FX rate snapshot' })
+  recordFxRate(
+    @CurrentUser() u: AuthenticatedUser,
+    @Body() dto: RecordFxRateDto,
+  ) {
+    return this.multimodal.recordFxRate(u.companyId, dto, u);
+  }
+
+  @Post('fx-rates/sync')
+  @Roles(...RAIL_WRITE_ROLES)
+  @ApiOperation({ summary: 'Sync live ECB reference FX rates via Frankfurter (with offline fail-safe degradation)' })
+  syncLiveFxRates(
+    @CurrentUser() u: AuthenticatedUser,
+    @Body() dto: SyncLiveFxRatesDto,
+  ) {
+    return this.multimodal.syncLiveFxRates(u.companyId, dto, u);
   }
 
   // ── Standby modal slots ───────────────────────────────────────────────────

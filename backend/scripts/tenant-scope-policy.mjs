@@ -432,6 +432,12 @@ export const METHOD_SCOPE = [
       'Same seeded-table probe as rail-tariff#corridors. The callback into CORRIDOR_CATALOG is a bootstrap for an empty table, not a substitute for scoping: without this count, one operator seeding any corridor would hand every other operator the whole catalog, gauge and axle-load limits included.',
   },
   {
+    file: 'src/rail/rail-weighbridge.service.ts',
+    method: 'corridors',
+    reason:
+      'Same seeded-table probe as rail-tariff#corridors and rail-slot#corridors. The findMany read above it is network-scoped via RailNetworkService.scopeFor; the count({ where: { isActive: true } }) only asks whether any corridor rows are seeded at all before falling back to CORRIDOR_CATALOG, and when called without tx the fallback client may be bare this.prisma.',
+  },
+  {
     file: 'src/rail/rail-tariff.service.ts',
     method: 'ancillaryRows',
     reason:

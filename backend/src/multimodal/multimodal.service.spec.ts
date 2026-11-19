@@ -3,6 +3,7 @@ import {
   FreightDirection,
   FreightMode,
   FuelIndexProvenance,
+  FxRateProvenance,
   IntermodalLegMode,
   IntermodalLegStatus,
   LoadType,
@@ -27,6 +28,7 @@ function makeHarness() {
   const state = {
     waterwayTerminals: [] as any[],
     fuelIndices: [] as any[],
+    fxRates: [] as any[],
     standbySlots: [] as any[],
     modalSwitches: [] as any[],
     shipmentFiles: [
@@ -198,6 +200,18 @@ function makeHarness() {
       create: jest.fn(async ({ data }: any) => {
         const row = { id: nextId('fi'), createdAt: new Date(), ...data };
         state.fuelIndices.push(row);
+        return row;
+      }),
+    },
+    fxRateSnapshot: {
+      findMany: jest.fn(async ({ where }: any) =>
+        [...state.fxRates]
+          .filter((r) => r.companyId === where.companyId)
+          .sort((a, b) => +new Date(b.effectiveAt) - +new Date(a.effectiveAt)),
+      ),
+      create: jest.fn(async ({ data }: any) => {
+        const row = { id: nextId('fx'), createdAt: new Date(), ...data };
+        state.fxRates.push(row);
         return row;
       }),
     },
@@ -669,5 +683,113 @@ describe('MultimodalService end-to-end procedures', () => {
         ACTOR,
       ),
     ).rejects.toThrow(ConflictException);
+  });
+
+  it('records treasury FX rates, syncs ECB feed cleanly with offline degradation, and persists FX provenance across cross-currency switches', async () => {
+    const { service, state } = makeHarness();
+
+    // Update shipment file charge to ZAR (420,000 ZAR road baseline vs EUR slot)
+    state.shipmentFiles[0].charges = [{ cost: 420000, sell: 460000, currency: 'ZAR' }];
+
+    const slot = await service.createStandbySlot(
+      'co-a',
+      {
+        code: 'EUR-FX-01',
+        corridorName: 'Milano -> Duisburg Electric Freight',
+        originHub: 'Milano',
+        destinationHub: 'Duisburg',
+        fromMode: IntermodalLegMode.ROAD,
+        toMode: IntermodalLegMode.RAIL,
+        propulsion: PropulsionFuelSource.ELECTRIC_GRID,
+        terminalName: 'Milano Smistamento',
+        carrierName: 'TX Logistik',
+        serviceFrequency: 'Every 3h',
+        capacityTeu: 8,
+        baseFreightRate: 8000,
+        modalTransferFee: 400,
+        fuelComponentRatio: 0,
+        co2GramsPerTonneKm: 11,
+        nextWindowStart: new Date(Date.now() + 6 * 3_600_000).toISOString(),
+        nextWindowEnd: new Date(Date.now() + 18 * 3_600_000).toISOString(),
+        currency: 'EUR',
+      },
+      ACTOR,
+    );
+
+    // 1. Before any FX snapshot exists, simulation degrades safely (net savings held at 0 EUR)
+    const missingSim = await service.simulateSwitch('co-a', {
+      targetKind: ModalSwitchTargetKind.SHIPMENT_FILE,
+      targetId: 'sf-1',
+      standbySlotId: slot.id,
+      triggerKind: SwitchTriggerKind.FUEL_SHOCK,
+      fuelShockPctOverride: 25,
+    });
+    expect(missingSim.outcome.fxParity.status).toBe('MISSING_RATE');
+    expect(missingSim.outcome.netSavingsAmount).toBe(0);
+
+    // 2. Online ECB sync persists LIVE_ECB_FEED inverse EUR->ZAR (20.00) which converts ZAR->EUR @ 0.05
+    const fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          base: 'EUR',
+          date: new Date().toISOString().slice(0, 10),
+          rates: { ZAR: 20.0, USD: 1.08 },
+        }),
+      } as any)
+      .mockRejectedValueOnce(new Error('Network offline'));
+
+    try {
+      const synced = await service.syncLiveFxRates('co-a', { baseCurrency: 'EUR', currencies: ['ZAR', 'USD'] }, ACTOR);
+      expect(synced.degraded).toBe(false);
+      expect(synced.syncedCount).toBe(2);
+
+      // Offline graceful degradation returns degraded: true without throwing
+      const offline = await service.syncLiveFxRates('co-a', { baseCurrency: 'EUR', currencies: ['ZAR'] }, ACTOR);
+      expect(offline.degraded).toBe(true);
+      expect(offline.syncedCount).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // 3. Tenant can also record an explicit treasury forward quote (1 ZAR = 0.052 EUR)
+    await service.recordFxRate(
+      'co-a',
+      {
+        baseCurrency: 'ZAR',
+        quoteCurrency: 'EUR',
+        rate: 0.052,
+        provenance: FxRateProvenance.TREASURY_CONTRACT,
+        sourceLabel: 'RMB Corporate FX Desk',
+      },
+      ACTOR,
+    );
+
+    const { order, evaluation } = await service.executeSwitch(
+      'co-a',
+      {
+        targetKind: ModalSwitchTargetKind.SHIPMENT_FILE,
+        targetId: 'sf-1',
+        standbySlotId: slot.id,
+        triggerKind: SwitchTriggerKind.FUEL_SHOCK,
+        fuelShockPctOverride: 25,
+        triggerReason: 'Cross-currency ZAR->EUR diesel spike switch',
+      },
+      ACTOR,
+    );
+
+    expect(evaluation.fxParity.status).toBe('CONVERTED');
+    expect(evaluation.fxParity.rate).toBe(0.052);
+    expect(order.baselineCurrency).toBe('ZAR');
+    expect(order.costCurrency).toBe('EUR');
+    expect(order.fxRateApplied).toBe(0.052);
+    expect(order.fxRateProvenance).toBe(FxRateProvenance.TREASURY_CONTRACT);
+    expect(order.baselineCostNative).toBeCloseTo(457800, 1);
+
+    const overview = await service.getOverview('co-a');
+    expect(overview.fxRates.length).toBeGreaterThanOrEqual(3);
+    expect(overview.kpis.savingsCurrency).toBe('EUR');
+    expect(overview.kpis.totalProjectedSavings).toBeGreaterThan(0);
   });
 });

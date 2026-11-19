@@ -72,15 +72,20 @@ export class RailTariffService {
    * table — when companyId was undefined, and `corridors()` below was called
    * that way from one call site.
    */
-  private async networkScope(companyId: string | undefined, extra: Record<string, unknown> = {}) {
-    return this.networks.scopeFor(companyId, extra);
+  private async networkScope(
+    companyId: string | undefined,
+    extra: Record<string, unknown> = {},
+    tx?: Prisma.TransactionClient,
+  ) {
+    return this.networks.scopeFor(companyId, extra, tx);
   }
 
-  private async corridors(companyId?: string): Promise<CorridorIdentity[]> {
-    const rows = await this.prisma.railCorridorNode.findMany({ where: await this.networkScope(companyId, { isActive: true }) });
+  private async corridors(companyId?: string, tx?: Prisma.TransactionClient): Promise<CorridorIdentity[]> {
+    const db = tx ?? this.prisma;
+    const rows = await db.railCorridorNode.findMany({ where: await this.networkScope(companyId, { isActive: true }, tx) });
     // Serve the catalog ONLY when the table is unseeded -- see ancillaryRows().
     if (!rows.length) {
-      const seeded = await this.prisma.railCorridorNode.count({ where: { isActive: true } });
+      const seeded = await db.railCorridorNode.count({ where: { isActive: true } });
       if (seeded > 0) return [];
     }
     const source: readonly CorridorIdentity[] = rows.length ? rows : CORRIDOR_CATALOG;
@@ -88,16 +93,17 @@ export class RailTariffService {
   }
 
   /** Seeded rows win; before the seeder has run, the code catalog (the seed's own source) is served. */
-  private async ancillaryRows(companyId?: string): Promise<AncillaryView[]> {
-    const rows = await this.prisma.railAncillaryServiceCatalog.findMany({
-      where: await this.networkScope(companyId, { isActive: true }), orderBy: { code: 'asc' },
+  private async ancillaryRows(companyId?: string, tx?: Prisma.TransactionClient): Promise<AncillaryView[]> {
+    const db = tx ?? this.prisma;
+    const rows = await db.railAncillaryServiceCatalog.findMany({
+      where: await this.networkScope(companyId, { isActive: true }, tx), orderBy: { code: 'asc' },
     });
     // Serve the catalog ONLY when the table is unseeded. Falling back whenever
     // the scoped query came back empty would hand a tenant on another network
     // the entire Annexure 40 catalogue the moment their own services loaded --
     // the scoping would be decoration.
     if (!rows.length) {
-      const seeded = await this.prisma.railAncillaryServiceCatalog.count({ where: { isActive: true } });
+      const seeded = await db.railAncillaryServiceCatalog.count({ where: { isActive: true } });
       if (seeded > 0) return [];
     }
     if (rows.length) {
@@ -176,7 +182,7 @@ export class RailTariffService {
         financialYear = financialYearOf(consignment.plannedDeparture);
       }
 
-      const corridor = resolveCorridor(await this.corridors(companyId), consignment.corridor);
+      const corridor = resolveCorridor(await this.corridors(companyId, db), consignment.corridor);
       const readings = await db.railWeighbridgeReading.findMany({ where: { companyId, consignmentId: consignment.id }, orderBy: { createdAt: 'asc' } });
       const latest = latestReadingPerWagon(readings as unknown as (ReadingLike & { wagonNumber: string; actualTonnes: number })[]);
       const latestStatus = new Map(latest.map((r) => [r.wagonNumber, r.status]));
@@ -187,10 +193,10 @@ export class RailTariffService {
       }
 
       const schedules = corridor
-        ? await this.prisma.railTariffSchedule.findMany({ where: await this.networkScope(companyId, { corridorCode: corridor.code, isActive: true }) })
+        ? await db.railTariffSchedule.findMany({ where: await this.networkScope(companyId, { corridorCode: corridor.code, isActive: true }, db) })
         : [];
       const requestedAncillary = (dto.ancillary ?? []).map((a) => ({ code: a.code, quantity: a.quantity }));
-      const ancillaryCatalog = requestedAncillary.length ? await this.ancillaryRows(companyId) : [];
+      const ancillaryCatalog = requestedAncillary.length ? await this.ancillaryRows(companyId, db) : [];
 
       const request: TariffRequest = {
         corridorCode: corridor?.code ?? null, corridorText: consignment.corridor ?? null,

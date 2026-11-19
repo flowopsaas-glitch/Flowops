@@ -4,12 +4,14 @@ import {
   Activity,
   AlertTriangle,
   Anchor,
+  ArrowLeftRight,
   ArrowRight,
   CheckCircle2,
   Droplets,
   Flame,
   Fuel,
   Gauge,
+  Globe,
   Leaf,
   Loader2,
   PauseCircle,
@@ -33,11 +35,14 @@ import {
   executeModalSwitch,
   getMultimodalOverview,
   recordFuelIndex,
+  recordFxRate,
   rollbackModalSwitch,
   simulateModalSwitch,
+  syncLiveFxRates,
   updateStandbySlotStatus,
   updateWaterwayDepth,
   type FuelIndexProvenance,
+  type FxRateProvenance,
   type IntermodalLegMode,
   type MultimodalOverview,
   type PropulsionFuelSource,
@@ -72,6 +77,13 @@ const PROVENANCE_CLS: Record<FuelIndexProvenance, string> = {
   REFERENCE_BENCHMARK: "border-amber-400/25 bg-amber-500/15 text-amber-200",
 };
 
+const FX_PROVENANCE_CLS: Record<FxRateProvenance, string> = {
+  LIVE_ECB_FEED: "border-indigo-400/25 bg-indigo-500/15 text-indigo-200",
+  TREASURY_CONTRACT: "border-sky-400/25 bg-sky-500/15 text-sky-200",
+  TENANT_OBSERVED: "border-emerald-400/25 bg-emerald-500/15 text-emerald-200",
+  REFERENCE_BENCHMARK: "border-amber-400/25 bg-amber-500/15 text-amber-200",
+};
+
 const clsInput =
   "w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white placeholder-white/30 focus:border-cyan-400/50 focus:outline-none";
 
@@ -103,6 +115,8 @@ export default function MultimodalSwitchboard() {
   );
   const [fuelShockOverride, setFuelShockOverride] = useState<string>("");
   const [distanceOverride, setDistanceOverride] = useState<string>("");
+  const [fxRateOverride, setFxRateOverride] = useState<string>("");
+  const [baselineCurrencyOverride, setBaselineCurrencyOverride] = useState<string>("");
   const [sim, setSim] = useState<SimulationResponse | null>(null);
   const [simulating, setSimulating] = useState(false);
 
@@ -160,6 +174,15 @@ export default function MultimodalSwitchboard() {
     unitLabel: "L",
     provenance: "TENANT_OBSERVED" as FuelIndexProvenance,
     sourceLabel: "Fleet Fuel Card Settlement",
+  });
+
+  const [showNewFx, setShowNewFx] = useState(false);
+  const [fxForm, setFxForm] = useState({
+    baseCurrency: "ZAR",
+    quoteCurrency: "EUR",
+    rate: "0.052",
+    provenance: "TREASURY_CONTRACT" as FxRateProvenance,
+    sourceLabel: "Corporate Treasury Desk Quote",
   });
 
   const load = useCallback(() => {
@@ -224,6 +247,12 @@ export default function MultimodalSwitchboard() {
           ...(distanceOverride.trim() !== ""
             ? { distanceKm: Number(distanceOverride) }
             : {}),
+          ...(fxRateOverride.trim() !== "" && Number(fxRateOverride) > 0
+            ? { fxRateOverride: Number(fxRateOverride) }
+            : {}),
+          ...(baselineCurrencyOverride.trim() !== ""
+            ? { baselineCurrencyOverride: baselineCurrencyOverride.trim().toUpperCase() }
+            : {}),
         });
       })
       .then((res) => {
@@ -236,7 +265,16 @@ export default function MultimodalSwitchboard() {
       .finally(() => {
         setSimulating(false);
       });
-  }, [distanceOverride, fuelShockOverride, selectedSlotId, selectedTarget, showToast, triggerKind]);
+  }, [
+    baselineCurrencyOverride,
+    distanceOverride,
+    fuelShockOverride,
+    fxRateOverride,
+    selectedSlotId,
+    selectedTarget,
+    showToast,
+    triggerKind,
+  ]);
 
   useEffect(() => {
     void runSimulation();
@@ -258,6 +296,12 @@ export default function MultimodalSwitchboard() {
         triggerReason: triggerReason.trim(),
         ...(fuelShockOverride.trim() !== "" ? { fuelShockPctOverride: Number(fuelShockOverride) } : {}),
         ...(distanceOverride.trim() !== "" ? { distanceKm: Number(distanceOverride) } : {}),
+        ...(fxRateOverride.trim() !== "" && Number(fxRateOverride) > 0
+          ? { fxRateOverride: Number(fxRateOverride) }
+          : {}),
+        ...(baselineCurrencyOverride.trim() !== ""
+          ? { baselineCurrencyOverride: baselineCurrencyOverride.trim().toUpperCase() }
+          : {}),
       });
       showToast(
         `Switch ${order.switchNumber} executed (${order.fromMode} → ${order.toMode})`,
@@ -410,6 +454,54 @@ export default function MultimodalSwitchboard() {
     }
   };
 
+  const handleRecordFxRate = async () => {
+    const rateNum = Number(fxForm.rate);
+    if (!Number.isFinite(rateNum) || rateNum <= 0) {
+      showToast("Enter a positive FX conversion rate", "error");
+      return;
+    }
+    setBusy("record-fx");
+    try {
+      const snap = await recordFxRate({
+        baseCurrency: fxForm.baseCurrency.trim().toUpperCase(),
+        quoteCurrency: fxForm.quoteCurrency.trim().toUpperCase(),
+        rate: rateNum,
+        provenance: fxForm.provenance,
+        sourceLabel: fxForm.sourceLabel.trim() || "Tenant FX Quote",
+      });
+      setShowNewFx(false);
+      showToast(
+        `FX quote saved: 1 ${snap.baseCurrency} = ${snap.rate} ${snap.quoteCurrency}`,
+        "success",
+      );
+      await load();
+    } catch (e) {
+      showToast(errorMessageOf(e) || "Failed to save FX quote", "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSyncFxRates = async () => {
+    setBusy("sync-fx");
+    try {
+      const res = await syncLiveFxRates({});
+      if (res.degraded) {
+        showToast(res.reason || "ECB FX feed unavailable — retaining stored snapshots", "info");
+      } else {
+        showToast(
+          `Synced ${res.syncedCount} live ECB FX rate(s) (${res.effectiveDate ?? "latest"})`,
+          "success",
+        );
+        await load();
+      }
+    } catch (e) {
+      showToast(errorMessageOf(e) || "FX feed sync failed", "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   if (loading || !overview) {
     return (
       <div className="min-h-full grid place-items-center bg-[#060d1b] p-12">
@@ -500,7 +592,7 @@ export default function MultimodalSwitchboard() {
                 icon={Activity}
                 label="Switches Executed"
                 value={kpis.executedSwitchCount}
-                sub={`Net ${kpis.totalProjectedSavings.toLocaleString()} saved`}
+                sub={`Net ${kpis.totalProjectedSavings.toLocaleString()}${kpis.savingsCurrency ? ` ${kpis.savingsCurrency}` : ""} saved`}
                 tone="text-emerald-300"
               />
             </TiltCard>
@@ -686,6 +778,35 @@ export default function MultimodalSwitchboard() {
                   </div>
                 </div>
 
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="msw-base-currency" className="block text-[11px] font-bold text-white/55 mb-1">
+                      Baseline Currency (ISO)
+                    </label>
+                    <input
+                      id="msw-base-currency"
+                      placeholder="Auto from cargo"
+                      value={baselineCurrencyOverride}
+                      onChange={(e) => setBaselineCurrencyOverride(e.target.value)}
+                      className={clsInput}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="msw-fx-override" className="block text-[11px] font-bold text-white/55 mb-1">
+                      Spot FX Rate Override
+                    </label>
+                    <input
+                      id="msw-fx-override"
+                      type="number"
+                      step="0.0001"
+                      placeholder="Auto live ECB / Treasury"
+                      value={fxRateOverride}
+                      onChange={(e) => setFxRateOverride(e.target.value)}
+                      className={clsInput}
+                    />
+                  </div>
+                </div>
+
                 <div>
                   <label htmlFor="msw-reason" className="block text-[11px] font-bold text-white/55 mb-1">
                     Audit Trigger Reason
@@ -734,7 +855,24 @@ export default function MultimodalSwitchboard() {
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                         <MiniStat
                           label="Baseline Cost"
-                          value={`${sim.outcome.baselineCost.toLocaleString()} ${sim.slot.currency}`}
+                          value={
+                            sim.outcome.fxParity?.status === "MISSING_RATE"
+                              ? `${sim.outcome.fxParity.baselineCostNative.toLocaleString()} ${sim.outcome.fxParity.baseCurrency}`
+                              : `${sim.outcome.baselineCost.toLocaleString()} ${sim.slot.currency}`
+                          }
+                          sub={
+                            sim.outcome.fxParity?.status === "MISSING_RATE"
+                              ? `Unconverted → ${sim.slot.currency} FX needed`
+                              : sim.outcome.fxParity &&
+                                  sim.outcome.fxParity.baseCurrency !== sim.outcome.fxParity.quoteCurrency
+                                ? `${sim.outcome.fxParity.baselineCostNative.toLocaleString()} ${sim.outcome.fxParity.baseCurrency} @ ${sim.outcome.fxParity.rate?.toFixed(4)} (${sim.outcome.fxParity.provenance})`
+                                : undefined
+                          }
+                          tone={
+                            sim.outcome.fxParity?.status === "MISSING_RATE"
+                              ? "text-amber-300"
+                              : "text-white"
+                          }
                         />
                         <MiniStat
                           label="Switched Cost"
@@ -742,8 +880,18 @@ export default function MultimodalSwitchboard() {
                         />
                         <MiniStat
                           label="Net Hedge Delta"
-                          value={`${sim.outcome.netSavingsAmount >= 0 ? "+" : ""}${sim.outcome.netSavingsAmount.toLocaleString()} ${sim.slot.currency}`}
-                          tone={sim.outcome.netSavingsAmount >= 0 ? "text-emerald-300" : "text-amber-300"}
+                          value={
+                            sim.outcome.fxParity?.status === "MISSING_RATE"
+                              ? `N/A (${sim.slot.currency})`
+                              : `${sim.outcome.netSavingsAmount >= 0 ? "+" : ""}${sim.outcome.netSavingsAmount.toLocaleString()} ${sim.slot.currency}`
+                          }
+                          tone={
+                            sim.outcome.fxParity?.status === "MISSING_RATE"
+                              ? "text-amber-300"
+                              : sim.outcome.netSavingsAmount >= 0
+                              ? "text-emerald-300"
+                              : "text-amber-300"
+                          }
                         />
                         <MiniStat
                           label="Diesel Exposure Cut"
@@ -879,6 +1027,13 @@ export default function MultimodalSwitchboard() {
                             {sw.netSavingsAmount >= 0 ? "+" : ""}
                             {sw.netSavingsAmount.toLocaleString()} {sw.costCurrency}
                           </span>{" "}
+                          {sw.baselineCurrency &&
+                            sw.baselineCurrency !== sw.costCurrency &&
+                            sw.fxRateApplied != null && (
+                              <span className="text-indigo-200 font-semibold">
+                                · FX {sw.baselineCurrency}→{sw.costCurrency} @ {sw.fxRateApplied.toFixed(4)}
+                              </span>
+                            )}{" "}
                           · Oil cut {sw.dieselExposureReductionPct}% · CO2 saved {sw.co2DeltaKg} kg ·{" "}
                           {fmtDateTime(sw.executedAt)}
                         </div>
@@ -1242,6 +1397,117 @@ export default function MultimodalSwitchboard() {
                   </div>
                 </div>
               ))}
+            </div>
+
+            {/* Live FX Parity Desk */}
+            <div className="pt-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-black uppercase tracking-[0.16em] text-indigo-200 flex items-center gap-2">
+                    <Globe className="h-4 w-4" /> Cross-Currency FX Parity Desk ({(overview.fxRates ?? []).length})
+                  </h3>
+                  <p className="text-xs text-white/55 mt-0.5">
+                    Converts cargo baselines and standby corridor rates into a unified quote currency with ECB / Treasury provenance and &gt;48h staleness checks.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={() => void handleSyncFxRates()}
+                    disabled={busy === "sync-fx"}
+                    className="inline-flex items-center gap-2 rounded-xl border border-indigo-400/30 bg-indigo-500/15 px-3.5 py-2 text-xs font-black text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                    {busy === "sync-fx" ? "Syncing ECB…" : "Sync Live ECB Rates"}
+                  </button>
+                  <button
+                    onClick={() => setShowNewFx((v) => !v)}
+                    className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/15 px-3.5 py-2 text-xs font-black text-emerald-200 hover:bg-emerald-500/25"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Record FX Rate
+                  </button>
+                </div>
+              </div>
+
+              {showNewFx && (
+                <div className="rounded-2xl border border-indigo-400/25 bg-white/[0.04] p-4 grid sm:grid-cols-5 gap-3">
+                  <input
+                    placeholder="Base Currency (ZAR)"
+                    value={fxForm.baseCurrency}
+                    onChange={(e) => setFxForm({ ...fxForm, baseCurrency: e.target.value })}
+                    className={clsInput}
+                  />
+                  <input
+                    placeholder="Quote Currency (EUR)"
+                    value={fxForm.quoteCurrency}
+                    onChange={(e) => setFxForm({ ...fxForm, quoteCurrency: e.target.value })}
+                    className={clsInput}
+                  />
+                  <input
+                    type="number"
+                    step="0.0001"
+                    placeholder="FX Rate (e.g. 0.052)"
+                    value={fxForm.rate}
+                    onChange={(e) => setFxForm({ ...fxForm, rate: e.target.value })}
+                    className={clsInput}
+                  />
+                  <select
+                    value={fxForm.provenance}
+                    onChange={(e) => setFxForm({ ...fxForm, provenance: e.target.value as FxRateProvenance })}
+                    className={clsInput}
+                  >
+                    <option value="TREASURY_CONTRACT">TREASURY_CONTRACT</option>
+                    <option value="TENANT_OBSERVED">TENANT_OBSERVED</option>
+                    <option value="LIVE_ECB_FEED">LIVE_ECB_FEED</option>
+                    <option value="REFERENCE_BENCHMARK">REFERENCE_BENCHMARK</option>
+                  </select>
+                  <input
+                    placeholder="FX Source Label"
+                    value={fxForm.sourceLabel}
+                    onChange={(e) => setFxForm({ ...fxForm, sourceLabel: e.target.value })}
+                    className={clsInput}
+                  />
+                  <button
+                    onClick={() => void handleRecordFxRate()}
+                    disabled={busy === "record-fx"}
+                    className="sm:col-span-5 rounded-xl bg-indigo-400 text-slate-950 font-black text-xs py-2.5 hover:brightness-110 disabled:opacity-50"
+                  >
+                    {busy === "record-fx" ? "Saving FX Quote…" : "Save FX Rate"}
+                  </button>
+                </div>
+              )}
+
+              <div className="rounded-2xl border border-white/10 bg-white/[0.03] divide-y divide-white/5">
+                {(overview.fxRates ?? []).length === 0 ? (
+                  <div className="p-6 text-center text-xs text-white/45">
+                    No FX snapshots stored yet — click Sync Live ECB Rates or Record FX Rate for cross-currency corridors.
+                  </div>
+                ) : (
+                  (overview.fxRates ?? []).map((fx) => (
+                    <div key={fx.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-sm font-black text-white">
+                            {fx.baseCurrency} → {fx.quoteCurrency}
+                          </span>
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${FX_PROVENANCE_CLS[fx.provenance]}`}
+                          >
+                            {fx.provenance}
+                          </span>
+                        </div>
+                        <div className="text-xs text-white/50">
+                          {fx.sourceLabel} · {fmtDateTime(fx.effectiveAt)}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="font-mono text-sm font-black text-indigo-200">
+                          1 {fx.baseCurrency} = {fx.rate.toFixed(6)} {fx.quoteCurrency}
+                        </div>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           </div>
         )}

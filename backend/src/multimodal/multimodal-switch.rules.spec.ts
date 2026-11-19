@@ -9,6 +9,8 @@ import {
   computeFuelShockDeltaPct,
   evaluateModalSwitchReadiness,
   evaluateStandbyFuelAlerts,
+  FX_STALE_THRESHOLD_HOURS,
+  resolveFxQuoteFromSnapshots,
 } from './multimodal-switch.rules';
 
 const NOW = new Date('2026-11-20T08:00:00Z');
@@ -279,5 +281,167 @@ describe('Multimodal switching physics & readiness gates', () => {
     expect(
       blockedRailToBarge.drayageWindowStart.getTime(),
     ).toBeLessThanOrEqual(blockedRailToBarge.drayageWindowEnd.getTime());
+  });
+
+  describe('live FX conversion parity, triangulation & fail-safe degradation', () => {
+    it('converts ZAR cargo baseline into EUR standby corridor using direct/inverse/triangulated FX snapshots', () => {
+      // Direct snapshot: 1 ZAR = 0.052 EUR
+      const directQuote = resolveFxQuoteFromSnapshots(
+        'zar',
+        'eur',
+        [
+          {
+            baseCurrency: 'ZAR',
+            quoteCurrency: 'EUR',
+            rate: 0.052,
+            provenance: 'LIVE_ECB_FEED',
+            sourceLabel: 'ECB / Frankfurter',
+            effectiveAt: NOW,
+          },
+        ],
+        NOW,
+      );
+      expect(directQuote?.rate).toBe(0.052);
+      expect(directQuote?.inverted).toBe(false);
+
+      const out = evaluateModalSwitchReadiness({
+        now: NOW,
+        cargo: baseCargo({
+          baselineFreightCost: 400000,
+          baselineCurrency: 'ZAR',
+        }),
+        slot: baseSlot(), // EUR, 7800*2 + 900*2 = 17,400 EUR
+        waterwayTerminal: null,
+        triggerKind: SwitchTriggerKind.FUEL_SHOCK,
+        dieselShockPct: 40,
+        fuelProvenance: FuelIndexProvenance.TENANT_OBSERVED,
+        fxQuote: directQuote,
+      });
+
+      // Native baseline with +40% shock on 36% diesel: 400,000 * 1.144 = 457,600 ZAR
+      // Converted to EUR @ 0.052 = 23,795.20 EUR vs 17,400 EUR -> +6,395.20 EUR savings
+      expect(out.canExecute).toBe(true);
+      expect(out.classification).toBe('DIESEL_STERILIZED');
+      expect(out.fxParity.status).toBe('CONVERTED');
+      expect(out.fxParity.baselineCostNative).toBeCloseTo(457600, 2);
+      expect(out.baselineCost).toBeCloseTo(23795.2, 2);
+      expect(out.netSavingsAmount).toBeCloseTo(6395.2, 2);
+      expect(out.gates.find((g) => g.gate === 'FX_PARITY')).toMatchObject({
+        status: 'PASS',
+        code: 'FX_RATE_APPLIED',
+      });
+
+      // Inverse snapshot: 1 EUR = 20 ZAR -> 1 ZAR = 0.05 EUR
+      const inverseQuote = resolveFxQuoteFromSnapshots(
+        'ZAR',
+        'EUR',
+        [
+          {
+            baseCurrency: 'EUR',
+            quoteCurrency: 'ZAR',
+            rate: 20,
+            provenance: 'TREASURY_CONTRACT',
+            sourceLabel: 'RMB Treasury Desk',
+            effectiveAt: NOW,
+          },
+        ],
+        NOW,
+      );
+      expect(inverseQuote?.inverted).toBe(true);
+      expect(inverseQuote?.rate).toBeCloseTo(0.05, 6);
+
+      // 2-leg pivot via USD: ZAR->USD (0.055) + USD->EUR (0.92) => 0.0506
+      const pivotQuote = resolveFxQuoteFromSnapshots(
+        'ZAR',
+        'EUR',
+        [
+          {
+            baseCurrency: 'ZAR',
+            quoteCurrency: 'USD',
+            rate: 0.055,
+            provenance: 'LIVE_ECB_FEED',
+            sourceLabel: 'ECB',
+            effectiveAt: NOW,
+          },
+          {
+            baseCurrency: 'USD',
+            quoteCurrency: 'EUR',
+            rate: 0.92,
+            provenance: 'LIVE_ECB_FEED',
+            sourceLabel: 'ECB',
+            effectiveAt: NOW,
+          },
+        ],
+        NOW,
+      );
+      expect(pivotQuote?.pivotCurrency).toBe('USD');
+      expect(pivotQuote?.rate).toBeCloseTo(0.0506, 5);
+    });
+
+    it('degrades safely without un-converted subtraction when FX rate is missing, and warns on stale/expired FX', () => {
+      const missingOut = evaluateModalSwitchReadiness({
+        now: NOW,
+        cargo: baseCargo({
+          baselineFreightCost: 350000,
+          baselineCurrency: 'ZAR',
+        }),
+        slot: baseSlot(), // EUR
+        waterwayTerminal: null,
+        triggerKind: SwitchTriggerKind.FUEL_SHOCK,
+        dieselShockPct: 30,
+      });
+
+      // Must NEVER compute 350,000 - 17,400 = +332,600 EUR
+      expect(missingOut.fxParity.status).toBe('MISSING_RATE');
+      expect(missingOut.fxParity.rate).toBeNull();
+      expect(missingOut.fxParity.baselineCostNative).toBeGreaterThan(350000);
+      expect(missingOut.baselineCost).toBe(0);
+      expect(missingOut.netSavingsAmount).toBe(0);
+      expect(missingOut.classification).toBe('HEDGE_UNFAVORABLE');
+      expect(missingOut.gates.find((g) => g.gate === 'FX_PARITY')?.code).toBe('FX_RATE_MISSING');
+
+      // Stale snapshot (>48h old) still converts transparently with explicit warning
+      const staleEff = new Date(NOW.getTime() - (FX_STALE_THRESHOLD_HOURS + 12) * 3_600_000);
+      const staleOut = evaluateModalSwitchReadiness({
+        now: NOW,
+        cargo: baseCargo({
+          baselineFreightCost: 400000,
+          baselineCurrency: 'ZAR',
+        }),
+        slot: baseSlot(),
+        waterwayTerminal: null,
+        triggerKind: SwitchTriggerKind.FUEL_SHOCK,
+        dieselShockPct: 40,
+        fxQuote: {
+          baseCurrency: 'ZAR',
+          quoteCurrency: 'EUR',
+          rate: 0.052,
+          provenance: 'TENANT_OBSERVED',
+          sourceLabel: 'Old Spot',
+          effectiveAt: staleEff,
+        },
+      });
+      expect(staleOut.fxParity.status).toBe('CONVERTED_STALE');
+      expect(staleOut.fxParity.isStale).toBe(true);
+      expect(staleOut.baselineCost).toBeCloseTo(23795.2, 2);
+      expect(staleOut.gates.find((g) => g.gate === 'FX_PARITY')?.code).toBe('FX_RATE_STALE');
+
+      // Spot override bypasses missing snapshot cleanly
+      const overrideOut = evaluateModalSwitchReadiness({
+        now: NOW,
+        cargo: baseCargo({
+          baselineFreightCost: 400000,
+          baselineCurrency: 'ZAR',
+        }),
+        slot: baseSlot(),
+        waterwayTerminal: null,
+        triggerKind: SwitchTriggerKind.FUEL_SHOCK,
+        dieselShockPct: 40,
+        fxSpotOverride: 0.052,
+      });
+      expect(overrideOut.fxParity.status).toBe('CONVERTED');
+      expect(overrideOut.fxParity.provenance).toBe('OVERRIDE_SPOT');
+      expect(overrideOut.baselineCost).toBeCloseTo(23795.2, 2);
+    });
   });
 });

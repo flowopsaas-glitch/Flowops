@@ -107,10 +107,202 @@ export interface SwitchGateResult {
     | 'DANGEROUS_GOODS'
     | 'CARGO_ELIGIBILITY'
     | 'FUEL_PROVENANCE_AND_ECONOMICS'
-    | 'TERMINAL_HANDOFF';
+    | 'TERMINAL_HANDOFF'
+    | 'FX_PARITY';
   status: GateSeverity;
   code: string;
   message: string;
+}
+
+export const FX_STALE_THRESHOLD_HOURS = 48;
+
+export type FxParityStatus =
+  | 'SAME_CURRENCY'
+  | 'CONVERTED'
+  | 'CONVERTED_STALE'
+  | 'MISSING_RATE';
+
+export interface FxQuoteSnapshotLike {
+  baseCurrency: string;
+  quoteCurrency: string;
+  rate: number;
+  provenance: string;
+  sourceLabel: string;
+  effectiveAt: Date;
+  expiresAt?: Date | null;
+}
+
+export interface FxQuoteInput {
+  baseCurrency: string;
+  quoteCurrency: string;
+  rate: number;
+  provenance: string;
+  sourceLabel: string;
+  effectiveAt: Date;
+  expiresAt?: Date | null;
+  inverted?: boolean;
+  pivotCurrency?: string | null;
+}
+
+export interface FxParityAssessment {
+  status: FxParityStatus;
+  baseCurrency: string;
+  quoteCurrency: string;
+  rate: number | null;
+  inverted: boolean;
+  pivotCurrency: string | null;
+  provenance: string;
+  sourceLabel: string | null;
+  effectiveAt: Date | null;
+  expiresAt: Date | null;
+  staleHours: number | null;
+  isStale: boolean;
+  isExpired: boolean;
+  baselineCostNative: number;
+  baselineCostConverted: number | null;
+}
+
+const FX_PIVOT_CURRENCIES = ['USD', 'EUR', 'GBP', 'ZAR'] as const;
+
+/**
+ * Resolve a live or stored FX rate from `baseCurrency` to `quoteCurrency`.
+ * Resolution precedence:
+ *   1. Same currency (1:1).
+ *   2. Explicit operator what-if spot override (`spotOverride > 0`).
+ *   3. Freshest direct tenant/ECB snapshot `baseCurrency -> quoteCurrency`.
+ *   4. Freshest inverse snapshot `quoteCurrency -> baseCurrency` (`1 / rate`).
+ *   5. 2-leg pivot triangulation via USD / EUR / GBP / ZAR.
+ * Returns `null` when no path exists so callers fail safe rather than
+ * subtracting un-converted currencies.
+ */
+export function resolveFxQuoteFromSnapshots(
+  baseCurrency: string,
+  quoteCurrency: string,
+  snapshots: ReadonlyArray<FxQuoteSnapshotLike>,
+  now: Date = new Date(),
+  spotOverride?: number | null,
+): FxQuoteInput | null {
+  const base = (baseCurrency || quoteCurrency || 'ZAR').trim().toUpperCase();
+  const quote = (quoteCurrency || 'ZAR').trim().toUpperCase();
+
+  if (base === quote) {
+    return {
+      baseCurrency: base,
+      quoteCurrency: quote,
+      rate: 1,
+      provenance: 'SAME_CURRENCY',
+      sourceLabel: `Native ${quote} corridor parity (1:1)`,
+      effectiveAt: now,
+      expiresAt: null,
+      inverted: false,
+      pivotCurrency: null,
+    };
+  }
+
+  if (spotOverride != null && Number.isFinite(spotOverride) && spotOverride > 0) {
+    return {
+      baseCurrency: base,
+      quoteCurrency: quote,
+      rate: Number(spotOverride.toFixed(6)),
+      provenance: 'OVERRIDE_SPOT',
+      sourceLabel: 'Operator what-if FX spot override',
+      effectiveAt: now,
+      expiresAt: null,
+      inverted: false,
+      pivotCurrency: null,
+    };
+  }
+
+  const valid = snapshots
+    .filter((s) => Number.isFinite(s.rate) && s.rate > 0)
+    .map((s) => ({
+      ...s,
+      baseCurrency: s.baseCurrency.trim().toUpperCase(),
+      quoteCurrency: s.quoteCurrency.trim().toUpperCase(),
+      effectiveAt: s.effectiveAt instanceof Date ? s.effectiveAt : new Date(s.effectiveAt),
+      expiresAt: s.expiresAt
+        ? s.expiresAt instanceof Date
+          ? s.expiresAt
+          : new Date(s.expiresAt)
+        : null,
+    }))
+    .sort((a, b) => {
+      const aExp = a.expiresAt && a.expiresAt.getTime() < now.getTime() ? 1 : 0;
+      const bExp = b.expiresAt && b.expiresAt.getTime() < now.getTime() ? 1 : 0;
+      if (aExp !== bExp) return aExp - bExp;
+      return b.effectiveAt.getTime() - a.effectiveAt.getTime();
+    });
+
+  const findSingleLeg = (from: string, to: string): FxQuoteInput | null => {
+    const direct = valid.find((s) => s.baseCurrency === from && s.quoteCurrency === to);
+    if (direct) {
+      return {
+        baseCurrency: from,
+        quoteCurrency: to,
+        rate: Number(direct.rate.toFixed(6)),
+        provenance: direct.provenance,
+        sourceLabel: direct.sourceLabel,
+        effectiveAt: direct.effectiveAt,
+        expiresAt: direct.expiresAt,
+        inverted: false,
+        pivotCurrency: null,
+      };
+    }
+    const inv = valid.find((s) => s.baseCurrency === to && s.quoteCurrency === from);
+    if (inv) {
+      return {
+        baseCurrency: from,
+        quoteCurrency: to,
+        rate: Number((1 / inv.rate).toFixed(6)),
+        provenance: inv.provenance,
+        sourceLabel: `${inv.sourceLabel} (inverse ${to}/${from})`,
+        effectiveAt: inv.effectiveAt,
+        expiresAt: inv.expiresAt,
+        inverted: true,
+        pivotCurrency: null,
+      };
+    }
+    return null;
+  };
+
+  const directOrInverse = findSingleLeg(base, quote);
+  if (directOrInverse) return directOrInverse;
+
+  for (const pivot of FX_PIVOT_CURRENCIES) {
+    if (pivot === base || pivot === quote) continue;
+    const legA = findSingleLeg(base, pivot);
+    const legB = findSingleLeg(pivot, quote);
+    if (legA && legB) {
+      const earlierEffective =
+        legA.effectiveAt.getTime() <= legB.effectiveAt.getTime()
+          ? legA.effectiveAt
+          : legB.effectiveAt;
+      const earlierExpiry =
+        legA.expiresAt && legB.expiresAt
+          ? legA.expiresAt.getTime() <= legB.expiresAt.getTime()
+            ? legA.expiresAt
+            : legB.expiresAt
+          : legA.expiresAt ?? legB.expiresAt ?? null;
+      return {
+        baseCurrency: base,
+        quoteCurrency: quote,
+        rate: Number((legA.rate * legB.rate).toFixed(6)),
+        provenance:
+          legA.provenance === legB.provenance
+            ? legA.provenance
+            : legA.provenance === 'REFERENCE_BENCHMARK' || legB.provenance === 'REFERENCE_BENCHMARK'
+            ? 'REFERENCE_BENCHMARK'
+            : 'TENANT_OBSERVED',
+        sourceLabel: `${legA.sourceLabel} × ${legB.sourceLabel} (via ${pivot})`,
+        effectiveAt: earlierEffective,
+        expiresAt: earlierExpiry,
+        inverted: Boolean(legA.inverted || legB.inverted),
+        pivotCurrency: pivot,
+      };
+    }
+  }
+
+  return null;
 }
 
 export type SwitchHedgeClassification =
@@ -176,6 +368,8 @@ export interface EvaluateSwitchInput {
   dieselShockPct: number | null;
   electricityShockPct?: number | null;
   fuelProvenance?: FuelIndexProvenance | null;
+  fxQuote?: FxQuoteInput | null;
+  fxSpotOverride?: number | null;
   forceCutoffOverride?: boolean;
   forceUnfavorableEconomics?: boolean;
 }
@@ -191,6 +385,7 @@ export interface EvaluateSwitchOutcome {
   co2DeltaKg: number;
   drayageWindowStart: Date;
   drayageWindowEnd: Date;
+  fxParity: FxParityAssessment;
   gates: SwitchGateResult[];
   blockReasons: string[];
   warnings: string[];
@@ -438,11 +633,12 @@ export function evaluateModalSwitchReadiness(
   const fromRelevantShock = isFuelOilExposed(cargo.fromPropulsion) ? dieselShock : elecShock;
   const toRelevantShock = isFuelOilExposed(slot.propulsion) ? dieselShock : elecShock;
 
-  const baselineBase = Number.isFinite(cargo.baselineFreightCost) && cargo.baselineFreightCost > 0
+  const hasNativeBaseline = Number.isFinite(cargo.baselineFreightCost) && cargo.baselineFreightCost > 0;
+  const baselineBase = hasNativeBaseline
     ? cargo.baselineFreightCost
     : Number((slot.baseFreightRate * cargo.teuCount * 1.15).toFixed(2));
 
-  const baselineCost = Number(
+  const baselineNative = Number(
     (baselineBase * (1 + fromRatio * (fromRelevantShock / 100))).toFixed(2),
   );
   const switchedFreightBase = slot.baseFreightRate * cargo.teuCount;
@@ -452,7 +648,163 @@ export function evaluateModalSwitchReadiness(
       slot.modalTransferFee * cargo.teuCount
     ).toFixed(2),
   );
-  const netSavingsAmount = Number((baselineCost - switchedCost).toFixed(2));
+
+  // If no explicit baseline charge existed and we fell back to 1.15x the standby
+  // slot rate, that fallback is already denominated in slot.currency.
+  const quoteCurrency = (slot.currency || 'ZAR').trim().toUpperCase();
+  const effectiveBaseCurrency = hasNativeBaseline
+    ? (cargo.baselineCurrency || quoteCurrency).trim().toUpperCase()
+    : quoteCurrency;
+
+  let effectiveQuote: FxQuoteInput | null = null;
+  if (effectiveBaseCurrency === quoteCurrency) {
+    effectiveQuote = {
+      baseCurrency: effectiveBaseCurrency,
+      quoteCurrency,
+      rate: 1,
+      provenance: 'SAME_CURRENCY',
+      sourceLabel: `Native ${quoteCurrency} corridor parity (1:1)`,
+      effectiveAt: now,
+      expiresAt: null,
+      inverted: false,
+      pivotCurrency: null,
+    };
+  } else if (
+    input.fxSpotOverride != null &&
+    Number.isFinite(input.fxSpotOverride) &&
+    input.fxSpotOverride > 0
+  ) {
+    effectiveQuote = {
+      baseCurrency: effectiveBaseCurrency,
+      quoteCurrency,
+      rate: Number(input.fxSpotOverride.toFixed(6)),
+      provenance: 'OVERRIDE_SPOT',
+      sourceLabel: 'Operator what-if FX spot override',
+      effectiveAt: now,
+      expiresAt: null,
+      inverted: false,
+      pivotCurrency: null,
+    };
+  } else if (
+    input.fxQuote &&
+    Number.isFinite(input.fxQuote.rate) &&
+    input.fxQuote.rate > 0 &&
+    input.fxQuote.baseCurrency.trim().toUpperCase() === effectiveBaseCurrency &&
+    input.fxQuote.quoteCurrency.trim().toUpperCase() === quoteCurrency
+  ) {
+    effectiveQuote = input.fxQuote;
+  }
+
+  let fxParity: FxParityAssessment;
+  let baselineCost: number;
+  let netSavingsAmount: number;
+
+  if (effectiveBaseCurrency === quoteCurrency) {
+    baselineCost = baselineNative;
+    netSavingsAmount = Number((baselineCost - switchedCost).toFixed(2));
+    fxParity = {
+      status: 'SAME_CURRENCY',
+      baseCurrency: effectiveBaseCurrency,
+      quoteCurrency,
+      rate: 1,
+      inverted: false,
+      pivotCurrency: null,
+      provenance: 'SAME_CURRENCY',
+      sourceLabel: `Native ${quoteCurrency} corridor parity (1:1)`,
+      effectiveAt: now,
+      expiresAt: null,
+      staleHours: 0,
+      isStale: false,
+      isExpired: false,
+      baselineCostNative: baselineNative,
+      baselineCostConverted: baselineCost,
+    };
+    pushGate({
+      gate: 'FX_PARITY',
+      status: 'PASS',
+      code: 'SAME_CURRENCY',
+      message: `Cargo & corridor priced in ${quoteCurrency} (1:1 parity).`,
+    });
+  } else if (effectiveQuote) {
+    const effAt =
+      effectiveQuote.effectiveAt instanceof Date
+        ? effectiveQuote.effectiveAt
+        : new Date(effectiveQuote.effectiveAt);
+    const expAt = effectiveQuote.expiresAt
+      ? effectiveQuote.expiresAt instanceof Date
+        ? effectiveQuote.expiresAt
+        : new Date(effectiveQuote.expiresAt)
+      : null;
+    const rawHours = (now.getTime() - effAt.getTime()) / 3_600_000;
+    const staleHours = Number(Math.max(0, rawHours).toFixed(1));
+    const isExpired = Boolean(expAt && expAt.getTime() < now.getTime());
+    const isStale = isExpired || staleHours > FX_STALE_THRESHOLD_HOURS;
+
+    baselineCost = Number((baselineNative * effectiveQuote.rate).toFixed(2));
+    netSavingsAmount = Number((baselineCost - switchedCost).toFixed(2));
+    fxParity = {
+      status: isStale ? 'CONVERTED_STALE' : 'CONVERTED',
+      baseCurrency: effectiveBaseCurrency,
+      quoteCurrency,
+      rate: effectiveQuote.rate,
+      inverted: Boolean(effectiveQuote.inverted),
+      pivotCurrency: effectiveQuote.pivotCurrency ?? null,
+      provenance: effectiveQuote.provenance,
+      sourceLabel: effectiveQuote.sourceLabel,
+      effectiveAt: effAt,
+      expiresAt: expAt,
+      staleHours,
+      isStale,
+      isExpired,
+      baselineCostNative: baselineNative,
+      baselineCostConverted: baselineCost,
+    };
+
+    if (isStale) {
+      pushGate({
+        gate: 'FX_PARITY',
+        status: 'WARN',
+        code: isExpired ? 'FX_RATE_EXPIRED' : 'FX_RATE_STALE',
+        message: isExpired
+          ? `FX rate ${effectiveBaseCurrency}->${quoteCurrency} (${effectiveQuote.rate.toFixed(6)}, ${effectiveQuote.provenance}) has expired — converted baseline ${baselineNative.toFixed(2)} ${effectiveBaseCurrency} -> ${baselineCost.toFixed(2)} ${quoteCurrency}, refresh live ECB rates or treasury quote.`
+          : `FX rate ${effectiveBaseCurrency}->${quoteCurrency} (${effectiveQuote.rate.toFixed(6)}, ${effectiveQuote.provenance}) is ${staleHours}h old (>${FX_STALE_THRESHOLD_HOURS}h) — converted baseline ${baselineNative.toFixed(2)} ${effectiveBaseCurrency} -> ${baselineCost.toFixed(2)} ${quoteCurrency}.`,
+      });
+    } else {
+      pushGate({
+        gate: 'FX_PARITY',
+        status: 'PASS',
+        code: 'FX_RATE_APPLIED',
+        message: `Converted baseline ${baselineNative.toFixed(2)} ${effectiveBaseCurrency} -> ${baselineCost.toFixed(2)} ${quoteCurrency} @ ${effectiveQuote.rate.toFixed(6)} (${effectiveQuote.provenance}: ${effectiveQuote.sourceLabel}).`,
+      });
+    }
+  } else {
+    // Fail safe: never subtract unconverted native currency from slot.currency.
+    baselineCost = 0;
+    netSavingsAmount = 0;
+    fxParity = {
+      status: 'MISSING_RATE',
+      baseCurrency: effectiveBaseCurrency,
+      quoteCurrency,
+      rate: null,
+      inverted: false,
+      pivotCurrency: null,
+      provenance: 'MISSING_PARITY',
+      sourceLabel: null,
+      effectiveAt: null,
+      expiresAt: null,
+      staleHours: null,
+      isStale: true,
+      isExpired: false,
+      baselineCostNative: baselineNative,
+      baselineCostConverted: null,
+    };
+    pushGate({
+      gate: 'FX_PARITY',
+      status: 'WARN',
+      code: 'FX_RATE_MISSING',
+      message: `Missing live or stored FX rate for ${effectiveBaseCurrency} -> ${quoteCurrency}; native baseline ${baselineNative.toFixed(2)} ${effectiveBaseCurrency} could not be converted (net savings held at 0.00 ${quoteCurrency}). Sync ECB FX, record a treasury quote, or supply Spot FX Override.`,
+    });
+  }
 
   const fromExposure = isFuelOilExposed(cargo.fromPropulsion) ? fromRatio * 100 : 0;
   const toExposure = isFuelOilExposed(slot.propulsion) ? toRatio * 100 : 0;
@@ -482,14 +834,6 @@ export function evaluateModalSwitchReadiness(
       'No diesel baseline vs current index delta supplied — fuel shock treated as 0% advisory baseline.',
     );
   }
-  if (
-    cargo.baselineCurrency &&
-    cargo.baselineCurrency.toUpperCase() !== slot.currency.toUpperCase()
-  ) {
-    warnings.push(
-      `Cargo baseline currency (${cargo.baselineCurrency.toUpperCase()}) differs from standby slot currency (${slot.currency.toUpperCase()}) — review FX parity before arbitrage decision.`,
-    );
-  }
 
   let classification: SwitchHedgeClassification;
   let hedgeExplanation: string;
@@ -497,13 +841,22 @@ export function evaluateModalSwitchReadiness(
   if (blockReasons.length > 0) {
     classification = 'BLOCKED';
     hedgeExplanation = blockReasons[0];
+  } else if (fxParity.status === 'MISSING_RATE') {
+    classification = 'HEDGE_UNFAVORABLE';
+    hedgeExplanation = `Cross-currency arbitrage unverified (${effectiveBaseCurrency} baseline ${baselineNative.toFixed(2)} vs ${quoteCurrency} corridor ${switchedCost.toFixed(2)}) — record or sync an ${effectiveBaseCurrency}/${quoteCurrency} FX rate before relying on fuel arbitrage.`;
+    pushGate({
+      gate: 'FUEL_PROVENANCE_AND_ECONOMICS',
+      status: 'WARN',
+      code: 'FX_PARITY_UNVERIFIED',
+      message: hedgeExplanation,
+    });
   } else if (
     netSavingsAmount < 0 &&
     input.triggerKind === SwitchTriggerKind.FUEL_SHOCK &&
     !input.forceUnfavorableEconomics
   ) {
     classification = 'HEDGE_UNFAVORABLE';
-    hedgeExplanation = `Modal transfer costs exceed fuel savings (${netSavingsAmount.toFixed(2)} ${slot.currency}) at ${dieselShock.toFixed(1)}% fuel shock.`;
+    hedgeExplanation = `Modal transfer costs exceed fuel savings (${netSavingsAmount.toFixed(2)} ${quoteCurrency}) at ${dieselShock.toFixed(1)}% fuel shock.`;
     pushGate({
       gate: 'FUEL_PROVENANCE_AND_ECONOMICS',
       status: 'WARN',
@@ -512,7 +865,7 @@ export function evaluateModalSwitchReadiness(
     });
   } else if (dieselSterilized) {
     classification = 'DIESEL_STERILIZED';
-    hedgeExplanation = `Electrified ${slot.toMode} removes direct diesel-oil exposure (${fromExposure.toFixed(0)}% -> 0% diesel exposure; net ${netSavingsAmount >= 0 ? 'savings' : 'cost'} ${netSavingsAmount.toFixed(2)} ${slot.currency}).`;
+    hedgeExplanation = `Electrified ${slot.toMode} removes direct diesel-oil exposure (${fromExposure.toFixed(0)}% -> 0% diesel exposure; net ${netSavingsAmount >= 0 ? 'savings' : 'cost'} ${netSavingsAmount.toFixed(2)} ${quoteCurrency}).`;
     pushGate({
       gate: 'FUEL_PROVENANCE_AND_ECONOMICS',
       status: 'PASS',
@@ -558,6 +911,7 @@ export function evaluateModalSwitchReadiness(
     co2DeltaKg,
     drayageWindowStart,
     drayageWindowEnd,
+    fxParity,
     gates,
     blockReasons,
     warnings,

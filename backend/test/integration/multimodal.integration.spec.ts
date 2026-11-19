@@ -16,6 +16,7 @@ import {
   FreightDirection,
   FreightMode,
   FuelIndexProvenance,
+  FxRateProvenance,
   IntermodalLegMode,
   LoadType,
   ModalSwitchStatus,
@@ -242,5 +243,85 @@ describe('MultimodalService (PostgreSQL)', () => {
         'multimodal.switch_rolled_back',
       ]),
     );
+
+    // Cross-currency FX conversion parity & RLS tenant isolation on fx_rate_snapshots
+    const sfZar = await db.prisma.shipmentFile.create({
+      data: {
+        companyId: tenantA.companyId,
+        fileNumber: 'IMP-2026-90099',
+        mode: FreightMode.ROAD,
+        direction: FreightDirection.IMPORT,
+        loadType: LoadType.FCL,
+        status: ShipmentFileStatus.BOOKED,
+        carrierName: 'SA Longhaul',
+        pol: 'Johannesburg',
+        pod: 'Durban',
+        grossWeightKg: 20000,
+        charges: {
+          create: {
+            companyId: tenantA.companyId,
+            description: 'Road linehaul ZAR',
+            cost: 400000,
+            sell: 440000,
+            currency: 'ZAR',
+          },
+        },
+      },
+    });
+
+    await service.recordFxRate(
+      tenantA.companyId,
+      {
+        baseCurrency: 'ZAR',
+        quoteCurrency: 'EUR',
+        rate: 0.052,
+        provenance: FxRateProvenance.TREASURY_CONTRACT,
+        sourceLabel: 'PG16 Integration Treasury Quote',
+      },
+      actorA,
+    );
+    expect(await service.listFxRates(tenantB.companyId)).toHaveLength(0);
+
+    const fxSlot = await service.createStandbySlot(
+      tenantA.companyId,
+      {
+        code: 'EUR-RAIL-FX',
+        corridorName: 'Durban -> Port Rail Electric',
+        originHub: 'Cato Ridge',
+        destinationHub: 'Durban Terminal',
+        fromMode: IntermodalLegMode.ROAD,
+        toMode: IntermodalLegMode.RAIL,
+        propulsion: PropulsionFuelSource.ELECTRIC_GRID,
+        terminalName: 'Cato Ridge Terminal',
+        carrierName: 'Electric Rail Co',
+        serviceFrequency: 'Every 4h',
+        capacityTeu: 4,
+        baseFreightRate: 7000,
+        modalTransferFee: 400,
+        fuelComponentRatio: 0,
+        co2GramsPerTonneKm: 11,
+        nextWindowStart: new Date(Date.now() + 8 * 3_600_000).toISOString(),
+        nextWindowEnd: new Date(Date.now() + 16 * 3_600_000).toISOString(),
+        currency: 'EUR',
+      },
+      actorA,
+    );
+
+    const fxSwitch = await service.executeSwitch(
+      tenantA.companyId,
+      {
+        targetKind: ModalSwitchTargetKind.SHIPMENT_FILE,
+        targetId: sfZar.id,
+        standbySlotId: fxSlot.id,
+        triggerKind: SwitchTriggerKind.FUEL_SHOCK,
+        triggerReason: 'Live FX ZAR->EUR arbitrage switch',
+      },
+      actorA,
+    );
+    expect(fxSwitch.order.baselineCurrency).toBe('ZAR');
+    expect(fxSwitch.order.costCurrency).toBe('EUR');
+    expect(fxSwitch.order.fxRateApplied).toBe(0.052);
+    expect(fxSwitch.order.fxRateProvenance).toBe(FxRateProvenance.TREASURY_CONTRACT);
+    expect(fxSwitch.evaluation.fxParity.status).toBe('CONVERTED');
   });
 });

@@ -1,5 +1,6 @@
 import {
   FuelIndexProvenance,
+  FxRateProvenance,
   IntermodalLegMode,
   ModalSwitchTargetKind,
   PropulsionFuelSource,
@@ -7,6 +8,7 @@ import {
   SwitchTriggerKind,
 } from '@prisma/client';
 import {
+  IsArray,
   IsBoolean,
   IsEnum,
   IsInt,
@@ -333,12 +335,71 @@ export class SimulateModalSwitchDto {
   electricityShockPctOverride?: number;
 
   @IsOptional()
+  @IsNumber()
+  @Min(0.000001)
+  @Max(10000000)
+  fxRateOverride?: number;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(8)
+  baselineCurrencyOverride?: string;
+
+  @IsOptional()
   @IsBoolean()
   forceCutoffOverride?: boolean;
 
   @IsOptional()
   @IsBoolean()
   forceUnfavorableEconomics?: boolean;
+}
+
+export class RecordFxRateDto {
+  @IsString()
+  @MinLength(3)
+  @MaxLength(8)
+  baseCurrency!: string;
+
+  @IsString()
+  @MinLength(3)
+  @MaxLength(8)
+  quoteCurrency!: string;
+
+  @IsNumber()
+  @Min(0.000001)
+  @Max(10000000)
+  rate!: number;
+
+  @IsOptional()
+  @IsEnum(FxRateProvenance)
+  provenance?: FxRateProvenance;
+
+  @IsString()
+  @MinLength(2)
+  @MaxLength(140)
+  sourceLabel!: string;
+
+  @IsOptional()
+  @IsISO8601()
+  effectiveAt?: string;
+
+  @IsOptional()
+  @IsISO8601()
+  expiresAt?: string;
+}
+
+export class SyncLiveFxRatesDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(8)
+  baseCurrency?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  currencies?: string[];
 }
 
 export class ExecuteModalSwitchDto extends SimulateModalSwitchDto {

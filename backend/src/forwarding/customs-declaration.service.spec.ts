@@ -167,9 +167,14 @@ describe('CustomsDeclarationService', () => {
       await service.submit(COMPANY_A, d.id);
 
       const lockCall = spy.mock.calls.find((c) =>
-        String((c[0] as any)?.join?.( '') ?? c[0]).includes('pg_advisory_xact_lock'),
+        String((c[0] as any)?.join?.('') ?? c[0]).includes('pg_advisory_xact_lock'),
       );
       expect(lockCall).toBeTruthy();
+      const sql = Array.isArray(lockCall![0]) ? (lockCall![0] as readonly string[]).join('$param') : String(lockCall![0]);
+      // Literal int4 namespace (641905) prevents Prisma binding JS number as int8/bigint
+      // against pg_advisory_xact_lock(integer, integer).
+      expect(sql).toMatch(/pg_advisory_xact_lock\(641905,\s*hashtext\(/);
+      expect(lockCall!.slice(1)).toEqual([d.id]);
       spy.mockRestore();
     });
 

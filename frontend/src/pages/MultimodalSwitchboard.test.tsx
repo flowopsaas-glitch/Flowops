@@ -15,6 +15,8 @@ const h = vi.hoisted(() => {
     createStandbySlot: vi.fn(),
     updateStandbySlotStatus: vi.fn(),
     recordFuelIndex: vi.fn(),
+    recordFxRate: vi.fn(),
+    syncLiveFxRates: vi.fn(),
   };
 });
 
@@ -32,6 +34,8 @@ vi.mock("../api/multimodalApi", () => ({
   createStandbySlot: h.createStandbySlot,
   updateStandbySlotStatus: h.updateStandbySlotStatus,
   recordFuelIndex: h.recordFuelIndex,
+  recordFxRate: h.recordFxRate,
+  syncLiveFxRates: h.syncLiveFxRates,
 }));
 
 import MultimodalSwitchboard from "./MultimodalSwitchboard";
@@ -303,6 +307,96 @@ describe("MultimodalSwitchboard", () => {
           toMode: "INLAND_WATERWAY",
           currency: "ZAR",
           requiredDraftMeters: 2.8,
+        }),
+      ),
+    );
+  });
+
+  it("renders cross-currency FX parity desk, handles missing/degraded FX cleanly, and passes spot FX overrides", async () => {
+    h.simulateModalSwitch.mockResolvedValue({
+      ...SIM_OK,
+      outcome: {
+        ...SIM_OK.outcome,
+        classification: "HEDGE_UNFAVORABLE",
+        baselineCost: 0,
+        netSavingsAmount: 0,
+        fxParity: {
+          status: "MISSING_RATE",
+          baseCurrency: "ZAR",
+          quoteCurrency: "EUR",
+          rate: null,
+          inverted: false,
+          pivotCurrency: null,
+          provenance: "MISSING_RATE",
+          sourceLabel: null,
+          effectiveAt: null,
+          expiresAt: null,
+          staleHours: null,
+          isStale: false,
+          isExpired: false,
+          baselineCostNative: 420000,
+          baselineCostConverted: null,
+        },
+        warnings: ["No FX rate for ZAR->EUR"],
+      },
+    });
+    h.syncLiveFxRates.mockResolvedValue({
+      syncedCount: 0,
+      provider: "ECB / Frankfurter",
+      degraded: true,
+      reason: "Offline fallback notice",
+      baseCurrency: "EUR",
+      effectiveDate: null,
+      rates: [],
+    });
+    h.recordFxRate.mockResolvedValue({
+      id: "fx-1",
+      baseCurrency: "ZAR",
+      quoteCurrency: "EUR",
+      rate: 0.052,
+      provenance: "TREASURY_CONTRACT",
+      sourceLabel: "RMB Desk",
+      effectiveAt: "2026-11-20T08:00:00.000Z",
+      expiresAt: null,
+    });
+
+    render(
+      <MemoryRouter>
+        <MultimodalSwitchboard />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Unconverted → EUR FX needed/i)).toBeInTheDocument();
+    expect(screen.getByText("N/A (EUR)")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Baseline Currency/i), { target: { value: "zar" } });
+    fireEvent.change(screen.getByLabelText(/Spot FX Rate Override/i), { target: { value: "0.052" } });
+
+    await waitFor(() =>
+      expect(h.simulateModalSwitch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          baselineCurrencyOverride: "ZAR",
+          fxRateOverride: 0.052,
+        }),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Fuel & Grid Telemetry/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Sync Live ECB Rates/i }));
+    await waitFor(() => expect(h.syncLiveFxRates).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: /Record FX Rate/i }));
+    fireEvent.change(screen.getByPlaceholderText("Base Currency (ZAR)"), { target: { value: "zar" } });
+    fireEvent.change(screen.getByPlaceholderText("Quote Currency (EUR)"), { target: { value: "eur" } });
+    fireEvent.change(screen.getByPlaceholderText("FX Rate (e.g. 0.052)"), { target: { value: "0.052" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save FX Rate" }));
+
+    await waitFor(() =>
+      expect(h.recordFxRate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          baseCurrency: "ZAR",
+          quoteCurrency: "EUR",
+          rate: 0.052,
         }),
       ),
     );

@@ -45,7 +45,8 @@
  *        [--root src] [--check]
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   PLATFORM_SCOPE,
   METHOD_SCOPE,
@@ -57,6 +58,38 @@ import {
 const ROOT = process.argv.includes('--root')
   ? process.argv[process.argv.indexOf('--root') + 1]
   : 'src';
+
+const SCHEMA_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'prisma', 'schema.prisma');
+
+/**
+ * Prisma client delegate names of every model that carries a `companyId`
+ * column in schema.prisma.
+ *
+ * Used alongside the `where && /companyId/` check: naming `companyId` in a
+ * WHERE clause on a non-tenant table (`company` by id, or a network-scoped
+ * rail table) is genuinely scoped; naming `companyId` on a tenant table
+ * outside any tenant context still executes with no `app.company_id` under
+ * Phase 2 RLS and must NOT disappear from the report.
+ */
+function loadTenantModels() {
+  const out = new Set();
+  let schema;
+  try {
+    schema = readFileSync(SCHEMA_PATH, 'utf8');
+  } catch {
+    return out;
+  }
+  for (const m of schema.matchAll(/^model\s+(\w+)\s*\{([\s\S]*?)^\}/gm)) {
+    const [, model, body] = m;
+    if (/^\s*companyId\s+\w/m.test(body)) {
+      out.add(model.charAt(0).toLowerCase() + model.slice(1));
+    }
+  }
+  return out;
+}
+
+const TENANT_MODELS = loadTenantModels();
+const BARE_CLIENTS = new Set(['prisma', 'platform', 'platformPrisma']);
 
 // Every data operation the Prisma client offers, not just the reads.
 //
@@ -125,7 +158,7 @@ const CONTROL = '(?!if\\b|for\\b|while\\b|switch\\b|catch\\b|return\\b|else\\b|d
 // call ends in `;`. Letting calls through truncates a method at its first
 // helper invocation and hides every guard before it.
 const METHOD_START = new RegExp(
-  `^(?!.*;\\s*$)(?: {2})(?!\\s)(?:private|public|protected|readonly|static|async|override|\\s)*${CONTROL}[\\w$]+\\s*(?:<[^>]*>)?\\s*\\(`,
+  `^(?!.*;\\s*$)(?:(?:export\\s+)?(?:async\\s+)?function\\s+|(?: {2})(?!\\s)(?:private|public|protected|readonly|static|async|override|\\s)*)${CONTROL}[\\w$]+\\s*(?:<[^>]*>)?\\s*\\(`,
 );
 
 function walk(dir) {
@@ -395,8 +428,17 @@ const escapeId = (id) => id.replace(/\$/g, '\\$');
  * call to `tenant-in-method`; worse, a comment could have satisfied the old
  * guarded-by-read rule outright.
  */
-function stripComments(text) {
-  return text.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:])\/\/[^\n]*/g, '$1 ');
+/**
+ * Replace comment contents with spaces while keeping byte indices and newlines
+ * 1-to-1 with `source`. Used for `withTenantRanges` and Rule B/C receiver guards
+ * so a `)` inside a comment (e.g. `// Half-open [start, end)`) cannot close a
+ * `withTenant` span prematurely and comments mentioning `this.prisma` cannot
+ * trip receiver guards.
+ */
+function blankComments(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/(^|[^:])\/\/[^\n]*/g, (m, p1) => p1 + ' '.repeat(m.length - p1.length));
 }
 
 // A read is either an inline Prisma query or a helper call handed companyId.
@@ -538,9 +580,16 @@ function guardedByRead(method, whereText) {
   return null;
 }
 
+function stripComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|[^:])\/\/[^\n]*/g, '$1 ');
+}
+
 /** The method's own name, for policy keys and for readable output. */
 function methodName(lines, start) {
-  const m = lines[start].match(/([\w$]+)\s*(?:<[^>]*>)?\s*\(/);
+  const line = lines[start] ?? '';
+  const fnMatch = line.match(/\bfunction\s+([\w$]+)\s*(?:<[^>]*>)?\s*\(/);
+  if (fnMatch) return fnMatch[1];
+  const m = line.match(/([\w$]+)\s*(?:<[^>]*>)?\s*\(/);
   return m ? m[1] : '?';
 }
 
@@ -670,7 +719,7 @@ const TX_NAMES = ['tx', 'db', 'trx', 'client', 'conn'];
 function declaredParams(source, name) {
   const n = name.replace(/\$/g, '\\$');
   const re = new RegExp(
-    `(?:^|\\n)(?: {2})?(?:private|public|protected|readonly|static|async|override|\\s)*${n}\\s*(?:<[^>]*>)?\\s*\\(([\\s\\S]*?)\\)`,
+    `(?:^|\\n)(?:(?:export\\s+)?(?:async\\s+)?function\\s+|(?: {2})?(?:private|public|protected|readonly|static|async|override|\\s)*)${n}\\s*(?:<[^>]*>)?\\s*\\(([\\s\\S]*?)\\)`,
     'g',
   );
   const hits = [...source.matchAll(re)];
@@ -684,43 +733,74 @@ function acceptsTransaction(source, name) {
   return TX_NAMES.some((t) => new RegExp(`\\b${t}\\b`).test(params));
 }
 
+function methodReceivesBareClientInFile(cleanSource, name) {
+  const escaped = name.replace(/\$/g, '\\$');
+  const callRe = new RegExp(`(?:\\bthis\\.|\\b)${escaped}\\s*\\(`, 'g');
+  for (const m of cleanSource.matchAll(callRe)) {
+    // Skip the declaration line itself
+    const lineStart = cleanSource.lastIndexOf('\n', m.index) + 1;
+    const prefix = cleanSource.slice(lineStart, m.index).trim();
+    if (/^(?:export\s+|private\s+|public\s+|protected\s+|static\s+|async\s+|override\s+|function\s+)*$/.test(prefix)) {
+      continue;
+    }
+    const args = extractArgs(cleanSource, m.index);
+    if (/\bthis\.(?:prisma|platform|platformPrisma)\b/.test(args)) return true;
+  }
+  return false;
+}
+
 /**
- * Names of methods that are INVOKED from inside a withTenant block, e.g.
+ * Names of methods that are INVOKED from inside a withTenant block (directly
+ * or transitively through another tenant-bound helper), e.g.
  * `return this.prisma.withTenant(companyId, (tx) => this.ingestPointsIn(tx, ...))`.
  *
- * The whole body of such a method runs in the tenant context, but the method is
- * DEFINED elsewhere in the file, so a purely lexical range check cannot see it.
- * Without this, passing a method into withTenant — the tidiest way to reuse a
- * transaction body — reports the method's every query as unscoped.
- *
- * A method only inherits the caller's tenant context if it can RECEIVE it.
- *
- * The original rule added every method merely INVOKED from inside a withTenant
- * block, and then treated its whole body as tenant-bound. That is true for the
- * pattern it was written for —
- * `withTenant(companyId, (tx) => this.ingestPointsIn(tx, ...))` — because the
- * transaction is handed over. It is false for a helper that takes no
- * transaction at all: `this.corridors()` inside a withTenant callback does not
- * join that transaction, it goes back to `this.prisma`, which has no
- * app.company_id set. The scanner reported such a query as "inside withTenant;
- * Postgres RLS scopes it" while nothing of the kind was true, and a read of
- * every tenant's rows stayed green.
- *
- * Requiring a transaction parameter is the conservative answer: a method that
- * cannot take the transaction cannot be running inside it, whatever the call
- * site looks like.
+ * A method is eligible ONLY if it accepts a transaction parameter and NO call
+ * site in the file passes a bare client (`this.prisma` / `this.platform`) to
+ * it. Additionally, at each query inside the helper, Rule B applies the exact
+ * per-call receiver & `callerTxIsTenantBound` check as Rule C: a bare
+ * `this.prisma.*` call or a fallback receiver like `const db = tx ?? this.prisma`
+ * is NOT marked `rls-protected` wholesale.
  */
-function tenantBoundMethods(source, ranges) {
-  const candidates = new Set();
-  for (const [a, b] of ranges) {
-    const body = source.slice(a, b);
-    for (const m of body.matchAll(/this\.([A-Za-z_$][\w$]*)\s*\(/g)) candidates.add(m[1]);
+function tenantBoundMethods(cleanSource, ranges) {
+  const cleanLines = cleanSource.split('\n');
+  const offsets = [];
+  {
+    let o = 0;
+    for (const l of cleanLines) {
+      offsets.push(o);
+      o += l.length + 1;
+    }
   }
 
+  const queue = [];
+  const enqueueInvocations = (text) => {
+    for (const m of text.matchAll(/(?:this\.|\b)([A-Za-z_$][\w$]*)\s*\(/g)) {
+      const candidate = m[1];
+      if (candidate !== 'withTenant' && candidate !== 'scoped') queue.push(candidate);
+    }
+  };
+  for (const [a, b] of ranges) enqueueInvocations(cleanSource.slice(a, b));
+
   const names = new Set();
-  for (const name of candidates) {
-    if (!acceptsTransaction(source, name)) continue;
+  const seen = new Set();
+  while (queue.length) {
+    const name = queue.shift();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    if (!acceptsTransaction(cleanSource, name)) continue;
+    if (methodReceivesBareClientInFile(cleanSource, name)) continue;
     names.add(name);
+
+    const escaped = name.replace(/\$/g, '\\$');
+    const declRe = new RegExp(
+      `(?:^|\\n)(?:(?:export\\s+)?(?:async\\s+)?function\\s+|(?: {2})(?!\\s)(?:private|public|protected|readonly|static|async|override|\\s)*)${escaped}\\s*(?:<[^>]*>)?\\s*\\(`,
+    );
+    const dm = declRe.exec(cleanSource);
+    if (dm) {
+      const lineIdx = cleanSource.slice(0, dm.index + (dm[0].startsWith('\n') ? 1 : 0)).split('\n').length;
+      const body = enclosingMethod(cleanLines, offsets, lineIdx, dm.index).text;
+      enqueueInvocations(body);
+    }
   }
   return names;
 }
@@ -729,17 +809,10 @@ function tenantBoundMethods(source, ranges) {
  * Methods this script declined to judge, and why that does not make their
  * policy entries dead.
  *
- * The early exit below skips any operation outside a tenant context whose
- * where clause names `companyId` — on the assumption that the clause is doing
- * the scoping. That assumption does not hold for `companyId: null`: selecting
- * rows WITH companyId NULL is how a platform-owned row is read, and it scopes
- * nothing to a tenant. Such a method produces no finding here at all, so its
- * METHOD_SCOPE entry would look dead and get deleted — while
- * tenant-context-coverage.mjs, which does not make that assumption, still
- * reports the operation and still needs the entry to classify it.
- *
- * Recording the skip lets the dead-entry check tell the two apart, the same way
- * `filesOutsideScan` already does for whole files.
+ * When a query on a NON-tenant table (`company`, network-scoped rail catalog)
+ * outside a tenant context still names `companyId` in its resolved `where`,
+ * this scanner skips it while tenant-context-coverage may apply METHOD_SCOPE.
+ * Recording the skip lets the dead-entry check stay exact.
  */
 const methodsNotJudged = new Set();
 
@@ -760,6 +833,7 @@ const findings = [];
 for (const file of files) {
   const rel = relative(process.cwd(), file).replace(/\\/g, '/');
   const source = readFileSync(file, 'utf8');
+  const cleanSource = blankComments(source);
   const lines = source.split('\n');
   const lineOffsets = [];
   {
@@ -772,8 +846,9 @@ for (const file of files) {
   const platformReason = platformByFile.get(rel);
 
   const receivers = txClientParams(source);
-  const tenantRanges = withTenantRanges(source);
-  const tenantBound = tenantBoundMethods(source, tenantRanges);
+  const txReceivers = new Set(['tx', 'db', 'trx', ...receivers]);
+  const tenantRanges = withTenantRanges(cleanSource);
+  const tenantBound = tenantBoundMethods(cleanSource, tenantRanges);
 
   for (const match of source.matchAll(callFor(receivers))) {
     const args = extractArgs(source, match.index);
@@ -782,30 +857,37 @@ for (const file of files) {
     const op = match[2];
     const line = source.slice(0, match.index).split('\n').length;
     const method = enclosingMethod(lines, lineOffsets, line, match.index);
+    const cleanMethodText = blankComments(method.text);
     const name = methodName(lines, method.start);
 
     // Resolved after the method is known: the shorthand `{ where }` form can
     // only be understood by looking at where that variable came from.
     const where = whereClause(args, method.text);
 
-    // RLS beats everything: inside withTenant the database enforces the boundary
-    // whether or not the where clause repeats companyId. Checked BEFORE the
-    // companyId early-exit so these operations are counted, not silently skipped.
-    // `tenantBound` covers a method that was PASSED INTO withTenant, whose body
-    // therefore runs in the tenant context although it is defined elsewhere.
-    const inTenant =
-      tenantRanges.some(([a, b]) => match.index >= a && match.index <= b) ||
-      tenantBound.has(name);
+    // Per-call RLS evaluation (checked BEFORE any non-tenant early-exit so
+    // protected operations are always counted, and evaluated per receiver so
+    // Rule B obeys the exact same bare-client / fallback discipline as Rule C).
+    const callerTxReceiver = receiverOf(match[0]);
+    const inSpan = tenantRanges.some(([a, b]) => match.index >= a && match.index <= b);
+    const inBoundTx =
+      !inSpan &&
+      tenantBound.has(name) &&
+      !BARE_CLIENTS.has(callerTxReceiver) &&
+      txReceivers.has(callerTxReceiver) &&
+      callerTxIsTenantBound(callerTxReceiver, cleanMethodText);
+    const viaCallerTx =
+      !inSpan &&
+      !inBoundTx &&
+      receiverIsCallerTransaction(source, callerTxReceiver, cleanMethodText);
+    const inTenant = inSpan || inBoundTx || viaCallerTx;
 
-    // A create has no `where` at all — its tenant lives in the `data` it
-    // writes. `where` is undefined here, and `/companyId/.test()` would coerce
-    // it to the string "undefined" and return false, so the `&&` is NOT the
-    // fix for the blind spot (widening OPS was — mutation testing confirms it).
-    // It keeps this rule honest about a call shape it was not written for, so
-    // a future edit to the pattern cannot start matching the coercion.
-    if (!inTenant && where && /companyId/.test(where)) {
+    // Only non-tenant tables (e.g. `company` by id or network-scoped rail
+    // catalogs) may early-exit on `/companyId/.test(where)`. A tenant-owned
+    // table outside any `withTenant`/`tx` context still runs without
+    // `app.company_id` under Phase 2 RLS and MUST face the classifier.
+    if (!inTenant && where && /companyId/.test(where) && !TENANT_MODELS.has(model)) {
       methodsNotJudged.add(`${rel}#${name}`);
-      continue; // already scoped: nothing to decide
+      continue; // non-tenant table already constrained to companyId/network
     }
 
     const reviewed = reviewedByMethod.get(`${rel}#${name}`);
@@ -813,13 +895,7 @@ for (const file of files) {
     let cls = null;
     let detail = '';
 
-    // The receiver, not the call site. A deferred write is passed the tenant's
-    // own transaction client, so it runs in the context however far from the
-    // withTenant block it was written.
-    const callerTxReceiver = receiverOf(match[0]);
-    const viaCallerTx = !inTenant && receiverIsCallerTransaction(source, callerTxReceiver, method.text);
-
-    if (inTenant) {
+    if (inSpan || inBoundTx) {
       cls = 'rls-protected';
       detail = /companyId/.test(where)
         ? 'inside withTenant and the where clause also names companyId'

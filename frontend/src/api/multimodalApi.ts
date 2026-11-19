@@ -15,6 +15,11 @@ export type FuelIndexProvenance =
   | "CARRIER_CONTRACT"
   | "REFERENCE_BENCHMARK"
   | "EXTERNAL_FEED";
+export type FxRateProvenance =
+  | "LIVE_ECB_FEED"
+  | "TREASURY_CONTRACT"
+  | "TENANT_OBSERVED"
+  | "REFERENCE_BENCHMARK";
 export type StandbySlotStatus = "ACTIVE" | "EXHAUSTED" | "PAUSED" | "EXPIRED";
 export type SwitchTriggerKind =
   | "FUEL_SHOCK"
@@ -55,6 +60,45 @@ export interface FuelPriceIndex {
   provenance: FuelIndexProvenance;
   sourceLabel: string;
   effectiveAt: string;
+}
+
+export interface FxRateSnapshot {
+  id: string;
+  baseCurrency: string;
+  quoteCurrency: string;
+  rate: number;
+  provenance: FxRateProvenance;
+  sourceLabel: string;
+  effectiveAt: string;
+  expiresAt: string | null;
+}
+
+export interface FxParityAssessment {
+  status: "SAME_CURRENCY" | "CONVERTED" | "CONVERTED_STALE" | "MISSING_RATE";
+  baseCurrency: string;
+  quoteCurrency: string;
+  rate: number | null;
+  inverted: boolean;
+  pivotCurrency: string | null;
+  provenance: string;
+  sourceLabel: string | null;
+  effectiveAt: string | null;
+  expiresAt: string | null;
+  staleHours: number | null;
+  isStale: boolean;
+  isExpired: boolean;
+  baselineCostNative: number;
+  baselineCostConverted: number | null;
+}
+
+export interface FxSyncResult {
+  syncedCount: number;
+  provider: string;
+  degraded: boolean;
+  reason: string | null;
+  baseCurrency: string;
+  effectiveDate: string | null;
+  rates: FxRateSnapshot[];
 }
 
 export interface StandbyModalSlot {
@@ -122,6 +166,7 @@ export interface EvaluateSwitchOutcome {
   co2DeltaKg: number;
   drayageWindowStart: string;
   drayageWindowEnd: string;
+  fxParity?: FxParityAssessment;
   gates: SwitchGateResult[];
   blockReasons: string[];
   warnings: string[];
@@ -153,6 +198,12 @@ export interface ModalSwitchOrder {
   dieselExposureReductionPct: number;
   co2DeltaKg: number;
   costCurrency: string;
+  baselineCurrency?: string | null;
+  baselineCostNative?: number | null;
+  fxRateApplied?: number | null;
+  fxRateProvenance?: string | null;
+  fxSourceLabel?: string | null;
+  fxEffectiveAt?: string | null;
   drayageWindowStart: string | null;
   drayageWindowEnd: string | null;
   createdIntermodalLegId: string | null;
@@ -189,10 +240,12 @@ export interface MultimodalOverview {
     triggeredAutoSwitchCount: number;
     executedSwitchCount: number;
     totalProjectedSavings: number;
+    savingsCurrency?: string;
     totalCo2SavedKg: number;
   };
   waterwayTerminals: WaterwayTerminal[];
   fuelIndices: FuelPriceIndex[];
+  fxRates?: FxRateSnapshot[];
   standbySlots: StandbyModalSlot[];
   fuelAlerts: FuelAlertRecommendation[];
   recentSwitches: ModalSwitchOrder[];
@@ -269,6 +322,29 @@ export async function recordFuelIndex(payload: {
   return unwrap(await api.post("/multimodal/fuel-indices", payload));
 }
 
+export async function listFxRates(): Promise<FxRateSnapshot[]> {
+  return unwrap<FxRateSnapshot[]>(await api.get("/multimodal/fx-rates"));
+}
+
+export async function recordFxRate(payload: {
+  baseCurrency: string;
+  quoteCurrency: string;
+  rate: number;
+  provenance?: FxRateProvenance;
+  sourceLabel: string;
+  effectiveAt?: string;
+  expiresAt?: string;
+}): Promise<FxRateSnapshot> {
+  return unwrap<FxRateSnapshot>(await api.post("/multimodal/fx-rates", payload));
+}
+
+export async function syncLiveFxRates(payload: {
+  baseCurrency?: string;
+  currencies?: string[];
+} = {}): Promise<FxSyncResult> {
+  return unwrap<FxSyncResult>(await api.post("/multimodal/fx-rates/sync", payload));
+}
+
 export async function createStandbySlot(payload: {
   code: string;
   corridorName: string;
@@ -317,6 +393,8 @@ export async function simulateModalSwitch(payload: {
   triggerKind?: SwitchTriggerKind;
   fuelShockPctOverride?: number;
   electricityShockPctOverride?: number;
+  fxRateOverride?: number;
+  baselineCurrencyOverride?: string;
   forceCutoffOverride?: boolean;
 }): Promise<SimulationResponse> {
   return unwrap<SimulationResponse>(await api.post("/multimodal/switches/simulate", payload));
@@ -333,6 +411,8 @@ export async function executeModalSwitch(payload: {
   triggerReason: string;
   fuelShockPctOverride?: number;
   electricityShockPctOverride?: number;
+  fxRateOverride?: number;
+  baselineCurrencyOverride?: string;
   forceCutoffOverride?: boolean;
 }): Promise<{ order: ModalSwitchOrder; evaluation: EvaluateSwitchOutcome }> {
   return unwrap(await api.post("/multimodal/switches/execute", payload));
