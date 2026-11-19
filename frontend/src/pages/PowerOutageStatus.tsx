@@ -47,7 +47,6 @@ function isNetworkFailure(err: unknown): boolean {
 const SEVERITY_BADGE: Record<PowerOutageSeverity, string> = {
   LOW: "bg-slate-100 text-slate-700 border-slate-200",
   MODERATE: "bg-amber-50 text-amber-800 border-amber-200",
-  HIGH: "bg-orange-50 text-orange-800 border-orange-200",
   CRITICAL: "bg-rose-50 text-rose-800 border-rose-300",
 };
 
@@ -73,7 +72,7 @@ export default function PowerOutageStatus() {
     borderPostCode: "ZA-ZW-BEITBRIDGE",
     regionCountry: "ZA",
     utilityStage: "Stage 6 Eskom",
-    severity: "HIGH" as PowerOutageSeverity,
+    severity: "MODERATE" as PowerOutageSeverity,
     backupPowerMode: "GENERATOR",
     offlineQueueFallback: true,
     affectedSystems: ["WEIGHBRIDGE", "GATE_SCANNER"] as string[],
@@ -454,7 +453,6 @@ export default function PowerOutageStatus() {
                 >
                   <option value="LOW">LOW</option>
                   <option value="MODERATE">MODERATE</option>
-                  <option value="HIGH">HIGH</option>
                   <option value="CRITICAL">CRITICAL</option>
                 </select>
               </label>

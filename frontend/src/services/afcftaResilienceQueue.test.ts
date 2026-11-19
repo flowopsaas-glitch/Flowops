@@ -29,7 +29,7 @@ describe("afcftaResilienceQueue", () => {
     });
     enqueueOutageOffline("comp-zm", {
       siteName: "Chirundu Border Gate",
-      severity: "HIGH",
+      severity: "MODERATE",
     });
 
     expect(getQueuedResilienceItems("comp-za")).toHaveLength(1);

@@ -165,7 +165,16 @@ export class AfcftaComplianceService {
       }
 
       const year = new Date().getUTCFullYear();
-      const recordNumber = `AFC-${year}-${String(existingCount + 1).padStart(4, '0')}`;
+      const prefix = `AFC-${year}-`;
+      const latest = await tx.afcftaComplianceRecord.findFirst({
+        where: { companyId, recordNumber: { startsWith: prefix } },
+        orderBy: { recordNumber: 'desc' },
+        select: { recordNumber: true },
+      });
+      const latestSeq = latest?.recordNumber
+        ? Number.parseInt(latest.recordNumber.slice(prefix.length), 10) || 0
+        : 0;
+      const recordNumber = `${prefix}${String(latestSeq + 1).padStart(4, '0')}`;
 
       const row = await tx.afcftaComplianceRecord.create({
         data: {
@@ -333,9 +342,17 @@ export class AfcftaComplianceService {
     }
 
     const created = await this.prisma.withTenant(companyId, async (tx) => {
-      const existingCount = await tx.powerOutageEvent.count({ where: { companyId } });
       const year = new Date().getUTCFullYear();
-      const eventCode = `PWR-${year}-${String(existingCount + 1).padStart(4, '0')}`;
+      const prefix = `PWR-${year}-`;
+      const latest = await tx.powerOutageEvent.findFirst({
+        where: { companyId, eventCode: { startsWith: prefix } },
+        orderBy: { eventCode: 'desc' },
+        select: { eventCode: true },
+      });
+      const latestSeq = latest?.eventCode
+        ? Number.parseInt(latest.eventCode.slice(prefix.length), 10) || 0
+        : 0;
+      const eventCode = `${prefix}${String(latestSeq + 1).padStart(4, '0')}`;
 
       const row = await tx.powerOutageEvent.create({
         data: {

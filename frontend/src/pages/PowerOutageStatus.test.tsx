@@ -107,7 +107,7 @@ describe("PowerOutageStatus page", () => {
         event: {
           eventCode: "PWR-2026-0002",
           siteName: "City Deep Rail Hub",
-          severity: "HIGH",
+          severity: "CRITICAL",
           status: "ACTIVE",
         },
       });
@@ -142,7 +142,7 @@ describe("PowerOutageStatus page", () => {
 
     await waitFor(() => {
       expect(mockLogOutage).toHaveBeenCalledWith(
-        expect.objectContaining({ siteName: "Kasumbalesa South Yard", severity: "HIGH" }),
+        expect.objectContaining({ siteName: "Kasumbalesa South Yard", severity: "MODERATE" }),
       );
     });
   });

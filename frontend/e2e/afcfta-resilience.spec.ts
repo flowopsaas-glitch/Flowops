@@ -141,7 +141,7 @@ test.describe("AfCFTA compliance & power-outage resilience workflow", () => {
           borderPostCode: body.borderPostCode,
           regionCountry: body.regionCountry ?? "ZA",
           utilityStage: body.utilityStage,
-          severity: body.severity ?? "HIGH",
+          severity: body.severity ?? "MODERATE",
           status: "ACTIVE",
           backupPowerMode: body.backupPowerMode ?? "GENERATOR",
           offlineQueueFallback: true,

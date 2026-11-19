@@ -233,4 +233,29 @@ describe('AfcftaComplianceService', () => {
       expect.objectContaining({ type: 'RESOLVED' }),
     );
   });
+
+  it('derives recordNumber from the highest existing sequence rather than total count', async () => {
+    const { service, tx } = makeHarness();
+    const year = new Date().getUTCFullYear();
+    tx.afcftaComplianceRecord.count.mockResolvedValueOnce(4);
+    tx.afcftaComplianceRecord.findFirst.mockResolvedValueOnce({
+      recordNumber: `AFC-${year}-0009`,
+    });
+    tx.afcftaComplianceRecord.create.mockImplementation(async (args: any) => ({
+      id: 'afc-10',
+      ...args.data,
+    }));
+
+    const created = await service.createComplianceRecord(
+      companyId,
+      {
+        originCountry: 'ZA',
+        destinationCountry: 'KE',
+        documentUrl: 'https://cdn.flowops.africa/co/afc-10.pdf',
+      },
+      actor,
+    );
+
+    expect(created.recordNumber).toBe(`AFC-${year}-0010`);
+  });
 });

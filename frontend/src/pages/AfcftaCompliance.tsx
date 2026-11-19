@@ -451,10 +451,11 @@ export default function AfcftaCompliance() {
                   className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm"
                 >
                   <option value="CERTIFICATE_OF_ORIGIN">Certificate of Origin</option>
-                  <option value="SADC_ORIGIN_FORM">SADC Origin Form</option>
                   <option value="SUPPLIER_DECLARATION">Supplier Declaration</option>
-                  <option value="BORDER_PERMIT">Border Permit</option>
-                  <option value="CUSTOMS_CLEARANCE">Customs Clearance</option>
+                  <option value="MOVEMENT_CERTIFICATE">Movement Certificate</option>
+                  <option value="ORIGIN_RULING">Advance Origin Ruling</option>
+                  <option value="TRANSIT_BOND">Cross-Border Transit Bond</option>
+                  <option value="CUSTOMS_EXEMPTION">Customs Exemption</option>
                 </select>
               </label>
 

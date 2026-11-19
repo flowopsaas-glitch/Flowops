@@ -3,9 +3,10 @@ import { get, patch, post } from "./client";
 export type AfcftaDocumentKind =
   | "CERTIFICATE_OF_ORIGIN"
   | "SUPPLIER_DECLARATION"
-  | "BORDER_PERMIT"
-  | "SADC_ORIGIN_FORM"
-  | "CUSTOMS_CLEARANCE";
+  | "MOVEMENT_CERTIFICATE"
+  | "ORIGIN_RULING"
+  | "TRANSIT_BOND"
+  | "CUSTOMS_EXEMPTION";
 
 export type AfcftaOriginRegime =
   | "AFCFTA_PREFERENTIAL"
@@ -18,7 +19,7 @@ export type AfcftaOriginRegime =
 
 export type AfcftaComplianceStatus = "PENDING" | "VERIFIED" | "REJECTED" | "EXPIRED";
 
-export type PowerOutageSeverity = "LOW" | "MODERATE" | "HIGH" | "CRITICAL";
+export type PowerOutageSeverity = "LOW" | "MODERATE" | "CRITICAL";
 export type PowerOutageStatus = "ACTIVE" | "MITIGATED" | "RESOLVED";
 
 export interface AfcftaComplianceRecord {
