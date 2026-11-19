@@ -1,0 +1,277 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+
+const h = vi.hoisted(() => {
+  const showToast = vi.fn();
+  return {
+    showToast,
+    getMultimodalOverview: vi.fn(),
+    simulateModalSwitch: vi.fn(),
+    executeModalSwitch: vi.fn(),
+    rollbackModalSwitch: vi.fn(),
+    createWaterwayTerminal: vi.fn(),
+    updateWaterwayDepth: vi.fn(),
+    createStandbySlot: vi.fn(),
+    updateStandbySlotStatus: vi.fn(),
+    recordFuelIndex: vi.fn(),
+  };
+});
+
+vi.mock("../components/toast-context", () => ({
+  useToast: () => ({ showToast: h.showToast }),
+}));
+
+vi.mock("../api/multimodalApi", () => ({
+  getMultimodalOverview: h.getMultimodalOverview,
+  simulateModalSwitch: h.simulateModalSwitch,
+  executeModalSwitch: h.executeModalSwitch,
+  rollbackModalSwitch: h.rollbackModalSwitch,
+  createWaterwayTerminal: h.createWaterwayTerminal,
+  updateWaterwayDepth: h.updateWaterwayDepth,
+  createStandbySlot: h.createStandbySlot,
+  updateStandbySlotStatus: h.updateStandbySlotStatus,
+  recordFuelIndex: h.recordFuelIndex,
+}));
+
+import MultimodalSwitchboard from "./MultimodalSwitchboard";
+
+const STANDBY_SLOT = {
+  id: "slot-1",
+  code: "MIL-MAN-ELEC",
+  corridorName: "Milano -> Mantova Electric Freight",
+  originHub: "Milano Smistamento",
+  destinationHub: "Mantova",
+  fromMode: "ROAD" as const,
+  toMode: "RAIL" as const,
+  propulsion: "ELECTRIC_GRID" as const,
+  terminalName: "Milano Smistamento",
+  waterwayTerminalId: null,
+  waterwayTerminal: null,
+  railCorridorCode: "PO-NORTH",
+  carrierName: "Mercitalia Rail",
+  serviceFrequency: "Every 4h shuttle",
+  capacityTeu: 20,
+  reservedTeu: 6,
+  availableTeu: 14,
+  maxWeightKg: 50000,
+  requiredDraftMeters: null,
+  allowsDangerousGoods: false,
+  baseFreightRate: 7100,
+  modalTransferFee: 450,
+  fuelComponentRatio: 0,
+  co2GramsPerTonneKm: 11,
+  handoffLeadHours: 3,
+  cutoffLeadHours: 2,
+  nextWindowStart: "2026-11-20T16:00:00.000Z",
+  nextWindowEnd: "2026-11-20T22:00:00.000Z",
+  autoSwitchThresholdPct: 15,
+  currency: "EUR",
+  status: "ACTIVE" as const,
+};
+
+const OVERVIEW = {
+  kpis: {
+    activeStandbySlots: 2,
+    availableStandbyTeu: 14,
+    activeWaterwayTerminals: 1,
+    lowWaterRiskTerminals: 0,
+    latestDieselShockPct: 22.5,
+    latestElectricityShockPct: 0,
+    triggeredAutoSwitchCount: 1,
+    executedSwitchCount: 1,
+    totalProjectedSavings: 2450,
+    totalCo2SavedKg: 480,
+  },
+  waterwayTerminals: [
+    {
+      id: "wt-1",
+      code: "IT-MAN-PO",
+      name: "Mantova Inland Canal Port",
+      waterwayName: "Po River / Fissero Canal",
+      country: "IT",
+      maxDraftMeters: 2.5,
+      currentWaterDepthMeters: 3.05,
+      lockDelayMinutes: 20,
+      berthCapacityTeu: 40,
+      craneCapacityTonnes: 45,
+      railConnected: true,
+      roadGateAvailable: true,
+      electrifiedShorePower: true,
+      isActive: true,
+      depthObservedAt: "2026-11-20T07:00:00.000Z",
+    },
+  ],
+  fuelIndices: [
+    {
+      id: "fi-1",
+      corridorCode: "PO-VALLEY",
+      fuelType: "DIESEL" as const,
+      unitPrice: 2.205,
+      baselineUnitPrice: 1.8,
+      shockDeltaPct: 22.5,
+      currency: "EUR",
+      unitLabel: "L",
+      provenance: "TENANT_OBSERVED" as const,
+      sourceLabel: "Fleet Fuel Card Settlement",
+      effectiveAt: "2026-11-20T07:30:00.000Z",
+    },
+  ],
+  standbySlots: [STANDBY_SLOT],
+  fuelAlerts: [
+    {
+      slotId: "slot-1",
+      slotCode: "MIL-MAN-ELEC",
+      corridorName: "Milano -> Mantova Electric Freight",
+      toMode: "RAIL" as const,
+      propulsion: "ELECTRIC_GRID" as const,
+      thresholdPct: 15,
+      observedShockPct: 22.5,
+      availableTeu: 14,
+      dieselSterilized: true,
+    },
+  ],
+  recentSwitches: [
+    {
+      id: "msw-1",
+      switchNumber: "MSW-2026-00001",
+      targetKind: "SHIPMENT_FILE" as const,
+      targetId: "sf-1",
+      targetReference: "IMP-2026-00012",
+      fromMode: "ROAD" as const,
+      toMode: "RAIL" as const,
+      fromPropulsion: "DIESEL" as const,
+      toPropulsion: "ELECTRIC_GRID" as const,
+      standbySlotId: "slot-1",
+      standbySlot: STANDBY_SLOT,
+      waterwayTerminal: null,
+      cargoWeightKg: 18000,
+      teuCount: 1,
+      distanceKm: 420,
+      triggerKind: "FUEL_SHOCK" as const,
+      triggerReason: "Diesel spike hedge",
+      fuelDeltaPct: 22.5,
+      baselineCost: 18500,
+      switchedCost: 16050,
+      netSavingsAmount: 2450,
+      dieselExposureReductionPct: 100,
+      co2DeltaKg: 480,
+      costCurrency: "EUR",
+      drayageWindowStart: "2026-11-20T12:00:00.000Z",
+      drayageWindowEnd: "2026-11-20T14:00:00.000Z",
+      createdIntermodalLegId: null,
+      createdTripDocumentId: "td-1",
+      documentPackSynced: true,
+      gatesJson: [],
+      warningsJson: [],
+      status: "EXECUTED" as const,
+      executedAt: "2026-11-20T07:45:00.000Z",
+      rolledBackAt: null,
+      rollbackReason: null,
+    },
+  ],
+  eligibleTargets: [
+    {
+      targetKind: "SHIPMENT_FILE" as const,
+      targetId: "sf-1",
+      reference: "IMP-2026-00012",
+      currentMode: "ROAD" as const,
+      status: "BOOKED",
+      origin: "Milano",
+      destination: "Mantova",
+      weightKg: 18000,
+      estimatedTeu: 1,
+      summary: "ROAD · Automotive parts",
+    },
+  ],
+};
+
+const SIM_OK = {
+  cargo: {
+    targetKind: "SHIPMENT_FILE" as const,
+    targetId: "sf-1",
+    targetReference: "IMP-2026-00012",
+    fromMode: "ROAD" as const,
+    fromPropulsion: "DIESEL" as const,
+    weightKg: 18000,
+    teuCount: 1,
+    distanceKm: 420,
+    baselineFreightCost: 16500,
+  },
+  slot: OVERVIEW.standbySlots[0],
+  waterwayTerminal: null,
+  dieselShockPct: 22.5,
+  electricityShockPct: 0,
+  fuelProvenance: "TENANT_OBSERVED" as const,
+  outcome: {
+    canExecute: true,
+    classification: "DIESEL_STERILIZED" as const,
+    dieselSterilized: true,
+    dieselExposureReductionPct: 100,
+    baselineCost: 17836.5,
+    switchedCost: 7550,
+    netSavingsAmount: 10286.5,
+    co2DeltaKg: 506.52,
+    drayageWindowStart: "2026-11-20T12:00:00.000Z",
+    drayageWindowEnd: "2026-11-20T14:00:00.000Z",
+    gates: [
+      { gate: "SLOT_CAPACITY", status: "PASS" as const, code: "OK", message: "14 TEU standby open" },
+      { gate: "WATERWAY_DRAFT", status: "PASS" as const, code: "OK", message: "Navigable" },
+    ],
+    blockReasons: [],
+    warnings: [],
+    hedgeExplanation: "Electrified RAIL removes direct diesel-oil exposure (36% -> 0%).",
+  },
+};
+
+describe("MultimodalSwitchboard", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    h.getMultimodalOverview.mockResolvedValue(OVERVIEW);
+    h.simulateModalSwitch.mockResolvedValue(SIM_OK);
+    h.executeModalSwitch.mockResolvedValue({
+      order: { ...OVERVIEW.recentSwitches[0], switchNumber: "MSW-2026-00002" },
+      evaluation: SIM_OK.outcome,
+    });
+    h.rollbackModalSwitch.mockResolvedValue({
+      ...OVERVIEW.recentSwitches[0],
+      status: "ROLLED_BACK",
+    });
+  });
+
+  it("renders live fuel-shock alert, 7-gate evaluation, executes 1-click switch, and supports rollback", async () => {
+    render(
+      <MemoryRouter>
+        <MultimodalSwitchboard />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/1-Click Fuel-Elastic Modal Switching/i)).toBeInTheDocument();
+    expect(screen.getByText(/Diesel Shock Trigger Crossed/i)).toBeInTheDocument();
+    expect(await screen.findByText(/DIESEL STERILIZED/i)).toBeInTheDocument();
+
+    const execBtn = await screen.findByRole("button", { name: /Execute 1-Click Modal Switch/i });
+    expect(execBtn).not.toBeDisabled();
+    fireEvent.click(execBtn);
+
+    await waitFor(() => expect(h.executeModalSwitch).toHaveBeenCalledTimes(1));
+
+    const rollbackBtn = screen.getByRole("button", { name: /Rollback Switch/i });
+    fireEvent.click(rollbackBtn);
+    await waitFor(() => expect(h.rollbackModalSwitch).toHaveBeenCalledWith("msw-1", expect.any(String)));
+  });
+
+  it("switches to Waterway Terminals tab and shows river depth status", async () => {
+    render(
+      <MemoryRouter>
+        <MultimodalSwitchboard />
+      </MemoryRouter>,
+    );
+
+    const wtTab = await screen.findByRole("button", { name: /Waterway Terminals/i });
+    fireEvent.click(wtTab);
+
+    expect(await screen.findByText("Mantova Inland Canal Port")).toBeInTheDocument();
+    expect(screen.getByText("NAVIGABLE")).toBeInTheDocument();
+  });
+});

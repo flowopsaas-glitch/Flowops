@@ -10,7 +10,7 @@ export type RailStatus =
 export type WagonType =
   | "FLAT" | "GONDOLA" | "TANK" | "BOXCAR" | "HOPPER" | "CONTAINER_CAR";
 
-export type LegMode = "ROAD" | "RAIL" | "PORT";
+export type LegMode = "ROAD" | "RAIL" | "PORT" | "INLAND_WATERWAY";
 export type LegStatus = "PENDING" | "IN_PROGRESS" | "HANDED_OVER" | "COMPLETED" | "DELAYED";
 export type RiskLevel = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
 

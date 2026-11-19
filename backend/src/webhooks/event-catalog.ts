@@ -53,6 +53,10 @@ export const EVENT_CATALOG = [
   'rail.truck_window.changed',
   'rail.truck_window.acknowledged',
   'rail.truck_window.escalated',
+  // Multimodal & inland waterways — fuel-elastic switching closed loop
+  'multimodal.switch_executed',
+  'multimodal.switch_rolled_back',
+  'multimodal.fuel_shock_alert',
 ] as const;
 
 export type FlowOpsEvent = (typeof EVENT_CATALOG)[number];

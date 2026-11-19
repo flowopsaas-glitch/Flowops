@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Ship, Plane, Truck, Anchor, AlertTriangle, Clock, FileCheck, Timer,
-  TrendingUp, ArrowRight, Plus, Loader2, PackageSearch, Globe2,
+  TrendingUp, ArrowRight, Plus, Loader2, PackageSearch, Globe2, Train, Waves,
   type LucideIcon,
 } from "lucide-react";
 import { api } from "../../api/client";
@@ -10,7 +10,7 @@ import { api } from "../../api/client";
 interface ForwardingMetrics {
   totalFiles: number;
   openFiles: number;
-  mode: { OCEAN: number; AIR: number; ROAD: number };
+  mode: { OCEAN: number; AIR: number; ROAD: number; RAIL?: number; INLAND_WATERWAY?: number };
   direction: { IMPORT: number; EXPORT: number };
   arriving7: number;
   arriving14: number;
@@ -27,7 +27,13 @@ interface ForwardingMetrics {
   }>;
 }
 
-const MODE_ICON: Record<string, LucideIcon> = { OCEAN: Ship, AIR: Plane, ROAD: Truck };
+const MODE_ICON: Record<string, LucideIcon> = {
+  OCEAN: Ship,
+  AIR: Plane,
+  ROAD: Truck,
+  RAIL: Train,
+  INLAND_WATERWAY: Waves,
+};
 const money = (v: number) => `R${(v ?? 0).toLocaleString("en-ZA")}`;
 const fmtEta = (iso?: string | null) =>
   iso ? new Date(iso).toLocaleDateString("en-ZA", { day: "numeric", month: "short" }) : "—";
@@ -127,13 +133,14 @@ export function ForwardingControlTower() {
         <div className="rounded-2xl border border-white/8 bg-black/20 p-4">
           <p className="text-[10px] font-black uppercase tracking-[0.18em] text-white/40 mb-3">By mode &amp; direction</p>
           <div className="flex items-center gap-4 flex-wrap">
-            {(["OCEAN", "AIR", "ROAD"] as const).map((mode) => {
+            {(["OCEAN", "AIR", "ROAD", "RAIL", "INLAND_WATERWAY"] as const).map((mode) => {
               const Icon = MODE_ICON[mode];
+              const count = m.mode[mode] ?? 0;
               return (
                 <div key={mode} className="flex items-center gap-2">
                   <Icon className="h-4 w-4 text-cyan-300" />
-                  <span className="text-lg font-black text-white">{m.mode[mode]}</span>
-                  <span className="text-[10px] text-white/40">{mode}</span>
+                  <span className="text-lg font-black text-white">{count}</span>
+                  <span className="text-[10px] text-white/40">{mode === "INLAND_WATERWAY" ? "BARGE" : mode}</span>
                 </div>
               );
             })}

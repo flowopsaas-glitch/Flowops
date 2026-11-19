@@ -218,7 +218,10 @@ test('the real tree: tenant tables come from the schema, and the scan is sane', 
   // (migration 20261115090000) and so became a tenant model. It had shipped
   // carrying only linkId, which is why the 20261012210000 RLS sweep could not
   // cover it and why any lookup by id would have resolved for every company.
-  assert.equal(r.summary.tenantTables, 141);
+  // 141 -> 145 on 2026-11-20: inland waterways & multimodal switching
+  // (migration 20261120090000) added four tenant models (WaterwayTerminal,
+  // FuelPriceIndex, StandbyModalSlot, ModalSwitchOrder).
+  assert.equal(r.summary.tenantTables, 145);
   assert.ok(r.summary.operations > 1000, `expected a large tree, got ${r.summary.operations}`);
   assert.equal(
     r.summary.contextualised + r.summary.bare + r.summary.exempt + r.summary.identity,

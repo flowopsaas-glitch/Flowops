@@ -307,6 +307,12 @@ model Company {
   // Field records: safety incidents and trip document packs
   safetyIncidents            SafetyIncident[]
   tripDocuments              TripDocument[]
+
+  // Inland waterways, fuel-price telemetry & fast multimodal mode switching
+  waterwayTerminals          WaterwayTerminal[]
+  fuelPriceIndices           FuelPriceIndex[]
+  standbyModalSlots          StandbyModalSlot[]
+  modalSwitchOrders          ModalSwitchOrder[]
 }
 
 // ─── Integration credentials (per-tenant, encrypted) ────────────────────────
@@ -868,6 +874,7 @@ enum FreightMode {
   AIR
   ROAD
   RAIL
+  INLAND_WATERWAY
 }
 
 enum FreightDirection {
@@ -880,6 +887,7 @@ enum LoadType {
   LCL
   BREAKBULK
   AIR
+  BARGE
 }
 
 enum ShipmentFileStatus {
@@ -1158,6 +1166,8 @@ enum CarrierType {
   OCEAN_LINE
   AIRLINE
   ROAD_CARRIER
+  BARGE_LINE
+  RAIL_OPERATOR
   COURIER
   CUSTOMS_BROKER
   OTHER
@@ -4322,6 +4332,7 @@ enum IntermodalLegMode {
   ROAD
   RAIL
   PORT
+  INLAND_WATERWAY
 }
 
 enum IntermodalLegStatus {
@@ -7982,3 +7993,211 @@ model TripDocument {
   @@index([companyId, tripId])
   @@map("trip_documents")
 }
+
+// ─── Inland Waterways, Fuel-Shock Telemetry & Fast Multimodal Switching ─────
+
+enum PropulsionFuelSource {
+  DIESEL
+  ELECTRIC_GRID
+  ELECTRIC_RENEWABLE
+  MARINE_GAS_OIL
+  LNG
+  HVO_BIOFUEL
+  JET_A1
+  HYBRID
+}
+
+enum FuelIndexProvenance {
+  TENANT_OBSERVED
+  CARRIER_CONTRACT
+  REFERENCE_BENCHMARK
+  EXTERNAL_FEED
+}
+
+enum StandbySlotStatus {
+  ACTIVE
+  EXHAUSTED
+  PAUSED
+  EXPIRED
+}
+
+enum SwitchTriggerKind {
+  FUEL_SHOCK
+  TERMINAL_CONGESTION
+  POSSESSION_OUTAGE
+  LOW_WATER_REROUTE
+  MANUAL_HEDGING
+}
+
+enum ModalSwitchTargetKind {
+  SHIPMENT_FILE
+  RAIL_CONSIGNMENT
+  WAYBILL
+}
+
+enum ModalSwitchStatus {
+  EXECUTED
+  ROLLED_BACK
+}
+
+/// River / canal / inland port terminal carrying real draft depth & lock
+/// constraints so inland waterway switches fail closed during low-water events.
+model WaterwayTerminal {
+  id                    String   @id @default(cuid())
+  companyId             String
+  company               Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  code                  String
+  name                  String
+  waterwayName          String
+  country               String   @default("IT")
+  maxDraftMeters        Float
+  currentWaterDepthMeters Float?
+  lockDelayMinutes      Int      @default(0)
+  berthCapacityTeu      Int?
+  craneCapacityTonnes   Float?
+  railConnected         Boolean  @default(false)
+  roadGateAvailable     Boolean  @default(true)
+  electrifiedShorePower Boolean  @default(false)
+  isActive              Boolean  @default(true)
+  depthObservedAt       DateTime?
+
+  standbySlots          StandbyModalSlot[]
+  switchOrders          ModalSwitchOrder[]
+
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@unique([companyId, code])
+  @@index([companyId, isActive])
+  @@map("waterway_terminals")
+}
+
+/// Provenance-tagged fuel & energy observation. Baseline is optional so missing
+/// baselines stay NULL (unknown), never fabricated as zero shock.
+model FuelPriceIndex {
+  id                String              @id @default(cuid())
+  companyId         String
+  company           Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  corridorCode      String              @default("ALL")
+  fuelType          PropulsionFuelSource
+  unitPrice         Float
+  baselineUnitPrice Float?
+  currency          String              @default("ZAR")
+  unitLabel         String              @default("L")
+  provenance        FuelIndexProvenance @default(TENANT_OBSERVED)
+  sourceLabel       String
+  effectiveAt       DateTime            @default(now())
+  recordedByUserId  String?
+
+  createdAt         DateTime            @default(now())
+
+  @@index([companyId, fuelType, effectiveAt])
+  @@index([companyId, corridorCode, effectiveAt])
+  @@map("fuel_price_indices")
+}
+
+/// Pre-wired fallback capacity across road, electrified rail, and inland
+/// waterways. Fast modal switching reserves against active TEU headroom.
+model StandbyModalSlot {
+  id                     String               @id @default(cuid())
+  companyId              String
+  company                Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  code                   String
+  corridorName           String
+  originHub              String
+  destinationHub         String
+  fromMode               IntermodalLegMode
+  toMode                 IntermodalLegMode
+  propulsion             PropulsionFuelSource @default(ELECTRIC_GRID)
+  terminalName           String
+  waterwayTerminalId     String?
+  waterwayTerminal       WaterwayTerminal?    @relation(fields: [waterwayTerminalId], references: [id], onDelete: SetNull)
+  railCorridorCode       String?
+  carrierName            String
+  serviceFrequency       String
+  capacityTeu            Int
+  reservedTeu            Int                  @default(0)
+  maxWeightKg            Float?
+  requiredDraftMeters    Float?
+  allowsDangerousGoods   Boolean              @default(false)
+  baseFreightRate        Float
+  modalTransferFee       Float                @default(0)
+  fuelComponentRatio     Float
+  co2GramsPerTonneKm     Float
+  handoffLeadHours       Float                @default(4)
+  cutoffLeadHours        Float                @default(2)
+  nextWindowStart        DateTime
+  nextWindowEnd          DateTime
+  autoSwitchThresholdPct Float?
+  currency               String               @default("ZAR")
+  status                 StandbySlotStatus    @default(ACTIVE)
+
+  switchOrders           ModalSwitchOrder[]
+
+  createdAt              DateTime             @default(now())
+  updatedAt              DateTime             @updatedAt
+
+  @@unique([companyId, code])
+  @@index([companyId, status])
+  @@index([companyId, fromMode, toMode])
+  @@map("standby_slots")
+}
+
+/// Auditable record of each executed or rolled-back modal switch on live cargo.
+model ModalSwitchOrder {
+  id                          String                @id @default(cuid())
+  companyId                   String
+  company                     Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  switchNumber                String
+  targetKind                  ModalSwitchTargetKind
+  targetId                    String
+  targetReference             String
+  fromMode                    IntermodalLegMode
+  toMode                      IntermodalLegMode
+  fromPropulsion              PropulsionFuelSource
+  toPropulsion                PropulsionFuelSource
+  standbySlotId               String
+  standbySlot                 StandbyModalSlot      @relation(fields: [standbySlotId], references: [id], onDelete: Restrict)
+  waterwayTerminalId          String?
+  waterwayTerminal            WaterwayTerminal?     @relation(fields: [waterwayTerminalId], references: [id], onDelete: SetNull)
+
+  cargoWeightKg               Float
+  teuCount                    Int                   @default(1)
+  distanceKm                  Float
+  triggerKind                 SwitchTriggerKind
+  triggerReason               String
+  fuelDeltaPct                Float?
+  electricityDeltaPct         Float?
+  baselineCost                Float
+  switchedCost                Float
+  netSavingsAmount            Float
+  dieselExposureReductionPct  Float
+  co2DeltaKg                  Float
+  costCurrency                String                @default("ZAR")
+  drayageWindowStart          DateTime?
+  drayageWindowEnd            DateTime?
+  createdIntermodalLegId      String?
+  createdTripDocumentId       String?
+  documentPackSynced          Boolean               @default(false)
+  gatesJson                   Json
+  warningsJson                Json
+  previousSnapshotJson        Json?
+  status                      ModalSwitchStatus     @default(EXECUTED)
+  executedByUserId            String?
+  executedAt                  DateTime              @default(now())
+  rolledBackAt                DateTime?
+  rollbackReason              String?
+
+  createdAt                   DateTime              @default(now())
+  updatedAt                   DateTime              @updatedAt
+
+  @@unique([companyId, switchNumber])
+  @@index([companyId, targetKind, targetId])
+  @@index([companyId, status, executedAt])
+  @@map("modal_switches")
+}
+

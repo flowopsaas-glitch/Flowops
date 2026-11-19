@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import {
   Ship, Plane, Truck, Plus, Loader2, Crown, Search, AlertTriangle,
   ArrowRight, Anchor, Package, KeyRound, Stamp, Timer, Wallet, ShieldAlert,
-  FileWarning, Activity, Gauge, Route,
+  FileWarning, Activity, Gauge, Route, Train, Waves,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -17,7 +17,13 @@ import { TiltCard } from "../../components/premium/TiltCard";
 import SarsEdiSetup from "./SarsEdiSetup";
 const tenantCurrency = () => window.__FLOWOPS_CURRENCY__ ?? 'ZAR';
 
-const MODE_ICON: Record<string, LucideIcon> = { OCEAN: Ship, AIR: Plane, ROAD: Truck };
+const MODE_ICON: Record<string, LucideIcon> = {
+  OCEAN: Ship,
+  AIR: Plane,
+  ROAD: Truck,
+  RAIL: Train,
+  INLAND_WATERWAY: Waves,
+};
 
 const STATUS_CLS: Record<string, string> = {
   DRAFT: "border-white/15 bg-white/5 text-white/50",
@@ -199,7 +205,7 @@ export default function ForwardingConsole() {
               {(["mode", "direction", "loadType"] as const).map((k) => (
                 <select key={k} value={form[k]} onChange={(e) => setForm({ ...form, [k]: e.target.value })}
                   className="rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white">
-                  {(k === "mode" ? ["OCEAN", "AIR", "ROAD"] : k === "direction" ? ["IMPORT", "EXPORT"] : ["FCL", "LCL", "BREAKBULK", "AIR"]).map((o) => <option key={o} value={o}>{o}</option>)}
+                  {(k === "mode" ? ["OCEAN", "AIR", "ROAD", "RAIL", "INLAND_WATERWAY"] : k === "direction" ? ["IMPORT", "EXPORT"] : ["FCL", "LCL", "BREAKBULK", "AIR", "BARGE"]).map((o) => <option key={o} value={o}>{o}</option>)}
                 </select>
               ))}
               <input placeholder="Shipper" value={form.shipperName} onChange={(e) => setForm({ ...form, shipperName: e.target.value })} className="rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-sm text-white placeholder-white/25" />

@@ -2,9 +2,9 @@ import { api, getToken, getApiBaseUrl } from "./client";
 
 const unwrap = <T>(r: unknown): T => ((r as { data?: T } | null)?.data ?? r) as T;
 
-export type FreightMode = "OCEAN" | "AIR" | "ROAD";
+export type FreightMode = "OCEAN" | "AIR" | "ROAD" | "RAIL" | "INLAND_WATERWAY";
 export type FreightDirection = "IMPORT" | "EXPORT";
-export type LoadType = "FCL" | "LCL" | "BREAKBULK" | "AIR";
+export type LoadType = "FCL" | "LCL" | "BREAKBULK" | "AIR" | "BARGE";
 export type ShipmentStatus =
   | "DRAFT" | "BOOKED" | "CARGO_RECEIVED" | "LOADED" | "DEPARTED"
   | "ARRIVED" | "CUSTOMS_CLEARED" | "DELIVERED" | "CANCELLED";

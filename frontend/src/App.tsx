@@ -67,6 +67,7 @@ const CompetitiveIntelligence = lazy(() => import("./pages/CompetitiveIntelligen
 const Observatory = lazy(() => import("./pages/Observatory"));
 const ForwardingConsole = lazy(() => import("./pages/forwarding/ForwardingConsole"));
 const RailOperations = lazy(() => import("./pages/RailOperations"));
+const MultimodalSwitchboard = lazy(() => import("./pages/MultimodalSwitchboard"));
 const RailHandshake = lazy(() => import("./pages/RailHandshake"));
 const RailTimetable = lazy(() => import("./pages/RailTimetable"));
 const RailKpis = lazy(() => import("./pages/RailKpis"));
@@ -355,6 +356,7 @@ export default function App() {
               <Route path="/billing/callback" element={<BillingCallback />} />
               <Route path="/settings/billing" element={<RequirePermission perm="invoices"><BillingPlans /></RequirePermission>} />
               <Route path="/rail" element={<RequirePermission perm="rail"><RequireFeature feature="rail" name="Rail & Intermodal"><RailOperations /></RequireFeature></RequirePermission>} />
+              <Route path="/multimodal" element={<RequirePermission perm="rail"><RequireFeature feature="rail" name="Multimodal & Waterways"><MultimodalSwitchboard /></RequireFeature></RequirePermission>} />
               <Route path="/rail/handshake" element={<RequirePermission perm="railHandshake"><RequireFeature feature="rail" name="Rail & Intermodal"><RailHandshake /></RequireFeature></RequirePermission>} />
               <Route path="/rail/timetable" element={<RequirePermission perm="rail"><RequireFeature feature="rail" name="Rail & Intermodal"><RailTimetable /></RequireFeature></RequirePermission>} />
               <Route path="/rail/kpis" element={<RequirePermission perm="rail"><RequireFeature feature="rail" name="Rail & Intermodal"><RailKpis /></RequireFeature></RequirePermission>} />
