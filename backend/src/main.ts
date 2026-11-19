@@ -11,15 +11,24 @@ import { GLOBAL_PREFIX_EXCLUDE } from './common/health/health-routes';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { initSentry } from './common/sentry';
+import { Logger as PinoLogger } from 'nestjs-pino';
 import { multipartAggregateLimitMiddleware } from './common/middleware/multipart-aggregate-limit.middleware';
 
 async function bootstrap() {
   // Initialise error tracking before anything else so early failures are caught.
   initSentry();
 
+  // bufferLogs holds every line emitted during module init until the pino
+  // logger is installed below, so startup errors are structured like all the
+  // rest instead of vanishing or arriving in two different formats.
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
-    logger: ['error', 'warn', 'log'],
+    bufferLogs: true,
   });
+
+  // Re-point Nest's Logger at pino. Every existing `new Logger(X).log(...)` in
+  // the codebase becomes a JSON line carrying the current request id — no call
+  // site had to change. See observability/logging.ts for redaction.
+  app.useLogger(app.get(PinoLogger));
 
   // Trust the FULL internal proxy chain (Cloudflare tunnel -> nginx -> Docker
   // bridge) so req.ip reflects the real forwarded client address — needed for
@@ -123,6 +132,10 @@ async function bootstrap() {
     SwaggerModule.setup('docs', app, document);
     Logger.log(`Swagger UI: http://localhost:${port}/docs`, 'Bootstrap');
   }
+
+  // Let in-flight requests and cron bookkeeping finish on SIGTERM instead of
+  // being cut off mid-transaction by the orchestrator's kill.
+  app.enableShutdownHooks();
 
   await app.listen(port);
   Logger.log(

@@ -116,6 +116,7 @@ export const EXEMPT = {
   "driver-safety/border-dwell.controller.ts": "border crossing evidence feeds trip-leg compliance; safety/compliance must never be plan-locked — same module as driver-safety.controller.ts, roles-guarded per route",
   "audit/audit.controller.ts": "audit trail is a core platform surface with no plan feature key; roles-guarded",
   "common/health/public-health.controller.ts": "liveness/readiness probe, @Public by design — gating a health check would break load balancers",
+  "observability/metrics.controller.ts": "Prometheus scrape endpoint, @Public by design and reachable only on the compose network (nginx returns 404 for /metrics). There is no tenant on a scrape, so no plan feature can apply — gating it would blind monitoring for every plan at once",
   "public-tools/public-tools.controller.ts": "@Public prospect-facing calculators used before signup; no tenant and no plan exists yet",
   "common/compliance/driver-compliance.controller.ts": "safety/compliance must never be plan-locked",
   "fleet-maintenance/fleet-maintenance.controller.ts": "core fleet upkeep (no plan feature key exists)",

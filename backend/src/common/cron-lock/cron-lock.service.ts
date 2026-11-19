@@ -1,8 +1,9 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import Redis from 'ioredis';
 
 import { REDIS_CLIENT } from '../../redis/redis.module';
+import { MetricsService } from '../../observability/metrics.service';
 
 /**
  * Distributed cron lock.
@@ -72,7 +73,18 @@ export class CronLockService {
     return String(process.env.CRON_LOCK_STRICT ?? '').trim() === '1';
   }
 
-  constructor(@Inject(REDIS_CLIENT) private readonly redis: Redis) {}
+  /**
+   * `metrics` is optional so the 40-odd specs that construct this class by hand
+   * (`new CronLockService(redis)`) keep working, and so a metrics outage can
+   * never stop a cron from running. Cron *outcomes*, however, are the single
+   * most valuable signal this platform has: a job that silently stops being
+   * elected looks exactly like a job with nothing to do, and until now nothing
+   * recorded the difference.
+   */
+  constructor(
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    @Optional() private readonly metrics?: MetricsService,
+  ) {}
 
   /**
    * Run `fn` only if this replica holds the lock.
@@ -86,6 +98,7 @@ export class CronLockService {
 
     if (this.localRunning.has(key)) {
       this.logger.debug(`cron ${name} already running in this process — skipping`);
+      this.metrics?.recordCron(name, 'skipped_local');
       return undefined;
     }
 
@@ -98,15 +111,27 @@ export class CronLockService {
           ? 'CRON_LOCK_STRICT=1 — skipping this run.'
           : 'Failing open and running anyway; set CRON_LOCK_STRICT=1 to skip instead.');
       this.logger.warn(message);
-      if (this.strict) return undefined;
+      if (this.strict) {
+        this.metrics?.recordCron(name, 'skipped_redis_unavailable');
+        return undefined;
+      }
     } else if (acquired === 'held') {
       this.logger.debug(`cron ${name} held by another replica — skipping`);
+      this.metrics?.recordCron(name, 'skipped_held');
       return undefined;
     }
 
     this.localRunning.add(key);
+    const startedAt = process.hrtime.bigint();
     try {
-      return await fn();
+      const result = await fn();
+      this.metrics?.recordCron(name, 'success', Number(process.hrtime.bigint() - startedAt) / 1e9);
+      return result;
+    } catch (err) {
+      // Rethrown unchanged: the caller decides what a failed sweep means. The
+      // metric exists so a failure is visible even when the caller swallows it.
+      this.metrics?.recordCron(name, 'error', Number(process.hrtime.bigint() - startedAt) / 1e9);
+      throw err;
     } finally {
       this.localRunning.delete(key);
       // Release only the lock we actually hold. Awaiting here is deliberate:

@@ -1,0 +1,263 @@
+# FlowOps alert rules.
+#
+# Every rule here answers a question someone has had to answer at 2am, and each
+# one names the metric that would have answered it. Thresholds are deliberately
+# conservative: an alert that fires during normal operation is worse than no
+# alert, because it trains the on-call to ignore the channel.
+#
+# AGGREGATION RULE FOR MULTI-REPLICA DEPLOYMENTS
+#
+# The queue gauges are platform-wide, so every replica reports the same number.
+# Aggregate them with `max by (...)` and never `sum` — summing multiplies a real
+# backlog by the replica count and pages for a queue that is draining fine.
+# HTTP and cron metrics are per-instance and SHOULD be summed.
+
+groups:
+  # ══════════════════════════════════════════════════════════════════════════
+  # Availability
+  # ══════════════════════════════════════════════════════════════════════════
+  - name: flowops-availability
+    rules:
+      - alert: FlowOpsApiNotScraped
+        expr: up{job="flowops-backend"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: 'The API is not answering Prometheus scrapes'
+          description: >-
+            /metrics has been unreachable for 2 minutes. Either the API is down,
+            or the endpoint/port/network path is broken. Both are outages: with
+            this rule blind, every other alert in this file is also blind.
+          runbook: 'docs/OBSERVABILITY.md#flowopsapinotscraped'
+
+      - alert: FlowOpsApiRestartLoop
+        expr: changes(flowops_process_start_time_seconds[15m]) > 2
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'The API process is restarting repeatedly'
+          description: >-
+            More than two restarts in 15 minutes. Usually an OOM kill, a failing
+            migration, or a crash on boot. Check `docker compose logs api` for
+            the last exit.
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # Latency and errors — what a tenant experiences
+  # ══════════════════════════════════════════════════════════════════════════
+  - name: flowops-http
+    rules:
+      - alert: FlowOpsHighErrorRate
+        expr: |
+          (
+            sum(rate(flowops_http_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(flowops_http_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: 'More than 5% of API requests are failing with 5xx'
+          description: >-
+            {{ $value | humanizePercentage }} of requests failed over 5 minutes.
+            Break it down with:
+            topk(5, sum by (route, status) (rate(flowops_http_requests_total{status=~"5.."}[5m])))
+          runbook: 'docs/OBSERVABILITY.md#flowopshigherrorrate'
+
+      - alert: FlowOpsSlowP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(flowops_http_request_duration_seconds_bucket[5m]))
+          ) > 2
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'API p95 latency is above 2s'
+          description: >-
+            p95 has been over 2 seconds for 10 minutes. Find the route:
+            histogram_quantile(0.95, sum by (le, route) (rate(flowops_http_request_duration_seconds_bucket[5m])))
+            A p95 that is high in the morning and normal by lunchtime is usually
+            a nightly cron holding a lock or a slow report query.
+
+      - alert: FlowOpsInterfaceErroring
+        expr: |
+          sum by (route) (rate(flowops_http_requests_total{status=~"5.."}[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'Route {{ $labels.route }} is failing continuously'
+          description: >-
+            This single route is producing more than 6 errors a minute. A route
+            that fails this steadily is a real bug, not a transient blip.
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # Background work — the silent failures
+  # ══════════════════════════════════════════════════════════════════════════
+  - name: flowops-queues
+    rules:
+      - alert: FlowOpsOutboxBacklogGrowing
+        expr: max by (queue) (flowops_queue_depth{queue="outbox",state="PENDING"}) > 500
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'Outbox has more than 500 pending events'
+          description: >-
+            Events are enqueued but not being drained. The outbox is how the
+            platform tells itself that something happened (rail slots, waybill
+            transitions, webhooks); a deep queue means downstream state is
+            drifting from the database.
+
+      - alert: FlowOpsOutboxStalled
+        expr: max by (queue) (flowops_queue_oldest_age_seconds{queue="outbox"}) > 600
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: 'The oldest pending outbox event is over 10 minutes old'
+          description: >-
+            Depth alone cannot distinguish a busy queue from a wedged one; age
+            can. Ten minutes is far beyond the drain interval, so the drainer is
+            not running, is erroring, or is not being elected.
+
+      - alert: FlowOpsWebhookRetriesExhausted
+        expr: increase(max by (state) (flowops_queue_depth{queue="webhook_deliveries",state="EXHAUSTED"})[1h]) > 10
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'Webhook deliveries are giving up'
+          description: >-
+            More than 10 deliveries exhausted their retries in an hour. The
+            usually cause is a partner endpoint that is down or rejecting our
+            signature — the tenant should be told rather than left assuming
+            their integration is live. See the delivery log in the Integrations
+            page for the response bodies.
+
+      - alert: FlowOpsWebhookRetryStalled
+        expr: max by (queue) (flowops_queue_oldest_age_seconds{queue="webhook_deliveries"}) > 900
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'Webhook retries are overdue by more than 15 minutes'
+          description: >-
+            The retry engine runs every minute and backs off to a maximum of
+            8 hours, so a delivery that is 15 minutes overdue means the sweep is
+            not running at all. Check the webhooks:retries cron metrics below.
+
+  - name: flowops-cron
+    rules:
+      - alert: FlowOpsCronFailing
+        expr: increase(flowops_cron_runs_total{outcome="error"}[1h]) > 3
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'Cron job {{ $labels.job }} is failing'
+          description: >-
+            More than three failures in an hour. The most recent error is in the
+            API log under the job name; every cron in this codebase logs the
+            reason it failed.
+
+      - alert: FlowOpsCronNeverRuns
+        # 30 hours, not 2: several jobs are daily (03:00). A tight threshold
+        # would alert every night on a perfectly healthy scheduler.
+        expr: |
+          (
+            time() - max by (job) (flowops_cron_last_success_timestamp_seconds)
+          ) > 108000
+        for: 30m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: 'Cron job {{ $labels.job }} has not succeeded in 30 hours'
+          description: >-
+            Either every run is failing, or the job is never being elected. The
+            second case is the quiet one: check
+            rate(flowops_cron_runs_total{job="{{ $labels.job }}",outcome=~"skipped_.*"}[1h])
+            — sustained skips mean a stuck lock (skipped_held) or Redis trouble
+            (skipped_redis_unavailable, with CRON_LOCK_STRICT=1).
+
+      - alert: FlowOpsCronAlwaysSkipping
+        expr: |
+          (
+            sum by (job) (rate(flowops_cron_runs_total{outcome="skipped_held"}[1h]))
+            /
+            clamp_min(sum by (job) (rate(flowops_cron_runs_total[1h])), 0.001)
+          ) > 0.9
+        for: 1h
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'Cron job {{ $labels.job }} is almost never winning its lock'
+          description: >-
+            Over 90% of this job's attempts are losing the distributed lock. With
+            one replica that means a lock is stuck (a run overran its TTL and
+            never released); with several it may be a TTL set below the job's
+            real duration.
+
+  # ══════════════════════════════════════════════════════════════════════════
+  # Resource pressure — the slow degradation nobody notices until it is an outage
+  # ══════════════════════════════════════════════════════════════════════════
+  - name: flowops-resources
+    rules:
+      - alert: FlowOpsEventLoopLag
+        expr: flowops_nodejs_eventloop_lag_p99_seconds > 0.5
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'The Node event loop is blocked for 500ms at p99'
+          description: >-
+            Blocking the event loop stalls every concurrent request, not just
+            the slow one. Usual cause: a synchronous PDF/QR render, a large
+            JSON.parse, or bcrypt with a high cost factor on a hot path.
+
+      - alert: FlowOpsHeapPressure
+        expr: |
+          flowops_nodejs_heap_size_used_bytes
+          /
+          clamp_min(flowops_nodejs_heap_size_total_bytes, 1) > 0.92
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: 'Node heap is over 92% used and not recovering'
+          description: >-
+            Sustained pressure precedes an OOM kill, which arrives as a restart
+            loop rather than as a leak. Check for a growing in-memory map
+            (API-shield IP tracking, presence caches) before raising the limit.
+
+      - alert: FlowOpsMemoryGrowing
+        expr: |
+          deriv(flowops_process_resident_memory_bytes[1h]) > 2 * 1024 * 1024
+        for: 2h
+        labels:
+          severity: info
+          team: platform
+        annotations:
+          summary: 'Resident memory has grown by more than 2MB/s-worth for 2 hours'
+          description: >-
+            A steady climb is a leak, not load: load plateaus, leaks do not.
+            2MB/min sustained for two hours is roughly 240MB added, which is
+            where an 8-hour container starts to matter.

@@ -5,27 +5,46 @@ global:
     cluster: 'flowops'
     environment: 'development'
 
+# Alert rules. Loaded from the file next to this one; see deploy/prometheus/README
+# and docs/OBSERVABILITY.md for what each alert means and what to do about it.
+rule_files:
+  - /etc/prometheus/flowops-alerts.yml
+
 scrape_configs:
-  # Scrape OpenTelemetry Collector metrics
+  # ── The API ────────────────────────────────────────────────────────────────
+  #
+  # Two things were wrong with this job before it was fixed:
+  #
+  #   1. The target was `localhost:3000`. Prometheus runs in its own container,
+  #      so `localhost` is the *Prometheus* container — nothing is listening on
+  #      3000 there. The scrape could never succeed, whatever the API did.
+  #   2. Even with a reachable host, `/metrics` did not exist: the endpoint was
+  #      never implemented. Every scrape was a 404, recorded as
+  #      `up{job="flowops-backend"} 0` — which is exactly what a real outage
+  #      looks like, so the signal was there and meaningless.
+  #
+  # `api` is the compose service name, resolvable on the shared network.
+  - job_name: 'flowops-backend'
+    metrics_path: '/metrics'
+    scrape_interval: 15s
+    # The scrape endpoint is internal-only and answers on the container root.
+    # It is NOT behind the api/v1 prefix and NOT proxied by nginx.
+    static_configs:
+      - targets: ['api:3000']
+
+  # ── OpenTelemetry collector ────────────────────────────────────────────────
   - job_name: 'otel-collector'
     static_configs:
-      - targets: ['localhost:8888']
+      - targets: ['otel-collector:8888']
     scrape_interval: 10s
 
-  # Scrape backend API metrics (if exposed)
-  - job_name: 'flowops-backend'
-    static_configs:
-      - targets: ['localhost:3000']
-    scrape_interval: 15s
-    metrics_path: '/metrics'
-
-  # Scrape Prometheus itself
+  # ── Prometheus itself ──────────────────────────────────────────────────────
   - job_name: 'prometheus'
     static_configs:
       - targets: ['localhost:9090']
 
-  # Scrape Jaeger metrics
+  # ── Jaeger ─────────────────────────────────────────────────────────────────
   - job_name: 'jaeger'
     static_configs:
-      - targets: ['localhost:16686']
+      - targets: ['jaeger:16686']
     scrape_interval: 10s
