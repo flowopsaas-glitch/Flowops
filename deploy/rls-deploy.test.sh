@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+#
+# FlowOps — behaviour & ordering tests for Phase-2 RLS deploy hardening:
+#   - deploy/rls-provision.sh
+#   - deploy/vps-deploy.sh
+#   - deploy/post-deploy-check.sh
+#
+# No Docker daemon or real Postgres required: `docker` and `git` are stubbed
+# inside a temporary workspace copy so the real scripts' pre-flight gates,
+# provisioning ordering, .env handling, and live-container assertions execute.
+#
+# Run:  ./deploy/rls-deploy.test.sh   (wired into CI Tooling Guards)
+#
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMPROOT="$(mktemp -d)"
+cleanup() { rm -rf "$TMPROOT"; }
+trap cleanup EXIT
+
+PASSED=0
+FAILED=0
+ok()  { echo "  PASS  $1"; PASSED=$((PASSED + 1)); }
+no()  { echo "  FAIL  $1"; FAILED=$((FAILED + 1)); }
+section() { echo ""; echo "$1"; }
+
+VALID_ENC_KEY="$(openssl rand -base64 32 2>/dev/null || printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=')"
+
+new_sandbox() {
+  local d
+  d="$(mktemp -d "$TMPROOT/case.XXXXXX")"
+  mkdir -p "$d/repo/deploy" "$d/repo/scripts" "$d/repo/backend/scripts" "$d/repo/frontend/src" "$d/bin"
+  cp "$REPO_ROOT/deploy/rls-provision.sh" "$d/repo/deploy/"
+  cp "$REPO_ROOT/deploy/vps-deploy.sh" "$d/repo/deploy/"
+  cp "$REPO_ROOT/deploy/post-deploy-check.sh" "$d/repo/deploy/"
+  cp "$REPO_ROOT/backend/scripts/rls-roles.sql" "$d/repo/backend/scripts/"
+  chmod +x "$d/repo/deploy/"*.sh
+
+  # Minimal App.tsx routes & compose stub so post-deploy-check route scan works
+  cat >"$d/repo/frontend/src/App.tsx" <<'APP'
+<Route path="/login" element={<Login />} />
+<Route path="/multimodal-switchboard" element={<MultimodalSwitchboard />} />
+APP
+  : >"$d/repo/docker-compose.yml"
+  : >"$d/repo/deploy/docker-compose.vps.yml"
+
+  cat >"$d/repo/scripts/check-compose-ports.sh" <<'PORTS'
+#!/usr/bin/env bash
+exit 0
+PORTS
+  chmod +x "$d/repo/scripts/check-compose-ports.sh"
+
+  cat >"$d/bin/git" <<'GIT'
+#!/usr/bin/env bash
+case "${1:-}" in
+  rev-parse) echo "main" ;;
+  pull) exit 0 ;;
+  *) exit 0 ;;
+esac
+GIT
+  chmod +x "$d/bin/git"
+
+  : >"$d/docker.log"
+  cat >"$d/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_LOG"
+
+# Handle `docker ps ...`
+if [[ "${1:-}" == "ps" ]]; then
+  exit 0
+fi
+
+# Handle `docker compose ...`
+# Strip `-f <file>` flags so positional subcommand is clear
+args=()
+seen_sub=0
+while [[ $# -gt 0 ]]; do
+  if [[ $seen_sub -eq 0 ]]; then
+    case "$1" in
+      compose) shift ;;
+      -f) shift 2 ;;
+      *) seen_sub=1; args+=("$1"); shift ;;
+    esac
+  else
+    args+=("$1"); shift
+  fi
+done
+
+sub="${args[0]:-}"
+case "$sub" in
+  version)
+    echo "2.29.1"
+    exit 0
+    ;;
+  ps)
+    if [[ " ${args[*]} " == *" postgres "* ]]; then
+      echo "flowops-postgres-1   Up 2 minutes (healthy)"
+    elif [[ " ${args[*]} " == *" --services "* ]]; then
+      printf 'api\nfrontend\ndriver-portal\npostgres\nredis\n'
+    fi
+    exit 0
+    ;;
+  build|up|cp)
+    exit 0
+    ;;
+  run)
+    # e.g. compose run --rm --no-deps -T ... api sh -c '...'
+    printf 'MIGRATE_INVOKED:%s\n' "${args[*]}" >>"$STUB_LOG"
+    exit 0
+    ;;
+  exec)
+    cmd_str="${args[*]}"
+    if [[ "$cmd_str" == *" postgres psql "* ]]; then
+      sql_arg=""
+      has_f_stdin=0
+      for ((i=0; i<${#args[@]}; i++)); do
+        if [[ "${args[$i]}" == "-c" && $((i+1)) -lt ${#args[@]} ]]; then
+          sql_arg="${args[$((i+1))]}"
+        fi
+        if [[ "${args[$i]}" == "-f" && $((i+1)) -lt ${#args[@]} && "${args[$((i+1))]}" == "-" ]]; then
+          has_f_stdin=1
+        fi
+      done
+      if [[ "$has_f_stdin" == "1" ]]; then
+        stdin_sql="$(cat)"
+        if [[ "$stdin_sql" == *"app_tenant_guard"* || "$stdin_sql" == *"GRANT SELECT"* ]]; then
+          printf 'SQL_RLS_ROLES_APPLIED\n' >>"$STUB_LOG"
+        fi
+        if [[ "$stdin_sql" == *"ALTER ROLE flowops_app"* ]]; then
+          printf 'SQL_PW_SYNC_APP\n' >>"$STUB_LOG"
+        fi
+        if [[ "$stdin_sql" == *"ALTER ROLE flowops_platform"* ]]; then
+          printf 'SQL_PW_SYNC_PLAT\n' >>"$STUB_LOG"
+        fi
+        exit 0
+      fi
+      if [[ "$sql_arg" == *"FROM pg_roles"* ]]; then
+        printf '%s\n' "${STUB_PG_ROLES:-flowops_app|f|f|{app.rls_strict=on}
+flowops_platform|f|f|{app.rls_strict=off}}"
+        exit 0
+      fi
+      exit 0
+    fi
+
+    if [[ "$cmd_str" == *" api printenv RBAC_STRICT"* ]]; then
+      echo "${STUB_RBAC_LIVE:-true}"
+      exit 0
+    fi
+    if [[ "$cmd_str" == *" api printenv INTEGRATIONS_ENC_KEY"* ]]; then
+      echo "${STUB_ENC_LIVE:-$STUB_DEFAULT_ENC_KEY}"
+      exit 0
+    fi
+    if [[ "$cmd_str" == *" api printenv DATABASE_URL"* ]]; then
+      if [[ -f "$STUB_REPO/.env" ]]; then
+        grep -E '^DATABASE_URL=' "$STUB_REPO/.env" | tail -1 | cut -d= -f2-
+      fi
+      exit 0
+    fi
+    if [[ "$cmd_str" == *" api printenv PLATFORM_DATABASE_URL"* ]]; then
+      if [[ -f "$STUB_REPO/.env" ]]; then
+        grep -E '^PLATFORM_DATABASE_URL=' "$STUB_REPO/.env" | tail -1 | cut -d= -f2-
+      fi
+      exit 0
+    fi
+    if [[ "$cmd_str" == *" api sh -c wget -qO- http://localhost:3000/health"* ]]; then
+      echo '{"status":"ok","db":"connected"}'
+      exit 0
+    fi
+    if [[ "$cmd_str" == *" api node /tmp/check-plan-overages.js"* ]]; then
+      exit 0
+    fi
+    if [[ "$cmd_str" == *" api node -e "* ]]; then
+      printf '%s\n' "${STUB_API_DB_POSTURE:-APP|flowops_app|off|false|on
+PLAT|flowops_platform|off|false|off}"
+      exit 0
+    fi
+    if [[ "$cmd_str" == *" frontend sh -c "* ]]; then
+      if [[ "$cmd_str" == *"/healthz"* ]]; then
+        exit 0
+      elif [[ "$cmd_str" == *"grep -oE"* ]]; then
+        echo "/assets/index-test123.js"
+        exit 0
+      elif [[ "$cmd_str" == *"/assets/index-test123.js"* ]]; then
+        printf 'padding:%012000d "/login" "/multimodal-switchboard"\n' 0
+        exit 0
+      elif [[ "$cmd_str" == *"/api/v1/health"* ]]; then
+        printf '{"status":"ok","db":"connected"}\n200 application/json\n'
+        exit 0
+      fi
+    fi
+    if [[ "$cmd_str" == *" driver-portal sh -c "* ]]; then
+      exit 0
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+DOCKER
+  chmod +x "$d/bin/docker"
+
+  printf '%s' "$d"
+}
+
+write_base_env() {
+  local env_file="$1"
+  cat >"$env_file" <<ENV
+VITE_API_URL=/api/v1
+POSTGRES_USER=flowops
+POSTGRES_PASSWORD=super_secret_pg_pw
+POSTGRES_DB=flowops
+JWT_SECRET=jwt_secret_value
+OWNER_SEED_EMAIL=owner@flowops.local
+OWNER_SEED_PASSWORD=owner_pw
+CORS_ORIGINS=https://app.flowop.work
+RBAC_STRICT=true
+INTEGRATIONS_ENC_KEY=${VALID_ENC_KEY}
+ENV
+}
+
+section "1. Pre-flight Phase-2 RLS split invariants (deploy/vps-deploy.sh)"
+
+c1="$(new_sandbox)"
+write_base_env "$c1/repo/.env"
+printf 'DATABASE_URL=postgresql://flowops_app:apppw@postgres:5432/flowops?schema=public\n' >>"$c1/repo/.env"
+out="$(PATH="$c1/bin:$PATH" STUB_LOG="$c1/docker.log" STUB_REPO="$c1/repo" STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$c1/none" bash "$c1/repo/deploy/vps-deploy.sh" 2>&1)"
+rc=$?
+if [[ $rc -ne 0 ]] && [[ "$out" == *"PLATFORM_DATABASE_URL is empty"* ]] && ! grep -q "compose.*up -d" "$c1/docker.log"; then
+  ok "rejects flowops_app DATABASE_URL without PLATFORM_DATABASE_URL before starting containers"
+else
+  no "did not reject flowops_app without PLATFORM_DATABASE_URL (rc=$rc)"
+fi
+
+c2="$(new_sandbox)"
+write_base_env "$c2/repo/.env"
+printf 'PLATFORM_DATABASE_URL=postgresql://flowops_platform:platpw@postgres:5432/flowops?schema=public\n' >>"$c2/repo/.env"
+out="$(PATH="$c2/bin:$PATH" STUB_LOG="$c2/docker.log" STUB_REPO="$c2/repo" STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$c2/none" bash "$c2/repo/deploy/vps-deploy.sh" 2>&1)"
+rc=$?
+if [[ $rc -ne 0 ]] && [[ "$out" == *"must use non-superuser 'flowops_app'"* ]] && ! grep -q "compose.*up -d" "$c2/docker.log"; then
+  ok "rejects PLATFORM_DATABASE_URL while DATABASE_URL still defaults to superuser"
+else
+  no "did not reject PLATFORM_DATABASE_URL with superuser DATABASE_URL (rc=$rc)"
+fi
+
+c3="$(new_sandbox)"
+write_base_env "$c3/repo/.env"
+printf 'RLS_ENFORCE=true\n' >>"$c3/repo/.env"
+out="$(PATH="$c3/bin:$PATH" STUB_LOG="$c3/docker.log" STUB_REPO="$c3/repo" STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$c3/none" bash "$c3/repo/deploy/vps-deploy.sh" 2>&1)"
+rc=$?
+if [[ $rc -ne 0 ]] && [[ "$out" == *"RLS_ENFORCE=true"* ]] && ! grep -q "compose.*up -d" "$c3/docker.log"; then
+  ok "rejects RLS_ENFORCE=true when role-split URLs are missing"
+else
+  no "did not reject RLS_ENFORCE=true without URLs (rc=$rc)"
+fi
+
+section "2. --enforce-rls cutover ordering, grant refresh, .env persistence & live probe"
+
+c4="$(new_sandbox)"
+write_base_env "$c4/repo/.env"
+out="$(PATH="$c4/bin:$PATH" STUB_LOG="$c4/docker.log" STUB_REPO="$c4/repo" STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$c4/none" bash "$c4/repo/deploy/vps-deploy.sh" --enforce-rls --yes 2>&1)"
+rc=$?
+if [[ $rc -eq 0 ]]; then
+  ok "vps-deploy.sh --enforce-rls exits 0 on healthy stack"
+else
+  no "vps-deploy.sh --enforce-rls failed (rc=$rc): $out"
+fi
+
+line_pg_up="$(grep -n "up -d postgres redis" "$c4/docker.log" | head -1 | cut -d: -f1)"
+line_rls_1="$(grep -n "SQL_RLS_ROLES_APPLIED" "$c4/docker.log" | head -1 | cut -d: -f1)"
+line_mig="$(grep -n "MIGRATE_INVOKED" "$c4/docker.log" | head -1 | cut -d: -f1)"
+line_rls_2="$(grep -n "SQL_RLS_ROLES_APPLIED" "$c4/docker.log" | tail -1 | cut -d: -f1)"
+line_full_up="$(grep -nE "compose.* up -d$" "$c4/docker.log" | head -1 | cut -d: -f1)"
+if [[ -n "$line_pg_up" && -n "$line_rls_1" && -n "$line_mig" && -n "$line_rls_2" && -n "$line_full_up" ]] \
+   && [[ $line_pg_up -lt $line_rls_1 && $line_rls_1 -lt $line_mig && $line_mig -lt $line_rls_2 && $line_rls_2 -lt $line_full_up ]]; then
+  ok "provisions roles BEFORE migrate, re-grants AFTER migrate, and starts api only AFTER grants"
+else
+  no "incorrect deploy ordering: pg=$line_pg_up rls1=$line_rls_1 mig=$line_mig rls2=$line_rls_2 full_up=$line_full_up"
+fi
+
+if grep -q '^DATABASE_URL=postgresql://flowops_app:' "$c4/repo/.env" \
+   && grep -q '^PLATFORM_DATABASE_URL=postgresql://flowops_platform:' "$c4/repo/.env" \
+   && grep -q '^MIGRATION_DATABASE_URL=postgresql://flowops:' "$c4/repo/.env" \
+   && grep -q '^RLS_ENFORCE=true$' "$c4/repo/.env"; then
+  ok "--enforce-rls persists flowops_app, flowops_platform, MIGRATION_DATABASE_URL, and RLS_ENFORCE=true into .env"
+else
+  no "--enforce-rls did not persist expected URLs into .env"
+fi
+
+section "3. post-deploy-check.sh --require-rls live container posture assertions"
+
+c5="$(new_sandbox)"
+write_base_env "$c5/repo/.env"
+out="$(PATH="$c5/bin:$PATH" STUB_LOG="$c5/docker.log" STUB_API_DB_POSTURE=$'APP|flowops|on|true|off\nPLAT|<unset>|off|false|off' bash "$c5/repo/deploy/post-deploy-check.sh" --require-rls 2>&1)"
+if [[ $? -ne 0 ]] && [[ "$out" == *"superuser=on"* ]]; then
+  ok "post-deploy-check --require-rls rejects api running as superuser"
+else
+  no "post-deploy-check --require-rls accepted superuser"
+fi
+
+out="$(PATH="$c5/bin:$PATH" STUB_LOG="$c5/docker.log" STUB_API_DB_POSTURE=$'APP|flowops_app|off|false|off\nPLAT|flowops_platform|off|false|off' bash "$c5/repo/deploy/post-deploy-check.sh" --require-rls 2>&1)"
+if [[ $? -ne 0 ]] && [[ "$out" == *"app.rls_strict=off"* ]]; then
+  ok "post-deploy-check --require-rls rejects flowops_app when app.rls_strict is off"
+else
+  no "post-deploy-check --require-rls accepted flowops_app with strict=off"
+fi
+
+out="$(PATH="$c5/bin:$PATH" STUB_LOG="$c5/docker.log" STUB_API_DB_POSTURE=$'APP|flowops_app|off|false|on\nPLAT|<unset>|off|false|off' bash "$c5/repo/deploy/post-deploy-check.sh" --require-rls 2>&1)"
+if [[ $? -ne 0 ]] && [[ "$out" == *"PLATFORM_DATABASE_URL is unset"* ]]; then
+  ok "post-deploy-check --require-rls rejects missing PLATFORM_DATABASE_URL"
+else
+  no "post-deploy-check --require-rls accepted unset PLATFORM_DATABASE_URL"
+fi
+
+out="$(PATH="$c5/bin:$PATH" STUB_LOG="$c5/docker.log" STUB_API_DB_POSTURE=$'APP|flowops_app|off|false|on\nPLAT|flowops_platform|off|false|off' bash "$c5/repo/deploy/post-deploy-check.sh" --require-rls 2>&1)"
+if [[ $? -eq 0 ]] && [[ "$out" == *"db RLS strict: app=flowops_app"* ]]; then
+  ok "post-deploy-check --require-rls passes when both roles match Phase-2 strict split"
+else
+  no "post-deploy-check --require-rls failed on valid split: $out"
+fi
+
+section "4. rls-provision.sh --check role attribute verification"
+
+c6="$(new_sandbox)"
+write_base_env "$c6/repo/.env"
+out="$(PATH="$c6/bin:$PATH" STUB_LOG="$c6/docker.log" STUB_PG_ROLES=$'flowops_app|t|f|{app.rls_strict=on}\nflowops_platform|f|f|{app.rls_strict=off}' bash "$c6/repo/deploy/rls-provision.sh" --check 2>&1)"
+if [[ $? -ne 0 ]] && [[ "$out" == *"Invalid flowops_app posture"* ]]; then
+  ok "rls-provision --check rejects superuser flowops_app"
+else
+  no "rls-provision --check did not reject superuser flowops_app"
+fi
+
+out="$(PATH="$c6/bin:$PATH" STUB_LOG="$c6/docker.log" bash "$c6/repo/deploy/rls-provision.sh" --check 2>&1)"
+if [[ $? -eq 0 ]] && [[ "$out" == *"PostgreSQL RLS role-split verified"* ]]; then
+  ok "rls-provision --check passes on clean Phase-2 roles"
+else
+  no "rls-provision --check failed on clean roles: $out"
+fi
+
+echo ""
+echo "Results: $PASSED passed, $FAILED failed"
+[[ $FAILED -eq 0 ]]

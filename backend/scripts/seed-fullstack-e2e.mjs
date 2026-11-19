@@ -146,6 +146,32 @@ try {
     },
   });
 
+  await prisma.shipmentFile.create({
+    data: {
+      companyId: company.id,
+      fileNumber: 'IMP-2026-LIVE-001',
+      mode: 'ROAD',
+      direction: 'IMPORT',
+      loadType: 'FCL',
+      status: 'BOOKED',
+      goodsDescription: 'Live Multimodal Switchboard Test Cargo',
+      grossWeightKg: 18_000,
+      pol: 'ZAJNB',
+      pod: 'ZADUR',
+      carrierName: 'Road Line ZA',
+      charges: {
+        create: [
+          {
+            description: 'Road Corridor Linehaul',
+            currency: 'ZAR',
+            cost: 16_500,
+            sell: 19_200,
+          },
+        ],
+      },
+    },
+  });
+
   console.log(`Seeded fullstack E2E tenant ${company.id} (Alpha Live Logistics / ZAR)`);
 } finally {
   await prisma.$disconnect();

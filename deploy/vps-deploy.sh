@@ -17,10 +17,11 @@
 #                                                              (internal-only, named volumes)
 #
 # Usage:
-#   ./deploy/vps-deploy.sh           # build + deploy + migrate + pre-flight guard
-#   ./deploy/vps-deploy.sh --seed    # also run first-time demo seeds
-#   ./deploy/vps-deploy.sh --yes     # don't prompt if tenants are over plan limits
-#   (flags combine, e.g. --seed --yes)
+#   ./deploy/vps-deploy.sh               # build + deploy + migrate + pre-flight guard
+#   ./deploy/vps-deploy.sh --enforce-rls # provision & enforce Phase-2 RLS role split
+#   ./deploy/vps-deploy.sh --seed        # also run first-time demo seeds
+#   ./deploy/vps-deploy.sh --yes         # don't prompt if tenants are over plan limits
+#   (flags combine, e.g. --enforce-rls --seed --yes)
 #
 # Prereqs (one-time, see deploy/VPS-RUNBOOK.md):
 #   - Docker + Docker Compose v2 installed
@@ -37,20 +38,43 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-COMPOSE="docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml"
+COMPOSE="${FLOWOPS_COMPOSE_CMD:-docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml}"
 log()  { printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
 ok()   { printf '\033[1;32m✓ %s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33m! %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
 SEED=false
 ASSUME_YES=false
+ENFORCE_RLS=false
 for arg in "$@"; do
   case "$arg" in
     --seed) SEED=true ;;
     --yes|-y) ASSUME_YES=true ;;
-    *) die "Unknown flag: $arg (use --seed and/or --yes)" ;;
+    --enforce-rls) ENFORCE_RLS=true ;;
+    *) die "Unknown flag: $arg (use --enforce-rls, --seed, and/or --yes)" ;;
   esac
 done
+
+env_val() {
+  local key="$1" raw
+  raw="$(grep -E "^${key}=" .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
+  if [[ ${#raw} -ge 2 ]]; then
+    if [[ "${raw:0:1}" == '"' && "${raw: -1}" == '"' ]] || [[ "${raw:0:1}" == "'" && "${raw: -1}" == "'" ]]; then
+      raw="${raw:1:${#raw}-2}"
+    fi
+  fi
+  printf '%s' "$raw"
+}
+
+extract_url_user() {
+  local url="${1:-}" rest creds
+  [[ -n "$url" ]] || return 0
+  rest="${url#*://}"
+  [[ "$rest" == *"@"* ]] || return 0
+  creds="${rest%%@*}"
+  printf '%s' "${creds%%:*}"
+}
 
 # ── 0. Pre-flight ────────────────────────────────────────────────────────────
 command -v docker >/dev/null      || die "docker not installed"
@@ -149,21 +173,67 @@ grep -q '^RBAC_STRICT=true$' .env \
 # key, and blocking a working deploy over a line ending would be wrong.
 INTEGRATIONS_ENC_KEY="$(grep '^INTEGRATIONS_ENC_KEY=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n')"; [ "$(printf '%s' "$INTEGRATIONS_ENC_KEY" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" = "32" ] \
   || die "INTEGRATIONS_ENC_KEY in .env must be base64 decoding to exactly 32 bytes.\n       Found: '${INTEGRATIONS_ENC_KEY:-<absent>}'.\n       Without it the api boots healthy and silently refuses to store ANY\n       integration secret — a green deploy with a broken feature.\n       Generate and set one (replaces any existing or commented-out line):\n         KEY=$(openssl rand -base64 32)\n         grep -v '^INTEGRATIONS_ENC_KEY=' .env | grep -v '^#INTEGRATIONS_ENC_KEY=' > .env.tmp\n         printf 'INTEGRATIONS_ENC_KEY=%s\\n' \"$KEY\" >> .env.tmp\n         mv .env.tmp .env\n       Then re-run this script. Expect 45 from:\n         docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml \\\\n           exec -T api printenv INTEGRATIONS_ENC_KEY | wc -c"
+
+# ── 0f. Phase-2 RLS role-split posture pre-flight ───────────────────────────
+# Ensure half-configured role splits fail BEFORE touching containers:
+#   - flowops_app (app.rls_strict=on) CANNOT boot without PLATFORM_DATABASE_URL
+#   - PLATFORM_DATABASE_URL without flowops_app leaves tenant queries as superuser
+#   - RLS_ENFORCE=true requires both Phase-2 URLs unless --enforce-rls provisions them
+PG_USER="$(env_val POSTGRES_USER)"
+PG_USER="${PG_USER:-flowops}"
+PG_PASS="$(env_val POSTGRES_PASSWORD)"
+PG_DB="$(env_val POSTGRES_DB)"
+PG_DB="${PG_DB:-flowops}"
+APP_DB_URL="$(env_val DATABASE_URL)"
+PLAT_DB_URL="$(env_val PLATFORM_DATABASE_URL)"
+MIGRATE_URL="$(env_val MIGRATION_DATABASE_URL)"
+RLS_ENFORCE_RAW="${RLS_ENFORCE:-$(env_val RLS_ENFORCE)}"
+APP_DB_USER="$(extract_url_user "$APP_DB_URL")"
+PLAT_DB_USER="$(extract_url_user "$PLAT_DB_URL")"
+
+if [[ -n "$APP_DB_URL" && "$APP_DB_USER" == "flowops_app" && -z "$PLAT_DB_URL" ]]; then
+  die "DATABASE_URL connects as 'flowops_app' (app.rls_strict=on) but PLATFORM_DATABASE_URL is empty.\n       PlatformPrismaService will refuse startup because pre-tenant/platform queries fail closed.\n       Fix: set PLATFORM_DATABASE_URL=postgresql://flowops_platform:<pw>@postgres:5432/${PG_DB}?schema=public\n            or run ./deploy/rls-provision.sh --init-env"
+fi
+
+if [[ -n "$PLAT_DB_URL" ]]; then
+  if [[ -z "$APP_DB_URL" || "$APP_DB_USER" != "flowops_app" ]]; then
+    die "PLATFORM_DATABASE_URL is set, so DATABASE_URL must use non-superuser 'flowops_app' (found '${APP_DB_USER:-$PG_USER}').\n       Leaving DATABASE_URL on superuser '${PG_USER}' silently bypasses all 112+ RLS policies."
+  fi
+  if [[ "$PLAT_DB_USER" != "flowops_platform" || "$PLAT_DB_USER" == "$APP_DB_USER" ]]; then
+    die "PLATFORM_DATABASE_URL must connect as 'flowops_platform' (found '${PLAT_DB_USER:-<unknown>}')."
+  fi
+fi
+
+if [[ "$RLS_ENFORCE_RAW" == "true" ]] && ! $ENFORCE_RLS; then
+  if [[ -z "$APP_DB_URL" || -z "$PLAT_DB_URL" || "$APP_DB_USER" != "flowops_app" || "$PLAT_DB_USER" != "flowops_platform" ]]; then
+    die "RLS_ENFORCE=true is set, but Phase-2 role-split URLs (DATABASE_URL=flowops_app, PLATFORM_DATABASE_URL=flowops_platform) are incomplete.\n       Run ./deploy/vps-deploy.sh --enforce-rls to provision roles and wire .env automatically."
+  fi
+fi
+
+PHASE2_RLS_ACTIVE=false
+if $ENFORCE_RLS || [[ "$RLS_ENFORCE_RAW" == "true" ]] || [[ -n "$APP_DB_URL" && -n "$PLAT_DB_URL" ]]; then
+  PHASE2_RLS_ACTIVE=true
+  ok "Phase-2 RLS role-split posture pre-flight passed"
+else
+  warn "Phase-1 DB mode: API connects as superuser '${PG_USER}' (RLS bypassed). Run ./deploy/vps-deploy.sh --enforce-rls to enforce strict tenant isolation."
+fi
+
 ok "Pre-flight checks passed"
 
 # ── 1. Pull latest source ────────────────────────────────────────────────────
-log "Pulling latest from git ($(git rev-parse --abbrev-ref HEAD))"
-git pull --ff-only || die "git pull failed (commit/stash local changes first)"
+if [[ "${SKIP_GIT_PULL:-0}" != "1" ]]; then
+  log "Pulling latest from git ($(git rev-parse --abbrev-ref HEAD))"
+  git pull --ff-only || die "git pull failed (commit/stash local changes first)"
+fi
 
 # ── 2. Build images from current source (frontend bakes VITE_API_URL) ────────
 log "Building images"
 $COMPOSE build
 
-# ── 3. Bring the stack up (postgres + redis + api + frontend) ────────────────
-log "Starting stack"
-$COMPOSE up -d
+# ── 3. Start database & cache first, provision RLS roles before api boots ───
+log "Starting Postgres and Redis"
+$COMPOSE up -d postgres redis
 
-# ── 4. Wait for Postgres to be healthy, then sync schema ─────────────────────
 log "Waiting for Postgres to be healthy"
 for i in $(seq 1 30); do
   if $COMPOSE ps postgres | grep -q "healthy"; then ok "Postgres healthy"; break; fi
@@ -171,15 +241,26 @@ for i in $(seq 1 30); do
   [[ $i -eq 30 ]] && die "Postgres did not become healthy in 60s"
 done
 
+if $PHASE2_RLS_ACTIVE; then
+  log "Provisioning Phase-2 RLS role split before starting API"
+  if $ENFORCE_RLS && [[ -z "$APP_DB_URL" || -z "$PLAT_DB_URL" ]]; then
+    FLOWOPS_COMPOSE_CMD="$COMPOSE" "$SCRIPT_DIR/rls-provision.sh" --init-env
+  else
+    FLOWOPS_COMPOSE_CMD="$COMPOSE" "$SCRIPT_DIR/rls-provision.sh" --apply
+  fi
+  APP_DB_URL="$(env_val DATABASE_URL)"
+  PLAT_DB_URL="$(env_val PLATFORM_DATABASE_URL)"
+  MIGRATE_URL="$(env_val MIGRATION_DATABASE_URL)"
+  APP_DB_USER="$(extract_url_user "$APP_DB_URL")"
+  PLAT_DB_USER="$(extract_url_user "$PLAT_DB_URL")"
+fi
+
+# ── 4. Sync schema as schema owner (before api starts serving traffic) ───────
 log "Applying Prisma migrations (migrate deploy — non-destructive)"
 # Always run migrations as the schema owner (MIGRATION_DATABASE_URL or
 # POSTGRES_USER), never as flowops_app (which is NOSUPERUSER/non-owner once
 # Phase 2 role-split is active).
-MIGRATE_URL="$(grep '^MIGRATION_DATABASE_URL=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
-PG_USER="$(grep '^POSTGRES_USER=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
-PG_PASS="$(grep '^POSTGRES_PASSWORD=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
-PG_DB="$(grep '^POSTGRES_DB=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
-$COMPOSE exec -T \
+$COMPOSE run --rm --no-deps -T \
   -e MIGRATE_URL="$MIGRATE_URL" \
   -e PG_USER="${PG_USER:-flowops}" \
   -e PG_PASS="$PG_PASS" \
@@ -193,6 +274,25 @@ $COMPOSE exec -T \
     fi
   ' || die "prisma migrate deploy failed"
 ok "Schema in sync"
+
+# Newly migrated tables must be granted to flowops_app/flowops_platform before api starts
+if $PHASE2_RLS_ACTIVE; then
+  FLOWOPS_COMPOSE_CMD="$COMPOSE" "$SCRIPT_DIR/rls-provision.sh" --grant-only
+fi
+
+# ── 4a. Bring up full stack (api, frontend, driver-portal, cloudflared, backups)
+log "Starting stack"
+$COMPOSE up -d
+
+log "Waiting for API to answer /health"
+for i in $(seq 1 30); do
+  if $COMPOSE exec -T api sh -c 'wget -qO- http://localhost:3000/health >/dev/null 2>&1'; then
+    ok "API ready"
+    break
+  fi
+  sleep 2
+  [[ $i -eq 30 ]] && die "API did not answer /health in 60s"
+done
 
 # ── 4b. Plan-limit pre-flight (entitlement enforcement is live as of #140) ───
 # Enforcement only blocks NEW creates beyond a plan limit, but a tenant already
@@ -269,14 +369,28 @@ if [[ "$ENC_LIVE_BYTES" != "32" ]]; then
 fi
 ok "api container has a 32-byte INTEGRATIONS_ENC_KEY ($ENC_LIVE_BYTES bytes)"
 
+if $PHASE2_RLS_ACTIVE; then
+  APP_URL_LIVE="$($COMPOSE exec -T api printenv DATABASE_URL 2>/dev/null | tr -d '\r\n' || true)"
+  PLAT_URL_LIVE="$($COMPOSE exec -T api printenv PLATFORM_DATABASE_URL 2>/dev/null | tr -d '\r\n' || true)"
+  APP_LIVE_USER="$(extract_url_user "$APP_URL_LIVE")"
+  PLAT_LIVE_USER="$(extract_url_user "$PLAT_URL_LIVE")"
+  [[ "$APP_LIVE_USER" == "flowops_app" ]] \
+    || die "api container DATABASE_URL connects as '${APP_LIVE_USER:-<unset>}', expected 'flowops_app'. Recreate api after updating .env."
+  [[ "$PLAT_LIVE_USER" == "flowops_platform" ]] \
+    || die "api container PLATFORM_DATABASE_URL connects as '${PLAT_LIVE_USER:-<unset>}', expected 'flowops_platform'."
+  ok "api container uses Phase-2 RLS role split (flowops_app + flowops_platform)"
+fi
+
 # A healthy container is not proof that the browser is being served *this* build: nginx answers
 # /healthz from a static file that never changes, so a frontend-only change that was not rebuilt
 # deploys "successfully" and serves the previous bundle. Prove it by checking the routes in
 # frontend/src/App.tsx against the entry chunk the container is actually serving.
 if [[ "${SKIP_POST_DEPLOY_CHECK:-0}" != "1" && -x "$SCRIPT_DIR/post-deploy-check.sh" ]]; then
   log "Checking that the deployed bundle is this build"
-  if ! "$SCRIPT_DIR/post-deploy-check.sh"; then
-    die "The stack is up but the frontend is not serving this checkout's routes. Nothing was rolled back — rebuild and re-run."
+  POST_CHECK_ARGS=()
+  $PHASE2_RLS_ACTIVE && POST_CHECK_ARGS+=("--require-rls")
+  if ! FLOWOPS_COMPOSE_CMD="$COMPOSE" "$SCRIPT_DIR/post-deploy-check.sh" "${POST_CHECK_ARGS[@]}"; then
+    die "The stack is up but the frontend/DB post-deploy check failed. Nothing was rolled back — inspect the error above and re-run."
   fi
 fi
 

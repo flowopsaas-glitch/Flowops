@@ -274,4 +274,37 @@ describe("MultimodalSwitchboard", () => {
     expect(await screen.findByText("Mantova Inland Canal Port")).toBeInTheDocument();
     expect(screen.getByText("NAVIGABLE")).toBeInTheDocument();
   });
+
+  it("exposes editable currency and requiredDraftMeters fields on Standby Corridors", async () => {
+    h.createStandbySlot.mockResolvedValue({ ...STANDBY_SLOT, id: "slot-2", code: "ZA-BARGE-01", currency: "ZAR" });
+
+    render(
+      <MemoryRouter>
+        <MultimodalSwitchboard />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Standby Corridors/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Publish Standby Corridor/i }));
+
+    fireEvent.change(screen.getByPlaceholderText("Slot Code (e.g. PO-BARGE-01)"), { target: { value: "ZA-BARGE-01" } });
+    fireEvent.change(screen.getByPlaceholderText("Corridor Name"), { target: { value: "Durban Canal Corridor" } });
+    fireEvent.change(screen.getByPlaceholderText("Carrier / Barge / Rail Line"), { target: { value: "Umgeni Barge" } });
+    fireEvent.change(screen.getByDisplayValue("To: RAIL"), { target: { value: "INLAND_WATERWAY" } });
+    fireEvent.change(screen.getByPlaceholderText("Currency (e.g. EUR, ZAR)"), { target: { value: "zar" } });
+    fireEvent.change(screen.getByPlaceholderText("Required Draft (m)"), { target: { value: "2.8" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Publish Slot" }));
+
+    await waitFor(() =>
+      expect(h.createStandbySlot).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: "ZA-BARGE-01",
+          toMode: "INLAND_WATERWAY",
+          currency: "ZAR",
+          requiredDraftMeters: 2.8,
+        }),
+      ),
+    );
+  });
 });
