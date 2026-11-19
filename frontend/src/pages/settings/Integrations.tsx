@@ -63,6 +63,12 @@ const EVENT_GROUPS: { label: string; events: string[] }[] = [
       "rail.truck_window.changed", "rail.truck_window.acknowledged", "rail.truck_window.escalated",
     ],
   },
+  {
+    label: "Multimodal & inland waterways",
+    events: [
+      "multimodal.switch_executed", "multimodal.switch_rolled_back", "multimodal.fuel_shock_alert",
+    ],
+  },
 ];
 const EVENT_OPTIONS = EVENT_GROUPS.flatMap((g) => g.events);
 

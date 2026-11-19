@@ -177,7 +177,7 @@ function SidebarContent(props: {
   const [prevPath, setPrevPath] = useState(props.currentPath);
   if (props.currentPath !== prevPath) {
     setPrevPath(props.currentPath);
-    const onRailRoute = props.currentPath === "/rail" || props.currentPath.startsWith("/rail/");
+    const onRailRoute = props.currentPath === "/rail" || props.currentPath.startsWith("/rail/") || props.currentPath === "/multimodal";
     if (onRailRoute && openSections.RAIL === false) {
       const next = { ...openSections, RAIL: true };
       setOpenSections(next);
@@ -403,6 +403,7 @@ export default function AppLayout() {
     { section: "OPS", label: "Manifests", desc: "Load & route grouping", to: "/manifests", icon: Layers, perm: "waybillInbox" },
     { section: "OPS", label: "Depots", desc: "Hubs & branch locations", to: "/depots", icon: Building2, perm: "driverDispatch" },
     { section: "RAIL", label: "Rail Ops Console", desc: "Consignment lifecycle & road↔rail↔port (Enterprise)", to: "/rail", icon: Train, perm: "rail", entitlement: "rail" },
+    { section: "RAIL", label: "Multimodal & Waterways", desc: "1-click fuel-elastic switch, river barge depth & standby slots", to: "/multimodal", icon: Ship, perm: "rail", entitlement: "rail" },
     { section: "RAIL", label: "Timetable Explorer", desc: "Annexure 33a working timetables", to: "/rail/timetable", icon: ScrollText, perm: "rail", entitlement: "rail" },
     { section: "RAIL", label: "Corridor KPIs", desc: "Annexure 43 baselines → targets", to: "/rail/kpis", icon: Gauge, perm: "rail", entitlement: "rail" },
     { section: "RAIL", label: "Slots & Capacity", desc: "Annexure 33b section capacity by route and FY", to: "/rail/slots", icon: Layers, perm: "rail", entitlement: "rail" },

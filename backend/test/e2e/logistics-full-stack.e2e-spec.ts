@@ -657,5 +657,163 @@ describe('Logistics full-stack HTTP E2E (AppModule + PostgreSQL 16 + RLS split)'
       token: adminBToken,
     });
     expect(crossInvoice.status).toBe(404);
+
+    // 9. Inland Waterways, Fuel-Shock Telemetry, 1-Click Multimodal Switch & Rollback
+    const sfRes = await apiReq(baseUrl, 'POST', '/api/v1/forwarding/files', {
+      token: adminAToken,
+      body: {
+        mode: 'ROAD',
+        direction: 'IMPORT',
+        loadType: 'FCL',
+        carrierName: 'Road Line Alpha',
+        pol: 'Johannesburg Hub',
+        pod: 'Richards Bay Port',
+        grossWeightKg: 24000,
+      },
+    });
+    expect([200, 201]).toContain(sfRes.status);
+    const sfAId = sfRes.data.id as string;
+
+    const dispatchTerminalBlocked = await apiReq(
+      baseUrl,
+      'POST',
+      '/api/v1/multimodal/waterway-terminals',
+      {
+        token: dispatchAToken,
+        body: {
+          code: 'ZA-TUG-01',
+          name: 'Tugela River Basin Port',
+          waterwayName: 'Tugela Canal',
+          maxDraftMeters: 2.5,
+        },
+      },
+    );
+    expect(dispatchTerminalBlocked.status).toBe(403);
+
+    const wtRes = await apiReq(baseUrl, 'POST', '/api/v1/multimodal/waterway-terminals', {
+      token: adminAToken,
+      body: {
+        code: 'ZA-RBY-CANAL',
+        name: 'Richards Bay Canal Barge Berth',
+        waterwayName: 'Natal Inland Canal',
+        country: 'ZA',
+        maxDraftMeters: 2.5,
+        currentWaterDepthMeters: 1.7, // Below required draft initially
+        lockDelayMinutes: 15,
+        railConnected: true,
+        roadGateAvailable: true,
+        electrifiedShorePower: true,
+      },
+    });
+    expect([200, 201]).toContain(wtRes.status);
+    const wtId = wtRes.data.id as string;
+
+    const slotRes = await apiReq(baseUrl, 'POST', '/api/v1/multimodal/standby-slots', {
+      token: adminAToken,
+      body: {
+        code: 'E2E-BARGE-01',
+        corridorName: 'JHB Road -> Natal Canal Barge',
+        originHub: 'Johannesburg Hub',
+        destinationHub: 'Richards Bay Canal Berth',
+        fromMode: 'ROAD',
+        toMode: 'INLAND_WATERWAY',
+        propulsion: 'MARINE_GAS_OIL',
+        terminalName: 'Richards Bay Canal Barge Berth',
+        waterwayTerminalId: wtId,
+        carrierName: 'Zululand Barge Co',
+        serviceFrequency: 'Every 6h',
+        capacityTeu: 4,
+        requiredDraftMeters: 2.2,
+        baseFreightRate: 7200,
+        modalTransferFee: 400,
+        fuelComponentRatio: 0.14,
+        co2GramsPerTonneKm: 31,
+        handoffLeadHours: 3,
+        cutoffLeadHours: 2,
+        nextWindowStart: new Date(Date.now() + 8 * 3_600_000).toISOString(),
+        nextWindowEnd: new Date(Date.now() + 18 * 3_600_000).toISOString(),
+        autoSwitchThresholdPct: 15,
+        currency: 'ZAR',
+      },
+    });
+    expect([200, 201]).toContain(slotRes.status);
+    const standbySlotId = slotRes.data.id as string;
+
+    const fuelRes = await apiReq(baseUrl, 'POST', '/api/v1/multimodal/fuel-indices', {
+      token: dispatchAToken,
+      body: {
+        corridorCode: 'NATAL',
+        fuelType: 'DIESEL',
+        unitPrice: 28.75,
+        baselineUnitPrice: 23.0,
+        currency: 'ZAR',
+        unitLabel: 'L',
+        provenance: 'TENANT_OBSERVED',
+        sourceLabel: 'Fleet Diesel Settlement',
+      },
+    });
+    expect([200, 201]).toContain(fuelRes.status);
+    expect(fuelRes.data.shockDeltaPct).toBe(25);
+
+    const droughtBlocked = await apiReq(baseUrl, 'POST', '/api/v1/multimodal/switches/execute', {
+      token: dispatchAToken,
+      body: {
+        targetKind: 'SHIPMENT_FILE',
+        targetId: sfAId,
+        standbySlotId,
+        triggerKind: 'FUEL_SHOCK',
+        triggerReason: 'Diesel spike +25%',
+      },
+    });
+    expect(droughtBlocked.status).toBe(409);
+
+    const depthUpd = await apiReq(
+      baseUrl,
+      'PATCH',
+      `/api/v1/multimodal/waterway-terminals/${wtId}/depth`,
+      {
+        token: dispatchAToken,
+        body: { currentWaterDepthMeters: 3.1 },
+      },
+    );
+    expect(depthUpd.status).toBe(200);
+
+    const execSwitch = await apiReq(baseUrl, 'POST', '/api/v1/multimodal/switches/execute', {
+      token: dispatchAToken,
+      body: {
+        targetKind: 'SHIPMENT_FILE',
+        targetId: sfAId,
+        standbySlotId,
+        triggerKind: 'FUEL_SHOCK',
+        triggerReason: 'Diesel spike +25% — barge navigable at 3.1m',
+      },
+    });
+    expect([200, 201]).toContain(execSwitch.status);
+    const switchOrderId = execSwitch.data.order.id as string;
+    expect(execSwitch.data.order.toMode).toBe('INLAND_WATERWAY');
+
+    const crossTenantOverview = await apiReq(baseUrl, 'GET', '/api/v1/multimodal/overview', {
+      token: adminBToken,
+    });
+    expect(crossTenantOverview.status).toBe(200);
+    expect(crossTenantOverview.data.waterwayTerminals).toHaveLength(0);
+    expect(crossTenantOverview.data.recentSwitches).toHaveLength(0);
+
+    const crossRollback = await apiReq(
+      baseUrl,
+      'POST',
+      `/api/v1/multimodal/switches/${switchOrderId}/rollback`,
+      { token: adminBToken, body: { reason: 'Cross-tenant attempt' } },
+    );
+    expect(crossRollback.status).toBe(404);
+
+    const rollbackOk = await apiReq(
+      baseUrl,
+      'POST',
+      `/api/v1/multimodal/switches/${switchOrderId}/rollback`,
+      { token: dispatchAToken, body: { reason: 'E2E verification rollback' } },
+    );
+    expect([200, 201]).toContain(rollbackOk.status);
+    expect(rollbackOk.data.status).toBe('ROLLED_BACK');
   });
 });

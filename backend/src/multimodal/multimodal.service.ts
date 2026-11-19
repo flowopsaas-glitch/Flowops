@@ -1,0 +1,1357 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  FreightMode,
+  FuelIndexProvenance,
+  IntermodalLegMode,
+  IntermodalLegStatus,
+  LoadType,
+  ModalSwitchStatus,
+  ModalSwitchTargetKind,
+  Prisma,
+  PropulsionFuelSource,
+  StandbySlotStatus,
+  SwitchTriggerKind,
+  UserRole,
+} from '@prisma/client';
+import { AuditService } from '../audit/audit.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { OutboxService } from '../webhooks/outbox.service';
+import {
+  CreateStandbySlotDto,
+  CreateWaterwayTerminalDto,
+  ExecuteModalSwitchDto,
+  RecordFuelIndexDto,
+  RollbackModalSwitchDto,
+  SimulateModalSwitchDto,
+  UpdateStandbySlotStatusDto,
+  UpdateWaterwayDepthDto,
+} from './dto/multimodal.dto';
+import {
+  computeFuelShockDeltaPct,
+  DEFAULT_FUEL_RATIO_BY_MODE,
+  defaultCo2PerTkm,
+  evaluateModalSwitchReadiness,
+  evaluateStandbyFuelAlerts,
+} from './multimodal-switch.rules';
+
+export interface MultimodalActor {
+  id?: string | null;
+  userId?: string | null;
+  email?: string | null;
+  role: UserRole;
+}
+
+type ActorRoleRef = MultimodalActor;
+
+const MULTIMODAL_LOCK_NS = 641910;
+
+export interface ResolvedCargoContext {
+  targetKind: ModalSwitchTargetKind;
+  targetId: string;
+  targetReference: string;
+  currentStatus: string;
+  fromMode: IntermodalLegMode;
+  fromPropulsion: PropulsionFuelSource;
+  baselineFreightCost: number;
+  weightKg: number;
+  teuCount: number;
+  distanceKm: number;
+  isDangerousGoods: boolean;
+  hasDgDeclaration: boolean;
+  loadType?: LoadType;
+  freightMode?: FreightMode;
+}
+
+@Injectable()
+export class MultimodalService {
+  private readonly logger = new Logger(MultimodalService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly outbox: OutboxService,
+    private readonly audit: AuditService,
+    private readonly notifications: NotificationsService,
+  ) {}
+
+  private actorId(actor?: MultimodalActor | null): string | null {
+    return actor?.userId ?? actor?.id ?? null;
+  }
+
+  private async bestEffortAudit(
+    companyId: string,
+    actor: MultimodalActor | null | undefined,
+    action: string,
+    targetType: string,
+    targetId: string,
+    targetName: string,
+    metadata: Record<string, unknown>,
+  ): Promise<void> {
+    try {
+      await this.audit.record({
+        action,
+        actorType: 'tenant',
+        actorId: this.actorId(actor),
+        actorEmail: actor?.email ?? null,
+        targetType,
+        targetId,
+        targetName,
+        metadata: { companyId, ...metadata },
+      });
+    } catch (err) {
+      this.logger.warn(`Audit skipped for ${action}: ${err}`);
+    }
+  }
+
+  private async bestEffortNotify(
+    companyId: string,
+    title: string,
+    body: string,
+    type: 'info' | 'warning' | 'success',
+  ): Promise<void> {
+    try {
+      await this.notifications.broadcast(companyId, title, body, type, '/multimodal');
+    } catch (err) {
+      this.logger.warn(`Broadcast notification failed for ${companyId}: ${err}`);
+    }
+  }
+
+  private freightModeToLegMode(mode: FreightMode): IntermodalLegMode {
+    switch (mode) {
+      case FreightMode.RAIL:
+        return IntermodalLegMode.RAIL;
+      case FreightMode.INLAND_WATERWAY:
+        return IntermodalLegMode.INLAND_WATERWAY;
+      case FreightMode.ROAD:
+        return IntermodalLegMode.ROAD;
+      default:
+        return IntermodalLegMode.PORT;
+    }
+  }
+
+  private legModeToFreightMode(mode: IntermodalLegMode): FreightMode {
+    switch (mode) {
+      case IntermodalLegMode.INLAND_WATERWAY:
+        return FreightMode.INLAND_WATERWAY;
+      case IntermodalLegMode.RAIL:
+        return FreightMode.RAIL;
+      case IntermodalLegMode.ROAD:
+        return FreightMode.ROAD;
+      case IntermodalLegMode.PORT:
+        return FreightMode.OCEAN;
+    }
+  }
+
+  private defaultPropulsionForMode(mode: IntermodalLegMode): PropulsionFuelSource {
+    switch (mode) {
+      case IntermodalLegMode.ROAD:
+        return PropulsionFuelSource.DIESEL;
+      case IntermodalLegMode.RAIL:
+        return PropulsionFuelSource.ELECTRIC_GRID;
+      case IntermodalLegMode.INLAND_WATERWAY:
+        return PropulsionFuelSource.MARINE_GAS_OIL;
+      case IntermodalLegMode.PORT:
+        return PropulsionFuelSource.DIESEL;
+    }
+  }
+
+  // ── Waterway terminals (river & canal ports) ─────────────────────────────
+
+  async listWaterwayTerminals(companyId: string) {
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.waterwayTerminal.findMany({
+        where: { companyId },
+        orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
+      }),
+    );
+  }
+
+  async createWaterwayTerminal(
+    companyId: string,
+    dto: CreateWaterwayTerminalDto,
+    actor: MultimodalActor,
+  ) {
+    const code = dto.code.trim().toUpperCase();
+    let created;
+    try {
+      created = await this.prisma.withTenant(companyId, (tx) =>
+        tx.waterwayTerminal.create({
+          data: {
+            companyId,
+            code,
+            name: dto.name.trim(),
+            waterwayName: dto.waterwayName.trim(),
+            country: (dto.country ?? 'IT').trim().toUpperCase(),
+            maxDraftMeters: dto.maxDraftMeters,
+            currentWaterDepthMeters: dto.currentWaterDepthMeters ?? null,
+            lockDelayMinutes: dto.lockDelayMinutes ?? 0,
+            berthCapacityTeu: dto.berthCapacityTeu ?? null,
+            craneCapacityTonnes: dto.craneCapacityTonnes ?? null,
+            railConnected: dto.railConnected ?? false,
+            roadGateAvailable: dto.roadGateAvailable ?? true,
+            electrifiedShorePower: dto.electrifiedShorePower ?? false,
+            depthObservedAt:
+              dto.currentWaterDepthMeters != null ? new Date() : null,
+          },
+        }),
+      );
+    } catch (err: any) {
+      if (err?.code === 'P2002') {
+        throw new ConflictException(`Waterway terminal code ${code} already exists`);
+      }
+      throw err;
+    }
+
+    await this.bestEffortAudit(
+      companyId,
+      actor,
+      'multimodal.waterway_terminal.created',
+      'waterway_terminal',
+      created.id,
+      created.name,
+      { code, waterwayName: created.waterwayName, maxDraftMeters: created.maxDraftMeters },
+    );
+    return created;
+  }
+
+  async updateWaterwayDepth(
+    companyId: string,
+    terminalId: string,
+    dto: UpdateWaterwayDepthDto,
+    actor: MultimodalActor,
+  ) {
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.waterwayTerminal.findFirst({
+        where: { id: terminalId, companyId },
+      });
+      if (!existing) throw new NotFoundException('Waterway terminal not found');
+      const res = await tx.waterwayTerminal.updateMany({
+        where: { id: terminalId, companyId },
+        data: {
+          currentWaterDepthMeters: dto.currentWaterDepthMeters,
+          depthObservedAt: new Date(),
+          ...(dto.lockDelayMinutes != null ? { lockDelayMinutes: dto.lockDelayMinutes } : {}),
+          ...(dto.isActive != null ? { isActive: dto.isActive } : {}),
+        },
+      });
+      if (res.count === 0) throw new NotFoundException('Waterway terminal not found');
+      return tx.waterwayTerminal.findFirstOrThrow({
+        where: { id: terminalId, companyId },
+      });
+    });
+
+    await this.bestEffortAudit(
+      companyId,
+      actor,
+      'multimodal.waterway_terminal.depth_updated',
+      'waterway_terminal',
+      updated.id,
+      updated.name,
+      {
+        currentWaterDepthMeters: updated.currentWaterDepthMeters,
+        lockDelayMinutes: updated.lockDelayMinutes,
+        isActive: updated.isActive,
+      },
+    );
+    return updated;
+  }
+
+  // ── Fuel & energy price telemetry (provenance-tagged) ────────────────────
+
+  async listFuelIndices(companyId: string, limit = 40) {
+    const take = Math.min(Math.max(1, Number(limit) || 40), 100);
+    const rows = await this.prisma.withTenant(companyId, (tx) =>
+      tx.fuelPriceIndex.findMany({
+        where: { companyId },
+        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+        take,
+      }),
+    );
+
+    return rows.map((row) => ({
+      ...row,
+      shockDeltaPct: computeFuelShockDeltaPct(row.unitPrice, row.baselineUnitPrice),
+    }));
+  }
+
+  async recordFuelIndex(
+    companyId: string,
+    dto: RecordFuelIndexDto,
+    actor: MultimodalActor,
+  ) {
+    const corridorCode = (dto.corridorCode ?? 'ALL').trim().toUpperCase();
+    const effectiveAt = dto.effectiveAt ? new Date(dto.effectiveAt) : new Date();
+    if (Number.isNaN(effectiveAt.getTime())) {
+      throw new BadRequestException('Invalid effectiveAt timestamp');
+    }
+
+    const result = await this.prisma.withTenant(companyId, async (tx) => {
+      let baseline = dto.baselineUnitPrice ?? null;
+      if (baseline == null) {
+        const earlier = await tx.fuelPriceIndex.findFirst({
+          where: {
+            companyId,
+            fuelType: dto.fuelType,
+            baselineUnitPrice: { not: null },
+          },
+          orderBy: { effectiveAt: 'desc' },
+          select: { baselineUnitPrice: true },
+        });
+        baseline = earlier?.baselineUnitPrice ?? null;
+      }
+
+      const index = await tx.fuelPriceIndex.create({
+        data: {
+          companyId,
+          corridorCode,
+          fuelType: dto.fuelType,
+          unitPrice: dto.unitPrice,
+          baselineUnitPrice: baseline,
+          currency: (dto.currency ?? 'ZAR').trim().toUpperCase(),
+          unitLabel: (dto.unitLabel ?? 'L').trim(),
+          provenance: dto.provenance ?? FuelIndexProvenance.TENANT_OBSERVED,
+          sourceLabel: dto.sourceLabel.trim(),
+          effectiveAt,
+          recordedByUserId: this.actorId(actor),
+        },
+      });
+
+      const shockDeltaPct = computeFuelShockDeltaPct(
+        index.unitPrice,
+        index.baselineUnitPrice,
+      );
+
+      let alerts: ReturnType<typeof evaluateStandbyFuelAlerts> = [];
+      if (
+        index.fuelType === PropulsionFuelSource.DIESEL &&
+        shockDeltaPct != null
+      ) {
+        const slots = await tx.standbyModalSlot.findMany({
+          where: { companyId, status: StandbySlotStatus.ACTIVE },
+        });
+        alerts = evaluateStandbyFuelAlerts(slots, shockDeltaPct);
+        if (alerts.length > 0) {
+          await this.outbox.enqueue(tx as any, companyId, 'multimodal.fuel_shock_alert', {
+            fuelIndexId: index.id,
+            corridorCode: index.corridorCode,
+            fuelType: index.fuelType,
+            provenance: index.provenance,
+            shockDeltaPct,
+            triggeredSlots: alerts,
+          });
+        }
+      }
+
+      return { index, shockDeltaPct, alerts };
+    });
+
+    await this.bestEffortAudit(
+      companyId,
+      actor,
+      'multimodal.fuel_index.recorded',
+      'fuel_price_index',
+      result.index.id,
+      `${result.index.fuelType} @ ${result.index.corridorCode}`,
+      {
+        unitPrice: result.index.unitPrice,
+        baselineUnitPrice: result.index.baselineUnitPrice,
+        shockDeltaPct: result.shockDeltaPct,
+        provenance: result.index.provenance,
+      },
+    );
+
+    if (result.alerts.length > 0) {
+      await this.bestEffortNotify(
+        companyId,
+        `Fuel Shock Alert (+${result.shockDeltaPct}% Diesel)`,
+        `${result.alerts.length} standby multimodal corridor slot(s) crossed auto-switch threshold (${result.alerts.map((a) => a.slotCode).join(', ')}).`,
+        'warning',
+      );
+    }
+
+    return {
+      ...result.index,
+      shockDeltaPct: result.shockDeltaPct,
+      triggeredAlerts: result.alerts,
+    };
+  }
+
+  // ── Pre-wired standby modal capacity slots ───────────────────────────────
+
+  async listStandbySlots(companyId: string) {
+    const slots = await this.prisma.withTenant(companyId, (tx) =>
+      tx.standbyModalSlot.findMany({
+        where: { companyId },
+        include: { waterwayTerminal: true },
+        orderBy: [{ status: 'asc' }, { nextWindowStart: 'asc' }],
+      }),
+    );
+
+    return slots.map((s) => ({
+      ...s,
+      availableTeu: Math.max(0, s.capacityTeu - s.reservedTeu),
+    }));
+  }
+
+  async createStandbySlot(
+    companyId: string,
+    dto: CreateStandbySlotDto,
+    actor: MultimodalActor,
+  ) {
+    const nextWindowStart = new Date(dto.nextWindowStart);
+    const nextWindowEnd = new Date(dto.nextWindowEnd);
+    if (
+      Number.isNaN(nextWindowStart.getTime()) ||
+      Number.isNaN(nextWindowEnd.getTime()) ||
+      nextWindowEnd <= nextWindowStart
+    ) {
+      throw new BadRequestException(
+        'nextWindowEnd must be a valid ISO date strictly after nextWindowStart',
+      );
+    }
+
+    const code = dto.code.trim().toUpperCase();
+    let created;
+    try {
+      created = await this.prisma.withTenant(companyId, async (tx) => {
+        if (dto.waterwayTerminalId) {
+          const wt = await tx.waterwayTerminal.findFirst({
+            where: { id: dto.waterwayTerminalId, companyId },
+          });
+          if (!wt) {
+            throw new BadRequestException('Referenced waterway terminal not found for tenant');
+          }
+        }
+        return tx.standbyModalSlot.create({
+          data: {
+            companyId,
+            code,
+            corridorName: dto.corridorName.trim(),
+            originHub: dto.originHub.trim(),
+            destinationHub: dto.destinationHub.trim(),
+            fromMode: dto.fromMode,
+            toMode: dto.toMode,
+            propulsion: dto.propulsion,
+            terminalName: dto.terminalName.trim(),
+            waterwayTerminalId: dto.waterwayTerminalId ?? null,
+            railCorridorCode: dto.railCorridorCode?.trim() || null,
+            carrierName: dto.carrierName.trim(),
+            serviceFrequency: dto.serviceFrequency.trim(),
+            capacityTeu: dto.capacityTeu,
+            maxWeightKg: dto.maxWeightKg ?? null,
+            requiredDraftMeters: dto.requiredDraftMeters ?? null,
+            allowsDangerousGoods: dto.allowsDangerousGoods ?? false,
+            baseFreightRate: dto.baseFreightRate,
+            modalTransferFee: dto.modalTransferFee ?? 0,
+            fuelComponentRatio: dto.fuelComponentRatio,
+            co2GramsPerTonneKm: dto.co2GramsPerTonneKm,
+            handoffLeadHours: dto.handoffLeadHours ?? 4,
+            cutoffLeadHours: dto.cutoffLeadHours ?? 2,
+            nextWindowStart,
+            nextWindowEnd,
+            autoSwitchThresholdPct: dto.autoSwitchThresholdPct ?? null,
+            currency: (dto.currency ?? 'ZAR').trim().toUpperCase(),
+          },
+          include: { waterwayTerminal: true },
+        });
+      });
+    } catch (err: any) {
+      if (err?.code === 'P2002') {
+        throw new ConflictException(`Standby modal slot code ${code} already exists`);
+      }
+      throw err;
+    }
+
+    await this.bestEffortAudit(
+      companyId,
+      actor,
+      'multimodal.standby_slot.created',
+      'standby_slot',
+      created.id,
+      created.code,
+      {
+        corridorName: created.corridorName,
+        fromMode: created.fromMode,
+        toMode: created.toMode,
+        propulsion: created.propulsion,
+        capacityTeu: created.capacityTeu,
+      },
+    );
+
+    return {
+      ...created,
+      availableTeu: Math.max(0, created.capacityTeu - created.reservedTeu),
+    };
+  }
+
+  async updateStandbySlotStatus(
+    companyId: string,
+    slotId: string,
+    dto: UpdateStandbySlotStatusDto,
+    actor: MultimodalActor,
+  ) {
+    const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.standbyModalSlot.findFirst({
+        where: { id: slotId, companyId },
+      });
+      if (!existing) throw new NotFoundException('Standby slot not found');
+
+      if (
+        dto.status === StandbySlotStatus.ACTIVE &&
+        existing.reservedTeu >= existing.capacityTeu
+      ) {
+        throw new ConflictException(
+          'Cannot re-activate an exhausted standby slot without available TEU headroom',
+        );
+      }
+
+      const res = await tx.standbyModalSlot.updateMany({
+        where: { id: slotId, companyId, status: existing.status },
+        data: { status: dto.status },
+      });
+      if (res.count === 0) {
+        throw new ConflictException('Standby slot status changed concurrently — refresh');
+      }
+      return tx.standbyModalSlot.findFirstOrThrow({
+        where: { id: slotId, companyId },
+        include: { waterwayTerminal: true },
+      });
+    });
+
+    await this.bestEffortAudit(
+      companyId,
+      actor,
+      'multimodal.standby_slot.status_updated',
+      'standby_slot',
+      updated.id,
+      updated.code,
+      { status: updated.status },
+    );
+
+    return {
+      ...updated,
+      availableTeu: Math.max(0, updated.capacityTeu - updated.reservedTeu),
+    };
+  }
+
+  // ── Live cargo discovery & overview ──────────────────────────────────────
+
+  async listEligibleTargets(companyId: string) {
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const [shipmentFiles, railConsignments, waybills] = await Promise.all([
+        tx.shipmentFile.findMany({
+          where: {
+            companyId,
+            status: { notIn: ['DELIVERED', 'CANCELLED'] },
+          },
+          orderBy: { updatedAt: 'desc' },
+          take: 25,
+          select: {
+            id: true,
+            fileNumber: true,
+            mode: true,
+            loadType: true,
+            status: true,
+            carrierName: true,
+            pol: true,
+            pod: true,
+            grossWeightKg: true,
+            goodsDescription: true,
+          },
+        }),
+        tx.railConsignment.findMany({
+          where: {
+            companyId,
+            status: { notIn: ['DELIVERED', 'CANCELLED'] },
+          },
+          orderBy: { updatedAt: 'desc' },
+          take: 25,
+          select: {
+            id: true,
+            consignmentNumber: true,
+            status: true,
+            commodity: true,
+            tonnage: true,
+            corridor: true,
+            originSiding: true,
+            destinationSiding: true,
+            railOperator: true,
+            isDangerousGoods: true,
+            unNumber: true,
+          },
+        }),
+        tx.waybill.findMany({
+          where: {
+            companyId,
+            status: { notIn: ['DELIVERED', 'CANCELLED'] },
+          },
+          orderBy: { updatedAt: 'desc' },
+          take: 25,
+          select: {
+            id: true,
+            trackingNumber: true,
+            status: true,
+            weight: true,
+            totalAmount: true,
+            senderAddress: true,
+            recipientAddress: true,
+            description: true,
+          },
+        }),
+      ]);
+
+      return [
+        ...shipmentFiles.map((sf) => ({
+          targetKind: ModalSwitchTargetKind.SHIPMENT_FILE,
+          targetId: sf.id,
+          reference: sf.fileNumber,
+          currentMode: this.freightModeToLegMode(sf.mode),
+          status: sf.status,
+          origin: sf.pol ?? 'Origin Hub',
+          destination: sf.pod ?? 'Destination Hub',
+          weightKg: sf.grossWeightKg ?? 18000,
+          estimatedTeu: Math.max(1, Math.ceil((sf.grossWeightKg ?? 18000) / 18000)),
+          summary: `${sf.mode} · ${sf.goodsDescription ?? sf.carrierName ?? 'Containerized freight'}`,
+        })),
+        ...railConsignments.map((rc) => ({
+          targetKind: ModalSwitchTargetKind.RAIL_CONSIGNMENT,
+          targetId: rc.id,
+          reference: rc.consignmentNumber,
+          currentMode: IntermodalLegMode.RAIL,
+          status: rc.status,
+          origin: rc.originSiding ?? 'Origin Yard',
+          destination: rc.destinationSiding ?? 'Destination Port',
+          weightKg: (rc.tonnage ?? 40) * 1000,
+          estimatedTeu: Math.max(1, Math.ceil(((rc.tonnage ?? 40) * 1000) / 20000)),
+          summary: `${rc.commodity} · ${rc.corridor ?? rc.railOperator ?? 'Rail consignment'}`,
+        })),
+        ...waybills.map((wb) => ({
+          targetKind: ModalSwitchTargetKind.WAYBILL,
+          targetId: wb.id,
+          reference: wb.trackingNumber,
+          currentMode: IntermodalLegMode.ROAD,
+          status: wb.status,
+          origin: wb.senderAddress,
+          destination: wb.recipientAddress,
+          weightKg: wb.weight ?? 12000,
+          estimatedTeu: Math.max(1, Math.ceil((wb.weight ?? 12000) / 18000)),
+          summary: wb.description ?? 'Road dispatch waybill',
+        })),
+      ];
+    });
+  }
+
+  async getOverview(companyId: string) {
+    const [terminals, fuelIndices, slots, switches, targets] = await Promise.all([
+      this.listWaterwayTerminals(companyId),
+      this.listFuelIndices(companyId, 20),
+      this.listStandbySlots(companyId),
+      this.listSwitches(companyId, 25),
+      this.listEligibleTargets(companyId),
+    ]);
+
+    const latestDiesel = fuelIndices.find(
+      (f) => f.fuelType === PropulsionFuelSource.DIESEL,
+    );
+    const latestElectric = fuelIndices.find(
+      (f) =>
+        f.fuelType === PropulsionFuelSource.ELECTRIC_GRID ||
+        f.fuelType === PropulsionFuelSource.ELECTRIC_RENEWABLE,
+    );
+
+    const fuelAlerts = evaluateStandbyFuelAlerts(
+      slots,
+      latestDiesel?.shockDeltaPct ?? null,
+    );
+
+    const executedSwitches = switches.filter(
+      (s) => s.status === ModalSwitchStatus.EXECUTED,
+    );
+
+    const kpis = {
+      activeStandbySlots: slots.filter((s) => s.status === StandbySlotStatus.ACTIVE).length,
+      availableStandbyTeu: slots
+        .filter((s) => s.status === StandbySlotStatus.ACTIVE)
+        .reduce((acc, s) => acc + s.availableTeu, 0),
+      activeWaterwayTerminals: terminals.filter((t) => t.isActive).length,
+      lowWaterRiskTerminals: terminals.filter(
+        (t) =>
+          t.currentWaterDepthMeters == null ||
+          t.currentWaterDepthMeters < t.maxDraftMeters,
+      ).length,
+      latestDieselShockPct: latestDiesel?.shockDeltaPct ?? null,
+      latestElectricityShockPct: latestElectric?.shockDeltaPct ?? null,
+      triggeredAutoSwitchCount: fuelAlerts.length,
+      executedSwitchCount: executedSwitches.length,
+      totalProjectedSavings: Number(
+        executedSwitches
+          .reduce((acc, s) => acc + Number(s.netSavingsAmount || 0), 0)
+          .toFixed(2),
+      ),
+      totalCo2SavedKg: Number(
+        executedSwitches
+          .reduce((acc, s) => acc + Number(s.co2DeltaKg || 0), 0)
+          .toFixed(2),
+      ),
+    };
+
+    return {
+      kpis,
+      waterwayTerminals: terminals,
+      fuelIndices,
+      standbySlots: slots,
+      fuelAlerts,
+      recentSwitches: switches,
+      eligibleTargets: targets,
+    };
+  }
+
+  // ── Simulation + Atomic 1-click Execute + Rollback ───────────────────────
+
+  async simulateSwitch(companyId: string, dto: SimulateModalSwitchDto) {
+    return this.prisma.withTenant(companyId, (tx) =>
+      this.evaluateInsideTx(tx, companyId, dto),
+    );
+  }
+
+  async executeSwitch(
+    companyId: string,
+    dto: ExecuteModalSwitchDto,
+    actor: MultimodalActor,
+  ) {
+    const executed = await this.prisma.withTenant(companyId, async (tx) => {
+      // Serialise per-tenant sequence numbers cleanly (void fn -> $executeRaw)
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${MULTIMODAL_LOCK_NS}, hashtext(${companyId}))`;
+
+      const evalResult = await this.evaluateInsideTx(tx, companyId, dto);
+      const { outcome, cargo, slot, waterwayTerminal, dieselShockPct, electricityShockPct } =
+        evalResult;
+
+      if (!outcome.canExecute) {
+        throw new ConflictException({
+          message: `Modal switch blocked: ${outcome.blockReasons.join(' | ')}`,
+          gates: outcome.gates,
+          blockReasons: outcome.blockReasons,
+        });
+      }
+
+      // Atomic CAS capacity claim — prevents concurrent over-allocation
+      const claimedRows = await tx.$executeRaw`
+        UPDATE "standby_slots"
+        SET
+          "reservedTeu" = "reservedTeu" + ${cargo.teuCount},
+          "status" = CASE
+            WHEN ("reservedTeu" + ${cargo.teuCount}) >= "capacityTeu"
+            THEN 'EXHAUSTED'::"StandbySlotStatus"
+            ELSE "status"
+          END,
+          "updatedAt" = NOW()
+        WHERE "id" = ${slot.id}
+          AND "companyId" = ${companyId}
+          AND "status" = 'ACTIVE'::"StandbySlotStatus"
+          AND ("reservedTeu" + ${cargo.teuCount}) <= "capacityTeu"
+      `;
+      if (Number(claimedRows) === 0) {
+        throw new ConflictException(
+          `Standby slot ${slot.code} no longer has ${cargo.teuCount} TEU available — refresh and pick another corridor`,
+        );
+      }
+
+      const year = new Date().getUTCFullYear();
+      const existingCount = await tx.modalSwitchOrder.count({
+        where: { companyId },
+      });
+      const switchNumber = `MSW-${year}-${String(existingCount + 1).padStart(5, '0')}`;
+
+      let createdIntermodalLegId: string | null = null;
+      let createdTripDocumentId: string | null = null;
+      let documentPackSynced = false;
+
+      if (cargo.targetKind === ModalSwitchTargetKind.SHIPMENT_FILE) {
+        const nextFreightMode = this.legModeToFreightMode(slot.toMode);
+        const nextLoadType =
+          slot.toMode === IntermodalLegMode.INLAND_WATERWAY
+            ? LoadType.BARGE
+            : cargo.loadType;
+
+        const sfUpd = await tx.shipmentFile.updateMany({
+          where: {
+            id: cargo.targetId,
+            companyId,
+            status: cargo.currentStatus as any,
+          },
+          data: {
+            mode: nextFreightMode,
+            ...(nextLoadType ? { loadType: nextLoadType } : {}),
+            carrierName: slot.carrierName,
+            pol: slot.originHub,
+            pod: slot.destinationHub,
+            vesselVoyage: slot.code,
+            eta: slot.nextWindowEnd,
+          },
+        });
+        if (sfUpd.count === 0) {
+          throw new ConflictException(
+            'Shipment file status changed concurrently during modal switch',
+          );
+        }
+
+        await tx.shipmentMilestone.create({
+          data: {
+            fileId: cargo.targetId,
+            status: cargo.currentStatus as any,
+            note: `Modal switch ${switchNumber}: ${cargo.fromMode} -> ${slot.toMode} via ${slot.terminalName} (${dto.triggerReason.trim()})`,
+          },
+        });
+
+        const doc = await tx.tripDocument.create({
+          data: {
+            companyId,
+            tripId: cargo.targetId,
+            documentType: 'MODAL_SWITCH_AUTH',
+            documentRef: switchNumber,
+            declarationRef: `${slot.toMode}:${slot.code}`,
+            capturedBy: this.actorId(actor),
+            capturedAt: new Date(),
+          },
+        });
+        createdTripDocumentId = doc.id;
+        documentPackSynced = true;
+      } else if (cargo.targetKind === ModalSwitchTargetKind.RAIL_CONSIGNMENT) {
+        const rcUpd = await tx.railConsignment.updateMany({
+          where: {
+            id: cargo.targetId,
+            companyId,
+            status: cargo.currentStatus as any,
+          },
+          data: {
+            railOperator: slot.carrierName,
+            serviceRef: slot.code,
+            interchangePoint: slot.terminalName,
+            plannedDeparture: slot.nextWindowStart,
+            plannedArrival: slot.nextWindowEnd,
+          },
+        });
+        if (rcUpd.count === 0) {
+          throw new ConflictException(
+            'Rail consignment status changed concurrently during modal switch',
+          );
+        }
+
+        const lastLeg = await tx.intermodalLeg.findFirst({
+          where: { consignmentId: cargo.targetId },
+          orderBy: { sequence: 'desc' },
+          select: { sequence: true },
+        });
+        const leg = await tx.intermodalLeg.create({
+          data: {
+            consignmentId: cargo.targetId,
+            sequence: (lastLeg?.sequence ?? 0) + 1,
+            mode: slot.toMode,
+            status: IntermodalLegStatus.PENDING,
+            fromLocation: slot.originHub,
+            toLocation: slot.destinationHub,
+            handler: slot.carrierName,
+            plannedStart: slot.nextWindowStart,
+            plannedEnd: slot.nextWindowEnd,
+            note: `Pre-wired modal switch ${switchNumber} (${dto.triggerReason.trim()})`,
+          },
+        });
+        createdIntermodalLegId = leg.id;
+
+        await tx.railConsignmentEvent.create({
+          data: {
+            consignmentId: cargo.targetId,
+            status: cargo.currentStatus as any,
+            location: slot.terminalName,
+            note: `Modal switch ${switchNumber}: ${cargo.fromMode} -> ${slot.toMode} (${slot.propulsion})`,
+          },
+        });
+
+        const doc = await tx.tripDocument.create({
+          data: {
+            companyId,
+            tripId: cargo.targetId,
+            documentType: 'MODAL_SWITCH_AUTH',
+            documentRef: switchNumber,
+            declarationRef: `${slot.toMode}:${slot.code}`,
+            capturedBy: this.actorId(actor),
+            capturedAt: new Date(),
+          },
+        });
+        createdTripDocumentId = doc.id;
+        documentPackSynced = true;
+      } else if (cargo.targetKind === ModalSwitchTargetKind.WAYBILL) {
+        const existingWaybill = await tx.waybill.findFirstOrThrow({
+          where: { id: cargo.targetId, companyId },
+          select: { description: true, status: true },
+        });
+        const tag = `[SWITCH ${switchNumber}: ${cargo.fromMode}->${slot.toMode} @ ${slot.terminalName}]`;
+        const nextDesc = existingWaybill.description
+          ? `${existingWaybill.description} ${tag}`.slice(0, 500)
+          : tag;
+        const wbUpd = await tx.waybill.updateMany({
+          where: {
+            id: cargo.targetId,
+            companyId,
+            status: existingWaybill.status,
+          },
+          data: { description: nextDesc },
+        });
+        if (wbUpd.count === 0) {
+          throw new ConflictException(
+            'Waybill status changed concurrently during modal switch',
+          );
+        }
+
+        const doc = await tx.tripDocument.create({
+          data: {
+            companyId,
+            tripId: cargo.targetId,
+            documentType: 'MODAL_SWITCH_AUTH',
+            documentRef: switchNumber,
+            declarationRef: `${slot.toMode}:${slot.code}`,
+            capturedBy: this.actorId(actor),
+            capturedAt: new Date(),
+          },
+        });
+        createdTripDocumentId = doc.id;
+        documentPackSynced = true;
+      }
+
+      const order = await tx.modalSwitchOrder.create({
+        data: {
+          companyId,
+          switchNumber,
+          targetKind: cargo.targetKind,
+          targetId: cargo.targetId,
+          targetReference: cargo.targetReference,
+          fromMode: cargo.fromMode,
+          toMode: slot.toMode,
+          fromPropulsion: cargo.fromPropulsion,
+          toPropulsion: slot.propulsion,
+          standbySlotId: slot.id,
+          waterwayTerminalId: waterwayTerminal?.id ?? null,
+          cargoWeightKg: cargo.weightKg,
+          teuCount: cargo.teuCount,
+          distanceKm: cargo.distanceKm,
+          triggerKind: dto.triggerKind ?? SwitchTriggerKind.FUEL_SHOCK,
+          triggerReason: dto.triggerReason.trim(),
+          fuelDeltaPct: dieselShockPct,
+          electricityDeltaPct: electricityShockPct,
+          baselineCost: outcome.baselineCost,
+          switchedCost: outcome.switchedCost,
+          netSavingsAmount: outcome.netSavingsAmount,
+          dieselExposureReductionPct: outcome.dieselExposureReductionPct,
+          co2DeltaKg: outcome.co2DeltaKg,
+          costCurrency: slot.currency,
+          drayageWindowStart: outcome.drayageWindowStart,
+          drayageWindowEnd: outcome.drayageWindowEnd,
+          createdIntermodalLegId,
+          createdTripDocumentId,
+          documentPackSynced,
+          gatesJson: outcome.gates as unknown as Prisma.InputJsonValue,
+          warningsJson: outcome.warnings as unknown as Prisma.InputJsonValue,
+          status: ModalSwitchStatus.EXECUTED,
+          executedByUserId: this.actorId(actor),
+        },
+        include: {
+          standbySlot: true,
+          waterwayTerminal: true,
+        },
+      });
+
+      await this.outbox.enqueue(tx as any, companyId, 'multimodal.switch_executed', {
+        switchId: order.id,
+        switchNumber: order.switchNumber,
+        targetKind: order.targetKind,
+        targetId: order.targetId,
+        targetReference: order.targetReference,
+        fromMode: order.fromMode,
+        toMode: order.toMode,
+        fromPropulsion: order.fromPropulsion,
+        toPropulsion: order.toPropulsion,
+        standbySlotCode: slot.code,
+        netSavingsAmount: order.netSavingsAmount,
+        dieselExposureReductionPct: order.dieselExposureReductionPct,
+        co2DeltaKg: order.co2DeltaKg,
+        drayageWindowStart: order.drayageWindowStart,
+        drayageWindowEnd: order.drayageWindowEnd,
+      });
+
+      return { order, outcome };
+    });
+
+    await this.bestEffortAudit(
+      companyId,
+      actor,
+      'multimodal.switch_executed',
+      'modal_switch',
+      executed.order.id,
+      executed.order.switchNumber,
+      {
+        targetKind: executed.order.targetKind,
+        targetReference: executed.order.targetReference,
+        fromMode: executed.order.fromMode,
+        toMode: executed.order.toMode,
+        netSavingsAmount: executed.order.netSavingsAmount,
+        co2DeltaKg: executed.order.co2DeltaKg,
+      },
+    );
+
+    await this.bestEffortNotify(
+      companyId,
+      `Modal Switch Executed: ${executed.order.targetReference}`,
+      `Shifted ${executed.order.fromMode} -> ${executed.order.toMode} via ${executed.order.standbySlot.terminalName} (${executed.outcome.classification}).`,
+      'success',
+    );
+
+    return {
+      order: executed.order,
+      evaluation: executed.outcome,
+    };
+  }
+
+  async rollbackSwitch(
+    companyId: string,
+    switchId: string,
+    dto: RollbackModalSwitchDto,
+    actor: MultimodalActor,
+  ) {
+    const rolled = await this.prisma.withTenant(companyId, async (tx) => {
+      const existing = await tx.modalSwitchOrder.findFirst({
+        where: { id: switchId, companyId },
+        include: { standbySlot: true },
+      });
+      if (!existing) throw new NotFoundException('Modal switch record not found');
+      if (existing.status !== ModalSwitchStatus.EXECUTED) {
+        throw new ConflictException(
+          `Modal switch ${existing.switchNumber} is already ${existing.status}`,
+        );
+      }
+
+      const cas = await tx.modalSwitchOrder.updateMany({
+        where: {
+          id: switchId,
+          companyId,
+          status: ModalSwitchStatus.EXECUTED,
+        },
+        data: {
+          status: ModalSwitchStatus.ROLLED_BACK,
+          rolledBackAt: new Date(),
+          rollbackReason: dto.reason.trim(),
+        },
+      });
+      if (cas.count === 0) {
+        throw new ConflictException('Modal switch was rolled back concurrently');
+      }
+
+      // Release reserved TEU back onto standby slot
+      await tx.$executeRaw`
+        UPDATE "standby_slots"
+        SET
+          "reservedTeu" = GREATEST(0, "reservedTeu" - ${existing.teuCount}),
+          "status" = CASE
+            WHEN "status" = 'EXHAUSTED'::"StandbySlotStatus"
+             AND GREATEST(0, "reservedTeu" - ${existing.teuCount}) < "capacityTeu"
+            THEN 'ACTIVE'::"StandbySlotStatus"
+            ELSE "status"
+          END,
+          "updatedAt" = NOW()
+        WHERE "id" = ${existing.standbySlotId}
+          AND "companyId" = ${companyId}
+      `;
+
+      // Revert cargo entity cleanly
+      if (existing.targetKind === ModalSwitchTargetKind.SHIPMENT_FILE) {
+        const sf = await tx.shipmentFile.findFirst({
+          where: { id: existing.targetId, companyId },
+          select: { id: true, status: true },
+        });
+        if (sf) {
+          await tx.shipmentFile.updateMany({
+            where: { id: sf.id, companyId, status: sf.status },
+            data: {
+              mode: this.legModeToFreightMode(existing.fromMode),
+              ...(existing.fromMode !== IntermodalLegMode.INLAND_WATERWAY
+                ? { loadType: LoadType.FCL }
+                : {}),
+            },
+          });
+          await tx.shipmentMilestone.create({
+            data: {
+              fileId: sf.id,
+              status: sf.status,
+              note: `Modal switch ${existing.switchNumber} rolled back (${dto.reason.trim()})`,
+            },
+          });
+        }
+      } else if (existing.targetKind === ModalSwitchTargetKind.RAIL_CONSIGNMENT) {
+        if (existing.createdIntermodalLegId) {
+          await tx.intermodalLeg.deleteMany({
+            where: {
+              id: existing.createdIntermodalLegId,
+              consignmentId: existing.targetId,
+              status: IntermodalLegStatus.PENDING,
+            },
+          });
+        }
+        const rc = await tx.railConsignment.findFirst({
+          where: { id: existing.targetId, companyId },
+          select: { id: true, status: true },
+        });
+        if (rc) {
+          await tx.railConsignmentEvent.create({
+            data: {
+              consignmentId: rc.id,
+              status: rc.status,
+              note: `Modal switch ${existing.switchNumber} rolled back (${dto.reason.trim()})`,
+            },
+          });
+        }
+      }
+
+      const updated = await tx.modalSwitchOrder.findFirstOrThrow({
+        where: { id: switchId, companyId },
+        include: { standbySlot: true, waterwayTerminal: true },
+      });
+
+      await this.outbox.enqueue(tx as any, companyId, 'multimodal.switch_rolled_back', {
+        switchId: updated.id,
+        switchNumber: updated.switchNumber,
+        targetKind: updated.targetKind,
+        targetReference: updated.targetReference,
+        releasedTeu: updated.teuCount,
+        reason: dto.reason.trim(),
+      });
+
+      return updated;
+    });
+
+    await this.bestEffortAudit(
+      companyId,
+      actor,
+      'multimodal.switch_rolled_back',
+      'modal_switch',
+      rolled.id,
+      rolled.switchNumber,
+      { reason: dto.reason.trim(), releasedTeu: rolled.teuCount },
+    );
+
+    await this.bestEffortNotify(
+      companyId,
+      `Modal Switch Rolled Back: ${rolled.switchNumber}`,
+      `${rolled.targetReference} restored to ${rolled.fromMode}; ${rolled.teuCount} TEU returned to standby slot ${rolled.standbySlot.code}.`,
+      'info',
+    );
+
+    return rolled;
+  }
+
+  async listSwitches(companyId: string, limit = 40) {
+    const take = Math.min(Math.max(1, Number(limit) || 40), 100);
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.modalSwitchOrder.findMany({
+        where: { companyId },
+        include: {
+          standbySlot: true,
+          waterwayTerminal: true,
+        },
+        orderBy: { executedAt: 'desc' },
+        take,
+      }),
+    );
+  }
+
+  // ── Internal evaluator shared identically by simulate & execute ──────────
+
+  private async evaluateInsideTx(
+    tx: Prisma.TransactionClient,
+    companyId: string,
+    dto: SimulateModalSwitchDto,
+  ) {
+    const slot = await tx.standbyModalSlot.findFirst({
+      where: { id: dto.standbySlotId, companyId },
+      include: { waterwayTerminal: true },
+    });
+    if (!slot) throw new NotFoundException('Standby modal slot not found');
+
+    const cargo = await this.resolveCargoInsideTx(tx, companyId, dto);
+
+    const [latestDiesel, latestElec] = await Promise.all([
+      tx.fuelPriceIndex.findFirst({
+        where: { companyId, fuelType: PropulsionFuelSource.DIESEL },
+        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+      }),
+      tx.fuelPriceIndex.findFirst({
+        where: {
+          companyId,
+          fuelType: {
+            in: [
+              PropulsionFuelSource.ELECTRIC_GRID,
+              PropulsionFuelSource.ELECTRIC_RENEWABLE,
+            ],
+          },
+        },
+        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+      }),
+    ]);
+
+    const dieselShockPct =
+      dto.fuelShockPctOverride ??
+      (latestDiesel
+        ? computeFuelShockDeltaPct(
+            latestDiesel.unitPrice,
+            latestDiesel.baselineUnitPrice,
+          )
+        : null);
+
+    const electricityShockPct =
+      dto.electricityShockPctOverride ??
+      (latestElec
+        ? computeFuelShockDeltaPct(
+            latestElec.unitPrice,
+            latestElec.baselineUnitPrice,
+          )
+        : 0);
+
+    const outcome = evaluateModalSwitchReadiness({
+      now: new Date(),
+      cargo: {
+        targetReference: cargo.targetReference,
+        currentStatus: cargo.currentStatus,
+        fromMode: cargo.fromMode,
+        fromPropulsion: cargo.fromPropulsion,
+        baselineFreightCost: cargo.baselineFreightCost,
+        fromFuelComponentRatio: DEFAULT_FUEL_RATIO_BY_MODE[cargo.fromMode],
+        fromCo2GramsPerTonneKm: defaultCo2PerTkm(
+          cargo.fromMode,
+          cargo.fromPropulsion,
+        ),
+        weightKg: cargo.weightKg,
+        teuCount: cargo.teuCount,
+        distanceKm: cargo.distanceKm,
+        isDangerousGoods: cargo.isDangerousGoods,
+        hasDgDeclaration: cargo.hasDgDeclaration,
+      },
+      slot,
+      waterwayTerminal: slot.waterwayTerminal,
+      triggerKind: dto.triggerKind ?? SwitchTriggerKind.FUEL_SHOCK,
+      dieselShockPct,
+      electricityShockPct,
+      fuelProvenance: latestDiesel?.provenance ?? null,
+      forceCutoffOverride: dto.forceCutoffOverride,
+      forceUnfavorableEconomics: dto.forceUnfavorableEconomics,
+    });
+
+    return {
+      cargo,
+      slot,
+      waterwayTerminal: slot.waterwayTerminal,
+      dieselShockPct,
+      electricityShockPct,
+      fuelProvenance: latestDiesel?.provenance ?? null,
+      outcome,
+    };
+  }
+
+  private async resolveCargoInsideTx(
+    tx: Prisma.TransactionClient,
+    companyId: string,
+    dto: SimulateModalSwitchDto,
+  ): Promise<ResolvedCargoContext> {
+    if (dto.targetKind === ModalSwitchTargetKind.SHIPMENT_FILE) {
+      const sf = await tx.shipmentFile.findFirst({
+        where: { id: dto.targetId, companyId },
+        include: { charges: true },
+      });
+      if (!sf) throw new NotFoundException('Shipment file not found');
+      const fromMode = dto.fromModeOverride ?? this.freightModeToLegMode(sf.mode);
+      const fromPropulsion =
+        dto.fromPropulsionOverride ?? this.defaultPropulsionForMode(fromMode);
+      const weightKg = sf.grossWeightKg ?? 18000;
+      const teuCount = dto.teuCount ?? Math.max(1, Math.ceil(weightKg / 18000));
+      const chargesSum = sf.charges.reduce((acc, c) => acc + Number(c.amount || 0), 0);
+      return {
+        targetKind: ModalSwitchTargetKind.SHIPMENT_FILE,
+        targetId: sf.id,
+        targetReference: sf.fileNumber,
+        currentStatus: sf.status,
+        fromMode,
+        fromPropulsion,
+        baselineFreightCost: dto.baselineFreightCost ?? (chargesSum > 0 ? chargesSum : 16500 * teuCount),
+        weightKg,
+        teuCount,
+        distanceKm: dto.distanceKm ?? 420,
+        isDangerousGoods: false,
+        hasDgDeclaration: true,
+        loadType: sf.loadType,
+        freightMode: sf.mode,
+      };
+    }
+
+    if (dto.targetKind === ModalSwitchTargetKind.RAIL_CONSIGNMENT) {
+      const rc = await tx.railConsignment.findFirst({
+        where: { id: dto.targetId, companyId },
+        include: { legs: { orderBy: { sequence: 'asc' } } },
+      });
+      if (!rc) throw new NotFoundException('Rail consignment not found');
+      const lastLeg = rc.legs[rc.legs.length - 1];
+      const fromMode =
+        dto.fromModeOverride ?? lastLeg?.mode ?? IntermodalLegMode.RAIL;
+      const fromPropulsion =
+        dto.fromPropulsionOverride ?? this.defaultPropulsionForMode(fromMode);
+      const weightKg = Math.max(1000, (rc.tonnage ?? 40) * 1000);
+      const teuCount = dto.teuCount ?? Math.max(1, Math.ceil(weightKg / 20000));
+      const hasDgDecl = Boolean(
+        !rc.isDangerousGoods || (rc.unNumber && rc.imdgClass),
+      );
+      return {
+        targetKind: ModalSwitchTargetKind.RAIL_CONSIGNMENT,
+        targetId: rc.id,
+        targetReference: rc.consignmentNumber,
+        currentStatus: rc.status,
+        fromMode,
+        fromPropulsion,
+        baselineFreightCost: dto.baselineFreightCost ?? 18000 * teuCount,
+        weightKg,
+        teuCount,
+        distanceKm: dto.distanceKm ?? 520,
+        isDangerousGoods: rc.isDangerousGoods,
+        hasDgDeclaration: hasDgDecl,
+      };
+    }
+
+    const wb = await tx.waybill.findFirst({
+      where: { id: dto.targetId, companyId },
+    });
+    if (!wb) throw new NotFoundException('Waybill not found');
+    const fromMode = dto.fromModeOverride ?? IntermodalLegMode.ROAD;
+    const fromPropulsion =
+      dto.fromPropulsionOverride ?? this.defaultPropulsionForMode(fromMode);
+    const weightKg = wb.weight ?? 15000;
+    const teuCount = dto.teuCount ?? Math.max(1, Math.ceil(weightKg / 18000));
+    return {
+      targetKind: ModalSwitchTargetKind.WAYBILL,
+      targetId: wb.id,
+      targetReference: wb.trackingNumber,
+      currentStatus: wb.status,
+      fromMode,
+      fromPropulsion,
+      baselineFreightCost:
+        dto.baselineFreightCost ??
+        (wb.totalAmount && wb.totalAmount > 0 ? wb.totalAmount : 15500 * teuCount),
+      weightKg,
+      teuCount,
+      distanceKm: dto.distanceKm ?? 360,
+      isDangerousGoods: false,
+      hasDgDeclaration: true,
+    };
+  }
+}

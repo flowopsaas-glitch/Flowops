@@ -946,6 +946,19 @@ reporting a trend. They are not the right figure for a verified disclosure, a
 carbon tax submission, or anything with an audit attached — those need
 measured fuel or telematics data.
 
+## 27a. Multimodal & Inland Waterway Switching
+
+*`/multimodal` — requires the `rail` nav permission and the `rail` Enterprise plan feature.*
+
+Allows forwarding, rail, and road dispatchers to protect margin during fuel-oil spikes, port congestion, or terminal closures by shifting live cargo onto pre-wired standby electric freight rail or inland river/canal barge capacity.
+
+### 27a.1 Four operational pillars
+
+1. **Inland Waterway Terminals** — tracks river and canal ports (`waterway_terminals`), max allowed barge draft (`m`), latest observed water depth (`m`), lock transit delays, berth capacity, shore power, and road/rail interchange gates. Any inland barge switch fails closed if observed river depth is missing or below required barge draft.
+2. **Provenance-Tagged Fuel & Energy Telemetry** — records Diesel, Marine Gas Oil, LNG, HVO Biofuel, and Grid/Renewable Electricity indices tagged explicitly as `TENANT_OBSERVED`, `CARRIER_CONTRACT`, `EXTERNAL_FEED`, or `REFERENCE_BENCHMARK`. Only electrified rail or shore-grid propulsion sterilizes diesel spikes (`0%` direct oil pass-through); MGO/diesel barges cushion oil volatility via lower fuel burn per tonne-km and are reported distinctly.
+3. **Pre-Wired Standby Modal Capacity** — maintains contracted standby TEU slots across `ROAD`, `RAIL`, `PORT`, and `INLAND_WATERWAY` corridors with cutoff lead hours, handoff turnaround SLAs, dangerous-goods rules, and auto-switch diesel threshold alerts.
+4. **1-Click Atomic Modal Switch & Rollback** — simulates all 7 physical/capacity/cutoff/draft/DG/economic gates before executing an atomic transaction that reserves TEU capacity, updates the live Shipment File (`INLAND_WATERWAY` / `BARGE`), Rail Consignment (`IntermodalLeg`), or Waybill, records a `MODAL_SWITCH_AUTH` trip document, and emits outbox webhooks (`multimodal.switch_executed`, `multimodal.switch_rolled_back`, `multimodal.fuel_shock_alert`). Rollback releases reserved TEU headroom and reverts cargo routing cleanly.
+
 ## 28. AI Features
 
 ### 28.1 Ask FlowOps (AI Copilot)

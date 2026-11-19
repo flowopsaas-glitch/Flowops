@@ -106,6 +106,7 @@ import { DigitalPaymentsModule } from './digital-payments/digital-payments.modul
 import { IntelligenceModule } from './intelligence/intelligence.module';
 import { DispatchModule } from './dispatch/dispatch.module';
 import { GeneralAverageModule } from './general-average/general-average.module';
+import { MultimodalModule } from './multimodal/multimodal.module';
 
 @Module({
   imports: [
@@ -223,6 +224,7 @@ import { GeneralAverageModule } from './general-average/general-average.module';
     // Smart Auto-Dispatch + Customer Live Tracking
     DispatchModule,
     GeneralAverageModule,
+    MultimodalModule,
 
     OtpModule,
 

@@ -2,7 +2,7 @@ import { errorMessageOf } from "@/components/patterns/errorMessage";
 import {useCallback,  useEffect, useMemo, useState } from "react";
 import {
   Ship, Plane, Truck, Package, Building2, Plus, Loader2, Trash2, Anchor, Search,
-  TrendingDown, Award, ChevronDown, Route, Sparkles,
+  TrendingDown, Award, ChevronDown, Route, Sparkles, Train, Waves,
   type LucideIcon,
 } from "lucide-react";
 import * as carrierApi from "../api/carrierApi";
@@ -13,6 +13,8 @@ const TYPE_META: Record<carrierApi.CarrierType, { label: string; icon: LucideIco
   OCEAN_LINE: { label: "Ocean line", icon: Ship },
   AIRLINE: { label: "Airline", icon: Plane },
   ROAD_CARRIER: { label: "Road carrier", icon: Truck },
+  RAIL_OPERATOR: { label: "Rail operator", icon: Train },
+  BARGE_LINE: { label: "Inland barge line", icon: Waves },
   COURIER: { label: "Courier", icon: Package },
   CUSTOMS_BROKER: { label: "Customs broker", icon: Building2 },
   OTHER: { label: "Other", icon: Anchor },
@@ -220,7 +222,7 @@ function CarrierRow({ carrier, onChange, busy, setBusy, onRemove }: {
         <div className="mt-3 grid sm:grid-cols-6 gap-2 rounded-xl border border-white/8 bg-black/20 p-3">
           <input placeholder="Lane (CNSHA → ZADUR)" value={rate.lane} onChange={(e) => setRate({ ...rate, lane: e.target.value })} className={`${input} sm:col-span-2`} />
           <select value={rate.mode} onChange={(e) => setRate({ ...rate, mode: e.target.value })} className={input}>
-            {["OCEAN", "AIR", "ROAD"].map((m) => <option key={m} value={m}>{m}</option>)}
+            {["OCEAN", "AIR", "ROAD", "RAIL", "INLAND_WATERWAY"].map((m) => <option key={m} value={m}>{m}</option>)}
           </select>
           <input placeholder="20GP/40HC/LCL" value={rate.containerType} onChange={(e) => setRate({ ...rate, containerType: e.target.value })} className={input} />
           <input type="number" placeholder="buy rate" value={rate.buyRate} onChange={(e) => setRate({ ...rate, buyRate: e.target.value })} className={input} />

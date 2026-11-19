@@ -4,7 +4,7 @@ import { useParams, useNavigate } from "react-router-dom";
 import {
   Loader2, Plus, Trash2, Sparkles, Wand2, FileText, Truck, AlertTriangle,
   Box, Package, DollarSign, Anchor, ChevronRight, CheckCircle2, Download, Calculator,
-  Stamp, Send, Timer, Layers, Globe, Shield,
+  Stamp, Send, Timer, Layers, Globe, Shield, Zap,
   type LucideIcon,
 } from "lucide-react";
 import * as fwd from "../../api/forwardingApi";
@@ -79,6 +79,10 @@ export default function ShipmentFilePage() {
             className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/15 px-3 py-2 text-sm font-bold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50">
             <FileText className="h-4 w-4" /> Generate invoice
           </button>
+          <button onClick={() => navigate(`/multimodal?kind=SHIPMENT_FILE&id=${file.id}`)}
+            className="flex items-center gap-2 rounded-xl border border-cyan-500/30 bg-cyan-500/15 px-3 py-2 text-sm font-bold text-cyan-200 hover:bg-cyan-500/25">
+            <Zap className="h-4 w-4" /> Modal switch / Barge &amp; Rail
+          </button>
           {(file.status === "CUSTOMS_CLEARED" || file.status === "ARRIVED") && (
             <button onClick={() => run("deliv", async () => { const r = await fwd.createDelivery(id); showToast("Domestic delivery created", "success"); if (r?.collectionId) navigate(`/collections?collectionId=${r.collectionId}`); }, undefined)} disabled={!!busy}
               className="flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/15 px-3 py-2 text-sm font-bold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50">
@@ -113,7 +117,7 @@ export default function ShipmentFilePage() {
         </Section>
 
         {/* Live vessel tracking (ocean only) */}
-        {file.mode === "OCEAN" && <VesselTrackingPanel fileId={id} file={file} onChange={load} />}
+        {(file.mode === "OCEAN" || file.mode === "INLAND_WATERWAY") && <VesselTrackingPanel fileId={id} file={file} onChange={load} />}
 
         {/* Cross-border details */}
         <CrossBorderPanel fileId={id} file={file} onChange={load} />

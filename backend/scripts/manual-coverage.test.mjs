@@ -76,6 +76,7 @@ const SURFACES = [
   { id: 'esg',             routes: ['/esg'],                       headings: [/\besg\b|carbon/i] },
   { id: 'digital-payments',routes: ['/digital-payments'],          headings: [/digital payment|proof of payment/i] },
   { id: 'credit-control',  routes: ['/credit-control'],            headings: [/credit control/i] },
+  { id: 'multimodal',      routes: ['/multimodal'],                headings: [/multimodal|inland waterway/i] },
 ];
 
 /**
@@ -93,7 +94,7 @@ const REQUIRED = [
   // listed here so that deleting a section fails the build, which is what NO
   // ROT means. Undocumented-total is now 0.
   'disbursements', 'claims', 'warehouse', 'carriers', 'delivery-notes',
-  'esg', 'digital-payments', 'credit-control',
+  'esg', 'digital-payments', 'credit-control', 'multimodal',
 ];
 
 function appRoutes() {

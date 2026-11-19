@@ -451,7 +451,13 @@ export class DashboardService {
     return {
       totalFiles,
       openFiles,
-      mode: { OCEAN: m.OCEAN || 0, AIR: m.AIR || 0, ROAD: m.ROAD || 0 },
+      mode: {
+        OCEAN: m.OCEAN || 0,
+        AIR: m.AIR || 0,
+        ROAD: m.ROAD || 0,
+        RAIL: m.RAIL || 0,
+        INLAND_WATERWAY: m.INLAND_WATERWAY || 0,
+      },
       direction: { IMPORT: d.IMPORT || 0, EXPORT: d.EXPORT || 0 },
       arriving7,
       arriving14,
