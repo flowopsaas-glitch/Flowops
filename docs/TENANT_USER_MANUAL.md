@@ -959,6 +959,23 @@ Allows forwarding, rail, and road dispatchers to protect margin during fuel-oil 
 3. **Pre-Wired Standby Modal Capacity** — maintains contracted standby TEU slots across `ROAD`, `RAIL`, `PORT`, and `INLAND_WATERWAY` corridors with cutoff lead hours, handoff turnaround SLAs, dangerous-goods rules, and auto-switch diesel threshold alerts.
 4. **1-Click Atomic Modal Switch & Rollback** — simulates all 7 physical/capacity/cutoff/draft/DG/economic gates before executing an atomic transaction that reserves TEU capacity, updates the live Shipment File (`INLAND_WATERWAY` / `BARGE`), Rail Consignment (`IntermodalLeg`), or Waybill, records a `MODAL_SWITCH_AUTH` trip document, and emits outbox webhooks (`multimodal.switch_executed`, `multimodal.switch_rolled_back`, `multimodal.fuel_shock_alert`). Rollback releases reserved TEU headroom and reverts cargo routing cleanly.
 
+## 27b. AfCFTA Compliance & Power-Outage Resilience
+
+*`/afcfta/compliance` and `/afcfta/outage` — require the `afcftaCompliance` nav permission and the `afcftaCompliance` Professional plan feature.*
+
+Combines African Continental Free Trade Area (AfCFTA) Appendix IV origin compliance tracking with real-time grid and border-post power-outage continuity so cross-border dispatchers stay compliant even during Eskom/utility load-shedding or network brownouts.
+
+### 27b.1 AfCFTA Certificates of Origin & Plan Quotas
+
+- **Filing & Origin Validation** — dispatchers and managers record `CERTIFICATE_OF_ORIGIN`, `SADC_ORIGIN_FORM`, `SUPPLIER_DECLARATION`, `BORDER_PERMIT`, or `CUSTOMS_CLEARANCE` documents across `AFCFTA_PREFERENTIAL`, `SADC_PROTOCOL`, `SACU_COMMON`, `COMESA_PREFERENTIAL`, `EAC_PROTOCOL`, `ECOWAS_ETLS`, or `MFN_STANDARD` regimes, tracking HS codes, regional value content (`>= 40%` Appendix IV general benchmark), and preferential duty savings.
+- **Signatory Verification & Webhooks** — `ADMIN`, `COMPANY_ADMIN`, and `MANAGER` roles verify or reject pending submissions (mandatory rejection reason on decline), recording an audit entry, outbox webhook event (`afcfta.compliance.created`, `afcfta.compliance.verified`, `afcfta.compliance.rejected`), and real-time tenant broadcast.
+- **Plan Quota Enforcement** — compliance filings scale by plan (`250` on Professional, `500`–`3,000` on mid-tiers, unlimited on Enterprise).
+
+### 27b.2 Grid & Border-Post Power-Outage Resilience
+
+- **Live Outage Tracking & Socket Broadcasts** — log utility load-shedding stages, severity (`LOW` to `CRITICAL`), generator/solar/UPS backup mode, and affected systems (`WEIGHBRIDGE`, `GATE_SCANNER`, `EDI`, `DISPATCH_CHAT`, `LABEL_PRINTER`). Updates broadcast immediately across company stations via `afcfta-power-outage` Socket.IO events.
+- **Offline Staging Queue Continuity** — when connectivity drops during a depot or border-post blackout, AfCFTA filings and outage reports stage safely per tenant in browser resilience storage (synchronised across tabs and cleared automatically on logout) and replay automatically once connectivity returns.
+
 ## 28. AI Features
 
 ### 28.1 Ask FlowOps (AI Copilot)

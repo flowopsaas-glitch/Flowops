@@ -223,7 +223,9 @@ test('the real tree: tenant tables come from the schema, and the scan is sane', 
   // FuelPriceIndex, StandbyModalSlot, ModalSwitchOrder).
   // 145 -> 146 on 2026-11-21: multimodal live FX parity
   // (migration 20261121090000) added one tenant model (FxRateSnapshot).
-  assert.equal(r.summary.tenantTables, 146);
+  // 146 -> 148 on 2026-11-23: AfCFTA compliance & power-outage resilience
+  // (migration 20261123090000) added AfcftaComplianceRecord & PowerOutageEvent.
+  assert.equal(r.summary.tenantTables, 148);
   assert.ok(r.summary.operations > 1000, `expected a large tree, got ${r.summary.operations}`);
   assert.equal(
     r.summary.contextualised + r.summary.bare + r.summary.exempt + r.summary.identity,

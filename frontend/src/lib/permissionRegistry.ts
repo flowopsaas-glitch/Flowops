@@ -149,4 +149,5 @@ export const PERMISSION_REGISTRY = [
   { key: "warehouseManagement", label: "Warehouse Management", section: "INSIGHTS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE", "DISPATCH"] },
   { key: "processControl", label: "Process Book", section: "INSIGHTS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE", "DISPATCH", "AGENT"] },
   { key: "productMaster", label: "Product Master", section: "INSIGHTS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE"] },
+  { key: "afcftaCompliance", label: "AfCFTA & Resilience", section: "OPS", roles: ["ADMIN", "COMPANY_ADMIN", "MANAGER", "DISPATCH", "VIEWER"] },
 ] as const satisfies readonly PermissionDefinition[];

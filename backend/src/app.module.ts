@@ -107,6 +107,7 @@ import { IntelligenceModule } from './intelligence/intelligence.module';
 import { DispatchModule } from './dispatch/dispatch.module';
 import { GeneralAverageModule } from './general-average/general-average.module';
 import { MultimodalModule } from './multimodal/multimodal.module';
+import { AfcftaComplianceModule } from './afcfta-compliance/afcfta-compliance.module';
 
 @Module({
   imports: [
@@ -225,6 +226,7 @@ import { MultimodalModule } from './multimodal/multimodal.module';
     DispatchModule,
     GeneralAverageModule,
     MultimodalModule,
+    AfcftaComplianceModule,
 
     OtpModule,
 

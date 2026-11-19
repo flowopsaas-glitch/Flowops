@@ -15,6 +15,7 @@ import {
   setJourneyStage,
   onChange,
   flush,
+  clearAll,
   __resetForTest,
 } from './chatOutbox';
 
@@ -90,6 +91,34 @@ describe('driver chatOutbox — offline queue lifecycle', () => {
     expect(getQueued().map((x) => x.id)).toEqual(['k3']);
     expect(removeMessage('k3')).toBe(true);
     expect(updates.length).toBeGreaterThan(2);
+    unsub();
+  });
+
+  it('synchronizes across tabs via storage events and clears cleanly on logout', () => {
+    const snapshots: number[] = [];
+    const unsub = onChange((q) => snapshots.push(q.length));
+
+    localStorage.setItem(
+      'flowops-driver-chat-outbox',
+      JSON.stringify([
+        {
+          id: 'tab2-msg',
+          message: 'Border grid down',
+          createdAt: Date.now(),
+          seq: 11,
+          attempts: 0,
+          state: 'PENDING',
+        },
+      ]),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'flowops-driver-chat-outbox' }));
+
+    expect(getPending().map((x) => x.id)).toEqual(['tab2-msg']);
+    expect(snapshots[snapshots.length - 1]).toBe(1);
+
+    clearAll();
+    expect(getPending()).toHaveLength(0);
+    expect(localStorage.getItem('flowops-driver-chat-outbox')).toBeNull();
     unsub();
   });
 });

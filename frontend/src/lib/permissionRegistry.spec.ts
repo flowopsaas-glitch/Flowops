@@ -221,4 +221,11 @@ describe("permission registry", () => {
       "ADMIN", "COMPANY_ADMIN", "MANAGER", "WAREHOUSE",
     ]);
   });
+
+  it("mirrors the backend role set for afcftaCompliance", () => {
+    // backend: AFCFTA_READ_ROLES (afcfta-compliance.controller.ts)
+    expect(PERMISSION_REGISTRY.find((p) => p.key === "afcftaCompliance")!.roles).toEqual([
+      "ADMIN", "COMPANY_ADMIN", "MANAGER", "DISPATCH", "VIEWER",
+    ]);
+  });
 });

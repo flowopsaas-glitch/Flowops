@@ -57,6 +57,12 @@ export const EVENT_CATALOG = [
   'multimodal.switch_executed',
   'multimodal.switch_rolled_back',
   'multimodal.fuel_shock_alert',
+  // AfCFTA trade compliance & power-outage resilience
+  'afcfta.compliance.created',
+  'afcfta.compliance.verified',
+  'afcfta.compliance.rejected',
+  'afcfta.outage.logged',
+  'afcfta.outage.updated',
 ] as const;
 
 export type FlowOpsEvent = (typeof EVENT_CATALOG)[number];
