@@ -18,8 +18,9 @@
 # automatically and cannot drift.
 #
 # Usage:
-#   ./deploy/post-deploy-check.sh          # against the running stack
-#   ./deploy/post-deploy-check.sh --quiet  # only report failures
+#   ./deploy/post-deploy-check.sh               # against the running stack
+#   ./deploy/post-deploy-check.sh --require-rls # fail if Phase-2 RLS role split is inactive
+#   ./deploy/post-deploy-check.sh --quiet       # only report failures
 #
 set -euo pipefail
 
@@ -27,18 +28,31 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-COMPOSE="docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml"
+COMPOSE="${FLOWOPS_COMPOSE_CMD:-docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml}"
 QUIET=false
+REQUIRE_RLS=false
 for arg in "$@"; do
   case "$arg" in
     --quiet|-q) QUIET=true ;;
+    --require-rls) REQUIRE_RLS=true ;;
     *) printf 'Unknown flag: %s\n' "$arg" >&2; exit 2 ;;
   esac
 done
 
 say()  { $QUIET || printf '%s\n' "$*"; }
+warn() { printf '\033[1;33m! %s\033[0m\n' "$*"; }
 fail() { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 ok()   { $QUIET || printf '\033[1;32m✓ %s\033[0m\n' "$*"; }
+
+# Auto-require strict RLS verification whenever .env configures Phase-2 mode
+if [[ -f .env ]] && ! $REQUIRE_RLS; then
+  env_rls="$(grep -E '^RLS_ENFORCE=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' | sed "s/^['\"]//; s/['\"]$//" || true)"
+  env_plat="$(grep -E '^PLATFORM_DATABASE_URL=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' | sed "s/^['\"]//; s/['\"]$//" || true)"
+  env_db="$(grep -E '^DATABASE_URL=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' | sed "s/^['\"]//; s/['\"]$//" || true)"
+  if [[ "$env_rls" == "true" ]] || [[ -n "$env_plat" ]] || [[ "$env_db" == *"://flowops_app:"* ]] || [[ "$env_db" == *"://flowops_app@"* ]]; then
+    REQUIRE_RLS=true
+  fi
+fi
 
 [[ -f frontend/src/App.tsx ]] || fail "frontend/src/App.tsx not found — run from the repository checkout"
 
@@ -136,5 +150,64 @@ if ! printf '%s' "$API_BODY" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"';
 fi
 
 ok "api /api/v1/health via the proxy: HTTP 200, ${API_TYPE}, status ok"
+
+# ── 6. Driver Portal container check (when running) ──────────────────────────
+if $COMPOSE ps --status running --services 2>/dev/null | grep -qx 'driver-portal'; then
+  $COMPOSE exec -T driver-portal sh -c 'curl -fsS http://localhost:80/healthz >/dev/null' \
+    || fail "driver-portal /healthz did not answer"
+  ok "driver-portal /healthz"
+fi
+
+# ── 7. Live database role & RLS strictness posture inside running api ────────
+# Inspects pg_roles + app.rls_strict from INSIDE the api container using its
+# actual DATABASE_URL and PLATFORM_DATABASE_URL (without printing secrets).
+DB_POSTURE="$($COMPOSE exec -T api node -e '
+const { PrismaClient } = require("@prisma/client");
+const sql = `SELECT current_user::text AS role, current_setting('\''is_superuser'\'') AS superuser, (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS bypass, COALESCE(NULLIF(current_setting('\''app.rls_strict'\'', true), '\'''\''), '\''off'\'') AS strict`;
+(async () => {
+  const appClient = new PrismaClient();
+  try {
+    const [r] = await appClient.$queryRawUnsafe(sql);
+    console.log(`APP|${r.role}|${r.superuser}|${Boolean(r.bypass)}|${String(r.strict).toLowerCase()}`);
+  } finally {
+    await appClient.$disconnect();
+  }
+  const platUrl = (process.env.PLATFORM_DATABASE_URL || "").trim();
+  if (!platUrl) {
+    console.log("PLAT|<unset>|off|false|off");
+    return;
+  }
+  const platClient = new PrismaClient({ datasources: { db: { url: platUrl } } });
+  try {
+    const [p] = await platClient.$queryRawUnsafe(sql);
+    console.log(`PLAT|${p.role}|${p.superuser}|${Boolean(p.bypass)}|${String(p.strict).toLowerCase()}`);
+  } finally {
+    await platClient.$disconnect();
+  }
+})().catch((e) => { console.error(e.message || e); process.exit(1); });
+' 2>&1 | tr -d '\r')" || fail "Could not inspect live DB RLS posture from api container: ${DB_POSTURE:-<empty>}"
+
+APP_LINE="$(printf '%s\n' "$DB_POSTURE" | grep '^APP|' | tail -1 || true)"
+PLAT_LINE="$(printf '%s\n' "$DB_POSTURE" | grep '^PLAT|' | tail -1 || true)"
+[[ -n "$APP_LINE" && -n "$PLAT_LINE" ]] || fail "Unexpected DB RLS posture output: ${DB_POSTURE}"
+
+IFS='|' read -r _ APP_ROLE APP_SUPER APP_BYPASS APP_STRICT <<< "$APP_LINE"
+IFS='|' read -r _ PLAT_ROLE PLAT_SUPER PLAT_BYPASS PLAT_STRICT <<< "$PLAT_LINE"
+
+if $REQUIRE_RLS; then
+  [[ "$APP_SUPER" == "off" && "$APP_BYPASS" == "false" && "$APP_STRICT" == "on" ]] \
+    || fail "Phase-2 RLS required, but api DATABASE_URL role '${APP_ROLE}' reported superuser=${APP_SUPER}, bypass=${APP_BYPASS}, app.rls_strict=${APP_STRICT} (expected off/false/on)."
+  [[ "$PLAT_ROLE" != "<unset>" ]] \
+    || fail "Phase-2 RLS required, but PLATFORM_DATABASE_URL is unset inside the running api container."
+  [[ "$PLAT_SUPER" == "off" && "$PLAT_BYPASS" == "false" && "$PLAT_STRICT" == "off" ]] \
+    || fail "Phase-2 RLS required, but PLATFORM_DATABASE_URL role '${PLAT_ROLE}' reported superuser=${PLAT_SUPER}, bypass=${PLAT_BYPASS}, app.rls_strict=${PLAT_STRICT} (expected off/false/off)."
+  ok "db RLS strict: app=${APP_ROLE} (strict=${APP_STRICT}, no bypass) / platform=${PLAT_ROLE} (strict=${PLAT_STRICT}, no bypass)"
+else
+  if [[ "$APP_SUPER" == "on" || "$APP_BYPASS" == "true" ]]; then
+    warn "db RLS inert (Phase 1): api connects as '${APP_ROLE}' (superuser=${APP_SUPER}, bypass=${APP_BYPASS}). Run ./deploy/vps-deploy.sh --enforce-rls to enable strict RLS."
+  else
+    ok "db role posture: app=${APP_ROLE} (strict=${APP_STRICT}), platform=${PLAT_ROLE} (strict=${PLAT_STRICT})"
+  fi
+fi
 
 $QUIET || printf '\n\033[1;32mPost-deploy check passed\033[0m — the running frontend serves %s and reaches the API\n' "$ASSET"

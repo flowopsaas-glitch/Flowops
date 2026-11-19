@@ -112,6 +112,12 @@ jobs:
           chmod +x deploy/item2-r2-schedule.test.sh
           ./deploy/item2-r2-schedule.test.sh
 
+      # Phase-2 RLS deploy & post-deploy role-split guard (mocked docker/git).
+      - name: Phase-2 RLS deploy & post-deploy posture logic
+        run: |
+          chmod +x deploy/rls-provision.sh deploy/vps-deploy.sh deploy/post-deploy-check.sh deploy/rls-deploy.test.sh
+          ./deploy/rls-deploy.test.sh
+
       # GitHub validates the YAML of a workflow but not the bash inside a
       # `run:` block. A syntax error there is invisible until a whole run is
       # spent discovering it — and on a private repo those runs are billed.

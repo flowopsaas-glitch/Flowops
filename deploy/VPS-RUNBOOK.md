@@ -121,14 +121,21 @@ nano ~/.cloudflared/config.yml
 
 ```bash
 cd ~/FlowOps
-./deploy/vps-deploy.sh
+./deploy/vps-deploy.sh                 # standard update (auto-enforces RLS if Phase 2 URLs are set)
+./deploy/vps-deploy.sh --enforce-rls   # first-time Phase 2 RLS cutover (provisions flowops_app + flowops_platform, updates .env, verifies app.rls_strict=on)
 ```
 
-That script performs the Compose/tunnel/host-port preflights, pulls the source,
-builds images, starts the stack, waits for PostgreSQL, runs `prisma migrate
-deploy`, applies the plan-limit preflight, and checks health. **Always rebuilds
+That script performs the Compose/tunnel/host-port/RLS preflights, pulls the source,
+builds images, starts Postgres & Redis, provisions/syncs Phase 2 PostgreSQL RLS roles (`flowops_app` / `flowops_platform`), runs `prisma migrate deploy` as the schema owner, re-applies table grants, starts the stack, applies the plan-limit preflight, and verifies live container posture + health. **Always rebuilds
 the frontend image**, so SPA changes actually ship (a baked-in stale `dist` was
 a recurring dev gotcha).
+
+To audit or re-provision the Phase-2 RLS role split independently:
+
+```bash
+./deploy/rls-provision.sh --check        # assert flowops_app (strict=on, no bypass) & flowops_platform (strict=off, no bypass)
+./deploy/post-deploy-check.sh --require-rls
+```
 
 ### Checking that the deploy actually shipped
 

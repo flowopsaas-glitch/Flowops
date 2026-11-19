@@ -1082,6 +1082,8 @@ export default function MultimodalSwitchboard() {
                 </select>
                 <input type="number" placeholder="Capacity TEU" value={slotForm.capacityTeu} onChange={(e) => setSlotForm({ ...slotForm, capacityTeu: e.target.value })} className={clsInput} />
                 <input type="number" placeholder="Base Rate / TEU" value={slotForm.baseFreightRate} onChange={(e) => setSlotForm({ ...slotForm, baseFreightRate: e.target.value })} className={clsInput} />
+                <input placeholder="Currency (e.g. EUR, ZAR)" value={slotForm.currency} onChange={(e) => setSlotForm({ ...slotForm, currency: e.target.value.toUpperCase() })} className={clsInput} />
+                <input type="number" step="0.1" placeholder="Required Draft (m)" value={slotForm.requiredDraftMeters} onChange={(e) => setSlotForm({ ...slotForm, requiredDraftMeters: e.target.value })} className={clsInput} />
                 <input type="number" step="0.01" placeholder="Fuel Sensitivity Ratio (0-1)" value={slotForm.fuelComponentRatio} onChange={(e) => setSlotForm({ ...slotForm, fuelComponentRatio: e.target.value })} className={clsInput} />
                 <input type="number" placeholder="CO2 g / t-km" value={slotForm.co2GramsPerTonneKm} onChange={(e) => setSlotForm({ ...slotForm, co2GramsPerTonneKm: e.target.value })} className={clsInput} />
                 <input type="number" placeholder="Auto-Switch Threshold (%)" value={slotForm.autoSwitchThresholdPct} onChange={(e) => setSlotForm({ ...slotForm, autoSwitchThresholdPct: e.target.value })} className={clsInput} />
