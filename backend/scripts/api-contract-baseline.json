@@ -1,0 +1,13 @@
+{
+  "$comment": [
+    "Allowlisted API-contract exceptions, consumed by scripts/api-contract-audit.mjs.",
+    "Every entry must be a finding the audit still reports: if the call site or the",
+    "route changes so the finding disappears, the entry becomes STALE and fails",
+    "--check. That is deliberate — a baseline nobody prunes is where the next real",
+    "gap hides.",
+    "Prefer fixing the mismatch. An entry belongs here only when the path is genuinely",
+    "served by something this scanner cannot see (an edge/proxy rewrite, a separate",
+    "service), and the reason must say which."
+  ],
+  "exceptions": []
+}

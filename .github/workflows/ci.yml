@@ -589,6 +589,24 @@ jobs:
         # baseline.json, so progress is monotonic and reviewable.
         run: npm run tenant-context:check --silent
 
+      - name: API contract (blocking)
+        # A path string is just a string. `tsc` cannot check it, the frontend
+        # tests mock the client, and the backend tests call the controller
+        # directly - so a renamed route passes both suites and 404s in a
+        # customer's browser, where the toast says "Something went wrong" and
+        # names nothing. This repo has already shipped an API client nobody
+        # imported (the ownerCommercial id mismatch), which no type could catch.
+        #
+        # This step parses the route table out of the Nest decorators and the
+        # call sites out of the frontend client, then requires every call to
+        # resolve to a route and a verb. Findings are 0 today - 744 call sites
+        # across both clients against 996 route patterns - so it can block: the
+        # next rename fails
+        # here instead of in production. Allowlisted exceptions live in
+        # scripts/api-contract-baseline.json and fail as STALE when they stop
+        # matching, so the list cannot rot into somewhere bugs hide.
+        run: npm run api-contract:check --silent
+
       - name: Advisory RBAC + tenant-scope reports (non-blocking)
         # Full scanner output as a review artifact. Coverage is enforced by
         # the two blocking steps above; this keeps the whole classification
@@ -599,12 +617,15 @@ jobs:
           npm run rbac:inventory --silent > audit-reports/rbac-inventory.txt
           npm run tenant-scope:audit --silent > audit-reports/tenant-scope-audit.txt
           npm run tenant-context:audit --silent > audit-reports/tenant-context-coverage.txt
+          npm run api-contract:audit --silent > audit-reports/api-contract.txt
           echo "--- RBAC inventory (tail) ---"
           tail -12 audit-reports/rbac-inventory.txt
           echo "--- Tenant-scope audit (tail) ---"
           tail -12 audit-reports/tenant-scope-audit.txt
           echo "--- Tenant-context coverage (tail) ---"
           tail -14 audit-reports/tenant-context-coverage.txt
+          echo "--- API contract (tail) ---"
+          tail -14 audit-reports/api-contract.txt
 
       - name: Upload advisory audit reports
         if: always()
