@@ -162,7 +162,7 @@ test.describe("AfCFTA compliance & power-outage resilience workflow", () => {
     });
 
     await page.goto("/afcfta/compliance");
-    await expect(page.getByText("AFC-2026-0001")).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText("AFC-2026-0001", { exact: true })).toBeVisible({ timeout: 10000 });
     await page.getByRole("button", { name: /^Verify$/i }).click();
     await expect(page.locator("span", { hasText: /^VERIFIED$/ }).first()).toBeVisible({ timeout: 10000 });
 
@@ -170,7 +170,7 @@ test.describe("AfCFTA compliance & power-outage resilience workflow", () => {
     await expect(page).toHaveURL(/\/afcfta\/outage/);
     await page.getByPlaceholder("Beitbridge North Clearing Yard").fill("Beitbridge Gate South");
     await page.getByRole("button", { name: /Log & Broadcast Power Outage/i }).click();
-    await expect(page.getByText("PWR-2026-0001")).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText("PWR-2026-0001", { exact: true })).toBeVisible({ timeout: 10000 });
 
     await page.getByRole("button", { name: /Grid Restored/i }).click();
     await expect(page.locator("span", { hasText: /^RESOLVED$/ }).first()).toBeVisible({ timeout: 10000 });
