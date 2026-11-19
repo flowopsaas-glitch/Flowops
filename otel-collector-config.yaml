@@ -36,17 +36,29 @@ processors:
     limit_mib: 512
     spike_limit_mib: 128
 
-  # Attributes processor to add service info
-  attributes:
-    actions:
-      - key: service.version
-        value: "3.5.0"
-        action: insert
+  # NOTE: no `attributes` processor stamping service.version.
+  #
+  # It used to insert a hard-coded "3.5.0" on every span, which overwrote the
+  # real version the API sends in its resource. A trace then claimed a version
+  # that had not been built for months, and the one field you would use to
+  # correlate a regression with a deploy was wrong — worse than absent.
+  # The service identity now comes only from the emitter (OTEL_SERVICE_NAME and
+  # APP_VERSION), so the collector cannot disagree with the app.
 
 exporters:
-  # Export traces to Jaeger
-  jaeger:
-    endpoint: "http://jaeger:14268/api/traces"
+  # Traces to Jaeger over OTLP.
+  #
+  # This was the `jaeger` exporter, which the collector REMOVED (the Jaeger
+  # exporter was deprecated in v0.85 and dropped from the distribution). With
+  # `image: otel/opentelemetry-collector:latest` the pipeline referenced a
+  # component the binary does not contain, so the collector exited at startup
+  # and every span was dropped — a tracing stack that could not run, with
+  # nothing in the application to show it. Jaeger's own OTLP receiver
+  # (COLLECTOR_OTLP_ENABLED=true) is the supported path.
+  otlp:
+    endpoint: "jaeger:4317"
+    tls:
+      insecure: true
 
   # Export metrics to Prometheus
   prometheus:
@@ -56,21 +68,28 @@ exporters:
       environment: "development"
       cluster: "local"
 
-  # Optional: logging exporter (useful for debugging)
-  logging:
-    loglevel: debug
+  # NO stdout exporter.
+  #
+  # There used to be a `logging` exporter in both pipelines. Two problems: it
+  # writes every span and every metric sample to the collector's stdout, which
+  # at real volume fills a disk to re-state what Jaeger already has; and it is
+  # the same drift risk that broke this file before — `logging` is deprecated in
+  # favour of `debug`, and a component that disappears from the image takes the
+  # whole pipeline down with it. If someone needs to debug collector output,
+  # `docker compose logs otel-collector` plus a temporary `debug` exporter is a
+  # deliberate act, not a permanent tax.
 
 service:
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, batch, attributes]
-      exporters: [jaeger, logging]
+      processors: [memory_limiter, batch]
+      exporters: [otlp]
 
     metrics:
       receivers: [prometheus, otlp]
       processors: [memory_limiter, batch]
-      exporters: [prometheus, logging]
+      exporters: [prometheus]
 
   telemetry:
     logs:

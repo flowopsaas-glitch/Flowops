@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import type { Params } from 'nestjs-pino';
+import { traceContextFields } from './tracing';
 
 /**
  * Structured (JSON) logging with a request id on every line.
@@ -123,6 +124,19 @@ export function buildLoggerParams(env: LoggingEnv = process.env as LoggingEnv): 
         }
         return id;
       },
+
+      /**
+       * Trace correlation. When a request is being traced, every log line
+       * written during it carries the trace id and span id, so a slow trace in
+       * Jaeger and the log lines for the same request are one query apart
+       * instead of two systems and a timestamp guess.
+       *
+       * Nothing is added when tracing is off or the span was sampled out:
+       * `traceContextFields()` returns nothing rather than the all-zero ids,
+       * which would make every unsampled request look identical in a search. A
+       * mixin runs per line, so this stays a cheap property read.
+       */
+      mixin: () => traceContextFields(),
 
       redact: {
         paths: REDACTED_PATHS,
