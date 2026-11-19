@@ -193,7 +193,16 @@ export class WebhooksService {
             select: { id: true, endpointId: true, payload: true, attempts: true },
             take: 50,
           });
-        } catch { return; }
+        } catch (err: any) {
+          // A blind `catch { return; }` here meant a broken platform connection
+          // looked exactly like "no retries due": the sweep silently stopped
+          // working and nothing in the logs said so. Log it and let the next
+          // minute's tick try again.
+          this.logger.warn(
+            `Webhook retry sweep could not read due deliveries: ${err?.message ?? err}`,
+          );
+          return;
+        }
 
         if (due.length === 0) return;
 
@@ -212,16 +221,39 @@ export class WebhooksService {
   private async retryDelivery(delivery: {
     id: string; endpointId: string; payload: string; attempts: number;
   }) {
+    // The endpoint is read through the platform client on purpose: this is a
+    // cross-tenant sweep that starts from a delivery id and has to discover
+    // which tenant owns it. Everything AFTER that discovery is written back
+    // inside `withTenant(endpoint.companyId, …)` so the delivery rows are only
+    // ever touched under the owning tenant's RLS context — the same rule the
+    // create/update path in `dispatch()` follows.
     const endpoint = await this.platform.webhookEndpoint.findUnique({
       where: { id: delivery.endpointId },
-      select: { url: true, secret: true, active: true },
+      select: { url: true, secret: true, active: true, companyId: true },
     }).catch(() => null);
 
+    const companyId = endpoint?.companyId;
+    const write = async (data: Record<string, unknown>) => {
+      if (!companyId) {
+        // No endpoint means the row is orphaned (endpoint deleted, cascade not
+        // yet applied) and no tenant can be named for it. Refuse rather than
+        // writing with the tenant context switched off.
+        this.logger.warn(
+          `webhook delivery ${delivery.id} has no resolvable endpoint/tenant — skipping retry`,
+        );
+        return;
+      }
+      await this.prisma
+        .withTenant(companyId, (tx) =>
+          tx.webhookDelivery.update({ where: { id: delivery.id }, data: data as any }),
+        )
+        .catch((e) =>
+          this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`),
+        );
+    };
+
     if (!endpoint?.active) {
-      await this.platform.webhookDelivery.update({
-        where: { id: delivery.id },
-        data: { status: 'EXHAUSTED' },
-      }).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
+      await write({ status: 'EXHAUSTED' });
       return;
     }
 
@@ -231,14 +263,18 @@ export class WebhooksService {
     // claims its events: the retry mutex is per-process, so a second instance
     // would pick up the same due delivery and POST it a second time.
     // Comparing on `attempts` means the loser's WHERE stops matching.
-    const claimed = await this.platform.webhookDelivery.updateMany({
-      where: {
-        id: delivery.id,
-        status: { in: ['FAILED', 'RETRYING'] },
-        attempts: delivery.attempts,
-      },
-      data: { attempts: newAttempts },
-    });
+    const claimed = companyId
+      ? await this.prisma.withTenant(companyId, (tx) =>
+          tx.webhookDelivery.updateMany({
+            where: {
+              id: delivery.id,
+              status: { in: ['FAILED', 'RETRYING'] },
+              attempts: delivery.attempts,
+            },
+            data: { attempts: newAttempts },
+          }),
+        )
+      : { count: 0 };
     if (claimed.count === 0) return; // another worker is already retrying this
 
     const signature = crypto.createHmac('sha256', endpoint.secret).update(delivery.payload).digest('hex');
@@ -266,31 +302,25 @@ export class WebhooksService {
       }
 
       const responseBody = await res.text().catch(() => '');
-      await this.platform.webhookDelivery.update({
-        where: { id: delivery.id },
-        data: {
-          attempts:       newAttempts,
-          status:         res.ok ? 'DELIVERED' : (newAttempts >= 5 ? 'EXHAUSTED' : 'RETRYING'),
-          responseStatus: res.status,
-          responseBody:   responseBody.slice(0, 1000),
-          nextRetryAt:    !res.ok && newAttempts < 5
-            ? new Date(Date.now() + WebhooksService.retryDelay(newAttempts))
-            : null,
-        },
-      }).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
+      await write({
+        attempts:       newAttempts,
+        status:         res.ok ? 'DELIVERED' : (newAttempts >= 5 ? 'EXHAUSTED' : 'RETRYING'),
+        responseStatus: res.status,
+        responseBody:   responseBody.slice(0, 1000),
+        nextRetryAt:    !res.ok && newAttempts < 5
+          ? new Date(Date.now() + WebhooksService.retryDelay(newAttempts))
+          : null,
+      });
     } catch (err: any) {
       const status = newAttempts >= 5 ? 'EXHAUSTED' : 'RETRYING';
-      await this.platform.webhookDelivery.update({
-        where: { id: delivery.id },
-        data: {
-          attempts:    newAttempts,
-          status,
-          responseBody: err?.message ?? 'Network error',
-          nextRetryAt: status === 'RETRYING'
-            ? new Date(Date.now() + WebhooksService.retryDelay(newAttempts))
-            : null,
-        },
-      }).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
+      await write({
+        attempts:    newAttempts,
+        status,
+        responseBody: err?.message ?? 'Network error',
+        nextRetryAt: status === 'RETRYING'
+          ? new Date(Date.now() + WebhooksService.retryDelay(newAttempts))
+          : null,
+      });
     }
   }
 

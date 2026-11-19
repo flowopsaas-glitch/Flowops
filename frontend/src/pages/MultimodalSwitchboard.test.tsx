@@ -401,4 +401,43 @@ describe("MultimodalSwitchboard", () => {
       ),
     );
   });
+
+  // ── Savings-total honesty badge (PR #604 deferred note) ──────────────────
+  //
+  // The backend excludes a switch from `totalProjectedSavings` when it cannot
+  // convert that switch's currency into the reporting currency. Excluding it is
+  // correct — adding it at 1:1 would overstate savings — but excluding it
+  // SILENTLY is not: dispatch would read "Net 2,450 EUR saved" as complete when
+  // it is not. These two tests pin both halves of that contract.
+
+  it("badges the savings KPI when switches were excluded for lack of FX", async () => {
+    h.getMultimodalOverview.mockResolvedValue({
+      ...OVERVIEW,
+      kpis: { ...OVERVIEW.kpis, unconvertedSavingsCount: 2 },
+    });
+
+    render(
+      <MemoryRouter>
+        <MultimodalSwitchboard />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/2 switches excluded \(no FX\)/i)).toBeInTheDocument();
+  });
+
+  it("shows no honesty badge when every switch converted cleanly", async () => {
+    h.getMultimodalOverview.mockResolvedValue({
+      ...OVERVIEW,
+      kpis: { ...OVERVIEW.kpis, unconvertedSavingsCount: 0 },
+    });
+
+    render(
+      <MemoryRouter>
+        <MultimodalSwitchboard />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Net 2,450 saved/i)).toBeInTheDocument();
+    expect(screen.queryByText(/excluded \(no FX\)/i)).not.toBeInTheDocument();
+  });
 });

@@ -362,6 +362,42 @@ else
   no "rls-provision --init-env did not reject unexpected custom role: $out"
 fi
 
+section "6. rls-provision --init-env promotes a legacy superuser DATABASE_URL on its own"
+
+# `--enforce-rls` (section 5) is the path the deploy script drives, but the
+# documented operator command is `./deploy/rls-provision.sh --init-env`. An
+# earlier build promoted the legacy URL only via the deploy wrapper, so an
+# operator following the runbook got a hard failure on the flowops_app check
+# with the superuser URL left in place. Pin the promotion to --init-env itself.
+
+c9="$(new_sandbox)"
+write_base_env "$c9/repo/.env"
+printf 'DATABASE_URL=postgresql://flowops:legacy_owner_pw@postgres:5432/flowops?schema=public\n' >>"$c9/repo/.env"
+out="$(PATH="$c9/bin:$PATH" STUB_LOG="$c9/docker.log" bash "$c9/repo/deploy/rls-provision.sh" --init-env 2>&1)"
+rc=$?
+if [[ $rc -eq 0 ]] \
+   && grep -q '^DATABASE_URL=postgresql://flowops_app:' "$c9/repo/.env" \
+   && grep -q '^PLATFORM_DATABASE_URL=postgresql://flowops_platform:' "$c9/repo/.env" \
+   && grep -q '^MIGRATION_DATABASE_URL=postgresql://flowops:legacy_owner_pw@postgres:5432/flowops?schema=public$' "$c9/repo/.env" \
+   && grep -q '^RLS_ENFORCE=true$' "$c9/repo/.env"; then
+  ok "--init-env alone promotes legacy superuser DATABASE_URL and writes the Phase-2 URLs"
+else
+  no "--init-env did not promote a legacy superuser DATABASE_URL (rc=$rc): $out"
+fi
+
+# The promoted MIGRATION_DATABASE_URL must keep the ORIGINAL password: it is the
+# only credential that can still run DDL once DATABASE_URL has been rotated to
+# the non-superuser app role. Losing it means migrations can never run again.
+c10="$(new_sandbox)"
+write_base_env "$c10/repo/.env"
+printf 'DATABASE_URL=postgresql://flowops:legacy_owner_pw@postgres:5432/flowops?schema=public\n' >>"$c10/repo/.env"
+PATH="$c10/bin:$PATH" STUB_LOG="$c10/docker.log" bash "$c10/repo/deploy/rls-provision.sh" --init-env >/dev/null 2>&1 || true
+if PATH="$c10/bin:$PATH" STUB_LOG="$c10/docker.log" bash "$c10/repo/deploy/rls-provision.sh" --check >/dev/null 2>&1; then
+  ok "a promoted .env passes --check on the second run (idempotent re-provision)"
+else
+  no "promoted .env failed --check on re-run — provisioning is not idempotent"
+fi
+
 echo ""
 echo "Results: $PASSED passed, $FAILED failed"
 [[ $FAILED -eq 0 ]]

@@ -283,4 +283,65 @@ describe('PredictiveDeliveryService — ranking a zone', () => {
     ]);
     prisma.withTenant = origWithTenant;
   });
+
+  // ── Sweep isolation ────────────────────────────────────────────────────────
+  //
+  // The per-company try/catch is the only thing standing between one tenant's
+  // database trouble and a sweep that stops halfway. The existing test puts the
+  // failing tenant LAST, which a `break` or an outer rethrow would still pass.
+  // This one puts it FIRST so a regression cannot hide behind ordering.
+
+  it('keeps sweeping after a tenant fails, and persists the tenants that came after it', async () => {
+    const statCreates: any[] = [];
+    const prisma = makePrisma();
+    const origWithTenant = prisma.withTenant;
+
+    const groupBy = jest
+      .fn()
+      // 1st company: blows up before any stat is written.
+      .mockRejectedValueOnce(new Error('tenant db glitch'))
+      // 2nd company: healthy, 2 delivered / 0 failed.
+      .mockResolvedValueOnce([{ status: 'DELIVERED', _count: { _all: 2 } }]);
+
+    const txAug = {
+      waybill: { groupBy },
+      deliveryIntelligenceStat: {
+        create: jest.fn(async (args: any) => {
+          statCreates.push(args.data);
+          return args.data;
+        }),
+      },
+    };
+    prisma.withTenant = jest.fn(async (companyId: string, fn: any) => {
+      prisma.__tenants.push(companyId);
+      return fn({ ...prisma, ...txAug });
+    });
+
+    const cronLock = { run: jest.fn(async (_k: string, _ttl: number, fn: () => unknown) => fn()) };
+    const service = new PredictiveDeliveryService(
+      prisma,
+      { get: jest.fn() } as any,
+      cronLock as any,
+      { company: { findMany: jest.fn().mockResolvedValue([{ id: 'cmp-broken' }, { id: 'cmp-healthy' }]) } } as any,
+    );
+
+    await service.rebuildIntelligence();
+
+    // Both tenants were attempted — the failure did not end the sweep.
+    expect(prisma.__tenants).toEqual(['cmp-broken', 'cmp-healthy']);
+    // ...and the healthy tenant after the broken one still got its snapshot.
+    expect(statCreates).toEqual([
+      {
+        companyId: 'cmp-healthy',
+        windowDays: 90,
+        totalDeliveries: 2,
+        delivered: 2,
+        failed: 0,
+        returned: 0,
+        successRate: 100,
+      },
+    ]);
+
+    prisma.withTenant = origWithTenant;
+  });
 });
