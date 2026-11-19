@@ -15,9 +15,13 @@ import {
   ModalSwitchTargetKind,
   Prisma,
   PropulsionFuelSource,
+  RailConsignmentStatus,
+  RailHoldStatus,
+  ShipmentFileStatus,
   StandbySlotStatus,
   SwitchTriggerKind,
   UserRole,
+  WaybillStatus,
 } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -549,7 +553,7 @@ export class MultimodalService {
         tx.shipmentFile.findMany({
           where: {
             companyId,
-            status: { notIn: ['DELIVERED', 'CANCELLED'] },
+            status: { notIn: [ShipmentFileStatus.DELIVERED, ShipmentFileStatus.CANCELLED] },
           },
           orderBy: { updatedAt: 'desc' },
           take: 25,
@@ -569,7 +573,7 @@ export class MultimodalService {
         tx.railConsignment.findMany({
           where: {
             companyId,
-            status: { notIn: ['DELIVERED', 'CANCELLED'] },
+            status: { notIn: [RailConsignmentStatus.COMPLETED, RailConsignmentStatus.CANCELLED] },
           },
           orderBy: { updatedAt: 'desc' },
           take: 25,
@@ -585,12 +589,17 @@ export class MultimodalService {
             railOperator: true,
             isDangerousGoods: true,
             unNumber: true,
+            legs: {
+              orderBy: { sequence: 'desc' },
+              take: 1,
+              select: { mode: true },
+            },
           },
         }),
         tx.waybill.findMany({
           where: {
             companyId,
-            status: { notIn: ['DELIVERED', 'CANCELLED'] },
+            status: { notIn: [WaybillStatus.DELIVERED, WaybillStatus.CANCELLED] },
           },
           orderBy: { updatedAt: 'desc' },
           take: 25,
@@ -624,7 +633,7 @@ export class MultimodalService {
           targetKind: ModalSwitchTargetKind.RAIL_CONSIGNMENT,
           targetId: rc.id,
           reference: rc.consignmentNumber,
-          currentMode: IntermodalLegMode.RAIL,
+          currentMode: rc.legs?.[0]?.mode ?? IntermodalLegMode.RAIL,
           status: rc.status,
           origin: rc.originSiding ?? 'Origin Yard',
           destination: rc.destinationSiding ?? 'Destination Port',
@@ -1465,7 +1474,7 @@ export class MultimodalService {
         isDangerousGoods: rc.isDangerousGoods,
         hasDgDeclaration: hasDgDecl,
         weighbridgeHoldReason:
-          rc.holdStatus === 'HOLD_FOR_LOAD_ADJUSTMENT'
+          rc.holdStatus === RailHoldStatus.HOLD_FOR_LOAD_ADJUSTMENT
             ? rc.holdReason || 'Axle/wagon weight exceedance'
             : null,
         previousSnapshot: {
