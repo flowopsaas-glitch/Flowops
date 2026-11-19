@@ -233,12 +233,16 @@ export function resolveFxQuoteFromSnapshots(
       return b.effectiveAt.getTime() - a.effectiveAt.getTime();
     });
 
-  const findSingleLeg = (from: string, to: string): FxQuoteInput | null => {
+  const findSingleLeg = (
+    from: string,
+    to: string,
+  ): (FxQuoteInput & { rawRate: number }) | null => {
     const direct = valid.find((s) => s.baseCurrency === from && s.quoteCurrency === to);
     if (direct) {
       return {
         baseCurrency: from,
         quoteCurrency: to,
+        rawRate: direct.rate,
         rate: Number(direct.rate.toFixed(6)),
         provenance: direct.provenance,
         sourceLabel: direct.sourceLabel,
@@ -250,10 +254,12 @@ export function resolveFxQuoteFromSnapshots(
     }
     const inv = valid.find((s) => s.baseCurrency === to && s.quoteCurrency === from);
     if (inv) {
+      const raw = 1 / inv.rate;
       return {
         baseCurrency: from,
         quoteCurrency: to,
-        rate: Number((1 / inv.rate).toFixed(6)),
+        rawRate: raw,
+        rate: Number(raw.toFixed(6)),
         provenance: inv.provenance,
         sourceLabel: `${inv.sourceLabel} (inverse ${to}/${from})`,
         effectiveAt: inv.effectiveAt,
@@ -266,7 +272,10 @@ export function resolveFxQuoteFromSnapshots(
   };
 
   const directOrInverse = findSingleLeg(base, quote);
-  if (directOrInverse) return directOrInverse;
+  if (directOrInverse) {
+    const { rawRate: _rawRate, ...clean } = directOrInverse;
+    return clean;
+  }
 
   for (const pivot of FX_PIVOT_CURRENCIES) {
     if (pivot === base || pivot === quote) continue;
@@ -286,7 +295,7 @@ export function resolveFxQuoteFromSnapshots(
       return {
         baseCurrency: base,
         quoteCurrency: quote,
-        rate: Number((legA.rate * legB.rate).toFixed(6)),
+        rate: Number((legA.rawRate * legB.rawRate).toFixed(6)),
         provenance:
           legA.provenance === legB.provenance
             ? legA.provenance

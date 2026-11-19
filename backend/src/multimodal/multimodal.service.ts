@@ -870,6 +870,7 @@ export class MultimodalService {
     );
 
     let totalProjectedSavings = 0;
+    let unconvertedSavingsCount = 0;
     for (const s of executedSwitches) {
       const amount = Number(s.netSavingsAmount || 0);
       const cur = (s.costCurrency || savingsCurrency).trim().toUpperCase();
@@ -877,7 +878,11 @@ export class MultimodalService {
         totalProjectedSavings += amount;
       } else {
         const fx = resolveFxQuoteFromSnapshots(cur, savingsCurrency, fxRates, now);
-        if (fx) totalProjectedSavings += amount * fx.rate;
+        if (fx) {
+          totalProjectedSavings += amount * fx.rate;
+        } else {
+          unconvertedSavingsCount++;
+        }
       }
     }
 
@@ -898,6 +903,7 @@ export class MultimodalService {
       executedSwitchCount: executedSwitches.length,
       totalProjectedSavings: Number(totalProjectedSavings.toFixed(2)),
       savingsCurrency,
+      unconvertedSavingsCount,
       totalCo2SavedKg: Number(
         executedSwitches
           .reduce((acc, s) => acc + Number(s.co2DeltaKg || 0), 0)
@@ -1586,7 +1592,10 @@ export class MultimodalService {
     });
 
     return {
-      cargo,
+      cargo: {
+        ...cargo,
+        baselineCurrency: outcome.fxParity.baseCurrency,
+      },
       slot,
       waterwayTerminal: slot.waterwayTerminal,
       dieselShockPct,

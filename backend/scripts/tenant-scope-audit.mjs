@@ -846,7 +846,7 @@ for (const file of files) {
   const platformReason = platformByFile.get(rel);
 
   const receivers = txClientParams(source);
-  const txReceivers = new Set(['tx', 'db', 'trx', ...receivers]);
+  const txReceivers = new Set([...TX_NAMES, ...receivers]);
   const tenantRanges = withTenantRanges(cleanSource);
   const tenantBound = tenantBoundMethods(cleanSource, tenantRanges);
 

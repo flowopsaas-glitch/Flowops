@@ -8,6 +8,7 @@ import {
   SwitchTriggerKind,
 } from '@prisma/client';
 import {
+  ArrayMaxSize,
   IsArray,
   IsBoolean,
   IsEnum,
@@ -398,6 +399,7 @@ export class SyncLiveFxRatesDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(30)
   @IsString({ each: true })
   currencies?: string[];
 }
