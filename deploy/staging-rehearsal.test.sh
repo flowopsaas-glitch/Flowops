@@ -257,6 +257,22 @@ case "\$*" in
     # pass while pointed at /api/v1/health — which is the bug this suite catches.
     [ -f "$d/logs-silent" ] || printf '{\"reqId\":\"rid-rates\"}\n'
     exit 0 ;;
+  *" ps"*)
+    # docker compose ps: the whole project. Without --all compose shows only
+    # running containers, so an exited one disappears — which is precisely how
+    # "the container died at startup" gets reported as "nothing is running".
+    show_all=false
+    case "\$*" in *--all*) show_all=true ;; esac
+    printf 'NAME                    SERVICE          STATUS\n'
+    printf 'flowops-api-1           api              running\n'
+    if [ -f "$d/ps-prom-exited" ]; then
+      [ "\$show_all" = true ] && printf 'flowops-prometheus      prometheus       Exited (1) 4 minutes ago\n'
+    else
+      printf 'flowops-prometheus      prometheus       running\n'
+    fi
+    printf 'flowops-jaeger          jaeger           running\n'
+    printf 'flowops-otel-collector  otel-collector   running\n'
+    exit 0 ;;
 esac
 case "\$1" in
   stats) [ -f "$d/no-stats" ] || printf '128MiB / 1GiB\n'; exit 0 ;;
@@ -274,6 +290,28 @@ STUB
 #!/usr/bin/env bash
 echo "curl \$*" >>"\$CALLS"
 case "\$*" in
+  # Prometheus and Jaeger, steerable because the step now tells "not running"
+  # apart from "running and failing" — two different operator actions.
+  */-/healthy*)
+    if [ -f "$d/prom-down" ]; then
+      echo "curl: (7) Failed to connect to prom.test port 9090" >&2; exit 7
+    fi
+    printf 'Prometheus is Healthy.\n'; exit 0 ;;
+  *api/v1/query*)
+    if [ -f "$d/prom-not-up" ]; then printf '{"data":{"result":[{"value":[1,"0"]}]}}'
+    else printf '{"data":{"result":[{"value":[1,"1"]}]}}'; fi
+    exit 0 ;;
+  *api/v1/rules*)
+    if [ -f "$d/no-rules" ]; then printf '{"data":{"groups":[]}}'
+    else printf '{"data":{"groups":[{"rules":[{"name":"FlowOpsApiNotScraped"}]}]}}'; fi
+    exit 0 ;;
+  *api/services*)
+    if [ -f "$d/jaeger-down" ]; then
+      echo "curl: (7) Failed to connect to jaeger.test port 16686" >&2; exit 7
+    fi
+    if [ -f "$d/jaeger-empty" ]; then printf '{"data":["jaeger-query"]}'
+    else printf '{"data":["flowops-api","jaeger-query"]}'; fi
+    exit 0 ;;
   *'%{http_code}'*)
     case "\$*" in
       *health*) if [ -f "$d/health-code" ]; then cat "$d/health-code"; else printf '200'; fi ;;
@@ -289,6 +327,25 @@ for a in "\$@"; do
 done
 exit 0
 STUB
+
+  # ss: what is actually listening. Loopback by default, because that is what
+  # the overlay is supposed to publish; $d/ss-exposed models a regression that
+  # rebinds Prometheus to 0.0.0.0, and $d/ss-none a host where nothing came up.
+  cat >"$d/bin/ss" <<STUB
+#!/usr/bin/env bash
+echo "ss \$*" >>"\$CALLS"
+[ -f "$d/ss-none" ] && exit 0
+if [ -f "$d/ss-exposed" ]; then
+  printf 'LISTEN 0 4096 0.0.0.0:9090 0.0.0.0:*\n'
+  printf 'LISTEN 0 4096 127.0.0.1:16686 0.0.0.0:*\n'
+  printf 'LISTEN 0 4096 127.0.0.1:4318 0.0.0.0:*\n'
+  exit 0
+fi
+printf 'LISTEN 0 4096 127.0.0.1:9090 0.0.0.0:*\n'
+printf 'LISTEN 0 4096 127.0.0.1:16686 0.0.0.0:*\n'
+printf 'LISTEN 0 4096 127.0.0.1:4318 0.0.0.0:*\n'
+STUB
+  chmod +x "$d/bin/ss"
 
   # npx: the live Playwright suite.
   cat >"$d/bin/npx" <<STUB
@@ -535,6 +592,99 @@ assert_contains "$OUT" "absent from api logs" "the symptom is stated plainly"
 # pass after the cause list was deleted. Mutation found that; this is the fix.
 assert_contains "$OUT" "Causes, in order of likelihood" "several possible causes are named, not one diagnosis"
 assert_not_contains "$OUT" "health probes stay out of the access log" "silence is not claimed when correlation already failed"
+
+# ── 6c. §1.10 must name the cause, not the verdict ──────────────────────────
+#
+# First real run of this step on the host, 2026-11-20:
+#
+#   ✓ /metrics answers from inside the api container
+#   ✗ Prometheus does not report the API as up
+#   ✗ no FlowOps alert rules loaded
+#   ✗ Jaeger does not list flowops-api
+#
+# `ss -ltn` showed 16686 and nothing else: no 9090, no 4318. Prometheus and the
+# collector had never started. Three "findings" were really one dead container,
+# and the operator was pointed at scrape configs and rule files that were fine.
+# Reachability is now asked before the verdict, and the failure path prints what
+# compose thinks of the service.
+section "§1.10 distinguishes a dead endpoint from a failing one"
+
+D="$(new_sandbox)"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability \
+  --prom-url http://prom.test --jaeger-url http://jaeger.test
+assert_eq "$RC" "0" "a healthy observability stack passes with URLs given"
+assert_contains "$OUT" 'Prometheus reports up{job="flowops-backend"} 1' "the scrape target is up"
+assert_contains "$OUT" "alert rules are loaded" "the rules are loaded"
+assert_contains "$OUT" "Jaeger lists flowops-api" "the API is exporting traces"
+assert_contains "$OUT" "bound to loopback only" "the unauthenticated endpoints are not published"
+assert_contains "$CALLS" "/api/v1/query" "the drill actually queried Prometheus"
+
+section "§1.10 says Prometheus is not answering instead of blaming the scrape"
+
+D="$(new_sandbox)"; touch "$D/prom-down"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "an unreachable Prometheus fails the step"
+assert_contains "$OUT" "Prometheus is not answering at http://prom.test" "the endpoint that is down is named"
+assert_contains "$OUT" "nothing about metrics can be concluded" "the limit of the evidence is stated"
+assert_contains "$OUT" "prometheus: flowops-prometheus" "the container's own state is printed"
+assert_contains "$OUT" "Failed to connect" "curl's words are quoted, not paraphrased"
+# The old, misleading verdicts must be gone: with the process down, "scrape
+# target missing" and "rules not loaded" are assertions about nothing.
+assert_not_contains "$OUT" "does not report the API as up" "no scrape verdict is issued for a dead process"
+assert_not_contains "$OUT" "no FlowOps alert rules loaded" "no rule verdict is issued for a dead process"
+
+# The exact 2026-11-20 shape: not listening, and the container is there but dead.
+# `ps` (without --all) would have hidden it and answered "nothing running".
+D="$(new_sandbox)"; touch "$D/prom-down" "$D/ps-prom-exited"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_eq "$RC" "1" "a dead container is not a pass"
+assert_contains "$OUT" "Exited (1)" "the exit status is shown, not hidden by a running-only view"
+
+section "§1.10 still diagnoses a live Prometheus with a bad scrape target"
+
+D="$(new_sandbox)"; touch "$D/prom-not-up"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_eq "$RC" "1" "a target that is down fails the step"
+assert_contains "$OUT" "Prometheus is answering but does not report the API as up" "the distinction is made explicitly"
+assert_contains "$OUT" "/targets" "the operator is sent to the target list"
+assert_contains "$OUT" "alert rules are loaded" "rules are still checked when Prometheus is alive"
+
+section "§1.10 notices alert rules that never loaded"
+
+D="$(new_sandbox)"; touch "$D/no-rules"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_eq "$RC" "1" "missing rules fail the step"
+assert_contains "$OUT" "has no FlowOps alert rules loaded" "the missing rules are named"
+assert_contains "$OUT" "flowops-alerts.yml" "the file that should have loaded them is named"
+
+section "§1.10 separates a dead Jaeger from one that has never seen the API"
+
+D="$(new_sandbox)"; touch "$D/jaeger-down"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "an unreachable Jaeger fails the step"
+assert_contains "$OUT" "Jaeger is not answering at http://jaeger.test" "the dead UI is named as dead"
+assert_contains "$OUT" "jaeger: flowops-jaeger" "the container state is printed"
+
+D="$(new_sandbox)"; touch "$D/jaeger-empty"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "a Jaeger with no flowops-api traces fails the step"
+assert_contains "$OUT" "has never seen flowops-api" "an empty trace store is not called a broken query"
+assert_contains "$OUT" "docker-compose.otel.yml" "the file that supplies the OTLP endpoint is named"
+
+section "§1.10 refuses to publish the observability UIs on all interfaces"
+
+D="$(new_sandbox)"; touch "$D/ss-exposed"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "1" "an exposed endpoint fails the step"
+assert_contains "$OUT" "exposed beyond loopback: 0.0.0.0:9090" "the offending binding is named"
+assert_contains "$OUT" "have no authentication" "why it matters is stated"
+
+D="$(new_sandbox)"; touch "$D/ss-none"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "0" "nothing published is not a security failure"
+assert_contains "$OUT" "no observability endpoint is exposed beyond loopback" "the true claim is made"
+assert_contains "$OUT" "not published on this host: 9090 16686 4318" "what is missing is listed"
+assert_not_contains "$OUT" "bound to loopback only" "a port that is not listening is not called bound"
 
 # ── 7. a FRESH host — the case the driver exists for ────────────────────────
 section "fresh host (.env.production.example as shipped)"

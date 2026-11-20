@@ -120,6 +120,26 @@ request_id_of() {
     | tr -d '\r' | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1
 }
 
+# What compose thinks of one observability service, for the failure paths only.
+# On the host this step was written for, the operator saw "Prometheus does not
+# report the API as up" while `ss -ltn` showed 9090 was not listening at all —
+# the container had never started. A verdict about scraping, when the process is
+# not running, sends them to the wrong file. The container's own state is the
+# next thing anyone needs.
+#
+# `ps --all` project-wide, not `ps <service>`: $COMPOSE names the base and the
+# VPS overlay only, so the observability services are not in the config it loads
+# and `ps prometheus` would answer "no such service" — a wrong answer to a real
+# question. The project is the same either way, and --all also shows a container
+# that exited instead of vanishing it.
+obs_state() {
+  local svc row
+  for svc in "$@"; do
+    row="$($COMPOSE ps --all 2>/dev/null | grep -i -- "$svc" | head -1)"
+    info "  ${svc}: ${row:-no container in this compose project}"
+  done
+}
+
 # A step can decline to run. Returning SKIP (3) records the reason verbatim; it
 # is never coerced into a pass and it is printed in the summary.
 SKIP_REASON=""
@@ -659,18 +679,41 @@ step_observability() {
     bad "/metrics did not answer"; failed=1
   fi
 
-  # 2. Prometheus agrees it is up, if a URL was given.
+  # 2. Prometheus agrees it is up — but only once it is established that
+  #    Prometheus is answering at all.
+  #
+  # This step used to ask "does Prometheus report the API as up?" of an endpoint
+  # that was not running, and answered itself: "Prometheus does not report the
+  # API as up". On the first real host run, `ss -ltn` showed only 16686 — no
+  # 9090, no 4318 — so the container had never started, and both Prometheus
+  # checks described a scrape problem that did not exist. Ask reachability
+  # first; a dead process is not a metrics finding.
+  local prom_err=""
   if [ -n "$PROM_URL" ]; then
-    if curl -fsS --max-time 10 "$PROM_URL/api/v1/query?query=up%7Bjob%3D%22flowops-backend%22%7D" 2>>"$LOG" \
-        | grep -q '"value":\[[^]]*,"1"'; then
-      ok "Prometheus reports up{job=\"flowops-backend\"} 1"
+    if prom_err="$(curl -fsS --max-time 10 "$PROM_URL/-/healthy" 2>&1)"; then
+      if curl -fsS --max-time 10 "$PROM_URL/api/v1/query?query=up%7Bjob%3D%22flowops-backend%22%7D" 2>>"$LOG" \
+          | grep -q '"value":\[[^]]*,"1"'; then
+        ok "Prometheus reports up{job=\"flowops-backend\"} 1"
+      else
+        bad "Prometheus is answering but does not report the API as up"
+        bad "  the target exists and is failing, or was never added. Targets: ${PROM_URL}/targets"
+        obs_state prometheus
+        failed=1
+      fi
+      if curl -fsS --max-time 10 "$PROM_URL/api/v1/rules" 2>>"$LOG" | grep -q '"name":"FlowOps'; then
+        ok "alert rules are loaded"
+      else
+        bad "Prometheus is answering but has no FlowOps alert rules loaded"
+        bad "  flowops-alerts.yml is either not mounted or did not parse; ${PROM_URL}/rules"
+        obs_state prometheus
+        failed=1
+      fi
     else
-      bad "Prometheus does not report the API as up"; failed=1
-    fi
-    if curl -fsS --max-time 10 "$PROM_URL/api/v1/rules" 2>>"$LOG" | grep -q '"name":"FlowOps'; then
-      ok "alert rules are loaded"
-    else
-      bad "no FlowOps alert rules loaded"; failed=1
+      bad "Prometheus is not answering at ${PROM_URL} — no scrape and no rule loading was proven"
+      bad "  ${PROM_URL}/-/healthy said: ${prom_err%%$'\n'*}"
+      bad "  nothing about metrics can be concluded from a process that is not up"
+      obs_state prometheus
+      failed=1
     fi
   else
     warn "no --prom-url given: scrape health and alert loading NOT proven"
@@ -726,15 +769,67 @@ step_observability() {
     failed=1
   fi
 
-  # 4. Traces, only when a Jaeger URL is given.
+  # 4. Traces, only when a Jaeger URL is given — and with the same distinction
+  #    between "the query UI is not running" and "the UI is running and has
+  #    never been sent a span". They have different causes and different fixes.
+  local jae_err=""
   if [ -n "$JAEGER_URL" ]; then
-    if curl -fsS --max-time 10 "$JAEGER_URL/api/services" 2>>"$LOG" | grep -q 'flowops-api'; then
-      ok "Jaeger lists flowops-api"
+    if jae_err="$(curl -fsS --max-time 10 "$JAEGER_URL/api/services" 2>&1)"; then
+      case "$jae_err" in
+        *flowops-api*)
+          ok "Jaeger lists flowops-api"
+          ;;
+        *)
+          bad "Jaeger is answering but has never seen flowops-api"
+          bad "  either the API is not exporting traces or the collector is not forwarding them:"
+          bad "  the api container needs OTEL_EXPORTER_OTLP_ENDPOINT, which only comes from"
+          bad "  docker-compose.otel.yml (plain 'docker compose up' leaves it empty on purpose)."
+          obs_state api otel-collector
+          failed=1
+          ;;
+      esac
     else
-      bad "Jaeger does not list flowops-api"; failed=1
+      bad "Jaeger is not answering at ${JAEGER_URL} — trace export was not proven either way"
+      bad "  ${JAEGER_URL}/api/services said: ${jae_err%%$'\n'*}"
+      obs_state jaeger otel-collector
+      failed=1
     fi
   else
     warn "no --jaeger-url given: trace export NOT proven"
+  fi
+
+  # 5. The overlay publishes three endpoints with no authentication at all.
+  #    Binding them to 127.0.0.1 is the only thing between them and the
+  #    internet, and until now that was a line in the runbook rather than a
+  #    check — the kind of property that is verified once, by hand, and then
+  #    quietly reverted by an edit nobody re-verified.
+  if command -v ss >/dev/null 2>&1; then
+    local port bind exposed="" unbound=""
+    for port in 9090 16686 4318; do
+      bind="$(ss -ltnH 2>/dev/null | awk -v p=":${port}" \
+                'substr($4, length($4)-length(p)+1)==p {print $4; exit}')"
+      case "$bind" in
+        "")          unbound="${unbound} ${port}" ;;
+        127.0.0.1:*) ;;
+        \[::1\]:*)   ;;
+        *)           exposed="${exposed} ${bind}" ;;
+      esac
+    done
+    if [ -n "$exposed" ]; then
+      bad "an observability endpoint is exposed beyond loopback:${exposed}"
+      bad "  9090 (Prometheus), 16686 (Jaeger) and 4318 (OTLP) have no authentication."
+      bad "  Use docker-compose.otel.yml; it binds all three to 127.0.0.1."
+      failed=1
+    elif [ -n "$unbound" ]; then
+      # "Nothing is exposed" and "nothing is bound" are not the same claim, and
+      # only the first one is true here.
+      ok "no observability endpoint is exposed beyond loopback"
+      info "  not published on this host:${unbound}  (container not up?)"
+    else
+      ok "Prometheus, Jaeger and OTLP are bound to loopback only"
+    fi
+  else
+    warn "ss not available: the loopback-only binding of 9090/16686/4318 was NOT checked"
   fi
 
   return "$failed"

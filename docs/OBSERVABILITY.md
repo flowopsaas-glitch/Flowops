@@ -294,6 +294,20 @@ correlation, and the OTLP/JSON envelope a collector parses.
 
 ## 7. Verifying the whole chain
 
+The rehearsal runs all of this for you — and asks one question these snippets
+did not: **is the endpoint running at all?**
+
+```
+cd /root/FlowOps && ./deploy/staging-rehearsal.sh --yes --from 1.10 --to 1.10 --observability --prom-url http://localhost:9090 --jaeger-url http://localhost:16686
+```
+
+On 2026-11-20 the host run reported "Prometheus does not report the API as up"
+and "no FlowOps alert rules loaded" while `ss -ltn` showed that 9090 was not
+listening: the container had never started, and three "findings" were one dead
+process. §1.10 now checks reachability first, prints `docker compose ps` for the
+service in question, and refuses to draw scrape conclusions from an endpoint
+that is not answering.
+
 ```bash
 # 1. The endpoint answers, un-prefixed, with no JSON envelope
 docker compose exec api wget -qO- http://localhost:3000/metrics | head -5
@@ -321,5 +335,10 @@ docker compose logs api --since 5m | grep "$ID"
 curl -si https://api.<domain>/api/v1/health | grep -i x-request-id
 
 # 6. Traces, when an OTLP endpoint is configured (see §6)
+#    "Jaeger is answering but has never seen flowops-api" means the API is not
+#    exporting — the OTLP endpoint only comes from docker-compose.otel.yml.
 curl -s 'http://localhost:16686/api/services' | grep -o 'flowops-api'
+
+# 7. Nothing here has authentication. All three must be loopback-only.
+ss -ltn | grep -E ':(9090|16686|4318)\b'      # 127.0.0.1, never 0.0.0.0
 ```
