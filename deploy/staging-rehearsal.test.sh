@@ -26,14 +26,31 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMPROOT="$(mktemp -d)"
-cleanup() { rm -rf "$TMPROOT"; }
+CURRENT_SECTION=""
+# A failing assertion has to be readable where the failure is reported. Opening
+# a private-repo Actions log to find out which of 160 assertions failed is a
+# billed round trip, and the log expires; an annotation survives on the check
+# run, and a suite that dies mid-file (set -u, a stray expansion) reports the
+# section it died in instead of an exit code.
+cleanup() {
+  local rc=$?
+  rm -rf "$TMPROOT"
+  if [ "$rc" -ne 0 ]; then
+    printf '::error title=staging rehearsal suite::aborted in section "%s" (rc=%s, %s passed, %s failed)\n' \
+      "${CURRENT_SECTION:-<none>}" "$rc" "$PASSED" "$FAILED"
+  fi
+}
 trap cleanup EXIT
 
 PASSED=0
 FAILED=0
 ok()   { echo "  PASS  $1"; PASSED=$((PASSED + 1)); }
-no()   { echo "  FAIL  $1"; FAILED=$((FAILED + 1)); }
-section() { echo ""; echo "$1"; }
+no()   {
+  echo "  FAIL  $1"
+  printf '::error title=staging rehearsal::%s\n' "${1//%/%%}"
+  FAILED=$((FAILED + 1))
+}
+section() { CURRENT_SECTION="$1"; echo ""; echo "$1"; }
 
 assert_contains() { # haystack needle label
   case "$1" in *"$2"*) ok "$3" ;; *) no "$3 (missing: '$2')" ;; esac
