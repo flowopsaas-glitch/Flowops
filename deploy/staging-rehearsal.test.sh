@@ -44,6 +44,18 @@ assert_not_contains() {
 assert_row() { # haystack step pattern label
   if printf '%s\n' "$1" | grep -qE "^ *$2 +.*$3"; then ok "$4"; else no "$4 (no '$3' row for step $2)"; fi
 }
+# The §1.7 upload is `backup-to-r2.sh` with no arguments; the preflight's write
+# probe is `backup-to-r2.sh --check`. Asserting the *upload* did not run has to
+# distinguish them, or the probe makes this assertion pass for the wrong reason
+# (or fail for one).
+assert_no_backup_upload() { # calls label
+  if printf '%s\n' "$1" | grep -qE '^backup-to-r2[[:space:]]*$'; then
+    no "$2 (an upload was attempted)"
+  else
+    ok "$2"
+  fi
+}
+
 assert_eq() { # actual expected label
   if [ "$1" = "$2" ]; then ok "$3"; else no "$3 (expected '$2', got '$1')"; fi
 }
@@ -87,6 +99,18 @@ LOCK
     cat >"$d/repo/deploy/$s.sh" <<STUB
 #!/usr/bin/env bash
 echo "$s \$*" >>"\$CALLS"
+# The §1.7 destination check is not the §1.7 upload. Arm them separately so a
+# test can prove preflight blocks on an unusable bucket without pretending the
+# backup step itself ran.
+if [ "$s" = "backup-to-r2" ] && [ "\${1:-}" = "--check" ]; then
+  if [ -f "$d/fail-backup-check" ]; then
+    echo "[stub] ERROR: bucket 'flowops-backups' is not in this account"
+    echo "[stub]   CAUSE: bucket 'flowops-backups' does not exist in this R2 account"
+    echo "[stub]   FIX:   Create bucket 'flowops-backups', or set R2_BACKUP_BUCKET"
+    exit 2
+  fi
+  exit 0
+fi
 [ -f "$d/fail-$s" ] && { echo "stub $s failing" >&2; exit 1; }
 if [ "$s" = "rls-provision" ] && [ "\${1:-}" = "--init-env" ]; then
   grep -q '^DATABASE_URL=.*flowops_app' "$d/repo/.env" 2>/dev/null || \
@@ -311,7 +335,7 @@ run_driver "$D" --yes --to 1.8
 assert_eq "$RC" "1" "a failed deploy exits 1"
 assert_contains "$CALLS" "vps-deploy" "the failing step ran"
 assert_not_contains "$CALLS" "post-deploy-check" "no verification after the failure"
-assert_not_contains "$CALLS" "backup-to-r2" "no backup after the failure"
+assert_no_backup_upload "$CALLS" "no backup after the failure"
 assert_not_contains "$CALLS" "restore-verify" "no restore after the failure"
 assert_contains "$OUT" "stopped at 1.5" "summary names where it stopped"
 assert_contains "$OUT" "NOT RUN" "unexecuted steps are reported, not omitted"
@@ -431,6 +455,72 @@ assert_eq "$RC" "3" "aws credentials without CLOUDFLARE_ACCOUNT_ID fail prefligh
 assert_contains "$OUT" "CLOUDFLARE_ACCOUNT_ID" "the missing account id is named"
 assert_not_contains "$CALLS" "up -d postgres" "nothing ran"
 
+# ── 11b. the preflight proves the destination, not just its variables ───────
+#
+# 2026-11-20: every R2 variable was set, preflight said "rclone remote present —
+# backup will use it", the run deployed for six minutes, took a full dump and
+# died at §1.7 with `CreateBucket ... 403 AccessDenied`. Presence of a key is not
+# proof of a writable bucket. These cases pin the preflight to the proof and
+# nothing less.
+section "preflight probes the off-box destination"
+
+D="$(new_sandbox)"; touch "$D/fail-backup-check"
+run_driver "$D" --yes
+assert_eq "$RC" "3" "an unusable backup destination fails preflight"
+assert_contains "$OUT" "off-box backup destination is not usable" "the destination is named as the problem"
+assert_contains "$OUT" "does not exist in this R2 account" "the check's own cause is quoted, not guessed"
+assert_contains "$OUT" "R2_BACKUP_BUCKET" "the fix names the variable that changes the destination"
+assert_contains "$OUT" "nothing was executed" "preflight states that nothing ran"
+assert_not_contains "$CALLS" "up -d postgres" "no step ran after the destination failed"
+if printf '%s\n' "$CALLS" | grep -qE '^backup-to-r2[[:space:]]*$'; then
+  no "a full backup dump was attempted during preflight"
+else
+  ok "preflight probes the destination without taking a dump"
+fi
+
+section "a writable destination is reported as verified"
+
+D="$(new_sandbox)"
+run_driver "$D" --yes --to 1.7
+assert_eq "$RC" "0" "a writable destination passes preflight"
+assert_contains "$CALLS" "backup-to-r2 --check" "preflight ran the real check"
+assert_contains "$OUT" "off-box destination verified" "the pass is reported as a probe, not an assumption"
+assert_contains "$OUT" "write probe to the backup bucket succeeded" "the proof is stated"
+
+section "a check that never ran is not a destination verdict"
+
+# If `timeout` is missing (a stripped container image), the check exits 127 and
+# nothing has been proven about R2. The preflight must not report that as
+# "destination is not usable" — that is the same overreach as trusting env vars.
+D="$(new_sandbox)"
+cat >"$D/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+echo "timeout: command not found" >&2
+exit 127
+STUB
+chmod +x "$D/bin/timeout"
+run_driver "$D" --yes
+assert_eq "$RC" "3" "a check that could not execute fails preflight"
+assert_contains "$OUT" "could not be executed" "the failure is named as an execution problem"
+assert_not_contains "$OUT" "destination is not usable" "R2 is not blamed for a local failure"
+assert_contains "$OUT" "command not found" "the underlying reason is quoted"
+
+section "the probe is scoped to the steps that need it"
+
+D="$(new_sandbox)"; touch "$D/fail-backup-check"
+run_driver "$D" --yes --from 1.9 --to 1.9 --soak-seconds 2
+assert_eq "$RC" "0" "a range without §1.7 is not blocked by the destination"
+assert_not_contains "$CALLS" "backup-to-r2 --check" "the check is skipped when §1.7 is out of range"
+
+section "§1.7 says what failed and where to look"
+
+D="$(new_sandbox)"; touch "$D/fail-backup-to-r2"
+run_driver "$D" --yes --from 1.7 --to 1.7
+assert_eq "$RC" "1" "a failed off-box backup fails the rehearsal"
+assert_contains "$OUT" "no off-box backup exists" "the consequence is still stated"
+assert_contains "$OUT" "cause in the output above" "the message points at the cause instead of inventing one"
+assert_contains "$OUT" "backup-to-r2.sh --check" "the operator is given the command that diagnoses it"
+
 # ── 12. the preflight may only name env vars this repo actually uses ───────
 section "env names are real"
 # Both P0s in this driver came from inventing a name instead of reading the
@@ -481,7 +571,7 @@ run_driver "$D" --yes --to 1.8
 assert_eq "$RC" "1" "a browser failure fails the rehearsal"
 assert_contains "$OUT" "stopped at 1.6" "the summary names step 1.6"
 assert_contains "$OUT" "browser smoke failed" "the failure names the browser smoke"
-assert_not_contains "$CALLS" "backup-to-r2" "no backup is attempted after the smoke failed"
+assert_no_backup_upload "$CALLS" "no backup is attempted after the smoke failed"
 
 # The version guard must name the file it could not read.
 D="$(new_sandbox)"
