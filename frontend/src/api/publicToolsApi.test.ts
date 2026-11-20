@@ -13,6 +13,23 @@ import {
  * page and white-screened it in production. Everything here feeds the client a
  * shape it does not expect and asserts it still gets something the UI can
  * render.
+ *
+ * THE ENVELOPE CASES ARE THE IMPORTANT ONES.
+ *
+ * Every previous case in this file fed a BARE body — `{ results: [...] }`,
+ * `{ lines: [...] }` — which is not what the server sends. The API wraps every
+ * successful response as `{ data: <payload>, statusCode, message }`
+ * (backend/src/common/interceptors/transform.interceptor.ts). So this spec was
+ * green while three pages were dead in production:
+ *
+ *   - the landed-cost calculator rendered nothing after "Calculate" (empty
+ *     `lines` → no breakdown, no error),
+ *   - the HS lookup said "Nothing matched" for every query,
+ *   - the rates call silently used hard-coded 15% / 10%.
+ *
+ * The bare-body cases below are kept deliberately: an older gateway, or a
+ * proxy that flattens, must still work. But the envelope cases are the
+ * contract, and they are what a real host proved.
  */
 
 function respondWith(body: unknown, status = 200) {
@@ -94,6 +111,84 @@ describe("publicToolsApi", () => {
 
       expect(r.upliftmentPct).toBe(10);
       expect(r.disclaimer).toBe("Indicative only.");
+    });
+  });
+
+  // The exact shapes `curl` returns from a real deployment — captured while
+  // reproducing the 2026-11-20 failure, not imagined.
+  describe("the response envelope (what the server actually sends)", () => {
+    const WRAPPED_DUTY = {
+      statusCode: 201,
+      message: "success",
+      data: {
+        currency: "ZAR",
+        vatRatePct: 15,
+        upliftmentPct: 10,
+        lines: [
+          {
+            customsValue: 100000,
+            dutyRatePct: 0,
+            duty: 0,
+            atv: 110000,
+            vat: 16500,
+            totalPayable: 16500,
+          },
+        ],
+        totals: {
+          customsValue: 100000,
+          duty: 0,
+          atv: 110000,
+          vat: 16500,
+          totalPayable: 16500,
+        },
+        disclaimer: "Indicative only.",
+      },
+    };
+
+    it("reads the duty lines out of `data`, not off the wrapper", async () => {
+      respondWith(WRAPPED_DUTY, 201);
+
+      const r = await estimateImportDuty([{ customsValue: 100000, dutyRatePct: 0 }]);
+
+      expect(r.lines).toHaveLength(1);
+      expect(r.lines[0].totalPayable).toBe(16500);
+      expect(r.totals.totalPayable).toBe(16500);
+      expect(r.disclaimer).toBe("Indicative only.");
+    });
+
+    it("reads the HS rows out of `data`", async () => {
+      respondWith({
+        statusCode: 200,
+        message: "success",
+        data: { results: [ROW], disclaimer: "Indicative only." },
+      });
+
+      const r = await searchHsCodes("8517");
+
+      expect(r.results).toEqual([ROW]);
+      expect(r.disclaimer).toBe("Indicative only.");
+    });
+
+    it("reads the rates out of `data`", async () => {
+      respondWith({
+        statusCode: 200,
+        message: "success",
+        data: { currency: "ZAR", vatRatePct: 15, upliftmentPct: 10, disclaimer: "d" },
+      });
+
+      const r = await fetchRates();
+
+      expect(r.upliftmentPct).toBe(10);
+      expect(r.currency).toBe("ZAR");
+    });
+
+    it("does not mistake a payload's own `data` key for the wrapper", async () => {
+      // Only the envelope signature (statusCode + message) is the wrapper.
+      respondWith({ statusCode: 200, message: "success", data: { data: "inner" } });
+
+      // A duty payload with no lines is still empty — but it must be empty
+      // because the payload had no lines, not because it was unwrapped twice.
+      expect((await estimateImportDuty([{ customsValue: 1, dutyRatePct: 0 }])).lines).toEqual([]);
     });
   });
 

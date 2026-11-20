@@ -16,6 +16,7 @@ export type OwnerLoginResponse = {
 }
 
 import { FLOWOPS_API_URL } from './env'
+import { unwrapApiPayload } from './apiEnvelope'
 
 const OWNER_API_BASE = FLOWOPS_API_URL
 
@@ -56,7 +57,10 @@ export async function ownerLogin(email: string, password: string): Promise<Owner
     throw new Error(String(message))
   }
 
-  return data as OwnerLoginResponse
+  // Same envelope as the rest of the API. (No call site today — LoginPage uses
+  // api/authApi — but a helper that returns the wrapper would break whatever
+  // wired it up next, exactly as it did for the public tools.)
+  return unwrapApiPayload<OwnerLoginResponse>(data) as OwnerLoginResponse
 }
 
 export async function ownerGetMe(accessToken: string) {
@@ -78,5 +82,5 @@ export async function ownerGetMe(accessToken: string) {
     throw new Error(String(message))
   }
 
-  return data
+  return unwrapApiPayload(data)
 }
