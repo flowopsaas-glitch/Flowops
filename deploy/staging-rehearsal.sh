@@ -324,6 +324,12 @@ preflight() {
         124)
           problems+=("the off-box destination check did not finish within 45s (backup-to-r2.sh --check) — R2 may be unreachable from this host")
           ;;
+        126|127)
+          # Nothing ran, so nothing was proven about the destination. Saying
+          # "destination unusable" here would blame Cloudflare for a local
+          # problem — the exact mistake this preflight exists to stop making.
+          problems+=("backup-to-r2.sh --check could not be executed (exit ${probe_rc}): $(printf '%s\n' "$probe_out" | grep -v '^[[:space:]]*$' | head -1)")
+          ;;
         *)
           # Quote the tool's own verdict rather than inventing one: it knows
           # whether the bucket is missing, unwritable, or unreachable.

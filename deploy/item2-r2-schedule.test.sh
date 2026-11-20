@@ -243,6 +243,58 @@ printf '%s' "$BACKUP_BODY" | grep -q 'min-age' \
   && ok "retention prune runs even when the upload is skipped" \
   || no "retention prune is skipped with the upload — old objects would accumulate"
 
+# ── TEST 6 — the destination probe cannot break the schedule ────────────────
+#
+# `backup-to-r2.sh --check` proves the R2 destination by writing an object,
+# reading it back and deleting it. That probe is a file in the same bucket the
+# hourly upload validates with a strict layout rule, so the two files have to
+# agree on exactly two things:
+#
+#   1. the probe's NAME is on this runner's bucket-root allowlist, or a probe
+#      left behind by a killed check stops every hourly upload;
+#   2. the probe lives at the ROOT, never under backups/ — the prefix rule there
+#      admits only timestamped dumps, and that rule should stay absolute.
+#
+# Neither file can be exercised for real in CI (no R2 credentials, no root), so
+# this is the same shape of guard as TEST 2: it pins the contract between two
+# files that only fails in production, and only on a bad day.
+BACKUP_SCRIPT="$REPO_ROOT/deploy/backup-to-r2.sh"
+
+PROBE_NAME_DECL="$(grep -oE '^PROBE_NAME="[^"]+"' "$BACKUP_SCRIPT" | head -1)"
+if [ -n "$PROBE_NAME_DECL" ]; then
+  PROBE_NAME="${PROBE_NAME_DECL#PROBE_NAME=\"}"; PROBE_NAME="${PROBE_NAME%\"}"
+else
+  PROBE_NAME=""
+fi
+
+if [ -n "$PROBE_NAME" ]; then
+  ok "backup-to-r2.sh declares its probe name ($PROBE_NAME)"
+else
+  no "backup-to-r2.sh declares no PROBE_NAME — this test cannot pin the contract"
+fi
+
+if [ -n "$PROBE_NAME" ] && grep -qF "\"\$entry\" == \"$PROBE_NAME\"" "$RUNNER"; then
+  ok "the runner's bucket-root allowlist accepts $PROBE_NAME"
+else
+  no "a $PROBE_NAME left by a killed check would abort the hourly upload (allowlist missing it)"
+fi
+
+# Placement: the probe reference is built from BUCKET_ROOT, and BUCKET_ROOT is
+# the first segment of the upload path. If someone "simplifies" the probe to
+# sit under R2_RCLONE_PATH, this catches it before a rehearsal does.
+PROBE_REFS="$(grep -n '_flowops-probe\|PROBE_NAME' "$BACKUP_SCRIPT" | grep -v '^.*#' || true)"
+if printf '%s\n' "$PROBE_REFS" | grep -q 'R2_RCLONE_PATH}/${PROBE_NAME}'; then
+  no "the probe is written under the backups prefix, which the scheduler refuses to tolerate"
+else
+  ok "the probe is not written under the backups prefix"
+fi
+
+if grep -q 'BUCKET_ROOT="${R2_RCLONE_PATH%%/\*}"' "$BACKUP_SCRIPT"; then
+  ok "the probe's bucket root is derived from the upload path, not hardcoded"
+else
+  no "the probe location is hardcoded or derived differently from the upload path"
+fi
+
 # ── summary ─────────────────────────────────────────────────────────────────
 
 echo ""

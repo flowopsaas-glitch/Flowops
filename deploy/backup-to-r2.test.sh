@@ -105,7 +105,7 @@ case "$1" in
     # proof. They are steerable separately because they fail for different
     # reasons in R2.
     case "$2" in
-      *.flowops-probe-*)
+      *_flowops-probe.txt)
         if [ -n "${RCLONE_READBACK_ERROR:-}" ]; then
           printf 'ERROR : %s\n' "$RCLONE_READBACK_ERROR" >&2
           exit 1
@@ -122,7 +122,7 @@ case "$1" in
           exit 1
         fi
         case "$3" in
-          *.flowops-probe-*) cp "$2" "$SIDE" ;;
+          *_flowops-probe.txt) cp "$2" "$SIDE" ;;
           *) mkdir -p "$CAPTURE"; cp "$2" "$CAPTURE/$(basename "$3")" ;;
         esac
         ;;
@@ -153,7 +153,10 @@ run_backup() {
     export DUMP_FIXTURE="$d/dump.sql"
     export R2_TRANSPORT=rclone
     export R2_RCLONE_REMOTE=flowops-r2
-    export R2_RCLONE_PATH=backups
+    # Caller-overridable: the production layout is "<bucket>/backups", while most
+    # cases here only care about the filename. A hard assignment silently ignored
+    # the override and made the placement test pass for the wrong reason.
+    export R2_RCLONE_PATH="${R2_RCLONE_PATH:-backups}"
     export RETENTION_DAYS=30
     bash "$SCRIPT" >"$d/out.log" 2>&1
   )
@@ -171,7 +174,7 @@ run_check() {
     export DUMP_FIXTURE="$d/dump.sql"
     export R2_TRANSPORT=rclone
     export R2_RCLONE_REMOTE=flowops-r2
-    export R2_RCLONE_PATH=backups
+    export R2_RCLONE_PATH="${R2_RCLONE_PATH:-backups}"
     bash "$SCRIPT" --check >"$d/out.log" 2>&1
   )
   echo "$?"
@@ -309,15 +312,38 @@ grep -q "destination OK" "$d/out.log" \
   && ok "--check says the destination is writable" \
   || no "--check did not confirm the destination"
 dumped "$d" && no "--check dumped the database (it must not)" || ok "--check takes no dump"
-grep -qE '^rclone copyto .*\.flowops-probe-' "$d/stub.log" \
+grep -qE '^rclone copyto flowops-r2:[^ ]*/_flowops-probe\.txt ' "$d/stub.log"  \
   && ok "the proof is a real write probe, not a listing" \
   || no "no probe object was written"
-grep -qE '^rclone deletefile .*\.flowops-probe-' "$d/stub.log" \
+grep -qE '^rclone deletefile flowops-r2:[^ ]*/_flowops-probe\.txt' "$d/stub.log"  \
   && ok "the probe object is deleted again" \
   || no "the probe object was left in the bucket"
 [ "$(uploaded_count "$d")" -eq 0 ] \
   && ok "the probe is not counted as a backup" \
   || no "the probe was captured as an uploaded backup"
+
+section "The probe is written where the hourly scheduler tolerates it"
+
+# item2-r2-runner.sh validates the bucket layout before every upload and aborts
+# on any object under backups/ that is not a timestamped dump, and on any
+# bucket-root entry that is not `backups/` or an allowlisted probe name. A probe
+# inside the backups prefix would therefore let this check break the schedule it
+# exists to protect — and only after a killed run, i.e. never in a test that
+# watches the happy path.
+d="$(new_case)"
+rc="$(R2_RCLONE_PATH=flowops-backups/backups run_check "$d")"
+[ "$rc" -eq 0 ] || no "exited $rc: $(tail -3 "$d/out.log")"
+PROBE_CALLS="$(grep -E '_flowops-probe\.txt' "$d/stub.log")"
+case "$PROBE_CALLS" in
+  *"flowops-r2:flowops-backups/_flowops-probe.txt"*)
+    ok "the probe sits at the bucket root (real R2_RCLONE_PATH layout)" ;;
+  *) no "the probe was not written to the bucket root: $(printf '%s' "$PROBE_CALLS" | head -1)" ;;
+esac
+case "$PROBE_CALLS" in
+  *"/backups/_flowops-probe"*|*"backups/backups/_flowops-probe"*)
+    no "the probe was written under the backups/ prefix the scheduler validates" ;;
+  *) ok "the probe never touches the backups/ prefix" ;;
+esac
 
 section "A bucket that is not there is named as missing"
 
@@ -373,7 +399,7 @@ section "The probe must read back, not just write"
 d="$(new_case)"
 rc="$(run_check "$d")"
 [ "$rc" -eq 0 ] && ok "a readable bucket passes" || no "exited $rc: $(tail -3 "$d/out.log")"
-grep -qE '^rclone copyto flowops-r2:.*\.flowops-probe-[0-9]+ ' "$d/stub.log" \
+grep -qE '^rclone copyto flowops-r2:[^ ]*/_flowops-probe\.txt ' "$d/stub.log"  \
   && ok "the probe object is downloaded again" \
   || no "the probe was never read back"
 grep -q "reads back intact" "$d/out.log" \
@@ -472,6 +498,27 @@ rc="$( ( export PATH="$d/bin:$PATH"; bash "$SCRIPT" --chek >"$d/out.log" 2>&1 );
 grep -q "Unknown argument" "$d/out.log" \
   && ok "the refusal names the flag" \
   || no "the refusal was silent"
+
+section "The runbook quotes what the tool actually prints"
+
+# VPS-RUNBOOK's verdict table tells an operator to search the log for a string.
+# A table that quotes a message the script no longer emits is worse than no
+# table: it sends someone looking for a line that can never appear. Both
+# directions are pinned here.
+RUNBOOK="$REPO_ROOT/deploy/VPS-RUNBOOK.md"
+for verdict in \
+  "is not in this account" \
+  "does not exist in this R2 account" \
+  "cannot write to bucket" \
+  "could not be read back intact" \
+  "the R2 endpoint is unreachable from this host" ; do
+  grep -qF "$verdict" "$SCRIPT" \
+    && ok "the script prints: $verdict" \
+    || no "the runbook documents a verdict the script cannot print: $verdict"
+  grep -qF "$verdict" "$RUNBOOK" \
+    && ok "the runbook quotes it: $verdict" \
+    || no "the script prints a verdict the runbook does not document: $verdict"
+done
 
 # ── 5. the script itself ────────────────────────────────────────────────────
 

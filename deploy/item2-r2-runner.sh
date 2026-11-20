@@ -147,11 +147,21 @@ preflight_r2() {
 
   # Dedicated bucket: allow only our backups/ prefix, and only our timestamped
   # SQL dumps under it. This prevents writes/pruning in an unexpected layout.
+  #
+  # `_flowops-probe.txt` is ours too: `deploy/backup-to-r2.sh --check` writes it
+  # at the bucket root, reads it back and deletes it to prove the destination
+  # before a rehearsal dumps anything. It must be tolerated here because a probe
+  # that outlived a killed check would otherwise abort the hourly upload — the
+  # diagnostic would stop the backup it was diagnosing. The name is deliberately
+  # fixed (not PID-suffixed) so leftovers cannot accumulate, and it lives at the
+  # ROOT, never under backups/ — the prefix rule below stays absolute.
+  # deploy/item2-r2-schedule.test.sh pins this name to the script that writes it.
   root_entries="$(RCLONE_CONFIG="$RCLONE_CONFIG_PATH" RCLONE_S3_NO_CHECK_BUCKET=true "$RCLONE_BIN" lsf --max-depth 1 "${R2_REMOTE}:${R2_BUCKET}" 2>/dev/null)" || \
     die "cannot inspect R2 bucket root."
   while IFS= read -r entry; do
     [[ -z "$entry" ]] && continue
-    [[ "$entry" == "${R2_PREFIX}/" || "$entry" == "_probe.txt" || "$entry" == "_probe2.txt" || "$entry" == "_probe-nc.txt" ]] || \
+    [[ "$entry" == "${R2_PREFIX}/" || "$entry" == "_probe.txt" || "$entry" == "_probe2.txt" \
+       || "$entry" == "_probe-nc.txt" || "$entry" == "_flowops-probe.txt" ]] || \
       die "unexpected R2 bucket-root entry '${entry}'; no writes made."
   done <<< "$root_entries"
   if [[ "$root_entries" == *"${R2_PREFIX}/"* ]]; then

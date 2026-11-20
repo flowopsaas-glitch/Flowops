@@ -487,6 +487,24 @@ assert_contains "$CALLS" "backup-to-r2 --check" "preflight ran the real check"
 assert_contains "$OUT" "off-box destination verified" "the pass is reported as a probe, not an assumption"
 assert_contains "$OUT" "write probe to the backup bucket succeeded" "the proof is stated"
 
+section "a check that never ran is not a destination verdict"
+
+# If `timeout` is missing (a stripped container image), the check exits 127 and
+# nothing has been proven about R2. The preflight must not report that as
+# "destination is not usable" — that is the same overreach as trusting env vars.
+D="$(new_sandbox)"
+cat >"$D/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+echo "timeout: command not found" >&2
+exit 127
+STUB
+chmod +x "$D/bin/timeout"
+run_driver "$D" --yes
+assert_eq "$RC" "3" "a check that could not execute fails preflight"
+assert_contains "$OUT" "could not be executed" "the failure is named as an execution problem"
+assert_not_contains "$OUT" "destination is not usable" "R2 is not blamed for a local failure"
+assert_contains "$OUT" "command not found" "the underlying reason is quoted"
+
 section "the probe is scoped to the steps that need it"
 
 D="$(new_sandbox)"; touch "$D/fail-backup-check"

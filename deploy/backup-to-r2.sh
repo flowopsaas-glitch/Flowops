@@ -197,12 +197,38 @@ diagnose_destination_error() {
   return "$DEST_UNUSABLE"
 }
 
+# ── Where the probe lives ────────────────────────────────────────────────────
+# At the ROOT of the backup bucket, under a fixed name — deliberately NOT under
+# the backups/ prefix.
+#
+# The hourly scheduler (item2-r2-runner.sh) validates the bucket layout before
+# it writes anything: any object under backups/ that is not a timestamped
+# `flowops_YYYYMMDD_HHMMSS.sql.gz` makes it abort. A probe left behind by a
+# killed run (Ctrl-C, a 45s timeout, a dropped connection between write and
+# delete) would therefore stop the off-box backup — the check would break the
+# very thing it exists to protect. At the root, with a name that scheduler
+# explicitly allows, a leftover is inert.
+#
+# The fixed name is also what keeps probes from accumulating. Its cost is that
+# two checks running at the same second can overwrite each other and see a byte
+# mismatch; the message says exactly that, and a re-run settles it. That is a
+# smaller failure than silently poisoning the scheduler.
+#
+# The name is pinned against item2-r2-runner.sh's root allowlist by
+# deploy/item2-r2-schedule.test.sh — renaming it in one file fails the suite.
+PROBE_NAME="_flowops-probe.txt"
+# The bucket the uploads land in: the first segment of R2_RCLONE_PATH (which
+# defaults to "<bucket>/backups"), falling back to R2_BUCKET when the path is a
+# single segment because the remote root already is the bucket.
+BUCKET_ROOT="${R2_RCLONE_PATH%%/*}"
+[ -n "$BUCKET_ROOT" ] || BUCKET_ROOT="$R2_BUCKET"
+
 check_destination() {
-  local probe_file probe_key err buckets found
-  probe_key="${R2_RCLONE_PATH}/.flowops-probe-$$"
+  local probe_file err buckets found probe_ref
 
   case "$R2_TRANSPORT" in
     rclone)
+      probe_ref="${R2_RCLONE_REMOTE}:${BUCKET_ROOT}/${PROBE_NAME}"
       # Which config, and whose? The rehearsal runs as whoever invoked it, and an
       # rclone remote of the same name under a different home directory can hold
       # a token for a different bucket — the shape that makes the same bucket
@@ -239,15 +265,15 @@ check_destination() {
       local probe_file readback_file
       probe_file="$(mktemp)"
       readback_file="$(mktemp)"
-      printf 'flowops destination probe %s\n' "$probe_key" >"$probe_file"
-      if err="$(rclone copyto "$probe_file" "${R2_RCLONE_REMOTE}:${probe_key}" \
+      printf 'flowops destination probe %s\n' "$probe_ref" >"$probe_file"
+      if err="$(rclone copyto "$probe_file" "$probe_ref" \
                  --s3-no-check-bucket --retries 1 2>&1)"; then
         # Read it back, byte for byte. §1.8 restores from R2 and a bucket that
         # accepts writes but refuses reads (or silently returns something else)
         # is not a backup destination. This is the same round trip the installed
         # scheduler (item2-r2-runner.sh) performs after every upload.
         err=""
-        if ! err="$(rclone copyto "${R2_RCLONE_REMOTE}:${probe_key}" "$readback_file" \
+        if ! err="$(rclone copyto "$probe_ref" "$readback_file" \
                       --s3-no-check-bucket --retries 1 2>&1)" \
            || ! cmp -s "$probe_file" "$readback_file"; then
           rm -f "$probe_file" "$readback_file"
@@ -259,26 +285,27 @@ check_destination() {
         fi
         rm -f "$probe_file" "$readback_file"
         # Leave nothing behind in the bucket: a probe object is not a backup.
-        rclone deletefile "${R2_RCLONE_REMOTE}:${probe_key}" --s3-no-check-bucket >/dev/null 2>&1 \
-          || log "note: probe object ${probe_key} could not be deleted — remove it by hand"
-        log "destination OK: ${R2_RCLONE_REMOTE}:${R2_RCLONE_PATH}/ accepts writes and reads back intact"
+        rclone deletefile "$probe_ref" --s3-no-check-bucket >/dev/null 2>&1 \
+          || log "note: probe object ${probe_ref} could not be deleted — it is harmless, and the hourly scheduler tolerates it"
+        log "destination OK: ${R2_RCLONE_REMOTE}:${BUCKET_ROOT}/ accepts writes and reads back intact"
         return 0
       fi
       rm -f "$probe_file" "$readback_file"
       # `|| true` so the diagnosis prints in full and the verdict is returned
       # explicitly, rather than the exit status short-circuiting under `set -e`.
-      diagnose_destination_error "$err" "$R2_BUCKET" "${R2_RCLONE_REMOTE}:${R2_RCLONE_PATH}/" || true
+      diagnose_destination_error "$err" "$R2_BUCKET" "${probe_ref}" || true
       return "$DEST_UNUSABLE"
       ;;
     aws)
       local probe_file readback_file
       probe_file="$(mktemp)"
       readback_file="$(mktemp)"
-      printf 'flowops destination probe %s\n' "$probe_key" >"$probe_file"
-      if err="$(aws s3 cp "$probe_file" "s3://${R2_BUCKET}/${probe_key}" \
+      probe_ref="s3://${R2_BUCKET}/${PROBE_NAME}"
+      printf 'flowops destination probe %s\n' "$probe_ref" >"$probe_file"
+      if err="$(aws s3 cp "$probe_file" "$probe_ref" \
                  --endpoint-url "$R2_ENDPOINT" --only-show-errors 2>&1)"; then
         err=""
-        if ! err="$(aws s3 cp "s3://${R2_BUCKET}/${probe_key}" "$readback_file" \
+        if ! err="$(aws s3 cp "$probe_ref" "$readback_file" \
                       --endpoint-url "$R2_ENDPOINT" --only-show-errors 2>&1)" \
            || ! cmp -s "$probe_file" "$readback_file"; then
           rm -f "$probe_file" "$readback_file"
@@ -288,9 +315,9 @@ check_destination() {
           return "$DEST_UNUSABLE"
         fi
         rm -f "$probe_file" "$readback_file"
-        aws s3 rm "s3://${R2_BUCKET}/${probe_key}" --endpoint-url "$R2_ENDPOINT" \
+        aws s3 rm "$probe_ref" --endpoint-url "$R2_ENDPOINT" \
           --only-show-errors >/dev/null 2>&1 \
-          || log "note: probe object ${probe_key} could not be deleted — remove it by hand"
+          || log "note: probe object ${probe_ref} could not be deleted — it is harmless, and the hourly scheduler tolerates it"
         log "destination OK: s3://${R2_BUCKET}/ (${R2_ENDPOINT}) accepts writes and reads back intact"
         return 0
       fi
