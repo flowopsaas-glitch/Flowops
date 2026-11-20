@@ -257,9 +257,21 @@ case "\$*" in
     # pass while pointed at /api/v1/health — which is the bug this suite catches.
     [ -f "$d/logs-silent" ] || printf '{\"reqId\":\"rid-rates\"}\n'
     exit 0 ;;
-  *" ps "*)
-    # docker compose ps <service>: a header row and one row per container.
-    printf 'NAME                SERVICE   STATUS\nflowops-%s   %s   running\n' "\${*: -1}" "\${*: -1}"
+  *" ps"*)
+    # docker compose ps: the whole project. Without --all compose shows only
+    # running containers, so an exited one disappears — which is precisely how
+    # "the container died at startup" gets reported as "nothing is running".
+    show_all=false
+    case "\$*" in *--all*) show_all=true ;; esac
+    printf 'NAME                    SERVICE          STATUS\n'
+    printf 'flowops-api-1           api              running\n'
+    if [ -f "$d/ps-prom-exited" ]; then
+      [ "\$show_all" = true ] && printf 'flowops-prometheus      prometheus       Exited (1) 4 minutes ago\n'
+    else
+      printf 'flowops-prometheus      prometheus       running\n'
+    fi
+    printf 'flowops-jaeger          jaeger           running\n'
+    printf 'flowops-otel-collector  otel-collector   running\n'
     exit 0 ;;
 esac
 case "\$1" in
@@ -614,12 +626,19 @@ run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://pr
 assert_eq "$RC" "1" "an unreachable Prometheus fails the step"
 assert_contains "$OUT" "Prometheus is not answering at http://prom.test" "the endpoint that is down is named"
 assert_contains "$OUT" "nothing about metrics can be concluded" "the limit of the evidence is stated"
-assert_contains "$OUT" "compose ps prometheus:" "the container's own state is printed"
+assert_contains "$OUT" "prometheus: flowops-prometheus" "the container's own state is printed"
 assert_contains "$OUT" "Failed to connect" "curl's words are quoted, not paraphrased"
 # The old, misleading verdicts must be gone: with the process down, "scrape
 # target missing" and "rules not loaded" are assertions about nothing.
 assert_not_contains "$OUT" "does not report the API as up" "no scrape verdict is issued for a dead process"
 assert_not_contains "$OUT" "no FlowOps alert rules loaded" "no rule verdict is issued for a dead process"
+
+# The exact 2026-11-20 shape: not listening, and the container is there but dead.
+# `ps` (without --all) would have hidden it and answered "nothing running".
+D="$(new_sandbox)"; touch "$D/prom-down" "$D/ps-prom-exited"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_eq "$RC" "1" "a dead container is not a pass"
+assert_contains "$OUT" "Exited (1)" "the exit status is shown, not hidden by a running-only view"
 
 section "§1.10 still diagnoses a live Prometheus with a bad scrape target"
 
@@ -644,7 +663,7 @@ D="$(new_sandbox)"; touch "$D/jaeger-down"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
 assert_eq "$RC" "1" "an unreachable Jaeger fails the step"
 assert_contains "$OUT" "Jaeger is not answering at http://jaeger.test" "the dead UI is named as dead"
-assert_contains "$OUT" "compose ps jaeger:" "the container state is printed"
+assert_contains "$OUT" "jaeger: flowops-jaeger" "the container state is printed"
 
 D="$(new_sandbox)"; touch "$D/jaeger-empty"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test

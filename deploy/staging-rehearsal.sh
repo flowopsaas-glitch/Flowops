@@ -126,11 +126,17 @@ request_id_of() {
 # the container had never started. A verdict about scraping, when the process is
 # not running, sends them to the wrong file. The container's own state is the
 # next thing anyone needs.
+#
+# `ps --all` project-wide, not `ps <service>`: $COMPOSE names the base and the
+# VPS overlay only, so the observability services are not in the config it loads
+# and `ps prometheus` would answer "no such service" — a wrong answer to a real
+# question. The project is the same either way, and --all also shows a container
+# that exited instead of vanishing it.
 obs_state() {
   local svc row
   for svc in "$@"; do
-    row="$($COMPOSE ps "$svc" 2>/dev/null | sed -n '2p')"
-    info "  compose ps ${svc}: ${row:-<not created>}"
+    row="$($COMPOSE ps --all 2>/dev/null | grep -i -- "$svc" | head -1)"
+    info "  ${svc}: ${row:-no container in this compose project}"
   done
 }
 
