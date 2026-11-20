@@ -54,6 +54,32 @@
 #   install -o root -g root -m 0750 deploy/item2-r2-runner.sh /usr/local/bin/flowops-backup-r2
 # See deploy/VPS-RUNBOOK.md for the schedule and the verification steps.
 #
+#   ./deploy/backup-to-r2.sh --check      # is the destination actually usable?
+#
+# --check dumps NOTHING and needs no database. It answers the one question the
+# env vars cannot: can these credentials write an object to this bucket and read
+# it back, right now?
+#
+# WHY IT EXISTS. On 2026-11-20 the rehearsal reached §1.7 and died with
+#
+#   ERROR : ... Failed to copy: failed to prepare upload: operation error S3:
+#           CreateBucket, https response error StatusCode: 403 ... AccessDenied
+#
+# "CreateBucket" is rclone guessing: its S3 backend asks whether the bucket
+# exists, and when the credentials cannot see it (an R2 token is scoped to
+# specific buckets at creation) rclone assumes it does not and tries to create
+# it. R2's S3 API can never create a bucket, so that attempt is always a 403 —
+# and the message points at credentials rather than at the real fix, which is
+# "the bucket does not exist, or this token is scoped to a different one".
+#
+# The rehearsal had already claimed a destination was configured: it checked
+# that env vars were non-empty. Presence of a key is not proof of a writable
+# bucket, and finding that out after a six-minute deploy is a design defect, so
+# the rehearsal's preflight now runs this check before step 1.0.
+#
+# Exit codes: 0 ok · 1 usage/environment error · 2 destination unusable
+#             (the reason and the fix are printed).
+#
 # CONFIG knobs (all optional):
 #   R2_BACKUP_BUCKET   — bucket name (default: flowops-backups)
 #   R2_RCLONE_REMOTE   — rclone remote name (auto-picked when only one exists)
@@ -66,6 +92,18 @@ set -euo pipefail
 
 log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"; }
 die() { log "ERROR: $*"; exit 1; }
+DEST_UNUSABLE=2
+
+usage() { sed -n '2,/^set -euo/{/^set -euo/d;p}' "$0"; }
+
+CHECK_ONLY=false
+for arg in "$@"; do
+  case "$arg" in
+    --check) CHECK_ONLY=true ;;
+    --help|-h) usage; exit 0 ;;
+    *) printf 'Unknown argument: %s (supported: --check)\n' "$arg" >&2; exit 1 ;;
+  esac
+done
 
 # ── Config (override via environment) ────────────────────────────────────────
 PG_CONTAINER="${PG_CONTAINER:-flowops-postgres-1}"
@@ -115,6 +153,164 @@ case "$R2_TRANSPORT" in
     die "unknown R2_TRANSPORT='${R2_TRANSPORT}' (use: aws, rclone, or auto)"
     ;;
 esac
+
+# ── Destination check (also run on its own with --check) ─────────────────────
+#
+# One question: can these credentials write an object here and read it back,
+# now? Everything below is best-effort diagnosis around one real round trip —
+# listing, error codes and bucket names are hints that turn a raw S3 error into
+# an instruction.
+#
+# `--s3-no-check-bucket` on every rclone call is load-bearing: without it,
+# rclone asks whether the bucket exists and, when the token cannot see it,
+# assumes it does not and attempts CreateBucket — which R2's S3 API always
+# rejects with 403, producing an error that blames credentials when the truth
+# is "wrong or missing bucket". The probe is the check; creation is never ours.
+
+diagnose_destination_error() {
+  local err="$1" bucket="$2" target="$3"
+  case "$err" in
+    *NoSuchBucket*|*"404"*|*CreateBucket*)
+      log "  CAUSE: bucket '${bucket}' does not exist in this R2 account (or is not visible to these credentials)."
+      log "  FIX:   Create it — Cloudflare dashboard → R2 → Create bucket → name it '${bucket}' —"
+      log "         or point R2_BACKUP_BUCKET at a bucket that already exists."
+      ;;
+    *AccessDenied*|*"403"*|*Forbidden*)
+      log "  CAUSE: these credentials cannot write to bucket '${bucket}'."
+      log "         An R2 API token is scoped to specific buckets when it is created,"
+      log "         so a token for another bucket sees this one as missing or forbidden."
+      log "  FIX:   Create/rotate a token with Object Read & Write on '${bucket}', or set"
+      log "         R2_BACKUP_BUCKET to a bucket this token already owns."
+      ;;
+    *"Could not resolve host"*|*"no such host"*|*timeout*|*"connection refused"*)
+      log "  CAUSE: the R2 endpoint is unreachable from this host (DNS, egress or proxy)."
+      log "  FIX:   Check outbound HTTPS and DNS, then re-run: $0 --check"
+      ;;
+    *)
+      log "  CAUSE: the write probe failed and the error did not match a known shape."
+      log "  RAW:   ${err}"
+      ;;
+  esac
+  # No claim about the bucket's state: a probe that was refused wrote nothing,
+  # but a probe that succeeded and then failed to delete did leave an object.
+  log "  Probe target: ${target} — no dump was taken."
+  return "$DEST_UNUSABLE"
+}
+
+check_destination() {
+  local probe_file probe_key err buckets found
+  probe_key="${R2_RCLONE_PATH}/.flowops-probe-$$"
+
+  case "$R2_TRANSPORT" in
+    rclone)
+      # Which config, and whose? The rehearsal runs as whoever invoked it, and an
+      # rclone remote of the same name under a different home directory can hold
+      # a token for a different bucket — the shape that makes the same bucket
+      # look present to cron (as root) and missing to an operator (as themselves).
+      log "rclone config: $(rclone config file 2>/dev/null | tail -1) (running as $(id -un 2>/dev/null || echo unknown))"
+      # Hints only: a bucket-scoped token legitimately cannot list buckets, so a
+      # failed list proves nothing and must not become a verdict.
+      if buckets="$(rclone lsd "${R2_RCLONE_REMOTE}:" 2>&1)"; then
+        # `rclone lsd` rows are "-1 <date> <time> -1 <name>"; the name is the
+        # last field, not the fourth (that one is the object count).
+        found="no"
+        while IFS= read -r name; do
+          if [ "$name" = "$R2_BUCKET" ]; then found="yes"; fi
+        done < <(printf '%s\n' "$buckets" | awk 'NF {print $NF}')
+        if [ "$found" = "no" ]; then
+          log "ERROR: bucket '${R2_BUCKET}' is not in this account (the token can list buckets, and it is not there)."
+          log "  CAUSE: this token sees: $(printf '%s\n' "$buckets" | awk 'NF {print $NF}' | tr '\n' ' ')"
+          log "  FIX:   Cloudflare dashboard → R2 → Create bucket → '${R2_BUCKET}', or set R2_BACKUP_BUCKET"
+          log "         to one of the buckets listed above."
+          return "$DEST_UNUSABLE"
+        fi
+        log "bucket '${R2_BUCKET}' exists"
+      else
+        case "$buckets" in
+          *AccessDenied*|*403*|*Forbidden*)
+            log "note: this token cannot list buckets — normal for a bucket-scoped R2 token; probing '${R2_BUCKET}' directly"
+            ;;
+          *)
+            log "note: bucket listing unavailable; probing '${R2_BUCKET}' directly"
+            ;;
+        esac
+      fi
+
+      local probe_file readback_file
+      probe_file="$(mktemp)"
+      readback_file="$(mktemp)"
+      printf 'flowops destination probe %s\n' "$probe_key" >"$probe_file"
+      if err="$(rclone copyto "$probe_file" "${R2_RCLONE_REMOTE}:${probe_key}" \
+                 --s3-no-check-bucket --retries 1 2>&1)"; then
+        # Read it back, byte for byte. §1.8 restores from R2 and a bucket that
+        # accepts writes but refuses reads (or silently returns something else)
+        # is not a backup destination. This is the same round trip the installed
+        # scheduler (item2-r2-runner.sh) performs after every upload.
+        err=""
+        if ! err="$(rclone copyto "${R2_RCLONE_REMOTE}:${probe_key}" "$readback_file" \
+                      --s3-no-check-bucket --retries 1 2>&1)" \
+           || ! cmp -s "$probe_file" "$readback_file"; then
+          rm -f "$probe_file" "$readback_file"
+          log "ERROR: the probe uploaded to '${R2_BUCKET}' but could not be read back intact."
+          log "  CAUSE: ${err:-the bytes read back differ from the bytes written}"
+          log "  FIX:   this token needs Object Read & Write on '${R2_BUCKET}' — write-only is not a backup."
+          log "         (a restore in §1.8 would fail here, not at 3am.)"
+          return "$DEST_UNUSABLE"
+        fi
+        rm -f "$probe_file" "$readback_file"
+        # Leave nothing behind in the bucket: a probe object is not a backup.
+        rclone deletefile "${R2_RCLONE_REMOTE}:${probe_key}" --s3-no-check-bucket >/dev/null 2>&1 \
+          || log "note: probe object ${probe_key} could not be deleted — remove it by hand"
+        log "destination OK: ${R2_RCLONE_REMOTE}:${R2_RCLONE_PATH}/ accepts writes and reads back intact"
+        return 0
+      fi
+      rm -f "$probe_file" "$readback_file"
+      # `|| true` so the diagnosis prints in full and the verdict is returned
+      # explicitly, rather than the exit status short-circuiting under `set -e`.
+      diagnose_destination_error "$err" "$R2_BUCKET" "${R2_RCLONE_REMOTE}:${R2_RCLONE_PATH}/" || true
+      return "$DEST_UNUSABLE"
+      ;;
+    aws)
+      local probe_file readback_file
+      probe_file="$(mktemp)"
+      readback_file="$(mktemp)"
+      printf 'flowops destination probe %s\n' "$probe_key" >"$probe_file"
+      if err="$(aws s3 cp "$probe_file" "s3://${R2_BUCKET}/${probe_key}" \
+                 --endpoint-url "$R2_ENDPOINT" --only-show-errors 2>&1)"; then
+        err=""
+        if ! err="$(aws s3 cp "s3://${R2_BUCKET}/${probe_key}" "$readback_file" \
+                      --endpoint-url "$R2_ENDPOINT" --only-show-errors 2>&1)" \
+           || ! cmp -s "$probe_file" "$readback_file"; then
+          rm -f "$probe_file" "$readback_file"
+          log "ERROR: the probe uploaded to '${R2_BUCKET}' but could not be read back intact."
+          log "  CAUSE: ${err:-the bytes read back differ from the bytes written}"
+          log "  FIX:   this token needs Object Read & Write on '${R2_BUCKET}' — write-only is not a backup."
+          return "$DEST_UNUSABLE"
+        fi
+        rm -f "$probe_file" "$readback_file"
+        aws s3 rm "s3://${R2_BUCKET}/${probe_key}" --endpoint-url "$R2_ENDPOINT" \
+          --only-show-errors >/dev/null 2>&1 \
+          || log "note: probe object ${probe_key} could not be deleted — remove it by hand"
+        log "destination OK: s3://${R2_BUCKET}/ (${R2_ENDPOINT}) accepts writes and reads back intact"
+        return 0
+      fi
+      rm -f "$probe_file" "$readback_file"
+      diagnose_destination_error "$err" "$R2_BUCKET" "s3://${R2_BUCKET}/ (${R2_ENDPOINT})" || true
+      return "$DEST_UNUSABLE"
+      ;;
+  esac
+}
+
+if $CHECK_ONLY; then
+  log "Checking the off-box destination (no dump, no database) ..."
+  log "bucket: ${R2_BUCKET} (${R2_TRANSPORT} transport)"
+  check_destination || exit "$DEST_UNUSABLE"
+  exit 0
+fi
+
+# The upload path checks first, so a missing bucket is reported as a missing
+# bucket instead of as a failed copy halfway through.
+check_destination || exit "$DEST_UNUSABLE"
 
 STAMP="$(date +%Y%m%d_%H%M%S)"
 YEAR="$(date +%Y)"; MONTH="$(date +%m)"
@@ -173,7 +369,8 @@ case "$R2_TRANSPORT" in
   rclone)
     log "  -> ${R2_RCLONE_REMOTE}:${R2_RCLONE_PATH}/${YEAR}/${MONTH}/flowops_${STAMP}.sql.gz"
     rclone copyto "$LOCAL_FILE" \
-      "${R2_RCLONE_REMOTE}:${R2_RCLONE_PATH}/${YEAR}/${MONTH}/flowops_${STAMP}.sql.gz"
+      "${R2_RCLONE_REMOTE}:${R2_RCLONE_PATH}/${YEAR}/${MONTH}/flowops_${STAMP}.sql.gz" \
+      --s3-no-check-bucket
     ;;
 esac
 log "Upload complete."

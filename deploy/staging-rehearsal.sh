@@ -270,7 +270,7 @@ preflight() {
     # and backup-to-r2.sh reads R2_BACKUP_BUCKET or CLOUDFLARE_R2_BUCKET_NAME.
     # An earlier version of this check looked for CLOUDFLARE_R2_BUCKET, which
     # exists nowhere — a correctly configured host failed preflight.
-    local r2a r2s r2acct r2b
+    local r2a r2s r2acct r2b dest_declared=false
     r2a="$(env_val CLOUDFLARE_R2_ACCESS_KEY_ID)"
     r2s="$(env_val CLOUDFLARE_R2_SECRET_ACCESS_KEY)"
     r2acct="$(env_val CLOUDFLARE_ACCOUNT_ID)"
@@ -279,6 +279,7 @@ preflight() {
     [ -n "$r2b" ] || r2b="$(env_val CLOUDFLARE_R2_BUCKET)"
 
     if [ -n "$r2a" ] && [ -n "$r2s" ]; then
+      dest_declared=true
       if [ -z "$r2acct" ]; then
         problems+=("CLOUDFLARE_ACCOUNT_ID is blank — the aws transport cannot address R2 without it (backup-to-r2.sh step 1.7)")
       fi
@@ -287,9 +288,55 @@ preflight() {
           info "backups will use bucket '${r2b}' — set R2_BACKUP_BUCKET to separate backups from waybill uploads" ;;
       esac
     elif command -v rclone >/dev/null 2>&1 && rclone listremotes 2>/dev/null | grep -q .; then
-      info "no R2 credentials in .env; rclone remote present — backup will use it"
+      dest_declared=true
+      info "no R2 credentials in .env; using the rclone remote already configured on this host"
     else
       problems+=("no off-box backup destination: set CLOUDFLARE_R2_ACCESS_KEY_ID + _SECRET_ACCESS_KEY + CLOUDFLARE_ACCOUNT_ID, set R2_TRANSPORT=rclone with a configured remote, or configure rclone (steps 1.7–1.8)")
+    fi
+
+    # A declared destination is not a working one, and this preflight used to
+    # treat the two as the same thing. On 2026-11-20 every variable was set, the
+    # preflight passed, the run deployed for six minutes, took a full dump, and
+    # then §1.7 died with:
+    #
+    #   Failed to copy: failed to prepare upload: operation error S3:
+    #   CreateBucket, ... StatusCode: 403 ... AccessDenied
+    #
+    # The bucket was not there for these credentials. `backup-to-r2.sh --check`
+    # performs the one proof that matters — write a probe object, read it back
+    # byte for byte, delete it —
+    # and needs no database, so it costs seconds here instead of an hour later.
+    # It is skipped when the selected range does not include §1.7, so a targeted
+    # re-run of, say, the soak is not blocked by an unrelated destination.
+    if [ "$dest_declared" = true ] && in_range "1.7"; then
+      local probe_out="" probe_rc=0 cause="" ln
+      if [ ! -x "$SCRIPT_DIR/backup-to-r2.sh" ]; then
+        problems+=("$SCRIPT_DIR/backup-to-r2.sh is missing or not executable — §1.7 cannot run at all")
+        probe_rc=skip
+      else
+        probe_out="$(timeout 45 "$SCRIPT_DIR/backup-to-r2.sh" --check 2>&1)" || probe_rc=$?
+      fi
+      case "$probe_rc" in
+        skip) : ;;
+        0)
+          info "off-box destination verified: a write probe to the backup bucket succeeded"
+          ;;
+        124)
+          problems+=("the off-box destination check did not finish within 45s (backup-to-r2.sh --check) — R2 may be unreachable from this host")
+          ;;
+        *)
+          # Quote the tool's own verdict rather than inventing one: it knows
+          # whether the bucket is missing, unwritable, or unreachable.
+          while IFS= read -r ln; do
+            case "$ln" in
+              *"CAUSE:"*|*"FIX:"*|*"ERROR:"*)
+                cause="${cause}${cause:+ | }$(printf '%s' "$ln" | sed 's/^ *//')" ;;
+            esac
+          done <<<"$probe_out"
+          [ -n "$cause" ] || cause="$(printf '%s\n' "$probe_out" | grep -v '^[[:space:]]*$' | tail -3 | tr '\n' ' ')"
+          problems+=("off-box backup destination is not usable, so §1.7 would fail after a full dump: ${cause}")
+          ;;
+      esac
     fi
   fi
 
@@ -491,7 +538,14 @@ step_e2e() {
 
 # ── 1.7 off-box backup ───────────────────────────────────────────────────────
 step_backup() {
-  run "$SCRIPT_DIR/backup-to-r2.sh" || { bad "backup-to-r2.sh failed — no off-box backup exists"; return 1; }
+  # The old message here was "no off-box backup exists" — a consequence, not a
+  # cause, and it pointed nowhere. The script now prints its own verdict; this
+  # line repeats where to look rather than guessing what happened.
+  run "$SCRIPT_DIR/backup-to-r2.sh" || {
+    bad "backup-to-r2.sh failed — no off-box backup exists (cause in the output above)"
+    bad "diagnose with: $SCRIPT_DIR/backup-to-r2.sh --check"
+    return 1
+  }
   ok "fresh dump verified and uploaded off-box"
 }
 

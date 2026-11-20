@@ -468,6 +468,44 @@ uses `awscli` with `.env` credentials. Do not install it alongside the
 `item2-r2-runner.sh` cron lines — the runner preflight aborts if unmarked
 FlowOps backup jobs already exist in root's crontab.
 
+**`backup-to-r2.sh --check` proves the destination before anything else runs.**
+It takes no dump and needs no database: it writes a small probe object, reads it
+back byte for byte, and deletes it. It exits `0` when that round trip works and
+`2` when it does not, printing the cause and the fix. §1.7 of the rehearsal runs
+it during preflight, so an unusable bucket is caught in seconds instead of after
+a six-minute deploy and a full dump.
+
+Use it whenever a backup fails, and before any rehearsal on a new host:
+
+```
+sudo ./deploy/backup-to-r2.sh --check
+```
+
+**Reading the 2026-11-20 failure.** §1.7 died with
+
+```
+Failed to copy: failed to prepare upload: operation error S3: CreateBucket,
+https response error StatusCode: 403 ... AccessDenied
+```
+
+`CreateBucket` does not mean "not allowed to back up". rclone asks whether the
+bucket exists, and when these credentials cannot see it, it assumes the bucket is
+absent and tries to create it — which R2's S3 API never permits. So a 403 there
+means one of:
+
+| `--check` says | What it means | Fix |
+| --- | --- | --- |
+| `bucket 'X' is not in this account` and lists what the token can see | The token works; `X` is not one of its buckets | Create `X`, or set `R2_BACKUP_BUCKET` to a listed bucket |
+| `does not exist in this R2 account` (listing was refused) | Bucket-scoped token, wrong bucket, or typo | Point `R2_BACKUP_BUCKET` at the real bucket name; create it if it is genuinely absent |
+| `cannot write to bucket 'X'` | Token scoped to other buckets | Rotate a token with Object Read & Write on `X` |
+| `could not be read back intact` | Writes allowed, reads denied or altered | Same token fix — a write-only bucket cannot restore |
+| `is unreachable` | DNS/egress | Fix outbound HTTPS from the host |
+
+The check also prints `rclone config:` — the config path and the user it ran as.
+Cron runs as root (`/root/.config/rclone/rclone.conf`); a rehearsal run as another
+user reads **that user's** config, which can name a remote `flowops-r2` pointing
+at a different bucket. If the two disagree, run the rehearsal with `sudo`.
+
 ### D. Disk self-healing — `deploy/disk-guard.sh`
 
 A full disk stops Postgres writes = total outage. This prunes dangling Docker
