@@ -450,8 +450,15 @@ assert_contains "$(cat "$D/report.md" 2>/dev/null || true)" "memory NOT measured
 # reported "passed 0 · failed 0 · not run 0 / Rehearsal passed — 0 step(s)
 # executed". A rehearsal that proved nothing, described as a pass.
 #
-# The body below is injected into a copy of the driver, because the defect is a
-# property of the loop, not of any one step.
+# The injection below still changes one copy of the driver, because the defect is
+# a property of the loop rather than of any one step — but it targets the
+# invariant the guard enforces (records against the plan) and not the
+# bash-version-specific abort that first exposed it: whether a runtime bad
+# substitution abandons the enclosing `for` loop differs between bash 5.1 and
+# 5.2, so reproducing THAT here would be a test that passes on one runner and
+# fails on another. `record` is neutered instead: every planned step runs and
+# none is recorded, which is the condition the guard exists for, however it
+# arises.
 section "a step that dies without a result is not counted as a pass"
 
 D="$(new_sandbox)"
@@ -459,9 +466,9 @@ python3 - "$D/repo/deploy/staging-rehearsal.sh" <<'PYEOF'
 import sys
 path = sys.argv[1]
 src = open(path, encoding='utf-8').read()
-# The exact shape: a newline inside a parameter expansion.
-broken = '  local detail="$(date -u) HTTP ${code:-000} ${\n    err:-none\n  }"\n'
-src = src.replace('step_soak() {\n', 'step_soak() {\n' + broken, 1)
+needle = 'record() {'
+assert src.count(needle) == 1, 'record() definition moved — update this injection'
+src = src.replace(needle, 'record() { return 0;', 1)
 open(path, 'w', encoding='utf-8').write(src)
 PYEOF
 run_driver "$D" --yes --from 1.9 --to 1.9 --soak-seconds 2
