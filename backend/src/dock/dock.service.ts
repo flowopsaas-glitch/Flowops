@@ -72,6 +72,12 @@ export class DockService {
     companyId: string,
     slotId: string,
     data: { name?: string; type?: SlotType; isActive?: boolean },
+    // Injectable clock. Production passes nothing and gets the wall clock; the
+    // spec pins it, because a fixture written as a calendar date is a test that
+    // fails the day after it is written. This one did: the block below compares
+    // `scheduledEnd` to `now`, and a booking pinned to 2026-11-20T09:00Z stopped
+    // being "upcoming" mid-morning on 2026-11-20.
+    now: Date = new Date(),
   ) {
     const slot = await this.assertSlot(companyId, slotId);
 
@@ -86,7 +92,7 @@ export class DockService {
             dockSlotId: slot.id,
             companyId,
             status: { notIn: ['CANCELLED', 'NO_SHOW', 'COMPLETED'] },
-            scheduledEnd: { gt: new Date() },
+            scheduledEnd: { gt: now },
           },
           select: { id: true, scheduledStart: true, reference: true },
           orderBy: { scheduledStart: 'asc' },

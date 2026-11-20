@@ -22,6 +22,18 @@ const SLOT = { id: 'slot-1', name: 'Dock 1', type: 'BOTH', isActive: true, wareh
  */
 const ISO = (hours: number) => new Date(Date.UTC(2026, 10, 20) + hours * 3_600_000).toISOString();
 
+/**
+ * The clock these fixtures are written against, passed explicitly to every call
+ * that would otherwise read the wall clock.
+ *
+ * updateSlot() refuses to deactivate a dock while a booking is still upcoming,
+ * which it decides by comparing scheduledEnd to "now". Against the real clock,
+ * a fixture pinned to 2026-11-20T08:00–09:00Z is upcoming until 09:00Z that day
+ * and in the past for ever after — the suite passed at 08:50 and failed at 09:05
+ * on the same commit. The service takes an injectable now; this is it.
+ */
+const NOW = new Date(Date.UTC(2026, 10, 20));
+
 /** Prisma hands back Date objects for DateTime columns; the double must too, or `Date < string` compares against a non-ISO string and never matches. */
 const asDates = (row: Record<string, unknown>) =>
   Object.fromEntries(
@@ -394,7 +406,7 @@ describe('DockService', () => {
       await docks.createAppointment(COMPANY, {
         dockSlotId: 'slot-1', type: 'INBOUND', scheduledStart: ISO(8), scheduledEnd: ISO(9), reference: 'PO-9',
       });
-      await expect(docks.updateSlot(COMPANY, 'slot-1', { isActive: false }))
+      await expect(docks.updateSlot(COMPANY, 'slot-1', { isActive: false }, NOW))
         .rejects.toThrow(/1 upcoming booking.*PO-9/s);
     });
 
@@ -405,7 +417,7 @@ describe('DockService', () => {
           dockSlotId: 'slot-1', type: 'INBOUND', scheduledStart: ISO(8), scheduledEnd: ISO(9),
         });
         prisma._state.appointments[0].status = status;
-        await expect(docks.updateSlot(COMPANY, 'slot-1', { isActive: false })).resolves.toBeTruthy();
+        await expect(docks.updateSlot(COMPANY, 'slot-1', { isActive: false }, NOW)).resolves.toBeTruthy();
       }
     });
 
@@ -414,7 +426,7 @@ describe('DockService', () => {
       await docks.createAppointment(COMPANY, {
         dockSlotId: 'slot-1', type: 'INBOUND', scheduledStart: ISO(8), scheduledEnd: ISO(9),
       });
-      await expect(docks.updateSlot(COMPANY, 'slot-1', { name: 'Dock 1A' })).resolves.toBeTruthy();
+      await expect(docks.updateSlot(COMPANY, 'slot-1', { name: 'Dock 1A' }, NOW)).resolves.toBeTruthy();
     });
   });
 
@@ -445,7 +457,7 @@ describe('DockService', () => {
         return d.getAppointment(COMPANY, 'a-seeded');
       }],
       ['availability', (d: DockService) => d.availability(COMPANY, 'slot-1', '2026-11-20')],
-      ['the deactivation block read', (d: DockService) => d.updateSlot(COMPANY, 'slot-1', { isActive: false })],
+      ['the deactivation block read', (d: DockService) => d.updateSlot(COMPANY, 'slot-1', { isActive: false }, NOW)],
       ['the warehouse ownership proof', (d: DockService) => d.createSlot(COMPANY, { warehouseId: 'wh-1', name: 'Dock 2', type: 'BOTH' })],
     ])('runs %s inside withTenant', async (_name, act) => {
       const { prisma, docks } = svc();
