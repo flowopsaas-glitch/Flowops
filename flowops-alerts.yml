@@ -133,7 +133,23 @@ groups:
             not running, is erroring, or is not being elected.
 
       - alert: FlowOpsWebhookRetriesExhausted
-        expr: increase(max by (state) (flowops_queue_depth{queue="webhook_deliveries",state="EXHAUSTED"})[1h]) > 10
+        # This rule was `increase(max by (state) (flowops_queue_depth{…})[1h])`,
+        # which Prometheus rejects outright:
+        #
+        #   could not parse expression: ranges only allowed for vector selectors
+        #
+        # A range selector may only follow a vector selector, so `( … )[1h]` is a
+        # syntax error — the whole RULES FILE failed to load and Prometheus
+        # exited 2. The observability stack had therefore never once run: not a
+        # bad alert, a missing one, and with it every other alert in this file.
+        # Nothing caught it because nothing ever loaded the file.
+        #
+        # `increase()` was wrong for a second reason: flowops_queue_depth is a
+        # GAUGE (how many are exhausted right now), so a per-hour increase of it
+        # is not a count of deliveries that gave up — it is the arithmetic of a
+        # number that goes up and down. The metric cannot answer "how many gave
+        # up in the last hour"; it can answer "how bad did it get".
+        expr: max_over_time(flowops_queue_depth{queue="webhook_deliveries",state="EXHAUSTED"}[1h]) > 10
         for: 10m
         labels:
           severity: warning
@@ -141,11 +157,11 @@ groups:
         annotations:
           summary: 'Webhook deliveries are giving up'
           description: >-
-            More than 10 deliveries exhausted their retries in an hour. The
-            usually cause is a partner endpoint that is down or rejecting our
-            signature — the tenant should be told rather than left assuming
-            their integration is live. See the delivery log in the Integrations
-            page for the response bodies.
+            More than 10 deliveries were sitting in the EXHAUSTED state at some
+            point in the last hour. The usual cause is a partner endpoint that
+            is down or rejecting our signature — the tenant should be told
+            rather than left assuming their integration is live. See the
+            delivery log in the Integrations page for the response bodies.
 
       - alert: FlowOpsWebhookRetryStalled
         expr: max by (queue) (flowops_queue_oldest_age_seconds{queue="webhook_deliveries"}) > 900

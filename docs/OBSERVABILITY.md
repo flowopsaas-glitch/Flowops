@@ -308,6 +308,18 @@ process. §1.10 now checks reachability first, prints `docker compose ps` for th
 service in question, and refuses to draw scrape conclusions from an endpoint
 that is not answering.
 
+The reasons those two containers could not start were both in this repository,
+and both were found by reading the stack's own logs:
+
+| Symptom | Cause | Where it was fixed |
+|---|---|---|
+| Prometheus `Exited (2)` | `flowops-alerts.yml` rule `FlowOpsWebhookRetriesExhausted` used `( … )[1h]` — a range selector on a parenthesised expression, which the PromQL parser rejects. A rule file that does not parse stops Prometheus, so **no** alert in the file was ever loaded. | `flowops-alerts.yml`, checked by `scripts/lint-observability-config.py` |
+| Collector `Exited (1)` | `failed to start the prometheus exporter: listen tcp 0.0.0.0:8888: address already in use` — the collector's own telemetry server owns 8888 by default. The exporter now uses **8889**, and `prometheus-config.yaml` scrapes that port. | `otel-collector-config.yaml`, `prometheus-config.yaml`, `docker-compose.otel.yml` |
+
+Both are now checked in CI, without docker and without network, by
+`python3 scripts/lint-observability-config.py` (run `--self-test` to see the
+checker fail on the exact expressions that broke).
+
 ```bash
 # 1. The endpoint answers, un-prefixed, with no JSON envelope
 docker compose exec api wget -qO- http://localhost:3000/metrics | head -5
@@ -321,13 +333,15 @@ curl -s 'http://localhost:9090/api/v1/query?query=up{job="flowops-backend"}' | h
 # 4. The rules loaded
 curl -s http://localhost:9090/api/v1/rules | grep -o '"name":"FlowOps[^"]*"'
 
-# 5. Correlation: the id in the response matches the id in the log.
-#    Ask a PRODUCT request. /api/v1/health and /metrics are in SILENT_PATHS
-#    (backend/src/observability/logging.ts): a probe returns an id in the header
-#    and writes no access line, so grepping the log for a health probe's id
-#    always comes back empty on a perfectly healthy stack.
-ID=$(curl -si https://api.<domain>/api/v1/public/tools/rates | tr -d '\r' \
-      | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1)
+# 5. Correlation: send an id, then find it.
+#    Ask a PRODUCT request — /api/v1/health and /metrics are in SILENT_PATHS
+#    (backend/src/observability/logging.ts), so a probe's id is in the header and
+#    never in the log; grepping for it comes back empty on a healthy stack.
+#    Sending your own id is what the API is built for (genReqId honours an
+#    inbound x-request-id), and it removes the "is the header id the log id?"
+#    question entirely: this is the id, find it.
+ID="reh-$(cat /proc/sys/kernel/random/uuid)"
+curl -si -H "x-request-id: $ID" https://api.<domain>/api/v1/public/tools/rates | head -1
 docker compose logs api --since 5m | grep "$ID"
 
 # 5b. And the silence is itself a property: the health probe gets an id back,

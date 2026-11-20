@@ -255,8 +255,20 @@ case "\$*" in
     # Models pino-http with SILENT_PATHS: a product request is logged, a health
     # probe is not. A stub that logged everything would let a correlation check
     # pass while pointed at /api/v1/health — which is the bug this suite catches.
-    [ -f "$d/logs-silent" ] || printf '{\"reqId\":\"rid-rates\"}\n'
+    #
+    # The id it logs is the one the drill actually SENT, taken from the curl stub
+    # below. That is what the API does (genReqId honours an inbound x-request-id),
+    # and it is what makes the propagation assertion meaningful instead of a
+    # comparison between two strings the stub made up independently.
+    [ -f "$d/logs-silent" ] && exit 0
+    if [ -f "$d/logs-other-ids" ]; then printf '{\"reqId\":\"someone-else\"}\n'; exit 0; fi
+    rid="\$(cat "$d/last-rid" 2>/dev/null || true)"
+    [ -n "\$rid" ] || rid='rid-rates'
+    [ -f "$d/id-rewritten" ] && rid='rid-rewritten'
+    printf '{\"reqId\":\"%s\"}\n' "\$rid"
     exit 0 ;;
+  *printenv*LOG_LEVEL*)
+    printf 'info\n'; exit 0 ;;
   *" ps"*)
     # docker compose ps: the whole project. Without --all compose shows only
     # running containers, so an exited one disappears — which is precisely how
@@ -289,6 +301,11 @@ STUB
   cat >"$d/bin/curl" <<STUB
 #!/usr/bin/env bash
 echo "curl \$*" >>"\$CALLS"
+# Remember an inbound correlation id: the API echoes it back and logs it, which
+# is the whole reason a client-chosen id is useful.
+for a in "\$@"; do
+  case "\$a" in x-request-id:*) printf '%s' "\${a#x-request-id: }" >"$d/last-rid" ;; esac
+done
 case "\$*" in
   # Prometheus and Jaeger, steerable because the step now tells "not running"
   # apart from "running and failing" — two different operator actions.
@@ -321,7 +338,10 @@ case "\$*" in
 esac
 for a in "\$@"; do
   case "\$a" in
-    *public/tools/rates*) printf 'x-request-id: rid-rates\r\n'; exit 0 ;;
+    *public/tools/rates*)
+      if [ -f "$d/id-rewritten" ]; then printf 'x-request-id: rid-rewritten\r\n'; exit 0; fi
+      if [ -f "$d/last-rid" ]; then printf 'x-request-id: %s\r\n' "\$(cat "$d/last-rid")"; exit 0; fi
+      printf 'x-request-id: rid-rates\r\n'; exit 0 ;;
     *healthz*|*health*) printf 'x-request-id: rid-health\r\n'; exit 0 ;;
   esac
 done
@@ -592,6 +612,48 @@ assert_contains "$OUT" "absent from api logs" "the symptom is stated plainly"
 # pass after the cause list was deleted. Mutation found that; this is the fix.
 assert_contains "$OUT" "Causes, in order of likelihood" "several possible causes are named, not one diagnosis"
 assert_not_contains "$OUT" "health probes stay out of the access log" "silence is not claimed when correlation already failed"
+
+# ── 6b-bis. the id a client sends is the id you can search for ───────────────
+#
+# The first real §1.10 run searched the api log for the id it *saw in the
+# response header* and found nothing. Two things can produce that: the id is not
+# logged at all, or the id in the header is not the id in the log. Sending our
+# own id — which the API honours (genReqId) — removes the second possibility and
+# leaves a check that fails only when logging is genuinely broken.
+section "§1.10 sends its own correlation id and finds it"
+
+D="$(new_sandbox)"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "0" "the drill passes when the api honours and logs the id"
+assert_contains "$CALLS" "-H x-request-id: reh-" "the correlation request carries an id we chose"
+assert_contains "$OUT" "findable in api logs" "the id is found in the log"
+
+# A proxy that mints its own id is not fatal — the returned id is still the one a
+# support ticket would quote — but the drill must say so rather than silently
+# search for something else.
+D="$(new_sandbox)"; touch "$D/id-rewritten"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "0" "a replaced id is a warning, not a failure"
+assert_contains "$OUT" "replaced the id we sent" "the replacement is reported"
+assert_contains "$OUT" "searching for the returned one" "the fallback is stated"
+
+# The three ways "absent from api logs" happens, told apart by evidence rather
+# than by a guess. Without this the operator gets a verdict and picks a file.
+section "§1.10 says which of the three log failures it is"
+
+D="$(new_sandbox)"; touch "$D/logs-silent"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "1" "no access lines at all fails the step"
+assert_contains "$OUT" "api log lines in the last 5 minutes: 0" "the empty log is counted"
+assert_contains "$OUT" "wrote NOTHING to stdout" "an empty log is named as such"
+assert_not_contains "$OUT" "the id is replaced downstream" "the wrong diagnosis is not offered"
+
+D="$(new_sandbox)"; touch "$D/logs-other-ids"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "1" "other ids but not ours fails the step"
+assert_contains "$OUT" "logging other requests" "the partial log is named as such"
+assert_contains "$OUT" "someone-else" "the ids it did log are quoted"
+assert_not_contains "$OUT" "wrote NOTHING to stdout" "a non-empty log is not called empty"
 
 # ── 6c. §1.10 must name the cause, not the verdict ──────────────────────────
 #
