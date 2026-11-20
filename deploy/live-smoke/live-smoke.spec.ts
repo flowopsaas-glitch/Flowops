@@ -1,0 +1,130 @@
+import { expect, test, type Page, type Response } from "@playwright/test";
+
+/**
+ * Unauthenticated browser smoke against the deployed stack.
+ *
+ * WHY THIS EXISTS
+ *
+ * `app.flowop.work/tools/hs-codes` served "Something went wrong — Cannot read
+ * properties of undefined (reading 'reduce')" in production. Every check that
+ * ran before it passed: the deploy verified the bundle hash, the route list and
+ * /healthz, and 1,300 unit tests were green. None of them executed JavaScript
+ * in a browser against the deployed bundle, so none of them could see a page
+ * that throws while rendering.
+ *
+ * WHAT IT ASSERTS
+ *
+ *   - the page's own heading paints (the bundle mounts and routes),
+ *   - the error boundary did NOT take over (that is the white-screen signal),
+ *   - no uncaught exception reached the window,
+ *   - the public tools API answered 200 to the browser,
+ *   - the tools page shows rows or its own honest empty state.
+ *
+ * WHAT IT DELIBERATELY DOES NOT DO
+ *
+ *   - It signs nobody in and writes nothing. `e2e-live/*.spec.ts` logs in as
+ *     `admin@live-e2e.test` against data seeded by
+ *     `backend/scripts/seed-fullstack-e2e.mjs`; pointed at a live host that
+ *     suite either fails (no seed) or, if the seed were run, writes test
+ *     waybills into real data under a known-password admin. It belongs to CI,
+ *     not to a production rehearsal.
+ *   - It does not replace the seeded suite: it proves the public surface renders
+ *     and the API is reachable, not that tenant workflows work.
+ */
+
+// The app's own error boundary copy (frontend/src/components/ErrorBoundary.tsx).
+// A page that renders this instead of its content is the production failure.
+const BOUNDARY = /Something went wrong/i;
+
+/** Navigate, and collect uncaught exceptions raised while the page settles. */
+async function visit(page: Page, path: string): Promise<string[]> {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(`${path}: ${e.message}`));
+  const res = await page.goto(path, { waitUntil: "domcontentloaded" });
+  expect(res, `${path} produced no response`).not.toBeNull();
+  expect(res!.status(), `${path} HTTP status`).toBeLessThan(400);
+  return errors;
+}
+
+test("the marketing site renders", async ({ page }) => {
+  const errors = await visit(page, "/");
+
+  await expect(page.locator("header")).toBeVisible();
+  await expect(page.getByText(BOUNDARY)).toHaveCount(0);
+
+  expect(errors, "uncaught exceptions on /").toEqual([]);
+});
+
+test("the HS code lookup renders instead of white-screening", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(`/tools/hs-codes: ${e.message}`));
+
+  // The exact request the page makes; a non-200 here is reported as itself
+  // rather than as a mystery render failure.
+  const apiCall: Promise<Response> = page.waitForResponse((r) =>
+    r.url().includes("/public/tools/hs-codes"),
+  );
+
+  await page.goto("/tools/hs-codes", { waitUntil: "domcontentloaded" });
+
+  await expect(
+    page.getByRole("heading", { name: /HS code lookup/i }),
+  ).toBeVisible();
+
+  const api = await apiCall;
+  expect(api.status(), "public HS-codes API status").toBe(200);
+
+  // Rows, or the page's own empty state — never a white screen and never the
+  // boundary. Both outcomes are acceptable; silence is not.
+  const rows = page.locator('a[href^="/tools/landed-cost?hs="]');
+  const empty = page.getByText(/Nothing matched/i);
+  await expect(async () => {
+    expect(
+      (await rows.count()) + (await empty.count()),
+      "neither results nor an honest empty state rendered",
+    ).toBeGreaterThan(0);
+  }).toPass({ timeout: 15_000 });
+
+  await expect(page.getByText(BOUNDARY)).toHaveCount(0);
+  expect(errors, "uncaught exceptions on /tools/hs-codes").toEqual([]);
+});
+
+test("the landed-cost calculator computes in the browser", async ({ page }) => {
+  const errors = await visit(page, "/tools/landed-cost");
+
+  await expect(
+    page.getByRole("heading", { name: /landed cost calculator/i }),
+  ).toBeVisible();
+
+  const apiCall = page.waitForResponse((r) =>
+    r.url().includes("/public/tools/import-duty"),
+  );
+  await page.getByRole("button", { name: /calculate duty/i }).click();
+
+  const api = await apiCall;
+  expect(api.status(), "public import-duty API status").toBe(200);
+
+  // The breakdown, or the calculator's own error message — either is a working
+  // page; a boundary takeover is not.
+  await expect(async () => {
+    expect(
+      (await page.getByText(/Total duty \+ VAT/i).count()) +
+        (await page.getByText(/Could not reach the calculator/i).count()),
+      "the calculator produced neither a breakdown nor an error",
+    ).toBeGreaterThan(0);
+  }).toPass({ timeout: 20_000 });
+
+  await expect(page.getByText(BOUNDARY)).toHaveCount(0);
+  expect(errors, "uncaught exceptions on /tools/landed-cost").toEqual([]);
+});
+
+test("the sign-in form renders", async ({ page }) => {
+  const errors = await visit(page, "/login");
+
+  await expect(page.locator("#email")).toBeVisible();
+  await expect(page.locator("#password")).toBeVisible();
+  await expect(page.getByRole("button", { name: /sign in/i })).toBeVisible();
+  await expect(page.getByText(BOUNDARY)).toHaveCount(0);
+
+  expect(errors, "uncaught exceptions on /login").toEqual([]);
+});

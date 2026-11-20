@@ -26,8 +26,15 @@ A cutover is green when all four hold *on the target host*:
    running as a superuser is a failed deploy, however green it looks.
 2. **A restore has been rehearsed.** Backups that have never been restored are
    not backups.
-3. **The live stack passes the same E2E suite CI runs.** Not a smoke test — the
-   full-stack suite against the real database.
+3. **The deployed stack is exercised through a browser, and the authenticated
+   suite is understood to run elsewhere.** §1.6 drives a real Chromium against
+   the public surface of the live host — pages must render, the error boundary
+   must not take over, and the public tools API must answer. The seeded
+   full-stack suite (`admin@live-e2e.test` over rows created by
+   `seed-fullstack-e2e.mjs`) runs in CI, on a disposable stack, because pointed
+   at a live host it either fails for lack of the seed or writes test waybills
+   into real data. The rehearsal does not claim to prove tenant workflows on the
+   host; it proves the host serves a working application.
 4. **Every external dependency is either live and keyed, or visibly disabled.**
    No feature that silently no-ops.
 
@@ -51,12 +58,14 @@ rehearsal instead of quietly reducing it.
 > unrelated role, the example database password, or a placeholder
 > `INTEGRATIONS_ENC_KEY`.
 >
-> Two corrections were made to the table after the driver was written, both
-> because the original ordering could not execute on a fresh host: §1.0 did not
-> exist (nothing started Postgres, so §1.1 had nothing to connect to), and §1.4
-> ran `post-deploy-check.sh`, which execs into the **frontend** container that
-> §1.5 has not created yet. The posture assertion is real and is retained — it
-> simply belongs after the deploy, where it reads the live api container.
+> Three corrections were made to the table after the driver was written, all
+> because the original text could not execute on the host it names: §1.0 did not
+> exist (nothing started Postgres, so §1.1 had nothing to connect to), §1.4 ran
+> `post-deploy-check.sh`, which execs into the **frontend** container that §1.5
+> has not created yet (the posture assertion is real and is retained — it simply
+> belongs after the deploy), and §1.6 asked for the seeded full-stack suite,
+> which cannot run against a live host without writing test fixtures into real
+> data. §1.6 is now an unauthenticated browser smoke run in a container.
 
 | # | Step | Command | Pass condition |
 |---|------|---------|----------------|
@@ -66,7 +75,7 @@ rehearsal instead of quietly reducing it.
 | 1.3 | Grants after migrate | `./deploy/rls-provision.sh --grant-only` | Exits 0. |
 | 1.4 | Posture check | `./deploy/rls-provision.sh --check` | Rejects superuser/BYPASSRLS, requires `app.rls_strict = on`. Reads `pg_roles` directly, so it does not need the stack §1.5 creates. |
 | 1.5 | Full deploy + live verification | `./deploy/vps-deploy.sh --enforce-rls --yes` then `./deploy/post-deploy-check.sh --require-rls` | Deploy exits 0; no host ports published; the served bundle matches this checkout **and** the live api container reports the strict role split. |
-| 1.6 | Live full-stack E2E | the `Full-Stack Live E2E` job, pointed at staging | All scenarios pass against the real DB. |
+| 1.6 | Live browser smoke | `./deploy/staging-rehearsal.sh` step 1.6 — `deploy/live-smoke` in the `mcr.microsoft.com/playwright:v<lockfile>-noble` container, pointed at `APP_URL` | Chromium loads `/`, `/tools/hs-codes`, `/tools/landed-cost` and `/login`; each page's own heading paints, the error boundary does not take over, no uncaught exception reaches the window, and the public tools API answers 200. Signs nobody in, writes nothing. |
 | 1.7 | Backup | `./deploy/backup-to-r2.sh` | Exit 0; object present in R2; size sane. |
 | 1.8 | **Restore rehearsal** | `./deploy/restore-verify.sh` | Restored DB passes row-count + policy checks. **This is the gate most often skipped — do not skip it.** |
 | 1.9 | Soak | drive the stack for 1–2 h (E2E loop or scripted load) | No memory growth trend, no cron-lock starvation, no webhook retry backlog growth. |

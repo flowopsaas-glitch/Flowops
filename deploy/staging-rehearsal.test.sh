@@ -57,6 +57,23 @@ new_sandbox() {
 
   cp "$REPO_ROOT/deploy/staging-rehearsal.sh" "$d/repo/deploy/"
   chmod +x "$d/repo/deploy/staging-rehearsal.sh"
+  # The browser smoke suite lives beside the driver and is mounted into the
+  # Playwright container; §1.6 must refuse to run without it.
+  mkdir -p "$d/repo/deploy/live-smoke"
+  cp "$REPO_ROOT/deploy/live-smoke/"*.ts "$d/repo/deploy/live-smoke/"
+
+  # A lockfile with a version that exists nowhere else: if the driver hardcoded
+  # (or guessed) a Playwright version, the assertion below would fail.
+  cat >"$d/repo/frontend/package-lock.json" <<'LOCK'
+{
+  "packages": {
+    "node_modules/@playwright/test": {
+      "version": "9.9.9-locked",
+      "dev": true
+    }
+  }
+}
+LOCK
 
   # Two migrations on disk; the stub postgres will report two applied.
   mkdir -p "$d/repo/backend/prisma/migrations/20260101000000_a" "$d/repo/backend/prisma/migrations/20260102000000_b"
@@ -197,6 +214,7 @@ case "\$*" in
 esac
 case "\$1" in
   stats) printf '128MiB / 1GiB\n'; exit 0 ;;
+  run) [ -f "$d/fail-docker-run" ] && { echo "stub browser smoke failing" >&2; exit 1; }; exit 0 ;;
 esac
 exit 0
 STUB
@@ -431,6 +449,86 @@ if [ -z "$UNKNOWN" ]; then
 else
   no "driver names variables the repo never defines:$UNKNOWN"
 fi
+
+# ── 13. the live browser smoke (§1.6) ──────────────────────────────────────
+# The first real run of this driver deployed five steps and then failed at §1.6
+# with "frontend/node_modules missing — run 'npm ci --prefix frontend'". A deploy
+# host has no Node toolchain and nothing installs one. Worse, the suite it
+# wanted to run signs in as `admin@live-e2e.test` against rows seeded by
+# backend/scripts/seed-fullstack-e2e.mjs — on a live host that is either a
+# guaranteed failure or test writes into real data.
+section "live browser smoke (§1.6)"
+
+D="$(new_sandbox)"
+rm -rf "$D/repo/frontend/node_modules"
+run_driver "$D" --yes --from 1.6 --to 1.6
+assert_eq "$RC" "0" "§1.6 passes on a host with no frontend/node_modules"
+assert_contains "$CALLS" "docker run --rm" "the smoke runs in a disposable container"
+assert_contains "$CALLS" "E2E_BASE_URL=https://staging.example.test" "the container is pointed at APP_URL"
+assert_contains "$CALLS" "/src:ro" "the suite is mounted read-only from the checkout"
+assert_contains "$CALLS" "mcr.microsoft.com/playwright:v9.9.9-locked-noble" "the Playwright image is the version frontend/package-lock.json pins, not a guess"
+assert_not_contains "$OUT" "npm ci --prefix frontend" "the driver no longer asks the host for a Node toolchain"
+if printf '%s\n' "$CALLS" | grep -qE '^npx '; then
+  no "Playwright ran from the host checkout"
+else
+  ok "nothing runs Playwright from the host checkout"
+fi
+
+# A page that throws in the browser must fail the rehearsal, at 1.6, and stop.
+D="$(new_sandbox)"
+: >"$D/fail-docker-run"
+run_driver "$D" --yes --to 1.8
+assert_eq "$RC" "1" "a browser failure fails the rehearsal"
+assert_contains "$OUT" "stopped at 1.6" "the summary names step 1.6"
+assert_contains "$OUT" "browser smoke failed" "the failure names the browser smoke"
+assert_not_contains "$CALLS" "backup-to-r2" "no backup is attempted after the smoke failed"
+
+# The version guard must name the file it could not read.
+D="$(new_sandbox)"
+rm -f "$D/repo/frontend/package-lock.json"
+run_driver "$D" --yes --from 1.6 --to 1.6
+assert_eq "$RC" "1" "a missing lockfile fails the step"
+assert_contains "$OUT" "frontend/package-lock.json" "the missing lockfile is named"
+
+# ... and so must the missing suite.
+D="$(new_sandbox)"
+rm -rf "$D/repo/deploy/live-smoke"
+run_driver "$D" --yes --from 1.6 --to 1.6
+assert_eq "$RC" "1" "a missing smoke suite fails the step"
+assert_contains "$OUT" "live-smoke.spec.ts" "the missing suite is named"
+
+# A version string from a lockfile ends up in an image tag and in a shell word
+# inside the container command; nothing outside semver characters may get through.
+D="$(new_sandbox)"
+python3 - "$D/repo/frontend/package-lock.json" <<'PYEOF'
+import json, sys
+p = sys.argv[1]
+with open(p) as f:
+    data = json.load(f)
+data["packages"]["node_modules/@playwright/test"]["version"] = "1.60.0; rm -rf /"
+with open(p, "w") as f:
+    json.dump(data, f)
+PYEOF
+run_driver "$D" --yes --from 1.6 --to 1.6
+assert_eq "$RC" "1" "a malformed version in the lockfile fails the step"
+assert_contains "$OUT" "refusing to use it in an image tag" "the malformed version is refused, not interpolated"
+
+# ... and a one-line (minified) lockfile must still be read, not misreported as
+# unreadable: npm writes it pretty-printed, but that is not a guarantee.
+D="$(new_sandbox)"
+printf '{"packages":{"node_modules/@playwright/test":{"version":"8.8.8-min","dev":true}}}\n' \
+  >"$D/repo/frontend/package-lock.json"
+run_driver "$D" --yes --from 1.6 --to 1.6
+assert_eq "$RC" "0" "a minified lockfile is parsed, not rejected"
+assert_contains "$CALLS" "mcr.microsoft.com/playwright:v8.8.8-min-noble" "the version is read from a single-line lockfile"
+
+# The one thing this smoke must never do: sign in. If it typed credentials it
+# would either fail on a host without the seed or write fixtures into real data
+# on a host with it. It types nothing, anywhere.
+SMOKE_SRC="$(cat "$REPO_ROOT/deploy/live-smoke/live-smoke.spec.ts")"
+assert_not_contains "$SMOKE_SRC" ".fill(" "the production smoke types nothing into any form"
+assert_not_contains "$SMOKE_SRC" "FlowOpsLive!" "the production smoke carries no seeded password"
+assert_not_contains "$SMOKE_SRC" 'fill("admin@live-e2e.test"' "the production smoke carries no seeded account"
 
 # ── summary ─────────────────────────────────────────────────────────────────
 echo ""

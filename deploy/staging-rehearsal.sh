@@ -32,12 +32,24 @@
 #    the same assertions from pg_roles directly, and `post-deploy-check.sh
 #    --require-rls` runs as the second half of step 1.5.
 #
+# 3. §1.6 was "the full-stack E2E suite CI runs, pointed at staging". It cannot
+#    be: `frontend/e2e-live/*.spec.ts` signs in as `admin@live-e2e.test` against
+#    rows created by `backend/scripts/seed-fullstack-e2e.mjs`. On a live host that
+#    suite either fails for lack of the seed or — if someone ran the seed — writes
+#    test waybills into real data under a known-password admin. Step 1.6 is now an
+#    unauthenticated browser smoke of the deployed bundle (`deploy/live-smoke`),
+#    run in a container so the host needs no Node toolchain. The seeded suite
+#    stays in CI, where its stack is disposable.
+#
 # WHAT THIS DOES NOT PROVE (stated here so the summary cannot imply otherwise)
 #
 #   - It does not prove the host is hardened. That is `deploy/harden-vps.sh`.
 #   - It does not prove TLS, DNS or the Cloudflare tunnel are correct. Step 1.5
 #     will fail if the stack cannot come up, but a valid certificate is checked
 #     by `curl -fsS "$E2E_BASE_URL/healthz"` — step 1.6 does that as a precondition.
+#   - Step 1.6 proves the public pages render in a real browser and the public
+#     API answers. It does NOT prove tenant workflows on this host: that is the
+#     seeded suite's job in CI, against a disposable stack.
 #   - Webhook backlog drain and cron-lock starvation are reported as MANUAL in
 #     the summary rather than asserted, because a wrong assertion is worse than
 #     an honest gap.
@@ -386,7 +398,37 @@ step_deploy() {
   ok "deployed; served bundle matches this checkout; RLS posture enforced"
 }
 
-# ── 1.6 live full-stack E2E ──────────────────────────────────────────────────
+# ── 1.6 live browser smoke ───────────────────────────────────────────────────
+SMOKE_DIR="$SCRIPT_DIR/live-smoke"
+
+# The Playwright version is not guessed and not hardcoded: it is the version the
+# repository locked in frontend/package-lock.json. The browser image must carry
+# the same one, or Playwright refuses to run with "Executable doesn't exist" —
+# a message that reads like a broken host instead of a version mismatch.
+# Prints the version, or prints why it could not and returns 1 — never an empty
+# string with a zero status, which the caller would then have to guess about.
+pw_version() {
+  local lock="$REPO_ROOT/frontend/package-lock.json" ver
+  if [ ! -f "$lock" ]; then
+    bad "missing frontend/package-lock.json — cannot read the @playwright/test version the smoke suite is written against"
+    return 1
+  fi
+  # Flatten the JSON first: the lockfile npm writes is pretty-printed, but a
+  # regenerated or minified one is a single line, and a parser that only works on
+  # one of those fails on the other with a misleading message. No `head` in the
+  # pipeline — it would SIGPIPE the upstream under `set -o pipefail`.
+  ver="$(tr -d '\n' <"$lock" \
+    | grep -oE '"node_modules/@playwright/test": *\{[^}]*' \
+    | sed -n '1p' \
+    | grep -oE '"version": *"[^"]*"' \
+    | sed -E 's/.*"([^"]*)"$/\1/')"
+  if [ -z "$ver" ]; then
+    bad "could not read the @playwright/test version from frontend/package-lock.json"
+    return 1
+  fi
+  printf '%s' "$ver"
+}
+
 step_e2e() {
   local url="${E2E_URL%/}"
   [ -n "$url" ] || url="$(env_val APP_URL)"; url="${url%/}"
@@ -407,14 +449,40 @@ step_e2e() {
   fi
   ok "$url/healthz answers (tunnel + TLS + frontend)"
 
-  if [ ! -d "$REPO_ROOT/frontend/node_modules" ]; then
-    bad "frontend/node_modules missing — run 'npm ci --prefix frontend' before the rehearsal"
+  # A browser needs a toolchain somewhere. It used to be the host's
+  # frontend/node_modules, which nothing installs on a deploy host — so a real
+  # rehearsal deployed five steps and then failed here with "run npm ci". The
+  # suite now runs inside a throwaway container: the host needs Docker, which it
+  # already requires for every other step, and no Node toolchain at all.
+  if ! command -v docker >/dev/null 2>&1; then
+    bad "docker is not installed — the browser smoke runs in a container so the host needs no Node toolchain"
     return 1
   fi
-  run sh -c 'cd "$1" && E2E_BASE_URL="$2" CI=1 npx playwright test --config=playwright.live.config.ts' \
-    _ "$REPO_ROOT/frontend" "$url" \
-    || { bad "live E2E failed against $url (if the error is 'Executable doesn't exist', run: npx playwright install --with-deps chromium)"; return 1; }
-  ok "live full-stack E2E passed against $url"
+  if [ ! -f "$SMOKE_DIR/live-smoke.spec.ts" ]; then
+    bad "missing deploy/live-smoke/live-smoke.spec.ts — the smoke suite is not in this checkout"
+    return 1
+  fi
+  local pw
+  pw="$(pw_version)" || return 1
+  [ -n "$pw" ] || { bad "could not read the @playwright/test version from frontend/package-lock.json"; return 1; }
+  # A version string from a file becomes part of an image tag and a shell word
+  # inside the container command. Nothing outside semver characters belongs there.
+  case "$pw" in
+    *[!0-9A-Za-z.-]*) bad "unexpected @playwright/test version '${pw}' in frontend/package-lock.json — refusing to use it in an image tag"; return 1 ;;
+  esac
+
+  info "browser smoke: Playwright $pw, chromium, signs nobody in and writes nothing"
+  info "first run pulls the mcr.microsoft.com/playwright image (~2GB); --rm discards the container, the image stays cached"
+
+  run docker run --rm --shm-size=1g \
+    -v "$SMOKE_DIR":/src:ro \
+    -e E2E_BASE_URL="$url" \
+    "mcr.microsoft.com/playwright:v${pw}-noble" \
+    bash -lc 'cp -r /src /tmp/smoke && cd /tmp/smoke && npm init -y >/dev/null 2>&1 && npm i --no-audit --no-fund --no-save "@playwright/test@'$pw'" >/dev/null 2>&1 && npx playwright test --reporter=list' \
+    || { bad "browser smoke failed against $url — a page threw, the error boundary took over, or the public tools API did not answer"
+         info "if the failure is an image pull, check disk: docker system df"
+         return 1; }
+  ok "live browser smoke passed against $url (pages render, no error boundary, public API answers)"
 }
 
 # ── 1.7 off-box backup ───────────────────────────────────────────────────────
@@ -544,7 +612,7 @@ STEPS=(
   "1.3|Grants after migrate|step_grants"
   "1.4|Posture check (no superuser, rls_strict on)|step_posture"
   "1.5|Full deploy + served-bundle/RBAC/RLS verification|step_deploy"
-  "1.6|Live full-stack E2E against the deployed stack|step_e2e"
+  "1.6|Live browser smoke against the deployed stack|step_e2e"
   "1.7|Off-box backup|step_backup"
   "1.8|Restore rehearsal|step_restore"
   "1.9|Soak|step_soak"
