@@ -241,6 +241,13 @@ if [[ "$MODE" != "check" ]]; then
 fi
 
 # ── Verify live role attributes in Postgres (fail-closed) ──────────────────
+#
+# The query is deliberately unchanged. It works: a live host returns
+# `flowops_app|false|false|{app.rls_strict=on}` — correct posture, spelled the
+# way psql spells it (boolean::text is true/false; a text[] is {…}). The defect
+# was in the comparison below, which assumed `f` and a bare `app.rls_strict=on`
+# and therefore rejected every real server. Fixing the parser is provable from
+# that captured output; rewriting the query was not, so it was not rewritten.
 ROLE_REPORT="$(
   run_psql_stdin -At -F '|' -c "
     SELECT rolname,
@@ -258,15 +265,53 @@ ROLE_REPORT="$(
   " | tr -d '\r'
 )"
 
-APP_ROW="$(printf '%s\n' "$ROLE_REPORT" | grep '^flowops_app|' || true)"
-PLAT_ROW="$(printf '%s\n' "$ROLE_REPORT" | grep '^flowops_platform|' || true)"
+# psql renders what the client asks for, and the two obvious spellings differ:
+# a boolean column prints as t/f, while boolean::text prints as true/false, and a
+# text[] prints as {app.rls_strict=on} rather than app.rls_strict=on. An earlier
+# version compared against exactly one of those spellings and therefore could
+# never pass against a real server — every --enforce-rls run died at this line.
+# Normalise whatever arrives, then compare one canonical form.
+normalise_role_row() {
+  local row="$1" name super bypass settings kv strict=""
+  # Field-by-field on purpose: a sed over the whole row consumes the delimiters,
+  # so "|false|false|" only has its first half rewritten and the row silently
+  # becomes "f|false".
+  #
+  # No pipelines here either. Under `set -o pipefail`, `... | head -1` makes the
+  # whole pipeline fail with SIGPIPE (141) whenever the producer is still
+  # writing — which aborted this function mid-way, non-deterministically. It
+  # passed for one role and truncated the other, which is exactly how it would
+  # have behaved on a real host at 3am.
+  name="$(printf '%s' "$row" | cut -d'|' -f1)"
+  super="$(printf '%s' "$row" | cut -d'|' -f2)"
+  bypass="$(printf '%s' "$row" | cut -d'|' -f3)"
+  settings="$(printf '%s' "$row" | cut -d'|' -f4- | tr -d '{}')"
+  super="${super/#true/t}";   super="${super/#false/f}"
+  bypass="${bypass/#true/t}"; bypass="${bypass/#false/f}"
+  settings="${settings//,/ }"
+  for kv in $settings; do
+    case "$kv" in
+      app.rls_strict=*) strict="${kv#app.rls_strict=}" ;;
+    esac
+  done
+  printf '%s|%s|%s|%s' "$name" "$super" "$bypass" "$strict"
+}
 
-[[ -n "$APP_ROW" ]] || die "PostgreSQL role 'flowops_app' does not exist"
-[[ -n "$PLAT_ROW" ]] || die "PostgreSQL role 'flowops_platform' does not exist"
+# `tail -1` rather than `head -1`: tail drains its input, so it cannot trigger
+# SIGPIPE under pipefail, and the last row is the settled state if the report
+# ever carries a role twice.
+APP_RAW="$(printf '%s\n' "$ROLE_REPORT" | grep '^flowops_app|' | tail -1 || true)"
+PLAT_RAW="$(printf '%s\n' "$ROLE_REPORT" | grep '^flowops_platform|' | tail -1 || true)"
 
-[[ "$APP_ROW" == flowops_app\|f\|f\|*app.rls_strict=on* ]] \
-  || die "Invalid flowops_app posture: '$APP_ROW' (expected rolsuper=f, rolbypassrls=f, app.rls_strict=on)"
-[[ "$PLAT_ROW" == flowops_platform\|f\|f\|*app.rls_strict=off* ]] \
-  || die "Invalid flowops_platform posture: '$PLAT_ROW' (expected rolsuper=f, rolbypassrls=f, app.rls_strict=off)"
+[[ -n "$APP_RAW" ]] || die "PostgreSQL role 'flowops_app' does not exist"
+[[ -n "$PLAT_RAW" ]] || die "PostgreSQL role 'flowops_platform' does not exist"
+
+APP_ROW="$(normalise_role_row "$APP_RAW")"
+PLAT_ROW="$(normalise_role_row "$PLAT_RAW")"
+
+[[ "$APP_ROW" == "flowops_app|f|f|on" ]] \
+  || die "Invalid flowops_app posture: '$APP_RAW' (expected rolsuper=f, rolbypassrls=f, app.rls_strict=on)"
+[[ "$PLAT_ROW" == "flowops_platform|f|f|off" ]] \
+  || die "Invalid flowops_platform posture: '$PLAT_RAW' (expected rolsuper=f, rolbypassrls=f, app.rls_strict=off)"
 
 ok "PostgreSQL RLS role-split verified: flowops_app (strict=on, no bypass) & flowops_platform (strict=off, no bypass)"
