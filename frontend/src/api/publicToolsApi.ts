@@ -62,14 +62,48 @@ async function getJson<T>(path: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export function searchHsCodes(q: string, limit = 25) {
-  return getJson<{ results: HsCodeResult[]; disclaimer: string }>(
-    `/public/tools/hs-codes?q=${encodeURIComponent(q)}&limit=${limit}`,
-  );
+/**
+ * Never hand the UI something that is not an array.
+ *
+ * A public marketing page crashed in production with
+ * "Cannot read properties of undefined (reading 'reduce')" because the response
+ * envelope was trusted: the page called `results.reduce(...)` and the API
+ * replied without a `results` key. A page that white-screens is worse than one
+ * that says "nothing found" — a prospect with no account has no way to tell a
+ * bug from an empty catalogue, and nothing to do about either.
+ *
+ * An older API answering this path with a bare array is also accepted, because
+ * that is precisely the skew that produced the crash.
+ */
+function asArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
 }
 
-export function fetchRates() {
-  return getJson<Rates>('/public/tools/rates');
+export async function searchHsCodes(
+  q: string,
+  limit = 25,
+): Promise<{ results: HsCodeResult[]; disclaimer: string }> {
+  const body = await getJson<unknown>(
+    `/public/tools/hs-codes?q=${encodeURIComponent(q)}&limit=${limit}`,
+  );
+  if (Array.isArray(body)) {
+    return { results: body as HsCodeResult[], disclaimer: '' };
+  }
+  const envelope = (body ?? {}) as { results?: unknown; disclaimer?: unknown };
+  return {
+    results: asArray<HsCodeResult>(envelope.results),
+    disclaimer: typeof envelope.disclaimer === 'string' ? envelope.disclaimer : '',
+  };
+}
+
+export async function fetchRates(): Promise<Rates> {
+  const body = await getJson<Partial<Rates> | null>('/public/tools/rates');
+  return {
+    currency: typeof body?.currency === 'string' ? body.currency : 'ZAR',
+    vatRatePct: typeof body?.vatRatePct === 'number' ? body.vatRatePct : 15,
+    upliftmentPct: typeof body?.upliftmentPct === 'number' ? body.upliftmentPct : 0,
+    disclaimer: typeof body?.disclaimer === 'string' ? body.disclaimer : '',
+  };
 }
 
 export function estimateImportDuty(
@@ -81,6 +115,21 @@ export function estimateImportDuty(
     body: JSON.stringify({ lines }),
   }).then(async (res) => {
     if (!res.ok) throw new Error(`Request failed (${res.status})`);
-    return res.json() as Promise<DutyEstimate>;
+    const body = (await res.json()) as Partial<DutyEstimate> | null;
+    const lines = asArray<DutyLineResult>(body?.lines);
+    return {
+      currency: 'ZAR' as const,
+      vatRatePct: typeof body?.vatRatePct === 'number' ? body.vatRatePct : 15,
+      upliftmentPct: typeof body?.upliftmentPct === 'number' ? body.upliftmentPct : 0,
+      lines,
+      totals: {
+        customsValue: body?.totals?.customsValue ?? 0,
+        duty: body?.totals?.duty ?? 0,
+        atv: body?.totals?.atv ?? 0,
+        vat: body?.totals?.vat ?? 0,
+        totalPayable: body?.totals?.totalPayable ?? 0,
+      },
+      disclaimer: typeof body?.disclaimer === 'string' ? body.disclaimer : '',
+    };
   });
 }
