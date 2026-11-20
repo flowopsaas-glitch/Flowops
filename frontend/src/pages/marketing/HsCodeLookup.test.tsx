@@ -13,6 +13,11 @@ import HsCodeLookup from "./HsCodeLookup";
  *
  * These tests exist because nothing covered this page at all — CI was green
  * while the page was broken for anyone who visited it.
+ *
+ * Every case here waits for something that only exists *after* the response
+ * has been applied. The heading renders on the first paint, before the fetch
+ * settles, so asserting on it proves nothing about the crash and is exactly
+ * the kind of race that failed on CI while passing on a laptop.
  */
 
 const ROW = {
@@ -54,7 +59,7 @@ describe("HsCodeLookup", () => {
     renderPage();
 
     expect(await screen.findByText("8517.13")).toBeInTheDocument();
-    expect(screen.getByText("Indicative only.")).toBeInTheDocument();
+    expect(await screen.findByText("Indicative only.")).toBeInTheDocument();
   });
 
   it("survives a response with no results key instead of white-screening", async () => {
@@ -62,19 +67,25 @@ describe("HsCodeLookup", () => {
     mockFetchOnce({ disclaimer: "Indicative only." });
     renderPage();
 
+    // The disclaimer is only set once the response has been applied, so
+    // finding it means the page got all the way through the response that
+    // used to throw.
+    expect(await screen.findByText("Indicative only.")).toBeInTheDocument();
     // The page must still be a page.
     expect(
-      await screen.findByRole("heading", { name: /HS code lookup/i }),
+      screen.getByRole("heading", { name: /HS code lookup/i }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Indicative only.")).toBeInTheDocument();
+    // And an empty catalogue must say so rather than showing nothing.
+    expect(await screen.findByText(/Nothing matched/)).toBeInTheDocument();
   });
 
   it("survives a response where results is not an array", async () => {
     mockFetchOnce({ results: { unexpected: "shape" }, disclaimer: "" });
     renderPage();
 
+    expect(await screen.findByText(/Nothing matched/)).toBeInTheDocument();
     expect(
-      await screen.findByRole("heading", { name: /HS code lookup/i }),
+      screen.getByRole("heading", { name: /HS code lookup/i }),
     ).toBeInTheDocument();
   });
 

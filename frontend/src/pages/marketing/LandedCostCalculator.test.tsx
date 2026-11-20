@@ -1,19 +1,65 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import LandedCostCalculator from "./LandedCostCalculator";
 
 /**
- * Same defect class as HsCodeLookup: this page trusted the API envelope
- * (`r.results`, `result.lines`) and had no test at all, so a malformed or
- * changed response could white-screen a public page.
+ * Regression cover for the public landed-cost calculator.
+ *
+ * Same API boundary as HsCodeLookup (`r.results`, `result.lines`), same
+ * absence of tests: the page could be fed any envelope and nothing in the
+ * 1,300-test suite would notice. HsCodeLookup white-screened on exactly that
+ * (the `results.reduce` production crash); this page's equivalent inputs are
+ * `lines` and the `?hs=` lookup, so both are exercised here through the real
+ * render path rather than by asserting a heading that paints before any
+ * response arrives.
  */
 
-function mockJson(body: unknown, status = 200) {
-  const fn = vi.fn().mockResolvedValue({
-    ok: status >= 200 && status < 300,
-    status,
-    json: async () => body,
+const ROW = {
+  code: "8517.13",
+  description: "Smartphones",
+  indicativeRatePct: 0,
+  category: "Electronics",
+};
+
+const DUTY = {
+  currency: "ZAR",
+  vatRatePct: 15,
+  upliftmentPct: 10,
+  lines: [
+    {
+      customsValue: 100000,
+      dutyRatePct: 0,
+      duty: 0,
+      atv: 110000,
+      vat: 16500,
+      totalPayable: 16500,
+    },
+  ],
+  totals: {
+    customsValue: 100000,
+    duty: 0,
+    atv: 110000,
+    vat: 16500,
+    totalPayable: 16500,
+  },
+  disclaimer: "Estimate only. Confirm the code and rate with a clearing agent.",
+};
+
+type Route = { status?: number; body: unknown };
+
+/** Route the two public calls by URL — the page makes both on one render. */
+function stubApi(routes: { hs?: Route; duty?: Route }) {
+  const fn = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    const route = url.includes("/import-duty") ? routes.duty : routes.hs;
+    if (!route) throw new Error(`unexpected fetch: ${url}`);
+    const status = route.status ?? 200;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => route.body,
+    } as Response;
   });
   vi.stubGlobal("fetch", fn);
   return fn;
@@ -27,37 +73,78 @@ function renderPage(entry = "/tools/landed-cost") {
   );
 }
 
+const clickCalculate = () =>
+  fireEvent.click(screen.getByRole("button", { name: /calculate duty/i }));
+
 describe("LandedCostCalculator", () => {
   beforeEach(() => vi.unstubAllGlobals());
   afterEach(() => vi.unstubAllGlobals());
 
-  it("renders when the API omits results entirely", async () => {
-    mockJson({ disclaimer: "Indicative only." });
-    renderPage();
+  it("carries a code from ?hs= into a rendered estimate", async () => {
+    stubApi({
+      hs: { body: { results: [ROW], disclaimer: "Indicative only." } },
+      duty: { body: DUTY },
+    });
+    renderPage("/tools/landed-cost?hs=8517.13");
 
+    // Resolved from the reference set, not taken from the query string.
+    expect(await screen.findByText(/8517\.13 — Smartphones/)).toBeInTheDocument();
+
+    clickCalculate();
+
+    // Only present once the duty response has been applied.
+    expect(await screen.findByText(DUTY.disclaimer)).toBeInTheDocument();
+    expect(screen.getByText("Total duty + VAT")).toBeInTheDocument();
+  });
+
+  it("renders an estimate when the API omits lines entirely", async () => {
+    stubApi({
+      hs: { body: { results: [ROW], disclaimer: "" } },
+      // A partial payload: disclaimer only, no lines, no totals.
+      duty: { body: { disclaimer: "No breakdown available." } },
+    });
+    renderPage("/tools/landed-cost?hs=8517.13");
+
+    await screen.findByText(/8517\.13 — Smartphones/);
+    clickCalculate();
+
+    expect(await screen.findByText("No breakdown available.")).toBeInTheDocument();
+    // No line ⇒ the prompt, never a white screen.
     expect(
-      await screen.findByRole("heading", { name: /landed cost calculator/i }),
+      screen.getByText(/Enter a value and press calculate/i),
     ).toBeInTheDocument();
   });
 
-  it("renders when the API returns a shape it does not recognise", async () => {
-    mockJson({ results: null, lines: null, totals: null });
-    renderPage();
+  it("survives an HS envelope with no results while resolving ?hs=", async () => {
+    stubApi({
+      // The production failure shape: 200, no `results` key.
+      hs: { body: { disclaimer: "Indicative only." } },
+      duty: { body: DUTY },
+    });
+    renderPage("/tools/landed-cost?hs=8517.13");
 
-    expect(
-      await screen.findByRole("heading", { name: /landed cost calculator/i }),
-    ).toBeInTheDocument();
+    const fetchMock = vi.mocked(globalThis.fetch);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    // Nothing was picked from an envelope that carried nothing.
+    expect(screen.queryByText(/Smartphones/)).not.toBeInTheDocument();
+
+    clickCalculate();
+
+    // The page is still a working calculator afterwards.
+    expect(await screen.findByText(DUTY.disclaimer)).toBeInTheDocument();
   });
 
-  it("renders when the service is unreachable", async () => {
+  it("shows an error, not a crash, when the service is unreachable", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
     );
     renderPage("/tools/landed-cost?hs=8517.13");
 
+    clickCalculate();
+
     expect(
-      await screen.findByRole("heading", { name: /landed cost calculator/i }),
+      await screen.findByText(/Could not reach the calculator service/i),
     ).toBeInTheDocument();
   });
 });
