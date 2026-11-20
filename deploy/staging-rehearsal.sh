@@ -126,6 +126,36 @@ request_id_of() {
 # the container had never started. A verdict about scraping, when the process is
 # not running, sends them to the wrong file. The container's own state is the
 # next thing anyone needs.
+# A correlation id chosen by the client. The API honours an inbound
+# x-request-id (backend/src/observability/logging.ts genReqId), which is what
+# makes a support conversation possible at all: the tenant quotes the id, the
+# operator finds the lines. Minting our own also removes the ambiguity in "is
+# the id in the header the id in the log?" — it is the id we sent.
+new_request_id() {
+  printf 'reh-%s\n' "$(cat /proc/sys/kernel/random/uuid 2>/dev/null \
+    || printf '%s-%s' "$(date +%s)" "$RANDOM")"
+}
+
+# "absent from api logs" has three causes and three different fixes. Counting
+# the lines separates them; nothing else on the host does.
+api_log_evidence() {
+  local lines reqids
+  lines="$($COMPOSE logs api --since 5m 2>/dev/null | wc -l | tr -d ' ')"
+  reqids="$($COMPOSE logs api --since 5m 2>/dev/null | grep -o '"reqId":"[^"]*"' | tail -3 | tr '\n' ' ')"
+  info "  LOG_LEVEL in the api container: $($COMPOSE exec -T api printenv LOG_LEVEL 2>/dev/null || echo unknown)"
+  info "  api log lines in the last 5 minutes: ${lines:-0}"
+  if [ "${lines:-0}" -eq 0 ]; then
+    info "  verdict: the api wrote NOTHING to stdout — logging is not installed, or"
+    info "           'docker compose logs api' is not reading the container serving requests"
+  elif [ -z "$reqids" ]; then
+    info "  verdict: the api is logging, but no line carries a reqId — the pino request"
+    info "           logger is not in the request path"
+  else
+    info "  verdict: the api is logging other requests (${reqids% }) but not this one —"
+    info "           the id is replaced downstream, or the request never reached this container"
+  fi
+}
+
 #
 # `ps --all` project-wide, not `ps <service>`: $COMPOSE names the base and the
 # VPS overlay only, so the observability services are not in the config it loads
@@ -735,9 +765,12 @@ step_observability() {
   # of a health probe is not. The second half is what keeps probes out of the
   # log budget, and it is the difference between this check and a tautology.
   local base="${E2E_URL:-$(env_val APP_URL)}"; base="${base%/}"
-  local rid silent_rid status
-  rid="$(request_id_of "$base/api/v1/public/tools/rates")"
-  if [ -z "$rid" ]; then
+  local rid silent_rid status sent
+  rid="$(new_request_id)"
+  sent="$(curl -si --max-time 10 -H "x-request-id: ${rid}" \
+            "$base/api/v1/public/tools/rates" 2>/dev/null \
+          | tr -d '\r' | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1)"
+  if [ -z "$sent" ]; then
     # Only now, and only to tell "the route is missing" from "the header is
     # missing" — a status probe on every run would be a second request nobody
     # needs when the first one worked.
@@ -745,7 +778,18 @@ step_observability() {
     bad "no x-request-id returned for GET /api/v1/public/tools/rates (HTTP ${status:-no response})"
     bad "  either the route is not reachable through the proxy, or something is stripping the header"
     failed=1
-  elif $COMPOSE logs api --since 5m 2>/dev/null | grep -q "$rid"; then
+  else
+    if [ "$sent" != "$rid" ]; then
+      # Not fatal: the id that comes back is still the one a support ticket
+      # would quote, so the search continues with it — but a proxy that
+      # replaces ids breaks the reason the API honours them in the first place.
+      warn "the api replaced the id we sent (${rid} -> ${sent}); searching for the returned one"
+      rid="$sent"
+    fi
+  fi
+  if [ -z "$sent" ]; then
+    : # already reported above; nothing to correlate
+  elif $COMPOSE logs api --since 5m 2>/dev/null | grep -q -- "$rid"; then
     ok "x-request-id $rid returned to the client is findable in api logs"
     silent_rid="$(request_id_of "$base/api/v1/health")"
     if [ -z "$silent_rid" ]; then
@@ -765,7 +809,7 @@ step_observability() {
     bad "  LOG_LEVEL above 'info' (access lines are logged at info), the api container restarted"
     bad "  since the request, the logger is not installed through pino-http, or 'docker compose"
     bad "  logs api' is not reading the container that served the request"
-    info "LOG_LEVEL in the api container: $($COMPOSE exec -T api printenv LOG_LEVEL 2>/dev/null || echo unknown)"
+    api_log_evidence
     failed=1
   fi
 

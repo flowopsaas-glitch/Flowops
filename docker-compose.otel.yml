@@ -46,10 +46,15 @@ services:
       - "127.0.0.1:4318:4318"       # HTTP receiver (frontend uses this)
       - "127.0.0.1:4317:4317"       # gRPC receiver (backend can use this)
       # Prometheus metrics
-      - "127.0.0.1:8888:8888"       # Prometheus scrape endpoint
+      # 8888 is the collector's own telemetry; 8889 is the exporter Prometheus
+      # scrapes. Publishing both keeps the distinction visible on the host.
+      - "127.0.0.1:8888:8888"       # collector telemetry
+      - "127.0.0.1:8889:8889"       # metrics exported for Prometheus
       # Debugging UI
       - "127.0.0.1:13133:13133"     # Health check endpoint
-      - "127.0.0.1:55679:55679"     # ZPages debugging UI
+      # No 55679: the zpages extension is not in this configuration, so the
+      # mapping promised a UI that was never served. Add the extension first if
+      # you want it back.
     volumes:
       - ./otel-collector-config.yaml:/etc/otel-collector-config.yaml
     environment:
@@ -58,11 +63,11 @@ services:
     command: ["--config=/etc/otel-collector-config.yaml"]
     networks:
       - flowops-net
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:13133"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
+    # NO healthcheck: this image contains the collector binary and CA certs and
+    # nothing else — no shell, no curl, no wget — so any `test:` here reports
+    # "unhealthy" forever while the collector is perfectly alive. The health
+    # endpoint (13133) is real and published; it is checked by
+    # deploy/staging-rehearsal.sh §1.10, which asks the host, not the container.
 
   # 🔍 Jaeger - UI for viewing traces
   jaeger:
@@ -75,8 +80,11 @@ services:
       - COLLECTOR_OTLP_ENABLED=true
     networks:
       - flowops-net
+    # wget, not curl: this image is Alpine (busybox has wget, not curl), which is
+    # why `docker compose ps` showed "(unhealthy)" on a Jaeger that was serving
+    # its UI perfectly well.
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:16686/health"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:16686/"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -99,8 +107,9 @@ services:
       - "--storage.tsdb.path=/prometheus"
     networks:
       - flowops-net
+    # Same reasoning: prom/prometheus is busybox-based and ships no curl.
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9090/-/healthy"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/healthy"]
       interval: 10s
       timeout: 5s
       retries: 3

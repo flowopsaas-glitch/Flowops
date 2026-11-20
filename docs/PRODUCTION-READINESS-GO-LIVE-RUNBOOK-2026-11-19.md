@@ -155,7 +155,7 @@ Recorded so these do not creep into the critical path:
 | Deploy scripts | Green — proven by `deploy/*.test.sh` in CI (16 assertions in the RLS deploy suite) |
 | Tenant isolation | Complete — 0 bare tenant-scoped operations; role split enforced |
 | Migration safety | 48 migrations, forward-only, verified by `Schema SQL` artifact job |
-| Observability | Metrics (`/metrics`), structured JSON logs with `x-request-id`, 16 alert rules — see `docs/OBSERVABILITY.md` |
+| Observability | Metrics (`/metrics`), structured JSON logs with `x-request-id`, 15 alert rules — see `docs/OBSERVABILITY.md` |
 | **Remaining** | **§1 executed on a real staging host; §3 credentials.** No open code blockers. |
 
 ---

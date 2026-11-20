@@ -146,6 +146,19 @@ jobs:
           python3 -m pip install --quiet pyyaml
           python3 scripts/lint-ci-run-blocks.py
 
+      # The observability configuration, read the way the programs that load it
+      # would read it. On 2026-11-20 the first real VPS run of §1.10 found two
+      # services that had never started: an invalid PromQL range selector took
+      # Prometheus down (it exits on a rule file it cannot parse) and the
+      # collector's prometheus exporter asked for 8888, which the collector's
+      # own telemetry already held. Both files had been reviewed by eye and
+      # never parsed by anything. No images, no network, under a second.
+      - name: Observability config (rules parse, ports do not collide)
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 scripts/lint-observability-config.py --self-test
+          python3 scripts/lint-observability-config.py
+
   # ────────────────────────────────────────────────────────────────────────
   # Compose config guard.
   #

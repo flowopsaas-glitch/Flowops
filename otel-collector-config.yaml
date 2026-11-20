@@ -16,12 +16,11 @@ receivers:
       grpc:
         endpoint: 0.0.0.0:4317
 
-  prometheus:
-    config:
-      scrape_configs:
-        - job_name: 'otel-collector'
-          static_configs:
-            - targets: ['localhost:8888']
+  # NOTE: there used to be a `prometheus` receiver here, scraping localhost:8888
+  # — the collector scraping its own exporter and feeding the result back into
+  # the pipeline. That is a loop, and since nothing pushes OTLP metrics into this
+  # collector it was a loop around nothing. Removed; the collector's own
+  # telemetry is scraped by Prometheus directly (prometheus-config.yaml).
 
 processors:
   # Batch processor for efficiency
@@ -60,9 +59,21 @@ exporters:
     tls:
       insecure: true
 
-  # Export metrics to Prometheus
+  # Export metrics to Prometheus.
+  #
+  # ON PORT 8889, NOT 8888. The collector's own telemetry server already owns
+  # 0.0.0.0:8888 (it is the default and this file does not override it), so an
+  # exporter asking for 8888 died at startup with
+  #
+  #   failed to start "prometheus" exporter: listen tcp 0.0.0.0:8888:
+  #   bind: address already in use
+  #
+  # and took the trace pipeline down with it: the collector exited 1, Jaeger was
+  # never sent a span, and §1.10 reported "Jaeger has never seen flowops-api"
+  # — three steps away from the actual cause. Two components cannot share a
+  # port; 8889 is the exporter's.
   prometheus:
-    endpoint: "0.0.0.0:8888"
+    endpoint: "0.0.0.0:8889"
     namespace: flowops
     const_labels:
       environment: "development"
@@ -79,7 +90,15 @@ exporters:
   # `docker compose logs otel-collector` plus a temporary `debug` exporter is a
   # deliberate act, not a permanent tax.
 
+extensions:
+  # The compose file publishes and probes 13133. Without this extension nothing
+  # listens there, so the port mapping is a promise nothing keeps.
+  health_check:
+    endpoint: 0.0.0.0:13133
+
 service:
+  extensions: [health_check]
+
   pipelines:
     traces:
       receivers: [otlp]
@@ -87,7 +106,7 @@ service:
       exporters: [otlp]
 
     metrics:
-      receivers: [prometheus, otlp]
+      receivers: [otlp]
       processors: [memory_limiter, batch]
       exporters: [prometheus]
 
