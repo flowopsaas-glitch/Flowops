@@ -546,6 +546,26 @@ assert_not_contains "$SMOKE_SRC" ".fill(" "the production smoke types nothing in
 assert_not_contains "$SMOKE_SRC" "FlowOpsLive!" "the production smoke carries no seeded password"
 assert_not_contains "$SMOKE_SRC" 'fill("admin@live-e2e.test"' "the production smoke carries no seeded account"
 
+# The smoke may not accept an apology where it asked for a computation.
+#
+# On 2026-11-20 the landed-cost check passed while the page had never computed
+# anything: the assertion accepted the page's own "could not reach the
+# calculator" text as success, and the HS check accepted "Nothing matched" as an
+# honest empty state — for a catalogue that is static and non-empty. Both were
+# green on a host where both tools were broken.
+assert_contains "$SMOKE_CODE" '"the calculator said nothing at all after submitting"' \
+  "the calculator check distinguishes silence from an honest error"
+assert_contains "$SMOKE_CODE" 'rendered an error instead of figures' \
+  "an error is reported as the failure it is, with the page's own words"
+assert_contains "$SMOKE_CODE" 'await expect(breakdown.first()).toBeVisible()' \
+  "the calculator must render the breakdown, not just stop waiting"
+assert_not_contains "$SMOKE_CODE" 'Could not reach the calculator/i).count()' \
+  "an error message does not satisfy the calculator check"
+assert_contains "$SMOKE_CODE" 'the API answered, but the client did not find the rows in it' \
+  "an empty HS result on the mount catalogue is named as a client/envelope fault"
+assert_not_contains "$SMOKE_CODE" '(await empty.count())' \
+  "the HS check does not count the empty state as a pass"
+
 # ── summary ─────────────────────────────────────────────────────────────────
 echo ""
 echo "staging-rehearsal.test.sh — $PASSED passed, $FAILED failed"

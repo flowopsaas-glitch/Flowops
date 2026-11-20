@@ -1,4 +1,5 @@
 import { getOwnerApiBase } from './ownerApi'
+import { unwrapApiPayload } from './apiEnvelope'
 import { getOwnerAccessToken } from './ownerSession'
 
 /**
@@ -121,7 +122,10 @@ async function ownerFetch<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(String(message))
   }
 
-  return data as T
+  // These owner endpoints are on the same Nest app, so they carry the same
+  // envelope. `getOwnerTenantCommercialList` is typed as an array — returning
+  // the wrapper was a type lie the compiler could not see through `as T`.
+  return unwrapApiPayload<T>(data) as T
 }
 
 export async function getOwnerTenantCommercialList(): Promise<OwnerCommercialSummary[]> {

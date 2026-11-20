@@ -94,6 +94,19 @@ export default function LandedCostCalculator() {
           description: picked?.description,
         },
       ]);
+      // A 2xx with no usable line is a failure, not a result. Rendering it as
+      // a result is what this page did in production: `lines` was empty, the
+      // breakdown block is gated on `line`, and the page simply showed the
+      // "enter a value" prompt forever — no figures, no error, nothing to act
+      // on. A prospect cannot tell that from a broken site, and neither could
+      // the smoke test until it was told to.
+      if (!r.lines.length) {
+        setResult(null);
+        setError(
+          "The calculator returned no figures for those inputs. Check the customs value and duty rate, then try again.",
+        );
+        return;
+      }
       setResult(r);
     } catch {
       setError("Could not reach the calculator service. Try again in a moment.");
@@ -226,7 +239,12 @@ export default function LandedCostCalculator() {
               </button>
 
               {error && (
-                <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-sm text-amber-100">
+                // role="alert" so this is announced, and so a test can ask the
+                // page "did you say anything?" without depending on the copy.
+                <div
+                  role="alert"
+                  className="mt-3 flex items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-sm text-amber-100"
+                >
                   <AlertTriangle className="h-4 w-4 shrink-0" /> {error}
                 </div>
               )}
