@@ -1,0 +1,47 @@
+
+Running 4 tests using 1 worker
+···F::error file=frontend/e2e-live/public-tools.spec.ts,title=[chromium] › e2e-live/public-tools.spec.ts:44:3 › public freight tools (unauthenticated) › the landed-cost calculator computes real figures,line=83,col=54::  1) [chromium] › e2e-live/public-tools.spec.ts:44:3 › public freight tools (unauthenticated) › the landed-cost calculator computes real figures %0A    Error: expect(locator).toBeVisible() failed%0A%0A    Locator: getByText(/Added Tax Value/i)%0A    Expected: visible%0A    Error: strict mode violation: getByText(/Added Tax Value/i) resolved to 2 elements:%0A        1) <p class="mt-3 max-w-2xl text-white/60">…</p> aka getByText('Estimate duty and VAT on')%0A        2) <dt class="text-white/60">Added Tax Value (ATV)</dt> aka getByText('Added Tax Value (ATV)')%0A%0A    Call log:%0A      - Expect "toBeVisible" with timeout 5000ms%0A      - waiting for getByText(/Added Tax Value/i)%0A%0A%0A      81 |     // Tolerant of the en-ZA separators (space or comma, any of them).%0A      82 |     await expect(page.getByText(/R\s*16[\s,.]*500/).first()).toBeVisible();%0A    > 83 |     await expect(page.getByText(/Added Tax Value/i)).toBeVisible();%0A         |                                                      ^%0A      84 |     await expect(page.getByText(/Something went wrong/i)).toHaveCount(0);%0A      85 |   });%0A      86 | });%0A        at /home/runner/work/Flowops/Flowops/frontend/e2e-live/public-tools.spec.ts:83:54
+
+
+  1) [chromium] › e2e-live/public-tools.spec.ts:44:3 › public freight tools (unauthenticated) › the landed-cost calculator computes real figures 
+
+    Error: [2mexpect([22m[31mlocator[39m[2m).[22mtoBeVisible[2m([22m[2m)[22m failed
+
+    Locator: getByText(/Added Tax Value/i)
+    Expected: visible
+    Error: strict mode violation: getByText(/Added Tax Value/i) resolved to 2 elements:
+        1) <p class="mt-3 max-w-2xl text-white/60">…</p> aka getByText('Estimate duty and VAT on')
+        2) <dt class="text-white/60">Added Tax Value (ATV)</dt> aka getByText('Added Tax Value (ATV)')
+
+    Call log:
+    [2m  - Expect "toBeVisible" with timeout 5000ms[22m
+    [2m  - waiting for getByText(/Added Tax Value/i)[22m
+
+
+      81 |     // Tolerant of the en-ZA separators (space or comma, any of them).
+      82 |     await expect(page.getByText(/R\s*16[\s,.]*500/).first()).toBeVisible();
+    > 83 |     await expect(page.getByText(/Added Tax Value/i)).toBeVisible();
+         |                                                      ^
+      84 |     await expect(page.getByText(/Something went wrong/i)).toHaveCount(0);
+      85 |   });
+      86 | });
+        at /home/runner/work/Flowops/Flowops/frontend/e2e-live/public-tools.spec.ts:83:54
+
+    attachment #1: screenshot (image/png) ──────────────────────────────────────────────────────────
+    test-results/public-tools-public-freigh-3923b-lator-computes-real-figures-chromium/test-failed-1.png
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+    Error Context: test-results/public-tools-public-freigh-3923b-lator-computes-real-figures-chromium/error-context.md
+
+    attachment #3: trace (application/zip) ─────────────────────────────────────────────────────────
+    test-results/public-tools-public-freigh-3923b-lator-computes-real-figures-chromium/trace.zip
+    Usage:
+
+        npx playwright show-trace test-results/public-tools-public-freigh-3923b-lator-computes-real-figures-chromium/trace.zip
+
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+  1 failed
+    [chromium] › e2e-live/public-tools.spec.ts:44:3 › public freight tools (unauthenticated) › the landed-cost calculator computes real figures 
+  3 passed (27.2s)
+::notice title=🎭 Playwright Run Summary::  1 failed%0A    [chromium] › e2e-live/public-tools.spec.ts:44:3 › public freight tools (unauthenticated) › the landed-cost calculator computes real figures %0A  3 passed (27.2s)

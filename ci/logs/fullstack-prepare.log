@@ -1,0 +1,190 @@
+
+> flowops-backend@1.0.0 prisma:validate
+> node scripts/validate-schema.mjs
+
+
+Warning: identifiers longer than 63 bytes:
+  20261028120000_truck_window_change_closed_loop/migration.sql:138  terminal_truck_window_changes_companyId_appointmentId_version_idx  (65 chars)
+Postgres truncates these on creation and Prisma truncates differently.
+If the schema does not pin the truncated name with `map:`, the drift guard
+will reject the migrations. Prefer pinning a short name in both places.
+
+prisma/schema.prisma is valid (Prisma WASM schema engine).
+Prisma schema loaded from prisma/schema.prisma
+
+✔ Generated Prisma Client (v5.22.0) to ./node_modules/@prisma/client in 1.89s
+
+Start by importing your Prisma Client (See: https://pris.ly/d/importing-client)
+
+Tip: Want to turn off tips and other hints? https://pris.ly/tip-4-nohints
+
+Prisma schema loaded from prisma/schema.prisma
+Datasource "db": PostgreSQL database "flowops_test", schema "public" at "localhost:5432"
+
+48 migrations found in prisma/migrations
+
+Applying migration `20260926130650_init`
+Applying migration `20260930143000_add_process_book_product_master`
+Applying migration `20261002050000_rail_wave2_reference_slots_compliance`
+Applying migration `20261002060000_rail_wave3_changes_possessions_occurrences_dg`
+Applying migration `20261002070000_rail_wave4_tariffs_ancillary_weighbridge`
+Applying migration `20261004000000_rail_wave5_handshake_ladder_gaps`
+Applying migration `20261007090000_driver_compliance_fields`
+Applying migration `20261007120000_waybill_source_collection`
+Applying migration `20261007170000_rail_handoff_timetable`
+Applying migration `20261010183000_outbox_events`
+Applying migration `20261012090000_rail_train_manifests`
+Applying migration `20261012120000_rail_telemetry`
+Applying migration `20261012180000_driver_modes_duties`
+Applying migration `20261012200000_epod_dispute_resolution`
+Applying migration `20261012210000_rls_tenant_isolation`
+Applying migration `20261015110000_integrity_hardening`
+Applying migration `20261021120000_truck_appointments`
+Applying migration `20261021180000_truck_appointment_sharing_governance`
+Applying migration `20261025120000_trip_cost_entries`
+Applying migration `20261025130000_allocation_provenance`
+Applying migration `20261025140000_margin_exceptions`
+Applying migration `20261028120000_truck_window_change_closed_loop`
+Applying migration `20261030120000_truck_window_recipient_told_at`
+Applying migration `20261101200000_wp3_journey_trip_hs_origin_duty`
+Applying migration `20261104120000_claims_liability`
+Applying migration `20261104160000_maintenance_asset_register`
+Applying migration `20261105120000_maintenance_commercial_chain`
+Applying migration `20261108120000_owner_commercial`
+Applying migration `20261108190000_rail_corridor_capacity`
+Applying migration `20261108220000_tenant_read_path_indexes`
+Applying migration `20261110120000_general_average`
+Applying migration `20261111090000_rail_network_escalation_ladder`
+Applying migration `20261112080000_rail_network_role_labels`
+Applying migration `20261112090000_rail_corridor_network`
+Applying migration `20261112100000_rail_reference_network_scope`
+Applying migration `20261113080000_rail_corridor_envelope`
+Applying migration `20261113090000_unique_business_references`
+Applying migration `20261114090000_safety_incidents_trip_documents`
+Applying migration `20261115090000_booking_requests_tenant_scope`
+Applying migration `20261116090000_manifest_waybill_scan_record`
+Applying migration `20261117090000_waybill_live_tracking_token`
+Applying migration `20261118090000_rail_schedule_shared_rows`
+Applying migration `20261119090000_partial_unique_integrity`
+Applying migration `20261119090100_drop_redundant_journey_stage_index`
+Applying migration `20261120090000_inland_waterways_multimodal_switching`
+Applying migration `20261121090000_multimodal_fx_rate_parity`
+Applying migration `20261122090000_driver_chat_idempotency_delivery`
+Applying migration `20261123090000_afcfta_compliance_outage_resilience`
+
+The following migration(s) have been applied:
+
+migrations/
+  └─ 20260926130650_init/
+    └─ migration.sql
+  └─ 20260930143000_add_process_book_product_master/
+    └─ migration.sql
+  └─ 20261002050000_rail_wave2_reference_slots_compliance/
+    └─ migration.sql
+  └─ 20261002060000_rail_wave3_changes_possessions_occurrences_dg/
+    └─ migration.sql
+  └─ 20261002070000_rail_wave4_tariffs_ancillary_weighbridge/
+    └─ migration.sql
+  └─ 20261004000000_rail_wave5_handshake_ladder_gaps/
+    └─ migration.sql
+  └─ 20261007090000_driver_compliance_fields/
+    └─ migration.sql
+  └─ 20261007120000_waybill_source_collection/
+    └─ migration.sql
+  └─ 20261007170000_rail_handoff_timetable/
+    └─ migration.sql
+  └─ 20261010183000_outbox_events/
+    └─ migration.sql
+  └─ 20261012090000_rail_train_manifests/
+    └─ migration.sql
+  └─ 20261012120000_rail_telemetry/
+    └─ migration.sql
+  └─ 20261012180000_driver_modes_duties/
+    └─ migration.sql
+  └─ 20261012200000_epod_dispute_resolution/
+    └─ migration.sql
+  └─ 20261012210000_rls_tenant_isolation/
+    └─ migration.sql
+  └─ 20261015110000_integrity_hardening/
+    └─ migration.sql
+  └─ 20261021120000_truck_appointments/
+    └─ migration.sql
+  └─ 20261021180000_truck_appointment_sharing_governance/
+    └─ migration.sql
+  └─ 20261025120000_trip_cost_entries/
+    └─ migration.sql
+  └─ 20261025130000_allocation_provenance/
+    └─ migration.sql
+  └─ 20261025140000_margin_exceptions/
+    └─ migration.sql
+  └─ 20261028120000_truck_window_change_closed_loop/
+    └─ migration.sql
+  └─ 20261030120000_truck_window_recipient_told_at/
+    └─ migration.sql
+  └─ 20261101200000_wp3_journey_trip_hs_origin_duty/
+    └─ migration.sql
+  └─ 20261104120000_claims_liability/
+    └─ migration.sql
+  └─ 20261104160000_maintenance_asset_register/
+    └─ migration.sql
+  └─ 20261105120000_maintenance_commercial_chain/
+    └─ migration.sql
+  └─ 20261108120000_owner_commercial/
+    └─ migration.sql
+  └─ 20261108190000_rail_corridor_capacity/
+    └─ migration.sql
+  └─ 20261108220000_tenant_read_path_indexes/
+    └─ migration.sql
+  └─ 20261110120000_general_average/
+    └─ migration.sql
+  └─ 20261111090000_rail_network_escalation_ladder/
+    └─ migration.sql
+  └─ 20261112080000_rail_network_role_labels/
+    └─ migration.sql
+  └─ 20261112090000_rail_corridor_network/
+    └─ migration.sql
+  └─ 20261112100000_rail_reference_network_scope/
+    └─ migration.sql
+  └─ 20261113080000_rail_corridor_envelope/
+    └─ migration.sql
+  └─ 20261113090000_unique_business_references/
+    └─ migration.sql
+  └─ 20261114090000_safety_incidents_trip_documents/
+    └─ migration.sql
+  └─ 20261115090000_booking_requests_tenant_scope/
+    └─ migration.sql
+  └─ 20261116090000_manifest_waybill_scan_record/
+    └─ migration.sql
+  └─ 20261117090000_waybill_live_tracking_token/
+    └─ migration.sql
+  └─ 20261118090000_rail_schedule_shared_rows/
+    └─ migration.sql
+  └─ 20261119090000_partial_unique_integrity/
+    └─ migration.sql
+  └─ 20261119090100_drop_redundant_journey_stage_index/
+    └─ migration.sql
+  └─ 20261120090000_inland_waterways_multimodal_switching/
+    └─ migration.sql
+  └─ 20261121090000_multimodal_fx_rate_parity/
+    └─ migration.sql
+  └─ 20261122090000_driver_chat_idempotency_delivery/
+    └─ migration.sql
+  └─ 20261123090000_afcfta_compliance_outage_resilience/
+    └─ migration.sql
+      
+All migrations have been successfully applied.
+┌─────────────────────────────────────────────────────────┐
+│  Update available 5.22.0 -> 8.0.0-rc.34                 │
+│                                                         │
+│  This is a major update - please follow the guide at    │
+│  https://pris.ly/d/major-version-upgrade                │
+│                                                         │
+│  Run the following to update                            │
+│    npm i --save-dev prisma@latest                       │
+│    npm i @prisma/client@latest                          │
+└─────────────────────────────────────────────────────────┘
+Seeded fullstack E2E tenant cmwoxnsum000011usnh8eml3u (Alpha Live Logistics / ZAR)
+
+> flowops-backend@1.0.0 build
+> nest build
+

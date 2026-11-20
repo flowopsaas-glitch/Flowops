@@ -1,0 +1,1346 @@
+(node:3474) Warning: NodeVersionSupportWarning: The AWS SDK for JavaScript (v3)
+versions published after the first week of January 2027
+will require node >=22. You are running node v20.20.2.
+
+To continue receiving updates to AWS services, bug fixes,
+and security updates please upgrade to node >=22.
+
+More information can be found at: https://a.co/c895JFp
+(Use `node --trace-warnings ...` to show where the warning was created)
+[12:06:37] [32mINFO[39m: [36mStarting Nest application...[39m [90m{"context":"NestFactory"}[39m
+[12:06:37] [32mINFO[39m: [36mPrismaModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mTracingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mPassportModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mMulterModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mConfigHostModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mThrottlerModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mJwtModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDiscoveryModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mOnboardingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mKpiModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [33mWARN[39m: [36mNo INTEGRATIONS_ENC_KEY (or CUSTOMS_EDI_KEY) configured — storing integration secrets is disabled until a 32-byte base64 key is set.[39m [90m{"context":"IntegrationCryptoService"}[39m
+[12:06:37] [33mWARN[39m: [36mPAYSTACK_WEBHOOK_IPS is not set — webhook IP allowlisting is DISABLED (HMAC signature verification still applies). Set it to restrict webhooks to Paystack source IPs.[39m [90m{"context":"PaystackService"}[39m
+[12:06:37] [33mWARN[39m: [36mVAPID keys not set — driver push disabled (in-app job list still works).[39m [90m{"context":"Push"}[39m
+[12:06:37] [32mINFO[39m: [36mScheduleModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mConfigModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mConfigModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mPublicToolsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mScheduleModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mEventEmitterModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mScheduleModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mScheduleModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mLoggerModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mStorageModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mEmailModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mMetricsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDockModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mBorderDwellModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mFieldRecordsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mAuditModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mTrackingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mClaimsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mMaintenanceModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mProcessControlModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mProductMasterModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCarbonModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mTripCostsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mClientsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mRateCardsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mQuotesModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCustomerPortalModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mJwtModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mJwtModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mRedisModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCronLockModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mJwtModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mJwtModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mJwtModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mBookingPortalModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mObservabilityModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mUsersModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mBranchesModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mManifestsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mBillingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mJourneysModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mTripLegModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mComplianceModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDashboardModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mPaystackModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mSupportModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mGatewayModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mAlertingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mWarehouseManagementModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCarriersModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDisbursementsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mAccountingIntegrationsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mOtpModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCopilotModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDeliveryNotesModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mLiveTrackingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDigitalPaymentsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mGeneralAverageModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mAccountingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mEcommerceModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mEsgModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mIntelligenceModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mFleetIntelligenceModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mIntegrationsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCourierManagementModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mGeocodingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mShipmentsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDriverSafetyModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mAuthModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDriversModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mSlaModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mOkrModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mRateShoppingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mLogisticsAnalyticsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mRouteOptimizationModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mSmartRoutingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mMarketTrendsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mInvoicesModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mRoutingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDispatchModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mApiModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mNotificationsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mFleetMaintenanceModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mPushModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCompaniesModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mEmailHubModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mOrderFlowModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCommercialAnalyticsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mLogisticsOpsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCollectionsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mWhatsAppModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mSsoModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mAfcftaComplianceModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mWebhooksModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mForwardingModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mEpodModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mMultimodalModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mWaybillsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mAutopilotModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mCodModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mReturnsModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mDriverPortalModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mOwnerModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mRailModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mAiModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mAppModule dependencies initialized[39m [90m{"context":"InstanceLoader"}[39m
+[12:06:37] [32mINFO[39m: [36mSwagger UI: http://localhost:3000/docs[39m [90m{"context":"Bootstrap"}[39m
+[12:06:37] [32mINFO[39m: [36mTracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)[39m [90m{"context":"Bootstrap"}[39m
+[12:06:37] [32mINFO[39m: [36mEventsGateway subscribed to the "joinCompanyDashboard" message[39m [90m{"context":"WebSocketsController"}[39m
+[12:06:37] [32mINFO[39m: [36mEventsGateway subscribed to the "driver-location" message[39m [90m{"context":"WebSocketsController"}[39m
+[12:06:37] [32mINFO[39m: [36mAppController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/health, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/login, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mPublicHealthController {/api/v1/api/v1/health}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/health, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMetricsController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/metrics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mBillingController {/api/v1/billing}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/billing/entitlements, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/billing/upgrade-requests, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/billing/upgrade-requests, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mForwardingController {/api/v1/forwarding}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/overview, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/milestone, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/containers, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/containers/:cid, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/cargo, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/cargo/:cid, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/cargo/:cid, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/customs-estimate, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/ai/duty-suggest, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/declaration, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/declaration, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/declarations/:did/submit, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/declarations/:did/status, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/declarations/:did/messages, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/customs/edi/credential, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/customs/edi/credential, PUT} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/customs/edi/verify, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/containers/:cid/demurrage, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/demurrage, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/vessel-tracking, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/ports/congestion, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/mark-master, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/consolidation, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/attachable-houses, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/houses, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/houses/:houseId, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/documents/:type.pdf, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/charges, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/charges/:cid, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/totals, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/invoice, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/documents, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/documents/:did, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/create-delivery, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/ai/hs-classify, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/ai/risk, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/ai/extract, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/flight-tracking, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/airports/congestion, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/airports/congestion/:iataCode, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/air-vs-ocean, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/awb-data, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/customs-pre-clearance, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/files/:id/uld-tracking, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/uld/validate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/uld/specs, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/sadc/border-posts, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/sadc/border-posts/:code, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/sadc/corridors, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/sadc/corridors/:code, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/sadc/corridors/:code/documents, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/sadc/compare, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/forwarding/sadc/walvis-vs-durban, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailController {/api/v1/rail}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/overview, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id/dangerous-goods, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id/advance, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id/wagons, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id/wagons/:wagonId, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id/legs, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id/legs/:legId/handoff-readiness, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id/legs/:legId/handoff-readiness/approve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id/legs/:legId/advance, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handoffs, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handoffs/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/consignments/:id/handoffs, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handoffs/:id/evidence, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handoffs/:id/evidence/:evidenceId/verify, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handoffs/:id/evaluate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handoffs/:id/complete, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/schedules/import, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/schedules/imports, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/schedules/imports/:id/rows, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailHandshakeController {/api/v1/rail/handshake}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/overview, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id/issue, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id/sign-off, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id/run-escalation, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id/deviations, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id/deviations/:deviationId, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id/deviations/:deviationId/review, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id/deviations/:deviationId/resolve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id/deviations/:deviationId/dispute, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/handshake/reports/:id/deviations/:deviationId, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailSlotController {/api/v1/rail/slots}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/corridors, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/yards, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/reference-status, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/contacts, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/self-screening, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/envelope-check, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/overview, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/capacity, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/capacity/preview, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/capacity, PUT} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/capacity/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/compliance, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/compliance/docs, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/compliance/docs/:docId/verify, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/compliance/docs/:docId/revoke, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/readiness, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/self-screening, PUT} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/submit, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/assess, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/conflict, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/resolve-conflict, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/allocate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/reject, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/expire, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/operated, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/slots/applications/:id/link-consignment, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailChangeController {/api/v1/rail/changes}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/codes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/windows, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/preview, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/:id/acknowledge, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/:id/propose-alternative, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/:id/accept, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/:id/confirm-cancellation, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/:id/allocate-party, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/changes/:id/close, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailPossessionController {/api/v1/rail/possessions}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/possessions/conflicts, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/possessions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/possessions, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/possessions/:id/cancel, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/possessions/:id/complete, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailOccurrenceController {/api/v1/rail/occurrences}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/occurrences, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/occurrences/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/occurrences, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/occurrences/:id/notify, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/occurrences/:id/investigate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/occurrences/:id/preliminary-report, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/occurrences/:id/close, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailTariffController {/api/v1/rail/tariffs}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/tariffs/status, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/tariffs/ancillary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/tariffs/preview, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/tariffs/calculations, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/tariffs/calculations, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/tariffs/calculations/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/tariffs/calculations/:id/invoice-draft, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailWeighbridgeController {/api/v1/rail/weighbridge}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/weighbridge/readings, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/weighbridge/readings, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailTimetableOwnerController {/api/v1/owner/rail}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/rail/schedules/import, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/rail/schedules/imports, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailOptimizerController {/api/v1/rail/optimizer}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/optimizer/run, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/optimizer/apply, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailTrainManifestController {/api/v1/rail/manifests}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests/:id/issue, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests/:id/amend, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests/:id/depart, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests/:id/arrive, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests/:id/close, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/manifests/:id/cancel, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailTelemetryController {/api/v1/rail/telemetry}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/ingest, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/ingest/bulk, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/devices, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/devices, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/devices/:id/points, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/devices/:id/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/devices/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/devices/:id/rotate-token, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/alerts, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/alerts/:id/acknowledge, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/telemetry/alerts/:id/resolve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailTruckAppointmentsController {/api/v1/rail/truck-appointments}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/public/:token, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/public/:token/ack, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/:id/assign-driver, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/:id/arrive, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/:id/start-loading, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/:id/complete, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/:id/no-show, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/:id/cancel, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/:id/reschedule, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/:id/share, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/:id/share, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-appointments/replan-day, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRailTruckWindowChangesController {/api/v1/rail/truck-window-changes}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-window-changes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-window-changes/board, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-window-changes/kpis, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-window-changes/gate-policies, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-window-changes/gate-policies, PUT} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-window-changes/appointment/:appointmentId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-window-changes/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rail/truck-window-changes/:id/ack, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mNotificationsController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/notifications, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/notifications/:id/read, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/notifications/mark-all-read, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/me/notification-preferences, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/me/notification-preferences, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mWhatsAppController {/api/v1/whatsapp}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/threads, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/settings, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/compose, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/messages/:phone, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/send, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/templates, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/send-template, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/register-client-number, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/webhook, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/whatsapp/webhook, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mPushController {/api/v1/push}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/push/vapid-public-key, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/push/subscribe, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/push/unsubscribe, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mOkrController {/api/v1/owner/okrs}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/okrs, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/okrs/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/okrs, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/okrs/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/okrs/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/okrs/:id/key-results, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/okrs/key-results/:krId, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/okrs/key-results/:krId, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCarriersController {/api/v1/carriers}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carriers/metrics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carriers/lane-analysis, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carriers, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carriers/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carriers, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carriers/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carriers/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carriers/:id/rates, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carriers/:id/rates/:rateId, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDisbursementsController {/api/v1/disbursements}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/disbursements/metrics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/disbursements/recovery-cockpit, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/disbursements, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/disbursements, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/disbursements/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/disbursements/:id/recover, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/disbursements/:id/status, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/disbursements/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mGeocodingController {/api/v1/geocode}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/geocode, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/geocode/smart, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/geocode/normalize, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/geocode/backfill/collections, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/geocode/backfill/waybills, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCodController {/api/v1/cod}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/cod/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/cod/outstanding, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/cod/collect/:waybillId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/cod/settle/:driverId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/cod/geofence, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/cod/wallets, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/cod/wallets/:driverId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/cod/guardian/report, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/cod/guardian/alert, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDriverPortalController {/api/v1/driver-portal}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/login, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/refresh, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/me, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/modes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/duty/active, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/duty/start, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/duty/end, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/work, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/train-board, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/deliveries, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/gps, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/pod, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/collect/:id, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/manifest/:id/deliver, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/chat/messages, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/chat/send, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/chat/read, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/chat/delivered, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/chat/messages/:messageId/follow-up, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/chat/typing, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/chat/typing, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/costs, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/costs/mine, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/gate-windows, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/gate-windows/:changeId/ack, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/dispatch/conversations, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/dispatch/messages/:driverId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/dispatch/messages/:driverId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/dispatch/delivered/:driverId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/dispatch/read/:driverId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/dispatch/messages/:driverId/:messageId/follow-up, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/journeys, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/driver-portal/journeys/:id/updates, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDriverComplianceController {/api/v1/compliance/drivers}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/compliance/drivers, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/compliance/drivers/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/compliance/drivers/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/compliance/drivers/:id/hold, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAuditController {/api/v1/audit}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/audit/trail, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/audit/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/audit/trail/:kind/:entityId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mJourneysController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/journeys, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/journeys/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/journeys, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/journeys/:id/stages, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/journeys/:id/assign, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/journeys/:id/status, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/journeys/:id/updates, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/journeys/updates/:id/acknowledge, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/journeys/updates/:id/resolve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAuthController {/api/v1/auth}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/login, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/register, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/me, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/refresh, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/logout, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/driver-portal/login, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/driver-login, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/owner-login, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/owner-refresh, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/verify-email, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/resend-verification, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/forgot-password, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/reset-password, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDriverSafetyController {/api/v1/safety}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety/zones, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety/zones, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety/zones/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety/zones/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety/zones/seed, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety/zones/report, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety/alerts, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety/check, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mEpodController {/api/v1/epod}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/epod/capture, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/epod, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/epod/stats, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/epod/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/epod/waybill/:waybillId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/epod/:id/verify, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/epod/:id/resolve-dispute, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/epod/:id/dispute, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDockController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/warehouses/:warehouseId/docks, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/warehouses/:warehouseId/docks, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/docks/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dock-appointments, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dock-appointments/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dock-appointments, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dock-appointments/:id/reschedule, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dock-appointments/:id/status, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/docks/:id/availability, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mBookingPortalController {/api/v1/booking-portal}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/booking-portal/links, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/booking-portal/links, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/booking-portal/links/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/booking-portal/links/:id/revoke, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/booking-portal/requests, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/booking-portal/requests/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/booking-portal/requests/:id/status, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mBookingPortalPublicController {/api/v1/booking-portal/public}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/booking-portal/public/:token, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/booking-portal/public/:token, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRoutingController {/api/v1/routing}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/routing/optimize, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/routing/optimize/collections, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/routing/optimize/deliveries, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mTrackingController {/api/v1/track}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/track/:trackingNumber, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mWebhooksController {/api/v1/integrations/webhooks}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/webhooks, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/webhooks, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/webhooks/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/webhooks/deliveries, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mApiKeysController {/api/v1/integrations/api-keys}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/api-keys, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/api-keys, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/api-keys/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mPublicApiController {/api/v1/public/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/public/v1/waybills, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/public/v1/waybills, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/public/v1/waybills/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mWaybillsController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/labels, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/label, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/my-deliveries, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/recent, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/quality, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/batch-scan, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/bulk-import, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/assign, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/rate-request, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/rate/:token, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/rate/:token, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/notify-eta, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/deliver, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/receipt, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/assist, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/public/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/inbox, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/inbox/stats, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/inbox/upload, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/inbox/:id/commit, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/inbox/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mEcommerceController {/api/v1/ecommerce}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ecommerce/shopify/webhook, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ecommerce/woocommerce/webhook, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRateShoppingController {/api/v1/rate-shopping}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rate-shopping/compare, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rate-shopping/carriers, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mIntegrationCredentialController {/api/v1/integrations/connections}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/connections, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/connections/:provider, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/connections/:provider, PUT} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/integrations/connections/:provider, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mClaimsController {/api/v1/claims}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims/:id/notes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims/:id/evidence, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims/:id/assess, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims/:id/approve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims/:id/reject, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims/:id/withdraw, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/claims/:id/settle, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMaintenanceController {/api/v1/maintenance}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/assets, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/assets, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/assets/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/assets/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/assets/:id/meter, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/assets/:id/history, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/fault-codes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/fault-codes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs/:id/start, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs/:id/complete, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs/:id/sign-off, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs/:id/cancel, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs/:id/commercial, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs/:id/costs, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/maintenance/jobs/:id/notes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mEmailHubController {/api/v1/email-hub}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub/stats, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub/seed-demo, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub/send, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub/ingest, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub/:id/read, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub/:id/resolve, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/email-hub/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCopilotController {/api/v1/copilot}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/copilot/ask, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/copilot/suggestions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAccountingIntegrationsController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations/reconcile, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations/logs, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations/callback, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations/pastel/connect, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations/pastel/export, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations/:provider/authorize, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations/sync/invoice/:invoiceId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations/sync/credit-note/:creditNoteId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/integrations/:id/disconnect, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAutopilotController {/api/v1/autopilot}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/autopilot/config, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/autopilot/config, PUT} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/autopilot/signals, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/autopilot/run, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/autopilot/log, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mSsoController {/api/v1/sso}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/sso/config, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/sso/config, PUT} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/sso/lookup, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/sso/:companyId/start, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/sso/callback, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/sso/exchange, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mObservabilityController {/api/v1/observability}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/observability/client-error, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/observability/integrity-beacon, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mSupportController {/api/v1/support}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/support/query, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/support/suggestions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/support/tickets, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/support/tickets, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/support/tickets/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mEsgController {/api/v1/esg}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/esg/report, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/esg/trends, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/esg/refresh, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCourierManagementController {/api/v1/couriers}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/couriers/orders, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/couriers/orders, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/couriers/stats, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/couriers/orders/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/couriers/orchestrate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/couriers/orchestrate/apply, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCustomerPortalController {/api/v1/portal}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/portal/:companyId/branding, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/portal/:companyId/track, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/portal/:companyId/invoices, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/portal/:companyId/book-pickup, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mLogisticsAnalyticsController {/api/v1/logistics-analytics}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/logistics-analytics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/logistics-analytics/trends, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/logistics-analytics/refresh, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCommercialAnalyticsController {/api/v1/commercial-analytics}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/config, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/config, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/profitability, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/clients, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/lanes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/quotes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/rate-cards, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/forecast, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/intelligence, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/ai-insights, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/trip-truth/recompute, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/trip-truth/truck-pack, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/trip-truth, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/trip-truth/exceptions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/trip-truth/:waybillId/exception, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/trip-truth/:waybillId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/report, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/snapshots/:period, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/snapshots, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/snapshots/periods, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/snapshots/lanes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/snapshots/clients, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/forecasts, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/forecasts/score, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/forecasts, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/forecasts/observed, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commercial-analytics/forecasts/pipeline, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mWarehouseController {/api/v1/wms}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/dashboard, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/kpis, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/ai-insights, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/warehouses, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/warehouses, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/warehouses/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/warehouses/:id/zones, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/zones/:zoneId/bins, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/zones/:zoneId/bins/bulk, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/inventory, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/inventory/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/inventory/adjust, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/inventory/transfer, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/ai/put-away-suggestion, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/ai/replenishment, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/receipts, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/receipts/:id/receive, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/picks, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/picks/:id/assign, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/picks/:id/confirm, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/counts, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/counts/:id/submit, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/counts/:id/approve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/movements, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/cross-dock, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/waves, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/slotting/:warehouseId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/wms/scan/verify, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mProcessControlController {/api/v1/process-control}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/book, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/enabled, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/definitions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/definitions, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/definitions/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/definitions/:id/versions, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/versions/:versionId/steps, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/versions/:versionId/transition, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/instances, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/instances, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/instances/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/instances/:id/steps/complete, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/instances/:id/outcome, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/incidents, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/instances/:id/incidents, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/incidents/:incidentId/resolve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/incidents/:incidentId/solutions, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/solutions/:solutionId/resolve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/definitions/:id/change-proposals, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/change-proposals/:proposalId/review, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/process-control/audit, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mProductMasterController {/api/v1/product-master}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/enabled, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/products, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/products, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/products/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/products/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/products/:id/submit, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/products/:id/approval, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/variants, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/products/:id/variants, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/variants/:variantId, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/variants/:variantId/approval, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/variants/:variantId/sku, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/aliases, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/aliases/:aliasId/deactivate, PUT} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/aliases/resolve, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/product-master/audit, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mFleetIntelligenceController {/api/v1/fleet-intelligence}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-intelligence/dashboard, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-intelligence/zones, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-intelligence/drivers, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-intelligence/idle, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-intelligence/forecast, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-intelligence/branches, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-intelligence/rebalance, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mFleetMaintenanceController {/api/v1/fleet-maintenance}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-maintenance/health, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-maintenance/history, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-maintenance/log, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-maintenance/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-maintenance/odometer/:driverId, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-maintenance/predictions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-maintenance/ai-advice/:driverId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/fleet-maintenance/costs, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mTripLegController {/api/v1/trip-legs}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips/:tripId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips/:tripId/derive-border-legs, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips/:tripId/legs/declared, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips/:tripId/legs/reference, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips/:tripId/status, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips/:tripId/hs-origin, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips/:tripId/duty/estimate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-legs/trips/:tripId/duty/actual, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mBorderDwellController {/api/v1/border-dwell}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/border-dwell/ingest, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/border-dwell/sessions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mSafetyIncidentController {/api/v1/safety-incidents}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety-incidents, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety-incidents, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/safety-incidents/:id/verdict, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mTripDocumentController {/api/v1/trip-documents}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-documents, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-documents, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mLogisticsOpsController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/poc, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/failed-attempt, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/exception-action, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/address-book, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/address-book, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/address-book/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/address-book/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/tracking/:trackingNumber/timeline, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/scan, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/hub-intake, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/hub/pending-receive, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/hub/receive, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/waybills/:id/hub-arrived, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCarbonController {/api/v1/carbon}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carbon/report, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carbon/waybill/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/carbon/estimate, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRouteOptimizationController {/api/v1/route-optimization}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/route-optimization, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/route-optimization, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/route-optimization/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/route-optimization/:id/insights, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDeliveryNotesController {/api/v1/delivery-notes}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/delivery-notes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/delivery-notes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/delivery-notes/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/delivery-notes/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/delivery-notes/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/delivery-notes/:id/resolve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/delivery-notes/waybill/:waybillId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mOrderFlowController {/api/v1/order-flow}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/order-flow/integrations, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/order-flow/integrations, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/order-flow/integrations/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/order-flow/integrations/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/order-flow/integrations/:id/activate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/order-flow/integrations/:id/deactivate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/order-flow/integrations/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/order-flow/ingest, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/order-flow/integrations/:id/logs, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDispatchController {/api/v1/dispatch}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dispatch/fleet-duty, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dispatch/fleet-duty/:dutyId/force-end, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dispatch/auto-assign/:waybillId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dispatch/batch-assign, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dispatch/suggest/:waybillId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dispatch/live/:token, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dispatch/live-link/:waybillId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mSmartRoutingController {/api/v1/smart-routing}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/smart-routing/plans, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/smart-routing/plans, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/smart-routing/plans/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/smart-routing/plans/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/smart-routing/plans/:id/activate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/smart-routing/plans/:id/complete, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/smart-routing/plans/:id/cancel, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/smart-routing/schedule, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMarketTrendsController {/api/v1/market-trends}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/market-trends, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/market-trends/insight, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mLiveTrackingController {/api/v1/live-tracking}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/live-tracking/sessions, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/live-tracking/sessions/active, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/live-tracking/sessions/history, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/live-tracking/sessions/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/live-tracking/driver/:driverId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/live-tracking/sessions/:id/location, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/live-tracking/sessions/:id/stop-completed, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/live-tracking/sessions/:id/end, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDigitalPaymentsController {/api/v1/digital-payments}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/digital-payments, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/digital-payments/confirm, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/digital-payments, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/digital-payments/stats, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/digital-payments/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/digital-payments/waybill/:waybillId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/digital-payments/:id/fail, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/digital-payments/:id/refund, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mIntelligenceController {/api/v1/intelligence}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/intelligence/predict, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/intelligence/predict-manifest, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/intelligence/address/:address, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/intelligence/driver/:driverId/zone/:zone, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/intelligence/best-drivers/:zone, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/intelligence/time-windows/:zone, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/intelligence/heatmap, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mGeneralAverageController {/api/v1/general-average}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events/:id/candidates, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events/:id/contributors, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events/:id/contributors/:cid/security, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events/:id/contributors/:cid/release, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events/:id/award, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/general-average/events/:id/settle, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMultimodalController {/api/v1/multimodal}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/overview, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/targets, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/waterway-terminals, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/waterway-terminals, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/waterway-terminals/:id/depth, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/fuel-indices, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/fuel-indices, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/fx-rates, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/fx-rates, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/fx-rates/sync, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/standby-slots, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/standby-slots, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/standby-slots/:id/status, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/switches, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/switches/simulate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/switches/execute, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/multimodal/switches/:id/rollback, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAfcftaComplianceController {/api/v1/afcfta}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/afcfta/overview, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/afcfta/compliance, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/afcfta/compliance/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/afcfta/compliance, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/afcfta/compliance/:id/verify, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/afcfta/outage, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/afcfta/outage, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/afcfta/outage/:id/resolve, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mOtpController {/api/v1/auth}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/send-otp, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/verify-otp, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/send-email-otp, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/auth/verify-email-otp, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCompaniesController {/api/v1/companies}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/my-company, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/my-company, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/:id/logo, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/:id/sla, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/:id/admins, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/onboarding-status, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/onboarding-complete, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mUsersController {/api/v1/users}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/users/my-company, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/users, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/users/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/users/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/users/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDriversController {/api/v1/drivers}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/field-ops, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/fleet/dashboard, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/leaderboard, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/:id/location, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/:id/service-history, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/:id/service-log, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/:id/odometer, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/:id/pin, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/drivers/:id/reset-pin, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mBranchesController {/api/v1/branches}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/branches, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/branches/snapshot, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/branches, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/branches/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCollectionsController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections/insights, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections/:id/confirm-collected, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections/:id/auto-suggest, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections/:id/assign-driver, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections/:id/release-driver, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections/:id/workflow, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/companies/:companyId/collections, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mTripCostsController {/api/v1/trip-costs}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-costs, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-costs/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-costs, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/trip-costs/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mClientsController {/api/v1/clients}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/clients, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/clients/overview, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/clients/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/clients, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/clients/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/clients/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mShipmentsController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/shipments, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/shipments/live, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/shipments/health, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/shipments, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/shipments/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/shipments/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/shipments-risk/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/shipments-risk/recalculate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mReturnsController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns/stats, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns/insights, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns/:id/transition/:action, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mReturnsPortalController {/api/v1/returns-portal}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns-portal/return/:returnToken, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns-portal/:trackingNumber, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns-portal/initiate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns-portal/status/:returnId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns-portal/dropoff-locations/:companyId, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/returns-portal/qr/:trackingNumber, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mManifestsController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/manifests, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/manifests/create, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/manifests/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/manifests/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/branches/manifest/:id/receive, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/branches/linehaul, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/branches/inbound, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mLoadScanController {/api/v1/manifests}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/manifests/:id/load-scan, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/manifests/:id/load-scan/verify, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/manifests/:id/load-scan/complete, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mInvoicesController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/supervisor, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/metrics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/auto-generate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/ar-aging, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/revenue-trend, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/:id/send-reminder, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/client-metrics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/unbilled-waybills, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/billing-coverage, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/billing-holds, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/proof-board, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/:id/share-link, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/:id/print-html, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/:id/pay, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/:id/mark-paid, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoices/pending-payment, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoice-drafts, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoice-drafts/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoice-drafts/:id/assist, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/invoice-drafts/:id/finalize, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mPublicInvoiceController {/api/v1/portal/invoices}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/portal/invoices/:id/view, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mPaystackController {/api/v1/paystack}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/initialize, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/verify/:reference, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/payments, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/plans, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/plans, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/checkout, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/verify-subscription/:reference, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/subscribe, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/subscriptions/:code, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/subscriptions/:code/cancel, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/paystack/webhook, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAccountingController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/credit-notes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/credit-notes/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/credit-notes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/credit-notes/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/credit-notes/:id/issue, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/credit-notes/:id/apply, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/credit-notes/:id/void, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/debit-notes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/debit-notes/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/debit-notes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/debit-notes/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/debit-notes/:id/issue, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/debit-notes/:id/settle, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/debit-notes/:id/void, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/statement, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/age-analysis, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/ai-assist, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/salespeople, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/salespeople, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/salespeople/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commissions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commissions/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commissions/generate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commissions/:id/approve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commissions/:id/mark-paid, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/commissions/:id/void, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/accounting/export/:type, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRateCardsController {/api/v1/rate-cards}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rate-cards, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rate-cards, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rate-cards/calculate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rate-cards/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/rate-cards/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mQuotesController {/api/v1/quotes}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/quotes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/quotes/metrics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/quotes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/quotes/:id/accept, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mDashboardController {/api/v1}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dashboard/metrics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dashboard/kpis, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dashboard/trends, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dashboard/live-etas, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dashboard/forwarding-metrics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/dashboard/activities, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/operations/summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/operations/exception-sla, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections-state-sync/dashboard, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections-state-sync/records, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections-state-sync/bulk-sync, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections-state-sync/sync/:id, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/collections-state-sync/suggest-driver/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAiController {/api/v1/ai}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/claw-chat/query, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/repair-route, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/whatsapp-threads-mock, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/whatsapp-send-mock, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/diagnostics/force-upgrade, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAiChatController {/api/v1/ai/claw-chat}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/claw-chat/query, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAiDiagnosticsController {/api/v1/ai-diagnostics}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-diagnostics/logs, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-diagnostics/system-check, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-diagnostics/simulate-chaos, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAiEventsController {/api/v1/ai-events}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-events, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-events/stats, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-events/ask, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-events/action/verify-pod, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-events/action/repair-billing, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-events/logic/learn, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-events/:id/resolve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-events/:id/dismiss, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAiOpsController {/api/v1/ai-ops}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-ops/supervisor/overview, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai-ops/assist, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mCompetitiveIntelligenceController {/api/v1/ai/intel}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/intel/sweep, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/intel/latest, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/intel/insights, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/intel/actions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/ai/intel/actions/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mOwnerController {/api/v1/owner}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/presence, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants-commercial, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/analytics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/draft, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/action, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/impersonate/:tenantId, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/users, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/users, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/activate, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id, DELETE} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/users/:userId/password, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/view-mode/:id, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/platform-metrics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/analytics, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/mrr-movement, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/ops/live, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/mrr-snapshot, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/ai-alerts, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/alerts, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/alerts/run, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/trials/check, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/alerts/:id/resolve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/intel/latest, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/intel/insights, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/intel/sweep, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/intel/actions, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/intel/actions/:id, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/intel/actions/:id/build-plan, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/intel/actions/:id/create-issue, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/intel/suggest-upgrades, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/health/integrations, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/observatory/stats, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/observatory/errors, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/observatory/errors/:id/resolve, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/observatory/errors/:id/retriage, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/audit, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/plans, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/feature-catalog, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/addon-catalog, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/quote, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/plans, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/subscription, PATCH} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/approval-requests, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/approval-requests/:id/approve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/plan-upgrade-requests, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/plan-upgrade-requests/:id/approve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/plan-upgrade-requests/:id/decline, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/approval-requests/:id/reject, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/commercial-summary, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/commercial-notes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/status, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/subscription-override, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/quotes, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/owner/tenants/:id/invoices, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mAdminController {/api/v1/admin}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/admin/approval-requests, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/admin/approval-requests/:id/approve, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/admin/approval-requests/:id/reject, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mPublicToolsController {/api/v1/public/tools}:[39m [90m{"context":"RoutesResolver"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/public/tools/rates, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/public/tools/hs-codes, GET} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mMapped {/api/v1/public/tools/import-duty, POST} route[39m [90m{"context":"RouterExplorer"}[39m
+[12:06:37] [32mINFO[39m: [36mRedis connection ready[39m [90m{"context":"REDIS"}[39m
+[12:06:37] [32mINFO[39m: [36mPlatform database connected (role="flowops_platform", rls_strict=off, no bypass)[39m [90m{"context":"PlatformPrismaService"}[39m
+[12:06:37] [32mINFO[39m: [36mDatabase connected[39m [90m{"context":"PrismaService"}[39m
+[12:06:37] [33mWARN[39m: [36mAISSTREAM_API_KEY not set — live vessel tracking disabled (platform runs normally).[39m [90m{"context":"AISStream"}[39m
+[12:06:37] [32mINFO[39m: [36m🚀 FlowOps 6-Claw Mesh: Connected to Cloudflare Workers AI[39m [90m{"context":"AiService"}[39m
+[12:06:37] [32mINFO[39m: [36mNest application successfully started[39m [90m{"context":"NestApplication"}[39m
+[12:06:37] [32mINFO[39m: [36mFlowOps backend running on http://localhost:3000 [test][39m [90m{"context":"Bootstrap"}[39m
+[12:06:44] [32mINFO[39m: [36mPOST /api/v1/auth/login 200[39m [90m{"req":{"id":"972cf618-e6b0-4cc5-90f7-0edcd5d713d0","method":"POST","url":"/api/v1/auth/login","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":40}[39m
+[12:06:44] [32mINFO[39m: [36mGET /api/v1/auth/me 200[39m [90m{"req":{"id":"dc77e14c-df09-4008-b11a-292b9ca69cc7","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":36}[39m
+[12:06:44] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"7ea29c9a-17e2-4a08-8df1-4aa6ec7413a4","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":13}[39m
+[12:06:45] [32mINFO[39m: [36mGET /api/v1/companies/my-company 200[39m [90m{"req":{"id":"6c19ecee-3b4b-4d9d-b89b-f5a028d62dea","method":"GET","url":"/api/v1/companies/my-company","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":22}[39m
+[12:06:45] [32mINFO[39m: [36mGET /api/v1/companies/my-company 304[39m [90m{"req":{"id":"272165a8-4ed8-4316-83fb-2edce945b77b","method":"GET","url":"/api/v1/companies/my-company","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":28}[39m
+[12:06:45] [32mINFO[39m: [36mGET /api/v1/rate-cards 200[39m [90m{"req":{"id":"e329b800-2eb1-42ba-bb16-cf6ddb778e73","method":"GET","url":"/api/v1/rate-cards","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":28}[39m
+[12:06:45] [32mINFO[39m: [36mGET /api/v1/companies/my-company 304[39m [90m{"req":{"id":"e2614f28-0667-4bf9-be23-ddaca54c04fc","method":"GET","url":"/api/v1/companies/my-company","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":25}[39m
+[12:06:45] [32mINFO[39m: [36mGET /api/v1/rate-cards 304[39m [90m{"req":{"id":"32ef86e9-4df5-46e5-acdd-bbd82b3b0a91","method":"GET","url":"/api/v1/rate-cards","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":26}[39m
+[12:06:45] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 200[39m [90m{"req":{"id":"ed2b0518-0e25-4718-85b5-ca701cfa51c9","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":56}[39m
+[12:06:45] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"39ca51a7-4cb5-4015-b65f-45799eaa4364","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":15}[39m
+[12:06:46] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"faf94e0b-99a0-4597-bb40-631e4d755347","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":22}[39m
+[12:06:46] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"67ebb1fe-9d72-43ce-a03c-68d275a394e3","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":11}[39m
+[12:06:46] [32mINFO[39m: [36mGET /api/v1/companies/my-company 304[39m [90m{"req":{"id":"ef71d2b8-8bea-46b8-a67a-4b0b90e1193e","method":"GET","url":"/api/v1/companies/my-company","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":10}[39m
+[12:06:46] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"5eef57ee-a640-4ad7-8a3d-e152f263d5d3","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":12}[39m
+[12:06:46] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"3af0aac8-d2c0-476b-9c0d-2872b32e8d53","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":11}[39m
+[12:06:47] [32mINFO[39m: [36mPOST /api/v1/rate-cards/calculate 201[39m [90m{"req":{"id":"fe17ca2a-365d-4ebc-a140-f198e42fda74","method":"POST","url":"/api/v1/rate-cards/calculate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":21}[39m
+[12:06:48] [32mINFO[39m: [36mPOST /api/v1/rate-cards/calculate 201[39m [90m{"req":{"id":"da013329-be7e-45fe-bc81-1de7ed695686","method":"POST","url":"/api/v1/rate-cards/calculate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":26}[39m
+[12:06:48] [32mINFO[39m: [36mPOST /api/v1/waybills 201[39m [90m{"req":{"id":"bf4f85a2-69a9-40b5-93d6-2cfce93e5373","method":"POST","url":"/api/v1/waybills","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":30}[39m
+[12:06:48] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"7b99c360-384b-498f-b087-16627b2bd59d","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":35}[39m
+[12:06:48] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"b562e687-4d34-4ee7-a5a1-0833569b316a","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":12}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/companies/my-company 304[39m [90m{"req":{"id":"f98a821f-bf57-4ea3-b22e-d96f396e98a7","method":"GET","url":"/api/v1/companies/my-company","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":31}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/waybills 200[39m [90m{"req":{"id":"69fe3cd2-f865-488c-a832-4ef0129e300e","method":"GET","url":"/api/v1/waybills","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":83}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 200[39m [90m{"req":{"id":"e69b6f54-d43c-44e5-a586-731fd248a7c3","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":75}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/collections 200[39m [90m{"req":{"id":"2470281c-d35b-4f8c-a4e6-b94a051d8773","method":"GET","url":"/api/v1/collections","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":78}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/drivers 200[39m [90m{"req":{"id":"c7a3376e-aabc-4259-a441-f762ae45cfcb","method":"GET","url":"/api/v1/drivers","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":81}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/shipments 200[39m [90m{"req":{"id":"5788bb61-2af2-4634-88ef-4fd9d59ac594","method":"GET","url":"/api/v1/shipments","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":77}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"28935150-0318-45b3-9504-4a2c12c96981","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":69}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/waybills 304[39m [90m{"req":{"id":"829f1b11-df4d-4e7b-9a4b-32c3c0193b83","method":"GET","url":"/api/v1/waybills","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":76}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/drivers 304[39m [90m{"req":{"id":"7d4c741a-22cb-4305-a56a-5f1a5e229dbd","method":"GET","url":"/api/v1/drivers","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":63}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/collections 304[39m [90m{"req":{"id":"96d8a2a8-46e5-455c-a561-473cb09725ce","method":"GET","url":"/api/v1/collections","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":78}[39m
+[12:06:49] [32mINFO[39m: [36mGET /api/v1/shipments 304[39m [90m{"req":{"id":"0d983a06-fc2b-4a78-810e-c4f31f2ecc96","method":"GET","url":"/api/v1/shipments","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":63}[39m
+[12:06:50] [32mINFO[39m: [36mPOST /api/v1/waybills/cmwoxolps0010v1marpogwxax/assign 201[39m [90m{"req":{"id":"1d0a1501-46f5-4940-890c-ff27aa20ac6b","method":"POST","url":"/api/v1/waybills/cmwoxolps0010v1marpogwxax/assign","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":30}[39m
+[12:06:50] [32mINFO[39m: [36mGET /api/v1/collections 304[39m [90m{"req":{"id":"00d99d0f-b6fd-466b-b21e-e780e074f605","method":"GET","url":"/api/v1/collections","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":29}[39m
+[12:06:50] [32mINFO[39m: [36mGET /api/v1/drivers 304[39m [90m{"req":{"id":"9f4ec419-fc0d-4b58-8c7b-de1142056cbb","method":"GET","url":"/api/v1/drivers","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":32}[39m
+[12:06:50] [32mINFO[39m: [36mGET /api/v1/shipments 200[39m [90m{"req":{"id":"75c9e064-0e71-459b-8394-f9e72e5ce79b","method":"GET","url":"/api/v1/shipments","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":29}[39m
+[12:06:50] [32mINFO[39m: [36mGET /api/v1/waybills 200[39m [90m{"req":{"id":"4945761c-c2d5-4ba9-8ade-a91df40a244e","method":"GET","url":"/api/v1/waybills","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":42}[39m
+[12:06:50] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"06119b8f-68fc-4f60-8e95-ce804251c3db","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":19}[39m
+[12:06:50] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"fa006082-dd29-4e31-9fc6-ca355a9774d3","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":17}[39m
+[12:06:50] [32mINFO[39m: [36mGET /api/v1/companies/my-company 304[39m [90m{"req":{"id":"675ed9ce-b839-4f88-81cf-941bba0cac92","method":"GET","url":"/api/v1/companies/my-company","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":15}[39m
+[12:06:51] [32mINFO[39m: [36mGET /api/v1/shipments 200[39m [90m{"req":{"id":"49b25865-d2e5-4f70-8a72-b36b253401b9","method":"GET","url":"/api/v1/shipments","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":21}[39m
+[12:06:51] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"e36e0c13-40d0-4576-90b1-4031c30c65b7","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":24}[39m
+[12:06:51] [32mINFO[39m: [36mGET /api/v1/shipments 304[39m [90m{"req":{"id":"2116490c-d40c-4ccf-adf8-c234d4cca4e2","method":"GET","url":"/api/v1/shipments","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":41}[39m
+[12:06:51] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"ee8d5882-6668-4355-aba5-e6ef818d1f79","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":47}[39m
+[12:06:51] [32mINFO[39m: [36mGET /api/v1/shipments/health 200[39m [90m{"req":{"id":"c28c4785-ee6e-40bb-a5b3-eaee66d186d8","method":"GET","url":"/api/v1/shipments/health","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":17}[39m
+[12:06:52] [32mINFO[39m: [36mPOST /api/v1/auth/login 200[39m [90m{"req":{"id":"567da27a-3342-4349-b76c-8da1b32593d3","method":"POST","url":"/api/v1/auth/login","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":27}[39m
+[12:06:53] [32mINFO[39m: [36mGET /api/v1/auth/me 200[39m [90m{"req":{"id":"1473ff55-7e1f-4de5-9764-1d4ecc164ae8","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":16}[39m
+[12:06:53] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"5c06871b-9997-43f0-9468-ae69c60bdffe","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":11}[39m
+[12:06:53] [32mINFO[39m: [36mGET /api/v1/companies/my-company 200[39m [90m{"req":{"id":"b2359015-a4a4-4a22-8791-43c0a37690a0","method":"GET","url":"/api/v1/companies/my-company","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":15}[39m
+[12:06:53] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 200[39m [90m{"req":{"id":"8a08a020-0a19-4fec-adf5-c6b9436c66d7","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":23}[39m
+[12:06:53] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"6ff5dea5-17d3-42ae-ade3-c8a7cd470a9b","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":11}[39m
+[12:06:53] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"7604b42f-db34-45d3-8987-edf63e3e8cbf","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":11}[39m
+[12:06:53] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"52a4b503-2800-4655-ac71-2ae96fd747df","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":16}[39m
+[12:06:54] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"9c4cd340-e9b3-42a4-aa21-31bcfc04b0ec","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":16}[39m
+[12:06:54] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 200[39m [90m{"req":{"id":"48d68cb1-0d1b-48b0-9f6a-1834064215c5","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":34}[39m
+[12:06:54] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"49a99984-d339-4071-a03a-8717ea8d8c4b","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":20}[39m
+[12:06:54] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 304[39m [90m{"req":{"id":"91ce4d7b-994c-4a92-81bb-4cf5fbd7db24","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":22}[39m
+[12:06:54] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 304[39m [90m{"req":{"id":"38c22af3-ad80-4a72-8bb2-ca99b52d0cb7","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":35}[39m
+[12:06:55] [32mINFO[39m: [36mPOST /api/v1/multimodal/waterway-terminals 201[39m [90m{"req":{"id":"4bd5fb16-86c5-448b-a9b1-93ec63993880","method":"POST","url":"/api/v1/multimodal/waterway-terminals","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":22}[39m
+[12:06:55] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 200[39m [90m{"req":{"id":"b8247f0c-ef8f-49f8-868f-8a033f510526","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":35}[39m
+[12:06:55] [32mINFO[39m: [36mPOST /api/v1/multimodal/fuel-indices 201[39m [90m{"req":{"id":"049f2648-773d-41c7-a449-7606b6fa3662","method":"POST","url":"/api/v1/multimodal/fuel-indices","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":20}[39m
+[12:06:55] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 200[39m [90m{"req":{"id":"a4c5f789-3e5c-4e39-b505-57a987db81d7","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":36}[39m
+[12:06:56] [32mINFO[39m: [36mPOST /api/v1/multimodal/fx-rates 201[39m [90m{"req":{"id":"9f257b7f-3b95-4535-b5bd-428267846558","method":"POST","url":"/api/v1/multimodal/fx-rates","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":29}[39m
+[12:06:56] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 200[39m [90m{"req":{"id":"7da8152e-882c-4aba-bd7b-23f86c0bac93","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":25}[39m
+[12:07:00] [32mINFO[39m: [36mPOST /api/v1/multimodal/standby-slots 201[39m [90m{"req":{"id":"06e25490-3c02-434d-8905-80bff074deee","method":"POST","url":"/api/v1/multimodal/standby-slots","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":19}[39m
+[12:07:00] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 200[39m [90m{"req":{"id":"69c35d8b-db55-4490-9751-155f524933f2","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":32}[39m
+[12:07:00] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 304[39m [90m{"req":{"id":"3b720b42-6d25-49d5-87e6-bfc236e423f9","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":39}[39m
+[12:07:00] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"5701cbb3-aa7b-4f6e-8901-a3b3057cbf9b","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":67}[39m
+[12:07:00] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"ed1c8314-c78c-486d-9308-41d5ed5546ff","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":49}[39m
+[12:07:00] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"def7f117-3c08-4f61-a08f-ed8a36e154ab","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":26}[39m
+[12:07:01] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"09666af0-30d8-4af1-8fa6-6056aeafc9c6","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":31}[39m
+[12:07:01] [32mINFO[39m: [36mPATCH /api/v1/multimodal/waterway-terminals/cmwoxoqwi0044v1maarcjnp3v/depth 200[39m [90m{"req":{"id":"8a6471e7-baa9-4bb4-8a53-1db33fa9faf3","method":"PATCH","url":"/api/v1/multimodal/waterway-terminals/cmwoxoqwi0044v1maarcjnp3v/depth","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":16}[39m
+[12:07:01] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 200[39m [90m{"req":{"id":"7634f84c-40c6-485b-bf9c-67c3d1cce6bb","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":21}[39m
+[12:07:01] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"3c44764e-47a2-4e3c-9a09-c55400e7f0cb","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":31}[39m
+[12:07:01] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"9a1df51d-1937-4ab9-bfce-94f60d17302b","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":34}[39m
+[12:07:01] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/execute 201[39m [90m{"req":{"id":"8ccce131-1cc8-45c7-8732-4b20f97bf75f","method":"POST","url":"/api/v1/multimodal/switches/execute","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":45}[39m
+[12:07:01] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 200[39m [90m{"req":{"id":"9e3cb1ad-31b4-48f0-811b-035596eb5664","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":26}[39m
+[12:07:01] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"6c041e41-f81b-48da-9298-d22871dffbe9","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":23}[39m
+[12:07:02] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"ec91a266-a820-468d-b166-42fcb1a11959","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":16}[39m
+[12:07:02] [32mINFO[39m: [36mGET /api/v1/auth/me 304[39m [90m{"req":{"id":"60017ff8-e512-45f8-a162-029301f27e35","method":"GET","url":"/api/v1/auth/me","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":11}[39m
+[12:07:02] [32mINFO[39m: [36mGET /api/v1/companies/my-company 304[39m [90m{"req":{"id":"2ce4b819-e6d6-4214-8e9b-e99c196baec8","method":"GET","url":"/api/v1/companies/my-company","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":12}[39m
+[12:07:02] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"46cd3c53-cfa9-4860-9d33-7855249ae896","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":14}[39m
+[12:07:02] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"32c3071e-08fe-49be-9294-b86af5948f16","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":9}[39m
+[12:07:02] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"17414344-0d02-461d-af5d-911073040b05","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":9}[39m
+[12:07:02] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"0c26185e-1c7c-4e58-baa0-d8638d6f6343","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":18}[39m
+[12:07:03] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 304[39m [90m{"req":{"id":"a818126f-26a0-495a-af54-e47d68ffac38","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":26}[39m
+[12:07:03] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"d8415208-c739-4f84-bd12-5ab9af938ca4","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":31}[39m
+[12:07:03] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 304[39m [90m{"req":{"id":"297cb34d-94f5-415f-834f-10ee5265cdf1","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":41}[39m
+[12:07:03] [32mINFO[39m: [36mGET /api/v1/billing/entitlements 304[39m [90m{"req":{"id":"d70c759b-4432-4944-b6d2-ad944e789203","method":"GET","url":"/api/v1/billing/entitlements","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":40}[39m
+[12:07:03] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 304[39m [90m{"req":{"id":"cc6e57fb-933d-4863-84ab-d539a4b28e31","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":44}[39m
+[12:07:03] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"ae67397d-75ea-4e02-be69-2e837920296d","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":49}[39m
+[12:07:03] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"be623a31-8511-4b60-9a84-42c8ce3a7881","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":25}[39m
+[12:07:03] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"bc2278e6-960a-4078-819e-060a33a9c7ab","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":19}[39m
+[12:07:03] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/cmwoxow3w006mv1maieu3pb1t/rollback 201[39m [90m{"req":{"id":"b3a0e72c-2ae6-43d7-8a7b-69817c9e2839","method":"POST","url":"/api/v1/multimodal/switches/cmwoxow3w006mv1maieu3pb1t/rollback","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":37}[39m
+[12:07:03] [32mINFO[39m: [36mGET /api/v1/multimodal/overview 200[39m [90m{"req":{"id":"9df14541-c2c5-4351-9aaa-633c48b95c65","method":"GET","url":"/api/v1/multimodal/overview","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":25}[39m
+[12:07:03] [32mINFO[39m: [36mPOST /api/v1/multimodal/switches/simulate 201[39m [90m{"req":{"id":"c03f1e37-8c86-4340-b0eb-aa6c707693f8","method":"POST","url":"/api/v1/multimodal/switches/simulate","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":36}[39m
+[12:07:04] [32mINFO[39m: [36mGET /api/v1/public/tools/hs-codes 200[39m [90m{"req":{"id":"1bf4a32a-dfb6-402c-b97d-8a17b51ae3a8","method":"GET","url":"/api/v1/public/tools/hs-codes","remoteAddress":"::1"},"res":{"statusCode":200},"responseTime":3}[39m
+[12:07:04] [32mINFO[39m: [36mGET /api/v1/public/tools/hs-codes 304[39m [90m{"req":{"id":"174d369c-4967-4175-b272-c47d4ced3bba","method":"GET","url":"/api/v1/public/tools/hs-codes","remoteAddress":"::1"},"res":{"statusCode":304},"responseTime":2}[39m
+[12:07:05] [32mINFO[39m: [36mPOST /api/v1/public/tools/import-duty 201[39m [90m{"req":{"id":"db4c028b-2355-4e30-b7ae-ec140c64f9c8","method":"POST","url":"/api/v1/public/tools/import-duty","remoteAddress":"::1"},"res":{"statusCode":201},"responseTime":2}[39m
