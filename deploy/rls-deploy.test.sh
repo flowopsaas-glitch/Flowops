@@ -32,6 +32,10 @@ new_sandbox() {
   mkdir -p "$d/repo/deploy" "$d/repo/scripts" "$d/repo/backend/scripts" "$d/repo/frontend/src" "$d/bin"
   cp "$REPO_ROOT/deploy/rls-provision.sh" "$d/repo/deploy/"
   cp "$REPO_ROOT/deploy/vps-deploy.sh" "$d/repo/deploy/"
+  # vps-deploy.sh reclaims the Docker build cache before it builds. The real
+  # script must be present so that wiring is exercised here, but the sandbox's
+  # stub `df` reports nothing worth pruning, so it is a no-op.
+  cp "$REPO_ROOT/deploy/disk-guard.sh" "$d/repo/deploy/"
   cp "$REPO_ROOT/deploy/post-deploy-check.sh" "$d/repo/deploy/"
   cp "$REPO_ROOT/backend/scripts/rls-roles.sql" "$d/repo/backend/scripts/"
   chmod +x "$d/repo/deploy/"*.sh
@@ -175,6 +179,15 @@ case "$sub" in
     if [[ "$cmd_str" == *" api node /tmp/check-plan-overages.js"* ]]; then
       exit 0
     fi
+    if [[ "$cmd_str" == *" api node -e "*"localhost:3000/health"* ]]; then
+      # The internal probe: the only place the issues[] array survives.
+      if [[ -n "${STUB_HEALTH_DIR:-}" ]] && [[ -f "$STUB_HEALTH_DIR/api-internal" ]]; then
+        cat "$STUB_HEALTH_DIR/api-internal"
+      else
+        echo '{"status":"ok","db":"connected"}'
+      fi
+      exit 0
+    fi
     if [[ "$cmd_str" == *" api node -e "* ]]; then
       printf '%s\n' "${STUB_API_DB_POSTURE:-APP|flowops_app|off|false|on
 PLAT|flowops_platform|off|false|off}"
@@ -190,7 +203,13 @@ PLAT|flowops_platform|off|false|off}"
         printf 'padding:%012000d "/login" "/multimodal-switchboard"\n' 0
         exit 0
       elif [[ "$cmd_str" == *"/api/v1/health"* ]]; then
-        printf '{"status":"ok","db":"connected"}\n200 application/json\n'
+        body='{"status":"ok","db":"connected"}'
+        meta='200 application/json'
+        if [[ -n "${STUB_HEALTH_DIR:-}" ]]; then
+          [[ -f "$STUB_HEALTH_DIR/api-health-body" ]] && body="$(cat "$STUB_HEALTH_DIR/api-health-body")"
+          [[ -f "$STUB_HEALTH_DIR/api-health-meta" ]] && meta="$(cat "$STUB_HEALTH_DIR/api-health-meta")"
+        fi
+        printf '%s\n%s\n' "$body" "$meta"
         exit 0
       fi
     fi
@@ -321,6 +340,69 @@ if [[ $? -eq 0 ]] && [[ "$out" == *"db RLS strict: app=flowops_app"* ]]; then
   ok "post-deploy-check --require-rls passes when both roles match Phase-2 strict split"
 else
   no "post-deploy-check --require-rls failed on valid split: $out"
+fi
+
+section "3b. post-deploy-check.sh health diagnosis (what a failed probe is allowed to claim)"
+
+# On 2026-11-20 the API answered 503 because the host disk was 86% full. The
+# check printed "The proxy path is broken, or the route is not registered" and
+# sent the operator to nginx — for a fault with nothing to do with nginx. These
+# cases pin the claim: a JSON answer means the API answered, and the reason must
+# come from the internal probe.
+c5h="$(new_sandbox)"
+write_base_env "$c5h/repo/.env"
+mkdir -p "$c5h/health"
+
+
+# (a) the production case: JSON 503, database unreachable
+printf '%s\n' '{"statusCode":503,"message":"Internal server error","path":"/api/v1/health","timestamp":"2026-11-20T10:48:59.942Z"}' >"$c5h/health/api-health-body"
+printf '%s\n' '503 application/json' >"$c5h/health/api-health-meta"
+printf '%s\n' '{"status":"down","db":"unreachable","issues":["database unreachable"],"ts":"2026-11-20T10:48:59.942Z"}' >"$c5h/health/api-internal"
+out="$(PATH="$c5h/bin:$PATH" STUB_LOG="$c5h/docker.log" STUB_HEALTH_DIR="$c5h/health" STUB_API_DB_POSTURE=$'APP|flowops_app|off|false|on\nPLAT|flowops_platform|off|false|off' bash "$c5h/repo/deploy/post-deploy-check.sh" --require-rls 2>&1)"
+rc=$?
+if [[ $rc -ne 0 ]] && [[ "$out" == *"the API is reachable and reports it cannot serve"* ]]; then
+  ok "a JSON 503 is reported as the API saying it cannot serve"
+else
+  no "a JSON 503 was misreported: $out"
+fi
+if [[ "$out" == *"cannot reach the database"* ]]; then
+  ok "names the real cause, taken from the internal probe"
+else
+  no "did not name the database as the cause: $out"
+fi
+if [[ "$out" == *"proxy path is broken"* ]]; then
+  no "still blames the proxy for an API-answered 503"
+else
+  ok "does not blame the proxy for an API-answered 503"
+fi
+
+# (b) 200 + degraded (the 86%-disk case once the sentinel stopped 503-ing):
+# the deploy must proceed, having said so.
+printf '%s\n' '{"status":"degraded","db":"connected","ts":"2026-11-20T10:48:59.942Z"}' >"$c5h/health/api-health-body"
+printf '%s\n' '200 application/json' >"$c5h/health/api-health-meta"
+printf '%s\n' '{"status":"degraded","db":"connected","issues":["Disk: warning (86% used)"],"ts":"2026-11-20T10:48:59.942Z"}' >"$c5h/health/api-internal"
+out="$(PATH="$c5h/bin:$PATH" STUB_LOG="$c5h/docker.log" STUB_HEALTH_DIR="$c5h/health" STUB_API_DB_POSTURE=$'APP|flowops_app|off|false|on\nPLAT|flowops_platform|off|false|off' bash "$c5h/repo/deploy/post-deploy-check.sh" --require-rls 2>&1)"
+rc=$?
+if [[ $rc -eq 0 ]] && [[ "$out" == *"reports degraded"* ]]; then
+  ok "a serving-but-degraded API does not fail the deploy, and is reported"
+else
+  no "degraded-but-serving API failed the deploy (rc=$rc): $out"
+fi
+if [[ "$out" == *"Disk: warning (86% used)"* ]]; then
+  ok "shows the pressure that made it degraded"
+else
+  no "did not show the reason it is degraded: $out"
+fi
+
+# (c) non-JSON at a non-200 code: now the proxy/route hypothesis is the honest one
+printf '%s\n' '<html><body>502 Bad Gateway</body></html>' >"$c5h/health/api-health-body"
+printf '%s\n' '502 text/html' >"$c5h/health/api-health-meta"
+out="$(PATH="$c5h/bin:$PATH" STUB_LOG="$c5h/docker.log" STUB_HEALTH_DIR="$c5h/health" STUB_API_DB_POSTURE=$'APP|flowops_app|off|false|on\nPLAT|flowops_platform|off|false|off' bash "$c5h/repo/deploy/post-deploy-check.sh" --require-rls 2>&1)"
+rc=$?
+if [[ $rc -ne 0 ]] && [[ "$out" == *"through the frontend proxy returned HTTP 502"* ]]; then
+  ok "a non-JSON 502 is reported as a proxy-level failure"
+else
+  no "a non-JSON 502 was misreported: $out"
 fi
 
 section "4. rls-provision.sh --check role attribute verification"

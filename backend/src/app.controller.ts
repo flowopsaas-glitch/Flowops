@@ -31,9 +31,12 @@ export class AppController {
   @Get('health')
   async health() {
     const probe = await this.healthSentinel.probe();
+    // The probe distinguishes pressure (`degraded`) from "cannot serve"
+    // (`down`); the internal route reports which, rather than flattening both to
+    // "degraded" and losing the difference the public 503 is built on.
     return probe.status === 'ok'
       ? { status: 'ok', db: probe.db, uptime: probe.uptime, ts: probe.ts }
-      : { status: 'degraded', db: probe.db, uptime: probe.uptime, issues: probe.issues, ts: probe.ts };
+      : { status: probe.status, db: probe.db, uptime: probe.uptime, issues: probe.issues, ts: probe.ts };
   }
 
   /**
