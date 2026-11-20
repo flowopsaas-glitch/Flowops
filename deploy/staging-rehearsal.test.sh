@@ -522,10 +522,26 @@ run_driver "$D" --yes --from 1.6 --to 1.6
 assert_eq "$RC" "0" "a minified lockfile is parsed, not rejected"
 assert_contains "$CALLS" "mcr.microsoft.com/playwright:v8.8.8-min-noble" "the version is read from a single-line lockfile"
 
+SMOKE_SRC="$(cat "$REPO_ROOT/deploy/live-smoke/live-smoke.spec.ts")"
+# Comments describe the mistakes; only executable lines can repeat them.
+SMOKE_CODE="$(grep -vE '^[[:space:]]*(//|\*|/\*)' "$REPO_ROOT/deploy/live-smoke/live-smoke.spec.ts")"
+
+# A status assertion must cover the 2xx family, not one member of it. The first
+# real run of §1.6 failed here: the calculator POSTs to /public/tools/import-duty,
+# NestJS answers 201, and the smoke demanded 200 — a page that worked perfectly
+# reported as broken, and the operator sent looking at the host.
+assert_not_contains "$SMOKE_CODE" "toBe(200)" "the smoke accepts the 2xx family, not one status code"
+assert_not_contains "$SMOKE_CODE" "toBe(201)" "the smoke accepts the 2xx family, not one status code"
+assert_not_contains "$SMOKE_CODE" ".status(), \"public" "no endpoint is asserted by raw status code"
+
+# The same run also hit a strict-mode violation: /login carries "Sign in" and
+# "Sign in with SSO", so a loose name matcher resolves to two buttons and the
+# check cannot run at all. Exact matching is what frontend/e2e/auth.spec.ts does.
+assert_contains "$SMOKE_CODE" 'name: "Sign in", exact: true' "the sign-in button is matched exactly, not by substring"
+
 # The one thing this smoke must never do: sign in. If it typed credentials it
 # would either fail on a host without the seed or write fixtures into real data
 # on a host with it. It types nothing, anywhere.
-SMOKE_SRC="$(cat "$REPO_ROOT/deploy/live-smoke/live-smoke.spec.ts")"
 assert_not_contains "$SMOKE_SRC" ".fill(" "the production smoke types nothing into any form"
 assert_not_contains "$SMOKE_SRC" "FlowOpsLive!" "the production smoke carries no seeded password"
 assert_not_contains "$SMOKE_SRC" 'fill("admin@live-e2e.test"' "the production smoke carries no seeded account"

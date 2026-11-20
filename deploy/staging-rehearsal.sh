@@ -479,8 +479,12 @@ step_e2e() {
     -e E2E_BASE_URL="$url" \
     "mcr.microsoft.com/playwright:v${pw}-noble" \
     bash -lc 'cp -r /src /tmp/smoke && cd /tmp/smoke && npm init -y >/dev/null 2>&1 && npm i --no-audit --no-fund --no-save "@playwright/test@'$pw'" >/dev/null 2>&1 && npx playwright test --reporter=list' \
-    || { bad "browser smoke failed against $url — a page threw, the error boundary took over, or the public tools API did not answer"
-         info "if the failure is an image pull, check disk: docker system df"
+    || { bad "browser smoke failed against $url — the failing assertions are above"
+         # Only mention disk when the image really is not there. The first real
+         # run failed on a test assertion (POST returns 201) and was told to
+         # check disk, which sent the operator looking in the wrong place.
+         docker image inspect "mcr.microsoft.com/playwright:v${pw}-noble" >/dev/null 2>&1 \
+           || info "the browser image is not present locally — check disk: docker system df"
          return 1; }
   ok "live browser smoke passed against $url (pages render, no error boundary, public API answers)"
 }
