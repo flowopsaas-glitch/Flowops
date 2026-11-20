@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+#
+# FlowOps — behaviour tests for deploy/staging-rehearsal.sh.
+#
+# The driver's whole value is its behaviour when something goes wrong: it must
+# stop, say where it stopped, and never print SKIPPED as PASS. None of that can
+# be verified by reading it, so every case below runs the real script against
+# stub binaries in a throwaway copy of the tree.
+#
+# What is asserted:
+#   - order: the steps run in the sequence the runbook defines
+#   - fail-fast: a failing step stops the run, and the remainder is reported as
+#     NOT RUN rather than omitted or counted as passed
+#   - skip ≠ pass: unrun steps are SKIPPED with a reason, and --require-all turns
+#     that into a non-zero exit
+#   - preflight: a host missing several things is told all of them at once, and
+#     nothing is executed
+#   - ranges: --from/--to select exactly the requested steps, including 1.10
+#     (the dotted id that a naive numeric comparison silently misorders)
+#
+# No Docker daemon, no Postgres, no network.
+#
+# Run: ./deploy/staging-rehearsal.test.sh   (wired into CI Tooling Guards)
+#
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMPROOT="$(mktemp -d)"
+cleanup() { rm -rf "$TMPROOT"; }
+trap cleanup EXIT
+
+PASSED=0
+FAILED=0
+ok()   { echo "  PASS  $1"; PASSED=$((PASSED + 1)); }
+no()   { echo "  FAIL  $1"; FAILED=$((FAILED + 1)); }
+section() { echo ""; echo "$1"; }
+
+assert_contains() { # haystack needle label
+  case "$1" in *"$2"*) ok "$3" ;; *) no "$3 (missing: '$2')" ;; esac
+}
+assert_not_contains() {
+  case "$1" in *"$2"*) no "$3 (unexpected: '$2')" ;; *) ok "$3" ;; esac
+}
+assert_row() { # haystack step pattern label
+  if printf '%s\n' "$1" | grep -qE "^ *$2 +.*$3"; then ok "$4"; else no "$4 (no '$3' row for step $2)"; fi
+}
+assert_eq() { # actual expected label
+  if [ "$1" = "$2" ]; then ok "$3"; else no "$3 (expected '$2', got '$1')"; fi
+}
+
+# ── sandbox ──────────────────────────────────────────────────────────────────
+# $1 = mode: "valid" | "bad-env"
+new_sandbox() {
+  local d mode="${1:-valid}"
+  d="$(mktemp -d "$TMPROOT/case.XXXXXX")"
+  mkdir -p "$d/repo/deploy" "$d/repo/backend/prisma/migrations" "$d/repo/frontend/node_modules" "$d/bin"
+
+  cp "$REPO_ROOT/deploy/staging-rehearsal.sh" "$d/repo/deploy/"
+  chmod +x "$d/repo/deploy/staging-rehearsal.sh"
+
+  # Two migrations on disk; the stub postgres will report two applied.
+  mkdir -p "$d/repo/backend/prisma/migrations/20260101000000_a" "$d/repo/backend/prisma/migrations/20260102000000_b"
+  : >"$d/repo/docker-compose.yml"
+  : >"$d/repo/deploy/docker-compose.vps.yml"
+
+  # Sibling scripts the driver orchestrates. Each records its invocation so the
+  # test can assert order; failure is armed by touching a file.
+  local s
+  for s in rls-provision vps-deploy post-deploy-check backup-to-r2 restore-verify; do
+    cat >"$d/repo/deploy/$s.sh" <<STUB
+#!/usr/bin/env bash
+echo "$s \$*" >>"\$CALLS"
+[ -f "$d/fail-$s" ] && { echo "stub $s failing" >&2; exit 1; }
+exit 0
+STUB
+    chmod +x "$d/repo/deploy/$s.sh"
+  done
+
+  # .env — valid by default; the bad-env case breaks three things at once so the
+  # preflight's "report every problem, not just the first" behaviour is provable.
+  if [ "$mode" = "bad-env" ]; then
+    cat >"$d/repo/.env" <<'ENV'
+DATABASE_URL=postgresql://postgres:secret@postgres:5432/flowops?schema=public
+PLATFORM_DATABASE_URL=postgresql://wrong_role:pw@postgres:5432/flowops?schema=public
+RBAC_STRICT=false
+RLS_ENFORCE=true
+INTEGRATIONS_ENC_KEY=short
+MIGRATION_DATABASE_URL=postgresql://flowops:secret@postgres:5432/flowops?schema=public
+ENV
+  else
+    cat >"$d/repo/.env" <<'ENV'
+DATABASE_URL=postgresql://flowops_app:pw@postgres:5432/flowops?schema=public
+PLATFORM_DATABASE_URL=postgresql://flowops_platform:pw@postgres:5432/flowops?schema=public
+MIGRATION_DATABASE_URL=postgresql://flowops:pw@postgres:5432/flowops?schema=public
+RBAC_STRICT=true
+RLS_ENFORCE=true
+INTEGRATIONS_ENC_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+CLOUDFLARE_R2_ACCESS_KEY_ID=ak
+CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk
+CLOUDFLARE_R2_BUCKET=flowops-backups
+APP_URL=https://staging.example.test
+ENV
+  fi
+
+  # docker: logs every call; answers the migration-count query; reports memory.
+  cat >"$d/bin/docker" <<STUB
+#!/usr/bin/env bash
+echo "docker \$*" >>"\$CALLS"
+case "\$*" in
+  "compose version"*) exit 0 ;;
+esac
+case "\$*" in
+  *pg_isready*) exit 0 ;;
+  *_prisma_migrations*) printf '2\n'; exit 0 ;;
+  *metrics*) printf '# HELP flowops_up\nflowops_up 1\n'; exit 0 ;;
+  *logs*api*) printf '{\"requestId\":\"rid-12345\"}\n'; exit 0 ;;
+esac
+case "\$1" in
+  stats) printf '128MiB / 1GiB\n'; exit 0 ;;
+esac
+exit 0
+STUB
+
+  # curl: health endpoints answer; -si prints a request id header for correlation.
+  cat >"$d/bin/curl" <<STUB
+#!/usr/bin/env bash
+echo "curl \$*" >>"\$CALLS"
+for a in "\$@"; do
+  case "\$a" in
+    *healthz*|*health*) printf 'x-request-id: rid-12345\r\n'; exit 0 ;;
+  esac
+done
+exit 0
+STUB
+
+  # npx: the live Playwright suite.
+  cat >"$d/bin/npx" <<STUB
+#!/usr/bin/env bash
+echo "npx \$*" >>"\$CALLS"
+[ -f "$d/fail-npx" ] && exit 1
+exit 0
+STUB
+
+  chmod +x "$d/bin/docker" "$d/bin/curl" "$d/bin/npx"
+  echo "$d"
+}
+
+run_driver() { # $1 = sandbox dir, rest = args. Sets OUT and RC.
+  local d="$1"; shift
+  OUT="$(cd "$d/repo" && CALLS="$d/calls" PATH="$d/bin:$PATH" REHEARSAL_SOAK_INTERVAL=1 \
+    ./deploy/staging-rehearsal.sh "$@" 2>&1)"
+  RC=$?
+  CALLS="$(cat "$d/calls" 2>/dev/null || true)"
+}
+
+# ── 1. dry run executes nothing ──────────────────────────────────────────────
+section "dry run"
+D="$(new_sandbox)"
+run_driver "$D" --dry-run
+assert_eq "$RC" "0" "dry run exits 0"
+assert_eq "$CALLS" "" "dry run executed nothing"
+assert_contains "$OUT" "1.1" "plan lists step 1.1"
+assert_contains "$OUT" "1.10" "plan lists step 1.10"
+assert_contains "$OUT" "Observability live" "plan lists observability"
+assert_not_contains "$OUT" "docker compose" "plan does not execute compose"
+
+# ── 2. happy path: order, and everything after deploy verified ───────────────
+section "happy path (1.0–1.8)"
+D="$(new_sandbox)"
+run_driver "$D" --yes --to 1.8
+assert_eq "$RC" "0" "rehearsal exits 0"
+assert_contains "$CALLS" "docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml up -d postgres redis" "step 1.0 brings infra up"
+assert_contains "$CALLS" "rls-provision --init-env" "step 1.1 provisions roles"
+assert_contains "$CALLS" "run --rm --no-deps -T -e MIGRATE_URL=" "step 1.2 migrates as the DDL role"
+assert_contains "$CALLS" "rls-provision --grant-only" "step 1.3 re-grants"
+assert_contains "$CALLS" "rls-provision --check" "step 1.4 asserts posture from pg_roles"
+assert_contains "$CALLS" "vps-deploy --enforce-rls --yes" "step 1.5 deploys"
+assert_contains "$CALLS" "post-deploy-check --require-rls" "step 1.5 verifies the served bundle and live posture"
+assert_contains "$CALLS" "backup-to-r2" "step 1.7 backs up off-box"
+assert_contains "$CALLS" "restore-verify --latest-local" "step 1.8 rehearses a restore"
+assert_contains "$OUT" "2/2 migrations applied, no drift" "step 1.2 proves the applied count"
+
+# order: rls-provision --check must come before the deploy
+POS_CHECK="$(printf '%s\n' "$CALLS" | grep -n "rls-provision --check" | head -1 | cut -d: -f1)"
+POS_DEPLOY="$(printf '%s\n' "$CALLS" | grep -n "vps-deploy" | head -1 | cut -d: -f1)"
+if [ -n "$POS_CHECK" ] && [ -n "$POS_DEPLOY" ] && [ "$POS_CHECK" -lt "$POS_DEPLOY" ]; then
+  ok "posture check runs before the deploy (runbook §1.4 ordering defect corrected)"
+else
+  no "posture check did not run before the deploy (check=$POS_CHECK deploy=$POS_DEPLOY)"
+fi
+
+# order: post-deploy-check must come AFTER vps-deploy — it needs the stack
+POS_PDC="$(printf '%s\n' "$CALLS" | grep -n "post-deploy-check" | head -1 | cut -d: -f1)"
+if [ -n "$POS_PDC" ] && [ -n "$POS_DEPLOY" ] && [ "$POS_DEPLOY" -lt "$POS_PDC" ]; then
+  ok "bundle verification runs after the deploy, not before it"
+else
+  no "post-deploy-check ran before vps-deploy (deploy=$POS_DEPLOY pdc=$POS_PDC)"
+fi
+
+# ── 3. fail-fast, and the remainder is reported as NOT RUN ───────────────────
+section "fail-fast"
+D="$(new_sandbox)"
+: >"$D/fail-vps-deploy"
+run_driver "$D" --yes --to 1.8
+assert_eq "$RC" "1" "a failed deploy exits 1"
+assert_contains "$CALLS" "vps-deploy" "the failing step ran"
+assert_not_contains "$CALLS" "post-deploy-check" "no verification after the failure"
+assert_not_contains "$CALLS" "backup-to-r2" "no backup after the failure"
+assert_not_contains "$CALLS" "restore-verify" "no restore after the failure"
+assert_contains "$OUT" "stopped at 1.5" "summary names where it stopped"
+assert_contains "$OUT" "NOT RUN" "unexecuted steps are reported, not omitted"
+assert_contains "$OUT" "Nothing after it was exercised" "summary states the consequence"
+
+# ── 4. skip is never a pass ─────────────────────────────────────────────────
+section "skipped steps are unproven, not passed"
+D="$(new_sandbox)"
+run_driver "$D" --yes
+assert_eq "$RC" "0" "lenient run with skips exits 0"
+assert_row "$OUT" "1\.9" "SKIPPED" "soak is recorded as SKIPPED, not passed"
+assert_contains "$OUT" "unproven" "skip carries a reason"
+assert_contains "$OUT" "Not proven by this run" "summary lists what was not proven"
+assert_contains "$OUT" "- 1.9 Soak" "soak is named in the not-proven list"
+assert_row "$OUT" "1\.10" "SKIPPED" "observability is recorded as SKIPPED"
+
+D="$(new_sandbox)"
+run_driver "$D" --yes --require-all
+assert_eq "$RC" "2" "--require-all turns a skip into a go-live failure"
+assert_contains "$OUT" "This is not a go-live pass" "the incomplete verdict says so plainly"
+
+# ── 5. preflight: all problems at once, nothing executed ────────────────────
+section "preflight"
+D="$(new_sandbox bad-env)"
+run_driver "$D" --yes
+assert_eq "$RC" "3" "preflight failure exits 3"
+assert_contains "$OUT" "flowops_app" "missing app role is named"
+assert_contains "$OUT" "flowops_platform" "missing platform role is named"
+assert_contains "$OUT" "RBAC_STRICT must be true" "RBAC_STRICT is named"
+assert_contains "$OUT" "INTEGRATIONS_ENC_KEY" "a too-short encryption key is named"
+assert_contains "$OUT" "no off-box backup destination" "missing R2 is caught before step 1.7"
+assert_contains "$OUT" "nothing was executed" "preflight states that nothing ran"
+assert_not_contains "$CALLS" "up -d postgres" "no step ran after a preflight failure"
+assert_not_contains "$CALLS" "rls-provision" "no step script ran after a preflight failure"
+
+# ── 5b. soak executes and measures, rather than being an untested branch ────
+section "soak"
+D="$(new_sandbox)"
+run_driver "$D" --yes --from 1.9 --to 1.9 --soak-seconds 4
+assert_eq "$RC" "0" "a short soak passes when health holds and memory is flat"
+assert_contains "$CALLS" "stats" "the soak sampled container memory"
+assert_contains "$OUT" "no health failures" "the soak reports health failures explicitly"
+assert_not_contains "$OUT" "SKIPPED" "a requested soak is not skipped"
+
+# ── 6. ranges, including the dotted 1.10 ───────────────────────────────────
+section "step ranges"
+D="$(new_sandbox)"
+run_driver "$D" --yes --from 1.7 --to 1.8
+assert_eq "$RC" "0" "subset run exits 0"
+assert_contains "$CALLS" "backup-to-r2" "1.7 selected"
+assert_contains "$CALLS" "restore-verify" "1.8 selected"
+assert_not_contains "$CALLS" "rls-provision" "1.1–1.4 not selected"
+assert_not_contains "$CALLS" "vps-deploy" "1.5 not selected"
+
+D="$(new_sandbox)"
+run_driver "$D" --yes --from 1.10 --observability
+assert_eq "$RC" "0" "1.10 is addressable as a range bound"
+assert_contains "$OUT" "[1.10] Observability live" "1.10 ran (dotted ids compare correctly)"
+assert_not_contains "$OUT" "[1.9]" "1.9 was not pulled in by a numeric misread"
+
+# ── summary ─────────────────────────────────────────────────────────────────
+echo ""
+echo "staging-rehearsal.test.sh — $PASSED passed, $FAILED failed"
+[ "$FAILED" -eq 0 ] || exit 1
+exit 0

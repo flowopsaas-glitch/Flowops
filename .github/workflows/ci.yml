@@ -118,6 +118,14 @@ jobs:
           chmod +x deploy/rls-provision.sh deploy/vps-deploy.sh deploy/post-deploy-check.sh deploy/rls-deploy.test.sh
           ./deploy/rls-deploy.test.sh
 
+      # deploy/staging-rehearsal.sh drives runbook §1.0–§1.10. Its behaviour
+      # (fail-fast, skip ≠ pass, step ordering, dotted step ids) is what makes
+      # the rehearsal a verdict rather than a memory.
+      - name: Staging rehearsal driver behaviour
+        run: |
+          chmod +x deploy/staging-rehearsal.sh deploy/staging-rehearsal.test.sh
+          ./deploy/staging-rehearsal.test.sh
+
       # GitHub validates the YAML of a workflow but not the bash inside a
       # `run:` block. A syntax error there is invisible until a whole run is
       # spent discovering it — and on a private repo those runs are billed.
