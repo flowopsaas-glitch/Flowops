@@ -79,7 +79,16 @@ rehearsal instead of quietly reducing it.
 | 1.7 | Backup | `./deploy/backup-to-r2.sh` — the rehearsal proves the destination first with `./deploy/backup-to-r2.sh --check` (writes `_flowops-probe.txt` at the bucket root, reads it back, deletes it; no dump) | Exit 0; object present in R2; size sane. A failed `--check` stops the rehearsal in preflight with the cause (missing bucket, wrong token, unreadable bucket) instead of after a full dump. |
 | 1.8 | **Restore rehearsal** | `./deploy/restore-verify.sh` | Restored DB passes row-count + policy checks. **This is the gate most often skipped — do not skip it.** |
 | 1.9 | Soak | drive the stack for 1–2 h (E2E loop or scripted load) | No memory growth trend, no cron-lock starvation, no webhook retry backlog growth. |
-| 1.10 | Observability live | `docker compose -f docker-compose.yml -f docker-compose.otel.yml up -d`, then the six checks in `docs/OBSERVABILITY.md` §7 | `/metrics` answers un-prefixed, Prometheus reports `up{job="flowops-backend"} 1`, alert rules loaded, the `x-request-id` returned to a client matches a log line, and Jaeger lists `flowops-api` with a trace for a request you just made. **A green deploy you cannot see is a deploy you cannot operate.** |
+| 1.10 | Observability live | `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml up -d`, then the six checks in `docs/OBSERVABILITY.md` §7 | `/metrics` answers un-prefixed, Prometheus reports `up{job="flowops-backend"} 1`, alert rules loaded, the `x-request-id` returned to a client matches a log line, and Jaeger lists `flowops-api` with a trace for a request you just made. **A green deploy you cannot see is a deploy you cannot operate.** |
+
+> **Why 1.10 names three compose files, not two.** `docker-compose.otel.yml` on its own
+> merges onto the BASE file, and the base file publishes frontend `8080` and
+> driver-portal `8081` on `0.0.0.0`. Omitting `deploy/docker-compose.vps.yml` re-creates
+> both containers with those ports open — the tunnel-only posture §1.5 proves, undone —
+> drops every `deploy.resources.limits` (a 2 GB box), and drops the overlay's production
+> env. Bring the observability stack up with all three, or not at all. Prometheus (9090),
+> Jaeger (16686) and the collector bound to `127.0.0.1` in that overlay; the rehearsal
+> reaches them from the host, and the public interface stays closed.
 
 > **Why 1.8 is non-negotiable:** the backup script and its test prove the
 > *upload* works. Only a restore proves the *data* is recoverable. A restore

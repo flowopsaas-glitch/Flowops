@@ -1,5 +1,21 @@
 version: '3.8'
 
+# ⚠️ HOST PORTS ARE BOUND TO 127.0.0.1 ON PURPOSE.
+#
+# Prometheus, Jaeger and the collector's ZPages/debug endpoints have no
+# authentication. On the VPS (a public IP) binding them to 0.0.0.0 publishes an
+# unauthenticated metrics store and trace UI to the internet — and this overlay
+# is used ON the VPS, because it is the only way to get traces.
+#
+# Loopback keeps them reachable by everything that legitimately needs them —
+# `./deploy/staging-rehearsal.sh --observability --prom-url http://localhost:9090
+# --jaeger-url http://localhost:16686` runs on the host itself — while leaving
+# the public interface closed. For remote access use an SSH tunnel:
+#   ssh -L 9090:localhost:9090 -L 16686:localhost:16686 root@<host>
+#
+# The containers still reach each other by service name on `flowops-net`; only
+# the host-side mapping changes.
+
 services:
   # 🔭 The API, pointed at the collector.
   #
@@ -27,13 +43,13 @@ services:
     container_name: flowops-otel-collector
     ports:
       # OTLP HTTP (gRPC and HTTP)
-      - "4318:4318"       # HTTP receiver (frontend uses this)
-      - "4317:4317"       # gRPC receiver (backend can use this)
+      - "127.0.0.1:4318:4318"       # HTTP receiver (frontend uses this)
+      - "127.0.0.1:4317:4317"       # gRPC receiver (backend can use this)
       # Prometheus metrics
-      - "8888:8888"       # Prometheus scrape endpoint
+      - "127.0.0.1:8888:8888"       # Prometheus scrape endpoint
       # Debugging UI
-      - "13133:13133"     # Health check endpoint
-      - "55679:55679"     # ZPages debugging UI
+      - "127.0.0.1:13133:13133"     # Health check endpoint
+      - "127.0.0.1:55679:55679"     # ZPages debugging UI
     volumes:
       - ./otel-collector-config.yaml:/etc/otel-collector-config.yaml
     environment:
@@ -53,8 +69,8 @@ services:
     image: jaegertracing/all-in-one:latest
     container_name: flowops-jaeger
     ports:
-      - "16686:16686"     # Jaeger UI (http://localhost:16686)
-      - "14268:14268"     # Jaeger Collector HTTP
+      - "127.0.0.1:16686:16686"     # Jaeger UI (http://localhost:16686)
+      - "127.0.0.1:14268:14268"     # Jaeger Collector HTTP
     environment:
       - COLLECTOR_OTLP_ENABLED=true
     networks:
@@ -70,7 +86,7 @@ services:
     image: prom/prometheus:latest
     container_name: flowops-prometheus
     ports:
-      - "9090:9090"       # Prometheus UI (http://localhost:9090)
+      - "127.0.0.1:9090:9090"       # Prometheus UI (http://localhost:9090)
     volumes:
       - ./prometheus-config.yaml:/etc/prometheus/prometheus.yml:ro
       # Alert rules referenced by rule_files in prometheus-config.yaml. Mounted

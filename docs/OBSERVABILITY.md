@@ -126,6 +126,13 @@ seconds and would otherwise dominate the log budget.
 the collector, Jaeger and Prometheus. `prometheus-config.yaml` scrapes
 `api:3000/metrics` every 15s and loads `flowops-alerts.yml`.
 
+**On the VPS, add the production overlay:** `-f deploy/docker-compose.vps.yml -f
+docker-compose.otel.yml`. Leaving it out merges the observability stack onto the
+BASE file, which publishes frontend `8080` and driver-portal `8081` on `0.0.0.0`
+and drops the overlay's memory limits — you would trade a monitoring stack for a
+re-published production one. The overlay binds Prometheus, Jaeger and the
+collector to `127.0.0.1`; reach them from the host, or over an SSH tunnel.
+
 Before this change the config scraped `localhost:3000/metrics` from inside the
 Prometheus container (its own loopback, nothing listening) against an endpoint
 that did not exist. `up{job="flowops-backend"}` was therefore permanently 0 —
@@ -185,6 +192,9 @@ unchanged, and a collector being down can never stop the API booting.
 ```bash
 # the whole stack, API included, pointed at the collector
 docker compose -f docker-compose.yml -f docker-compose.otel.yml up -d
+
+# on the VPS, keep the production overlay (ports, memory limits, production env)
+docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml up -d
 ```
 
 The overlay sets `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318`,
