@@ -656,6 +656,51 @@ assert_contains "$SMOKE_CODE" 'the API answered, but the client did not find the
 assert_not_contains "$SMOKE_CODE" '(await empty.count())' \
   "the HS check does not count the empty state as a pass"
 
+# ── 14. the command §1.10 documents must not undo what §1.5 proved ──────────
+#
+# §1.10 tells an operator to bring up the observability stack. The obvious
+# command — base file + docker-compose.otel.yml — merges onto the BASE file,
+# which publishes frontend 8080 and driver-portal 8081 on 0.0.0.0 and carries no
+# memory limits. Running it on the VPS re-creates both containers with those
+# ports open: the tunnel-only posture §1.5 certifies, silently undone by the step
+# that comes after it. The production overlay is not optional there, and this
+# pins the documentation to that fact instead of trusting prose to hold.
+section "the §1.10 bring-up command keeps the production overlay"
+
+GO_LIVE_DOC="$REPO_ROOT/docs/PRODUCTION-READINESS-GO-LIVE-RUNBOOK-2026-11-19.md"
+ROW_110="$(grep -E '^\| 1\.10 \|' "$GO_LIVE_DOC" 2>/dev/null || true)"
+assert_contains "$ROW_110" "docker-compose.otel.yml" "§1.10 documents bringing the observability stack up"
+assert_contains "$ROW_110" "deploy/docker-compose.vps.yml" "§1.10 keeps the production overlay (no re-published host ports)"
+assert_contains "$ROW_110" "docs/OBSERVABILITY.md" "§1.10 points at the checks that decide it"
+
+# And the overlay itself must not publish an unauthenticated UI to the internet.
+#
+# Both mapping shapes are captured — "9090:9090" and "127.0.0.1:9090:9090" — and
+# the count is asserted. The first version of this check only matched the
+# three-field form, so a regression to the two-field "9090:9090" (a 0.0.0.0
+# binding) matched NOTHING and the guard passed while the port was wide open.
+OTEL_PORTS="$(grep -oE '"[^"]+"' "$REPO_ROOT/docker-compose.otel.yml" 2>/dev/null | tr -d '"' \
+  | grep -E '^[0-9]+:[0-9]+$|^[0-9.]+:[0-9]+:[0-9]+$' || true)"
+OTEL_PORT_COUNT="$(printf '%s\n' "$OTEL_PORTS" | grep -c . || true)"
+if [ "${OTEL_PORT_COUNT:-0}" -lt 5 ]; then
+  no "only ${OTEL_PORT_COUNT:-0} published ports found in docker-compose.otel.yml — this check would prove nothing"
+else
+  ok "the overlay publishes ${OTEL_PORT_COUNT} host ports, all accounted for below"
+  LOOPBACK=yes
+  while IFS= read -r mapping; do
+    [ -n "$mapping" ] || continue
+    case "$mapping" in
+      127.0.0.1:*) ;;
+      *) LOOPBACK=no; printf '    not loopback: %s\n' "$mapping" ;;
+    esac
+  done <<<"$OTEL_PORTS"
+  if [ "$LOOPBACK" = "yes" ]; then
+    ok "every observability UI is bound to 127.0.0.1 (Prometheus/Jaeger have no auth)"
+  else
+    no "an observability UI is published on 0.0.0.0 — unauthenticated Prometheus/Jaeger on a public IP"
+  fi
+fi
+
 # ── summary ─────────────────────────────────────────────────────────────────
 echo ""
 echo "staging-rehearsal.test.sh — $PASSED passed, $FAILED failed"
