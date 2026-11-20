@@ -253,15 +253,31 @@ preflight() {
     esac
 
     # Steps 1.7/1.8 need an off-box destination. Report it now, not in 45 minutes.
-    local r2a r2s r2b
-    r2a="$(env_val CLOUDFLARE_R2_ACCESS_KEY_ID)"; r2s="$(env_val CLOUDFLARE_R2_SECRET_ACCESS_KEY)"
-    r2b="$(env_val CLOUDFLARE_R2_BUCKET)"
-    if [ -z "$r2a" ] || [ -z "$r2s" ] || [ -z "$r2b" ]; then
-      if command -v rclone >/dev/null 2>&1 && rclone listremotes 2>/dev/null | grep -q .; then
-        info "R2 credentials not in .env; rclone remote present — backup will use it"
-      else
-        problems+=("no off-box backup destination: set CLOUDFLARE_R2_ACCESS_KEY_ID / _SECRET_ACCESS_KEY / _BUCKET, or configure an rclone remote (steps 1.7–1.8)")
+    # The env names are the ones this repo actually uses: .env.production.example
+    # ships CLOUDFLARE_R2_ACCESS_KEY_ID / _SECRET_ACCESS_KEY / CLOUDFLARE_ACCOUNT_ID,
+    # and backup-to-r2.sh reads R2_BACKUP_BUCKET or CLOUDFLARE_R2_BUCKET_NAME.
+    # An earlier version of this check looked for CLOUDFLARE_R2_BUCKET, which
+    # exists nowhere — a correctly configured host failed preflight.
+    local r2a r2s r2acct r2b
+    r2a="$(env_val CLOUDFLARE_R2_ACCESS_KEY_ID)"
+    r2s="$(env_val CLOUDFLARE_R2_SECRET_ACCESS_KEY)"
+    r2acct="$(env_val CLOUDFLARE_ACCOUNT_ID)"
+    r2b="$(env_val R2_BACKUP_BUCKET)"
+    [ -n "$r2b" ] || r2b="$(env_val CLOUDFLARE_R2_BUCKET_NAME)"
+    [ -n "$r2b" ] || r2b="$(env_val CLOUDFLARE_R2_BUCKET)"
+
+    if [ -n "$r2a" ] && [ -n "$r2s" ]; then
+      if [ -z "$r2acct" ]; then
+        problems+=("CLOUDFLARE_ACCOUNT_ID is blank — the aws transport cannot address R2 without it (backup-to-r2.sh step 1.7)")
       fi
+      case "$(env_val CLOUDFLARE_R2_BUCKET_NAME)" in
+        flowops-waybills|*waybill*)
+          info "backups will use bucket '${r2b}' — set R2_BACKUP_BUCKET to separate backups from waybill uploads" ;;
+      esac
+    elif command -v rclone >/dev/null 2>&1 && rclone listremotes 2>/dev/null | grep -q .; then
+      info "no R2 credentials in .env; rclone remote present — backup will use it"
+    else
+      problems+=("no off-box backup destination: set CLOUDFLARE_R2_ACCESS_KEY_ID + _SECRET_ACCESS_KEY + CLOUDFLARE_ACCOUNT_ID, set R2_TRANSPORT=rclone with a configured remote, or configure rclone (steps 1.7–1.8)")
     fi
   fi
 
