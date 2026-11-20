@@ -98,9 +98,11 @@ MIGRATION_DATABASE_URL=
 RLS_ENFORCE=false
 RBAC_STRICT=true
 INTEGRATIONS_ENC_KEY=Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE=
+CLOUDFLARE_ACCOUNT_ID=acct123
 CLOUDFLARE_R2_ACCESS_KEY_ID=ak
 CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk
-CLOUDFLARE_R2_BUCKET=flowops-backups
+CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills
+R2_BACKUP_BUCKET=flowops-backups
 ENV
   elif [ "$mode" = "placeholder-key" ]; then
     sed -e 's/^INTEGRATIONS_ENC_KEY=.*/INTEGRATIONS_ENC_KEY=CHANGE_ME_RUN_openssl_rand_base64_32/' <<'ENV' >"$d/repo/.env"
@@ -112,11 +114,46 @@ POSTGRES_PASSWORD=Sup3r-secret-value
 RBAC_STRICT=true
 RLS_ENFORCE=true
 INTEGRATIONS_ENC_KEY=Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE=
+CLOUDFLARE_ACCOUNT_ID=acct123
 CLOUDFLARE_R2_ACCESS_KEY_ID=ak
 CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk
-CLOUDFLARE_R2_BUCKET=flowops-backups
+CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills
+R2_BACKUP_BUCKET=flowops-backups
 APP_URL=https://staging.example.test
 ENV
+  elif [ "$mode" = "rclone-only" ]; then
+    cat >"$d/repo/.env" <<'ENV'
+POSTGRES_USER=flowops
+POSTGRES_PASSWORD=Sup3r-secret-value
+DATABASE_URL=postgresql://flowops_app:pw@postgres:5432/flowops?schema=public
+PLATFORM_DATABASE_URL=postgresql://flowops_platform:pw@postgres:5432/flowops?schema=public
+MIGRATION_DATABASE_URL=postgresql://flowops:pw@postgres:5432/flowops?schema=public
+RBAC_STRICT=true
+RLS_ENFORCE=true
+INTEGRATIONS_ENC_KEY=Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE=
+R2_TRANSPORT=rclone
+APP_URL=https://staging.example.test
+ENV
+  elif [ "$mode" = "r2-example" ] || [ "$mode" = "r2-no-account" ]; then
+    {
+      cat <<'ENV'
+POSTGRES_USER=flowops
+POSTGRES_PASSWORD=Sup3r-secret-value
+DATABASE_URL=postgresql://flowops_app:pw@postgres:5432/flowops?schema=public
+PLATFORM_DATABASE_URL=postgresql://flowops_platform:pw@postgres:5432/flowops?schema=public
+MIGRATION_DATABASE_URL=postgresql://flowops:pw@postgres:5432/flowops?schema=public
+RBAC_STRICT=true
+RLS_ENFORCE=true
+INTEGRATIONS_ENC_KEY=Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE=
+ENV
+      [ "$mode" = "r2-example" ] && echo "CLOUDFLARE_ACCOUNT_ID=acct123"
+      cat <<'ENV'
+CLOUDFLARE_R2_ACCESS_KEY_ID=ak
+CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk
+CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills
+APP_URL=https://staging.example.test
+ENV
+    } >"$d/repo/.env"
   elif [ "$mode" = "bad-env" ]; then
     cat >"$d/repo/.env" <<'ENV'
 DATABASE_URL=postgresql://postgres:secret@postgres:5432/flowops?schema=public
@@ -136,9 +173,11 @@ MIGRATION_DATABASE_URL=postgresql://flowops:pw@postgres:5432/flowops?schema=publ
 RBAC_STRICT=true
 RLS_ENFORCE=true
 INTEGRATIONS_ENC_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+CLOUDFLARE_ACCOUNT_ID=acct123
 CLOUDFLARE_R2_ACCESS_KEY_ID=ak
 CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk
-CLOUDFLARE_R2_BUCKET=flowops-backups
+CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills
+R2_BACKUP_BUCKET=flowops-backups
 APP_URL=https://staging.example.test
 ENV
   fi
@@ -182,6 +221,14 @@ echo "npx \$*" >>"\$CALLS"
 exit 0
 STUB
 
+  if [ "$mode" = "rclone-only" ]; then
+    cat >"$d/bin/rclone" <<STUB
+#!/usr/bin/env bash
+[ "\$1" = "listremotes" ] && echo "r2:"
+exit 0
+STUB
+    chmod +x "$d/bin/rclone"
+  fi
   chmod +x "$d/bin/docker" "$d/bin/curl" "$d/bin/npx"
   echo "$d"
 }
@@ -347,6 +394,43 @@ run_driver "$D" --yes
 assert_eq "$RC" "3" "a CHANGE_ME encryption key fails preflight"
 assert_contains "$OUT" "placeholder" "the placeholder key is named as such"
 assert_not_contains "$CALLS" "up -d postgres" "nothing ran"
+
+# ── 11. R2 configuration as the repository actually names it ────────────────
+section "backup destination names"
+D="$(new_sandbox r2-example)"
+run_driver "$D" --yes --to 1.1
+assert_eq "$RC" "0" "R2 configured the way .env.production.example ships it passes preflight"
+assert_not_contains "$OUT" "no off-box backup destination" "CLOUDFLARE_R2_BUCKET_NAME is recognised as the bucket"
+assert_contains "$OUT" "set R2_BACKUP_BUCKET" "sharing the uploads bucket for backups is called out"
+
+D="$(new_sandbox rclone-only)"
+run_driver "$D" --yes --to 1.1
+assert_eq "$RC" "0" "an rclone remote counts as an off-box destination"
+
+D="$(new_sandbox r2-no-account)"
+run_driver "$D" --yes --to 1.1
+assert_eq "$RC" "3" "aws credentials without CLOUDFLARE_ACCOUNT_ID fail preflight"
+assert_contains "$OUT" "CLOUDFLARE_ACCOUNT_ID" "the missing account id is named"
+assert_not_contains "$CALLS" "up -d postgres" "nothing ran"
+
+# ── 12. the preflight may only name env vars this repo actually uses ───────
+section "env names are real"
+# Both P0s in this driver came from inventing a name instead of reading the
+# repository: CLOUDFLARE_R2_BUCKET exists nowhere, while the shipped example and
+# backup-to-r2.sh use CLOUDFLARE_R2_BUCKET_NAME / R2_BACKUP_BUCKET. This asserts
+# the driver's vocabulary against the files that define it.
+DRIVER_NAMES="$(grep -oE 'CLOUDFLARE_[A-Z_]+|R2_[A-Z_]+' "$REPO_ROOT/deploy/staging-rehearsal.sh" | sort -u)"
+REPO_NAMES="$( { grep -ohE 'CLOUDFLARE_[A-Z_]+|R2_[A-Z_]+' "$REPO_ROOT/deploy/backup-to-r2.sh" "$REPO_ROOT/.env.production.example" "$REPO_ROOT/deploy/item2-r2-runner.sh" 2>/dev/null; } | sort -u)"
+UNKNOWN=""
+while IFS= read -r n; do
+  [ -n "$n" ] || continue
+  printf '%s\n' "$REPO_NAMES" | grep -qx "$n" || UNKNOWN="$UNKNOWN $n"
+done <<<"$DRIVER_NAMES"
+if [ -z "$UNKNOWN" ]; then
+  ok "every Cloudflare/R2 name in the driver is defined by the repo"
+else
+  no "driver names variables the repo never defines:$UNKNOWN"
+fi
 
 # ── summary ─────────────────────────────────────────────────────────────────
 echo ""
