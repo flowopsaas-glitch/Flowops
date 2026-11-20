@@ -26,14 +26,31 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMPROOT="$(mktemp -d)"
-cleanup() { rm -rf "$TMPROOT"; }
+CURRENT_SECTION=""
+# A failing assertion has to be readable where the failure is reported. Opening
+# a private-repo Actions log to find out which of 160 assertions failed is a
+# billed round trip, and the log expires; an annotation survives on the check
+# run, and a suite that dies mid-file (set -u, a stray expansion) reports the
+# section it died in instead of an exit code.
+cleanup() {
+  local rc=$?
+  rm -rf "$TMPROOT"
+  if [ "$rc" -ne 0 ]; then
+    printf '::error title=staging rehearsal suite::aborted in section "%s" (rc=%s, %s passed, %s failed)\n' \
+      "${CURRENT_SECTION:-<none>}" "$rc" "$PASSED" "$FAILED"
+  fi
+}
 trap cleanup EXIT
 
 PASSED=0
 FAILED=0
 ok()   { echo "  PASS  $1"; PASSED=$((PASSED + 1)); }
-no()   { echo "  FAIL  $1"; FAILED=$((FAILED + 1)); }
-section() { echo ""; echo "$1"; }
+no()   {
+  echo "  FAIL  $1"
+  printf '::error title=staging rehearsal::%s\n' "${1//%/%%}"
+  FAILED=$((FAILED + 1))
+}
+section() { CURRENT_SECTION="$1"; echo ""; echo "$1"; }
 
 assert_contains() { # haystack needle label
   case "$1" in *"$2"*) ok "$3" ;; *) no "$3 (missing: '$2')" ;; esac
@@ -234,22 +251,40 @@ case "\$*" in
   *pg_isready*) exit 0 ;;
   *_prisma_migrations*) printf '2\n'; exit 0 ;;
   *metrics*) printf '# HELP flowops_up\nflowops_up 1\n'; exit 0 ;;
-  *logs*api*) printf '{\"requestId\":\"rid-12345\"}\n'; exit 0 ;;
+  *logs*api*)
+    # Models pino-http with SILENT_PATHS: a product request is logged, a health
+    # probe is not. A stub that logged everything would let a correlation check
+    # pass while pointed at /api/v1/health — which is the bug this suite catches.
+    [ -f "$d/logs-silent" ] || printf '{\"reqId\":\"rid-rates\"}\n'
+    exit 0 ;;
 esac
 case "\$1" in
-  stats) printf '128MiB / 1GiB\n'; exit 0 ;;
+  stats) [ -f "$d/no-stats" ] || printf '128MiB / 1GiB\n'; exit 0 ;;
   run) [ -f "$d/fail-docker-run" ] && { echo "stub browser smoke failing" >&2; exit 1; }; exit 0 ;;
 esac
 exit 0
 STUB
 
-  # curl: health endpoints answer; -si prints a request id header for correlation.
+  # curl: health endpoints answer; -si prints a request id header for
+  # correlation, -w prints a status code. The status is steerable because the
+  # soak treats 2xx as healthy and everything else as a failure — a stub that
+  # always prints headers would never exercise that branch.
+  #   $d/health-code  e.g. 503 for a down stack, 000 for an unreachable one
   cat >"$d/bin/curl" <<STUB
 #!/usr/bin/env bash
 echo "curl \$*" >>"\$CALLS"
+case "\$*" in
+  *'%{http_code}'*)
+    case "\$*" in
+      *health*) if [ -f "$d/health-code" ]; then cat "$d/health-code"; else printf '200'; fi ;;
+      *) printf '200' ;;
+    esac
+    exit 0 ;;
+esac
 for a in "\$@"; do
   case "\$a" in
-    *healthz*|*health*) printf 'x-request-id: rid-12345\r\n'; exit 0 ;;
+    *public/tools/rates*) printf 'x-request-id: rid-rates\r\n'; exit 0 ;;
+    *healthz*|*health*) printf 'x-request-id: rid-health\r\n'; exit 0 ;;
   esac
 done
 exit 0
@@ -380,6 +415,68 @@ assert_contains "$CALLS" "stats" "the soak sampled container memory"
 assert_contains "$OUT" "no health failures" "the soak reports health failures explicitly"
 assert_not_contains "$OUT" "SKIPPED" "a requested soak is not skipped"
 
+# ── 5c. the soak: a failure has a shape, and an unmeasured PASS says so ─────
+#
+# §1.9 exists to answer one question — does the stack hold — and it reported a
+# failure as a count: "3 health check(s) failed". Three of what? A 503 from the
+# API and a DNS failure look identical in that sentence, and the operator is
+# told nothing about which they have. The detail is now carried.
+section "the soak reports what failed, not just how often"
+
+D="$(new_sandbox)"; printf '503' >"$D/health-code"
+run_driver "$D" --yes --from 1.9 --to 1.9 --soak-seconds 2
+assert_eq "$RC" "1" "a stack that answers 503 fails the soak"
+assert_contains "$OUT" "health check(s) failed during the soak" "the failure is stated"
+assert_contains "$OUT" "HTTP 503" "the status code is reported"
+assert_contains "$OUT" "the stack did not hold" "the verdict says what it means"
+
+# The other half: when docker stats cannot measure the container, health is the
+# ONLY thing proven. A bare PASS row would read as "no leak", which is the exact
+# question the soak exists to answer — so the note column must carry it.
+section "a soak that could not measure memory says so in the summary"
+
+D="$(new_sandbox)"; touch "$D/no-stats"
+run_driver "$D" --yes --from 1.9 --to 1.9 --soak-seconds 2 --report "$D/report.md"
+assert_eq "$RC" "0" "health alone still lets the step finish"
+assert_contains "$OUT" "memory NOT measured" "the limit of the proof is stated on the console"
+assert_contains "$(cat "$D/report.md" 2>/dev/null || true)" "memory NOT measured" "the report's note column carries it, not only the console"
+
+# ── 5d. a step that dies before returning a status is not a pass ────────────
+#
+# Found the hard way, in this file's own history. A multi-line `${code:-000} ${
+# err:-…}` expansion is a RUNTIME bad substitution: `bash -n` passes it, and when
+# it fires inside a command substitution it aborts the enclosing `for` loop — no
+# row is recorded, execution falls through to the summary, and the driver
+# reported "passed 0 · failed 0 · not run 0 / Rehearsal passed — 0 step(s)
+# executed". A rehearsal that proved nothing, described as a pass.
+#
+# The injection below still changes one copy of the driver, because the defect is
+# a property of the loop rather than of any one step — but it targets the
+# invariant the guard enforces (records against the plan) and not the
+# bash-version-specific abort that first exposed it: whether a runtime bad
+# substitution abandons the enclosing `for` loop differs between bash 5.1 and
+# 5.2, so reproducing THAT here would be a test that passes on one runner and
+# fails on another. `record` is neutered instead: every planned step runs and
+# none is recorded, which is the condition the guard exists for, however it
+# arises.
+section "a step that dies without a result is not counted as a pass"
+
+D="$(new_sandbox)"
+python3 - "$D/repo/deploy/staging-rehearsal.sh" <<'PYEOF'
+import sys
+path = sys.argv[1]
+src = open(path, encoding='utf-8').read()
+needle = 'record() {'
+assert src.count(needle) == 1, 'record() definition moved — update this injection'
+src = src.replace(needle, 'record() { return 0;', 1)
+open(path, 'w', encoding='utf-8').write(src)
+PYEOF
+run_driver "$D" --yes --from 1.9 --to 1.9 --soak-seconds 2
+assert_eq "$RC" "1" "a run that recorded no result exits non-zero"
+assert_contains "$OUT" "could not account for every planned step" "the gap is named"
+assert_contains "$OUT" "no result recorded for [1.9]" "the step that vanished is named"
+assert_not_contains "$OUT" "Rehearsal passed" "an empty result set is never reported as a pass"
+
 # ── 6. ranges, including the dotted 1.10 ───────────────────────────────────
 section "step ranges"
 D="$(new_sandbox)"
@@ -395,6 +492,49 @@ run_driver "$D" --yes --from 1.10 --observability
 assert_eq "$RC" "0" "1.10 is addressable as a range bound"
 assert_contains "$OUT" "[1.10] Observability live" "1.10 ran (dotted ids compare correctly)"
 assert_not_contains "$OUT" "[1.9]" "1.9 was not pulled in by a numeric misread"
+
+# ── 6b. §1.10's correlation check must ask a question the pipeline answers ──
+#
+# The drill used to correlate on GET /api/v1/health. That path is in
+# backend/src/observability/logging.ts SILENT_PATHS, so pino-http writes no
+# access line for it: the id came back in the response header and could never be
+# found in the log, so §1.10 reported "x-request-id … not found in api logs" on
+# a perfectly healthy stack. The drill asked the one question the pipeline is
+# configured not to answer. These cases pin the fix and its premise.
+section "§1.10 proves log correlation on a request that is actually logged"
+
+D="$(new_sandbox)"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "0" "an observability run passes on a healthy stack"
+assert_contains "$CALLS" "public/tools/rates" "the correlation request is a product request"
+assert_contains "$OUT" "findable in api logs" "the id returned to the client is found in the log"
+assert_contains "$OUT" "health probes stay out of the access log" "probe silence is proven, not assumed"
+
+# The premise: if /api/v1/health were ever removed from SILENT_PATHS, the silence
+# assertion above would be wrong, and the correlating request would be free to
+# drift back to a path that is logged — silently reversing the reason for this.
+SILENT_PATHS_SRC="$(grep -oE 'SILENT_PATHS = \[[^]]*\]' "$REPO_ROOT/backend/src/observability/logging.ts" 2>/dev/null || true)"
+assert_contains "$SILENT_PATHS_SRC" "/api/v1/health" "SILENT_PATHS still excludes the health probe"
+assert_not_contains "$SILENT_PATHS_SRC" "public/tools/rates" "the correlation route is not silenced"
+
+# The operator-facing version of the same drill lives in OBSERVABILITY.md §7. If
+# it keeps telling people to correlate on /api/v1/health, they will conclude the
+# log pipeline is broken — the same wrong answer, one document over.
+OBS_DOC="$REPO_ROOT/docs/OBSERVABILITY.md"
+assert_contains "$(cat "$OBS_DOC" 2>/dev/null)" "SILENT_PATHS" "§7 names the silence rule that makes health useless for correlation"
+assert_contains "$(grep -A8 'Correlation' "$OBS_DOC" 2>/dev/null)" "public/tools/rates" "§7 correlates on a request that is logged"
+
+section "§1.10 fails when the log pipeline drops a logged request"
+
+D="$(new_sandbox)"; touch "$D/logs-silent"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "1" "a request whose id never reaches the log fails the step"
+assert_contains "$OUT" "absent from api logs" "the symptom is stated plainly"
+# A distinctive phrase, not just "LOG_LEVEL": the drill also prints the
+# container's LOG_LEVEL as a diagnostic, so a substring that both satisfy would
+# pass after the cause list was deleted. Mutation found that; this is the fix.
+assert_contains "$OUT" "Causes, in order of likelihood" "several possible causes are named, not one diagnosis"
+assert_not_contains "$OUT" "health probes stay out of the access log" "silence is not claimed when correlation already failed"
 
 # ── 7. a FRESH host — the case the driver exists for ────────────────────────
 section "fresh host (.env.production.example as shipped)"

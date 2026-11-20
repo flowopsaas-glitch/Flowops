@@ -307,10 +307,19 @@ curl -s 'http://localhost:9090/api/v1/query?query=up{job="flowops-backend"}' | h
 # 4. The rules loaded
 curl -s http://localhost:9090/api/v1/rules | grep -o '"name":"FlowOps[^"]*"'
 
-# 5. Correlation: the id in the response matches the id in the log
+# 5. Correlation: the id in the response matches the id in the log.
+#    Ask a PRODUCT request. /api/v1/health and /metrics are in SILENT_PATHS
+#    (backend/src/observability/logging.ts): a probe returns an id in the header
+#    and writes no access line, so grepping the log for a health probe's id
+#    always comes back empty on a perfectly healthy stack.
+ID=$(curl -si https://api.<domain>/api/v1/public/tools/rates | tr -d '\r' \
+      | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1)
+docker compose logs api --since 5m | grep "$ID"
+
+# 5b. And the silence is itself a property: the health probe gets an id back,
+#     and that id does NOT appear in the log.
 curl -si https://api.<domain>/api/v1/health | grep -i x-request-id
 
 # 6. Traces, when an OTLP endpoint is configured (see §6)
 curl -s 'http://localhost:16686/api/services' | grep -o 'flowops-api'
-docker compose logs api --since 1m | grep '<that id>'
 ```
