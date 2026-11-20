@@ -72,7 +72,10 @@ test("the HS code lookup renders instead of white-screening", async ({ page }) =
   ).toBeVisible();
 
   const api = await apiCall;
-  expect(api.status(), "public HS-codes API status").toBe(200);
+  // The 2xx family, not a single code. NestJS answers 201 for a POST, so a
+  // `toBe(200)` on the calculator's endpoint failed against a perfectly healthy
+  // host — an assertion about our routing habits, not about the product.
+  expect(api.ok(), `public HS-codes API status ${api.status()}`).toBe(true);
 
   // Rows, or the page's own empty state — never a white screen and never the
   // boundary. Both outcomes are acceptable; silence is not.
@@ -102,7 +105,7 @@ test("the landed-cost calculator computes in the browser", async ({ page }) => {
   await page.getByRole("button", { name: /calculate duty/i }).click();
 
   const api = await apiCall;
-  expect(api.status(), "public import-duty API status").toBe(200);
+  expect(api.ok(), `public import-duty API status ${api.status()}`).toBe(true);
 
   // The breakdown, or the calculator's own error message — either is a working
   // page; a boundary takeover is not.
@@ -123,7 +126,10 @@ test("the sign-in form renders", async ({ page }) => {
 
   await expect(page.locator("#email")).toBeVisible();
   await expect(page.locator("#password")).toBeVisible();
-  await expect(page.getByRole("button", { name: /sign in/i })).toBeVisible();
+  // Two buttons on this page contain "Sign in" — the submit and "Sign in with
+  // SSO". A loose matcher is a strict-mode violation, not a check. `exact` is
+  // the same locator frontend/e2e/auth.spec.ts uses, and that suite runs green.
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
   await expect(page.getByText(BOUNDARY)).toHaveCount(0);
 
   expect(errors, "uncaught exceptions on /login").toEqual([]);
