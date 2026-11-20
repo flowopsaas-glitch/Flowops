@@ -97,7 +97,7 @@ describe("LandedCostCalculator", () => {
     expect(screen.getByText("Total duty + VAT")).toBeInTheDocument();
   });
 
-  it("renders an estimate when the API omits lines entirely", async () => {
+  it("says so when the API answers 2xx with no figures", async () => {
     stubApi({
       hs: { body: { results: [ROW], disclaimer: "" } },
       // A partial payload: disclaimer only, no lines, no totals.
@@ -108,11 +108,35 @@ describe("LandedCostCalculator", () => {
     await screen.findByText(/8517\.13 — Smartphones/);
     clickCalculate();
 
-    expect(await screen.findByText("No breakdown available.")).toBeInTheDocument();
-    // No line ⇒ the prompt, never a white screen.
+    // This used to assert the "enter a value" prompt — i.e. it pinned SILENCE
+    // as correct. On the real site the envelope was never unwrapped, `lines`
+    // was always empty, and the page showed that prompt forever after a click:
+    // no figures, no error, nothing to act on. The assertion now demands the
+    // page explain itself.
     expect(
-      screen.getByText(/Enter a value and press calculate/i),
+      await screen.findByText(/returned no figures for those inputs/i),
     ).toBeInTheDocument();
+    expect(screen.queryByText(/Enter a value and press calculate/i)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
+  it("renders a breakdown when the API answers inside its envelope", async () => {
+    // The shape the server actually sends (backend's global
+    // TransformInterceptor). The page must reach "Total duty + VAT" from it —
+    // that is the live failure this test exists for.
+    stubApi({
+      hs: {
+        body: { statusCode: 200, message: "success", data: { results: [ROW], disclaimer: "" } },
+      },
+      duty: { status: 201, body: { statusCode: 201, message: "success", data: DUTY } },
+    });
+    renderPage("/tools/landed-cost?hs=8517.13");
+
+    await screen.findByText(/8517\.13 — Smartphones/);
+    clickCalculate();
+
+    expect(await screen.findByText("Total duty + VAT")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("survives an HS envelope with no results while resolving ?hs=", async () => {

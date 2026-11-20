@@ -1,4 +1,5 @@
 import { FLOWOPS_API_URL } from '../lib/env';
+import { unwrapApiPayload } from '../lib/apiEnvelope';
 
 /**
  * Client for the public freight tools.
@@ -108,8 +109,10 @@ export async function searchHsCodes(
   q: string,
   limit = 25,
 ): Promise<{ results: HsCodeResult[]; disclaimer: string }> {
-  const body = await getJson<unknown>(
-    `/public/tools/hs-codes?q=${encodeURIComponent(q)}&limit=${limit}`,
+  const body = unwrapApiPayload<unknown>(
+    await getJson<unknown>(
+      `/public/tools/hs-codes?q=${encodeURIComponent(q)}&limit=${limit}`,
+    ),
   );
   if (Array.isArray(body)) {
     return { results: asRows<HsCodeResult>(body), disclaimer: '' };
@@ -122,7 +125,9 @@ export async function searchHsCodes(
 }
 
 export async function fetchRates(): Promise<Rates> {
-  const body = await getJson<Partial<Rates> | null>('/public/tools/rates');
+  const body = unwrapApiPayload<Partial<Rates> | null>(
+    await getJson<unknown>('/public/tools/rates'),
+  );
   return {
     currency: typeof body?.currency === 'string' ? body.currency : 'ZAR',
     vatRatePct: asNumber(body?.vatRatePct, 15),
@@ -140,7 +145,7 @@ export function estimateImportDuty(
     body: JSON.stringify({ lines }),
   }).then(async (res) => {
     if (!res.ok) throw new Error(`Request failed (${res.status})`);
-    const body = (await res.json()) as Partial<DutyEstimate> | null;
+    const body = unwrapApiPayload<Partial<DutyEstimate> | null>(await res.json());
     const dutyLines = asRows<DutyLineResult>(body?.lines);
     return {
       currency: 'ZAR' as const,
