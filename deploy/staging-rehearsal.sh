@@ -112,6 +112,14 @@ run() {
   return "${PIPESTATUS[0]}"
 }
 
+# The x-request-id the api (or the proxy) returned for one request, or empty.
+# One function so §1.10 reads the same header the same way in both places it
+# asks — a second hand-rolled awk is how the two drift apart.
+request_id_of() {
+  curl -si --max-time 10 "$1" 2>/dev/null \
+    | tr -d '\r' | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1
+}
+
 # A step can decline to run. Returning SKIP (3) records the reason verbatim; it
 # is never coerced into a pass and it is printed in the summary.
 SKIP_REASON=""
@@ -576,10 +584,31 @@ step_soak() {
   local container="${API_CONTAINER:-flowops-api-1}"
   local end=$(( $(date +%s) + run_secs ))
   local samples=0 first_mem="" last_mem="" fails=0 m
+  # A count on its own is not a diagnosis. The first few failures carry the
+  # status code and curl's own words, so "3 health checks failed" is not the
+  # only thing an operator gets at 2am.
+  local fail_detail=() code="" out="" err=""
   while [ "$(date +%s)" -lt "$end" ]; do
-    if ! curl -fsS --max-time 10 "$health_url/api/v1/health" >/dev/null 2>&1; then
-      fails=$((fails + 1))
-    fi
+    # 2xx is healthy; 503 is the documented "down" answer; 000 is transport.
+    # A bare `curl -f` collapses all three into one exit status, which is why the
+    # first version of this loop could not tell a dead API from a DNS blip.
+    # Body discarded, status appended as a final line, stderr merged: one
+    # capture, no temp file, no EXIT trap left behind by a function.
+    out="$(curl -sS --max-time 10 -o /dev/null -w '\n%{http_code}' \
+             "$health_url/api/v1/health" 2>&1 || true)"
+    case "$out" in
+      *$'\n'*) code="${out##*$'\n'}"; err="${out%$'\n'*}" ;;
+      *)        code="$out"; err="" ;;
+    esac
+    case "$code" in
+      2??) ;;
+      *)
+        fails=$((fails + 1))
+        if [ "${#fail_detail[@]}" -lt 3 ]; then
+          fail_detail+=("$(date -u '+%H:%M:%SZ') HTTP ${code:-000} ${err:-no transport error reported}")
+        fi
+        ;;
+    esac
     m="$(mem_mib "$container")"
     [ -n "$m" ] || m="$(mem_mib api)"
     if [ -n "$m" ]; then
@@ -591,7 +620,9 @@ step_soak() {
   done
 
   if [ "$fails" -gt 0 ]; then
-    bad "$fails health check(s) failed during the soak"
+    bad "$fails health check(s) failed during the soak — the stack did not hold"
+    local d
+    for d in "${fail_detail[@]}"; do info "  $d"; done
     return 1
   fi
   if [ "$samples" -ge 3 ] && [ -n "$first_mem" ] && [ -n "$last_mem" ]; then
@@ -604,7 +635,11 @@ step_soak() {
     fi
     ok "no health failures; memory ${first_mem}→${last_mem}MiB over ${samples} samples"
   else
-    warn "not enough memory samples (${samples}); only health was proven"
+    warn "not enough memory samples (${samples}) — health proven, memory NOT measured (a leak would not show up here)"
+    # `warn` does not set the summary note, so a PASS row would otherwise claim
+    # the step passed without saying that memory — the leak question §1.9 exists
+    # to answer — was never measured.
+    LAST_OK="health proven; memory NOT measured (${samples} samples from ${container})"
   fi
   # Named, not silently omitted: these two belong to the operator during the soak.
   info "MANUAL during soak: watch webhook_deliveries for EXHAUSTED growth and cron locks for starvation"
@@ -642,15 +677,53 @@ step_observability() {
   fi
 
   # 3. Correlation: the id returned to a client appears in the log.
-  local rid
-  rid="$(curl -si --max-time 10 "${E2E_URL:-$(env_val APP_URL)}/api/v1/health" 2>/dev/null \
-    | tr -d '\r' | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1)"
+  #
+  # This used to fire at /api/v1/health, which is in
+  # backend/src/observability/logging.ts SILENT_PATHS — pino-http writes NO
+  # access line for it (probes fire constantly; logging them spends the log
+  # budget). So the id came back in the response header and could never be
+  # found in the log: on a perfectly healthy stack this step reported
+  # "x-request-id … not found in api logs". The drill asked the one question the
+  # pipeline is configured not to answer.
+  #
+  # It now makes a real product request — GET /api/v1/public/tools/rates, which
+  # is public, unauthenticated, read-only and NOT silenced — and proves both
+  # halves of the property: the id of a logged request is findable, and the id
+  # of a health probe is not. The second half is what keeps probes out of the
+  # log budget, and it is the difference between this check and a tautology.
+  local base="${E2E_URL:-$(env_val APP_URL)}"; base="${base%/}"
+  local rid silent_rid status
+  rid="$(request_id_of "$base/api/v1/public/tools/rates")"
   if [ -z "$rid" ]; then
-    bad "no x-request-id returned to the client"; failed=1
+    # Only now, and only to tell "the route is missing" from "the header is
+    # missing" — a status probe on every run would be a second request nobody
+    # needs when the first one worked.
+    status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$base/api/v1/public/tools/rates" 2>/dev/null || true)"
+    bad "no x-request-id returned for GET /api/v1/public/tools/rates (HTTP ${status:-no response})"
+    bad "  either the route is not reachable through the proxy, or something is stripping the header"
+    failed=1
   elif $COMPOSE logs api --since 5m 2>/dev/null | grep -q "$rid"; then
-    ok "x-request-id $rid found in api logs"
+    ok "x-request-id $rid returned to the client is findable in api logs"
+    silent_rid="$(request_id_of "$base/api/v1/health")"
+    if [ -z "$silent_rid" ]; then
+      warn "the health probe returned no x-request-id; probe silence was not checked"
+    elif $COMPOSE logs api --since 5m 2>/dev/null | grep -q "$silent_rid"; then
+      bad "a health probe (${silent_rid}) was written to the access log — SILENT_PATHS in"
+      bad "  backend/src/observability/logging.ts excludes /api/v1/health; probes every few seconds"
+      bad "  are how a log budget gets consumed by infrastructure"
+      failed=1
+    else
+      ok "health probes stay out of the access log (SILENT_PATHS honoured)"
+    fi
   else
-    bad "x-request-id $rid not found in api logs"; failed=1
+    # Do not assert one cause: several produce this exact symptom.
+    bad "x-request-id ${rid} was returned to the client but is absent from api logs"
+    bad "  the id a client quotes back cannot be searched for. Causes, in order of likelihood:"
+    bad "  LOG_LEVEL above 'info' (access lines are logged at info), the api container restarted"
+    bad "  since the request, the logger is not installed through pino-http, or 'docker compose"
+    bad "  logs api' is not reading the container that served the request"
+    info "LOG_LEVEL in the api container: $($COMPOSE exec -T api printenv LOG_LEVEL 2>/dev/null || echo unknown)"
+    failed=1
   fi
 
   # 4. Traces, only when a Jaeger URL is given.
@@ -764,6 +837,27 @@ for row in "${STEPS[@]}"; do
 done
 
 total_secs=$(( SECONDS - started_all ))
+
+# ── completeness ─────────────────────────────────────────────────────────────
+# A step function that dies mid-body — a bad substitution, a `set -u` violation
+# inside a command substitution — aborts the whole `for` loop without recording
+# a row. Bash then carries on to this point, and the summary printed an empty
+# table followed by "Rehearsal passed — 0 step(s) executed": zero failures is
+# technically zero failures. That is the same lie this driver was written to
+# stop telling. Count the rows against the plan.
+if [ "${#R_IDS[@]}" -lt "${#planned[@]}" ]; then
+  hdr "Rehearsal could not account for every planned step"
+  for row in "${planned[@]}"; do
+    IFS='|' read -r id title fn <<<"$row"
+    seen=no
+    for rid in ${R_IDS[@]+"${R_IDS[@]}"}; do
+      [ "$rid" = "$id" ] && { seen=yes; break; }
+    done
+    [ "$seen" = yes ] || bad "no result recorded for [${id}] ${title} — the step died before returning a status"
+  done
+  bad "a step that produces no result is NOT a pass. Log: ${LOG}"
+  exit 1
+fi
 
 hdr "Summary"
 printf '   %-5s %-52s %-9s %s\n' "STEP" "WHAT" "RESULT" "TIME"
