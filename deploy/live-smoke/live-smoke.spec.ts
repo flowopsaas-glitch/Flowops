@@ -77,14 +77,24 @@ test("the HS code lookup renders instead of white-screening", async ({ page }) =
   // host — an assertion about our routing habits, not about the product.
   expect(api.ok(), `public HS-codes API status ${api.status()}`).toBe(true);
 
-  // Rows, or the page's own empty state — never a white screen and never the
-  // boundary. Both outcomes are acceptable; silence is not.
+  // Rows. NOT "rows or the empty state": the reference set is static and
+  // non-empty (backend/src/public-tools/hs-codes.data.ts), so "Nothing matched"
+  // on the catalogue the page loads on mount is a defect wearing an honest
+  // empty state's clothes.
+  //
+  // That is exactly how this page failed in production. The API wraps its
+  // payload as { data: { results: [...] } }, the client read `body.results`,
+  // and the page rendered "Nothing matched" for every query — while this
+  // assertion passed, because an empty state was accepted as success.
   const rows = page.locator('a[href^="/tools/landed-cost?hs="]');
-  const empty = page.getByText(/Nothing matched/i);
   await expect(async () => {
+    const empty = await page.getByText(/Nothing matched/i).count();
     expect(
-      (await rows.count()) + (await empty.count()),
-      "neither results nor an honest empty state rendered",
+      await rows.count(),
+      empty
+        ? "the lookup says \"Nothing matched\" for the catalogue it loads on mount — " +
+          "the API answered, but the client did not find the rows in it"
+        : "the lookup rendered no rows",
     ).toBeGreaterThan(0);
   }).toPass({ timeout: 15_000 });
 
@@ -107,15 +117,32 @@ test("the landed-cost calculator computes in the browser", async ({ page }) => {
   const api = await apiCall;
   expect(api.ok(), `public import-duty API status ${api.status()}`).toBe(true);
 
-  // The breakdown, or the calculator's own error message — either is a working
-  // page; a boundary takeover is not.
+  // The breakdown — not "the breakdown or an apology".
+  //
+  // This check used to accept the calculator's own error text as a pass, so it
+  // reported success against a page that had never computed anything: the API
+  // wraps its payload as { data: { lines: [...] } }, the client read
+  // `body.lines`, `lines` was empty, and the page showed the "enter a value"
+  // prompt forever. A free calculator that cannot calculate is the defect; the
+  // smoke must say so.
+  const breakdown = page.getByText(/Total duty \+ VAT/i);
+  const alert = page.getByRole("alert");
+
+  // Wait until the page has said *something*, so a genuine hang and an honest
+  // error are reported differently instead of both arriving as a timeout.
   await expect(async () => {
     expect(
-      (await page.getByText(/Total duty \+ VAT/i).count()) +
-        (await page.getByText(/Could not reach the calculator/i).count()),
-      "the calculator produced neither a breakdown nor an error",
+      (await breakdown.count()) + (await alert.count()),
+      "the calculator said nothing at all after submitting",
     ).toBeGreaterThan(0);
   }).toPass({ timeout: 20_000 });
+
+  if (await alert.count()) {
+    const said = (await alert.first().innerText()).trim().replace(/\s+/g, " ");
+    throw new Error(`the calculator rendered an error instead of figures: "${said}"`);
+  }
+
+  await expect(breakdown.first()).toBeVisible();
 
   await expect(page.getByText(BOUNDARY)).toHaveCount(0);
   expect(errors, "uncaught exceptions on /tools/landed-cost").toEqual([]);

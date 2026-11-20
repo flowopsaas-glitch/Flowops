@@ -27,6 +27,34 @@ npm run start:dev
 # Swagger: http://localhost:3000/docs
 ```
 
+## Response shape — every successful response is wrapped
+
+`main.ts` installs `TransformInterceptor` globally, so a controller's return
+value is never the HTTP body. The body is:
+
+```json
+{ "data": <what the controller returned>, "statusCode": 201, "message": "success" }
+```
+
+`frontend/src/api/client.ts` unwraps `.data` for axios callers, which is why
+most of the frontend never sees the wrapper. **Anything that calls the API with
+plain `fetch` must unwrap it itself**, and that is not theoretical: the public
+freight tools (`frontend/src/api/publicToolsApi.ts`) skipped the unwrap and read
+`body.results` / `body.lines` — always `undefined` — so on 2026-11-20 the HS
+lookup answered "Nothing matched" for its own catalogue and the landed-cost
+calculator rendered nothing at all after Calculate. Both pages looked healthy to
+tests that mocked the client, and a 2xx was all the deploy check asserted.
+
+Two specs now pin the boundary from both sides:
+
+- `backend/src/public-tools/public-tools.wire.spec.ts` — boots the real
+  controller with the real interceptor and asserts the envelope the browser
+  receives;
+- `frontend/src/api/publicToolsApi.test.ts` — feeds the client that exact
+  envelope and asserts it finds the payload.
+
+If you change the envelope, those two disagree loudly. That is the point.
+
 ## Environment variables
 
 See `backend/.env.example` for the full list with comments.

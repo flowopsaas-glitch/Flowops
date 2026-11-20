@@ -6,6 +6,7 @@ import {
   Loader2, CheckCircle2, AlertTriangle, Phone, Mail,
 } from "lucide-react";
 import { FLOWOPS_API_URL } from "../lib/env";
+import { unwrapApiPayload } from "../lib/apiEnvelope";
 const tenantCurrency = () => window.__FLOWOPS_CURRENCY__ ?? 'ZAR';
 
 type Branding = {
@@ -65,8 +66,21 @@ export default function CustomerPortal() {
         if (!r.ok) throw new Error("Unable to load portal.");
         return r.json();
       })
-      .then((d) => setBranding(d))
-      .catch((e) => setBrandingError(e.message));
+      // The API wraps every response as { data, statusCode, message }; without
+      // this the portal had no name, no logo and no brand colour.
+      //
+      // An envelope with no payload is treated as a failure rather than as a
+      // brand: `!branding` renders a spinner, and a spinner that never resolves
+      // is the worst of the three outcomes. Everything malformed lands on the
+      // "Portal Unavailable" screen, which at least says what happened.
+      .then((d) => {
+        const brand = unwrapApiPayload<Branding>(d);
+        if (!brand || typeof brand.name !== "string") {
+          throw new Error("Unable to load portal.");
+        }
+        setBranding(brand);
+      })
+      .catch((e) => setBrandingError(e.message || "Unable to load portal."));
   }, [companyId]);
 
   const accent = branding?.color || "#3b82f6";
@@ -185,8 +199,8 @@ function TrackTab({ companyId, accent }: { companyId: string; accent: string }) 
       if (tracking) params.set("tracking", tracking);
       const res = await fetch(`${FLOWOPS_API_URL}/portal/${companyId}/track?${params}`);
       if (!res.ok) throw new Error("Unable to fetch shipments.");
-      const data = await res.json();
-      setWaybills(data.waybills || []);
+      const data = unwrapApiPayload<{ waybills?: Waybill[] }>(await res.json());
+      setWaybills(data?.waybills || []);
     } catch (err) {
       setError(err.message);
       setWaybills([]);
@@ -304,8 +318,8 @@ function InvoicesTab({ companyId, accent }: { companyId: string; accent: string 
       if (email) params.set("email", email);
       const res = await fetch(`${FLOWOPS_API_URL}/portal/${companyId}/invoices?${params}`);
       if (!res.ok) throw new Error("Unable to fetch invoices.");
-      const data = await res.json();
-      setInvoices(data.invoices || []);
+      const data = unwrapApiPayload<{ invoices?: Invoice[] }>(await res.json());
+      setInvoices(data?.invoices || []);
     } catch (err) {
       setError(err.message);
       setInvoices([]);
