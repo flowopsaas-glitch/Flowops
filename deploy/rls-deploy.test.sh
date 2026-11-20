@@ -135,8 +135,14 @@ case "$sub" in
         exit 0
       fi
       if [[ "$sql_arg" == *"FROM pg_roles"* ]]; then
-        printf '%s\n' "${STUB_PG_ROLES:-flowops_app|f|f|{app.rls_strict=on}
-flowops_platform|f|f|{app.rls_strict=off}}"
+        # Single-line construction: the previous multi-line ${VAR:-default}
+        # carried a stray brace and produced a duplicate row, which made the
+        # fixture disagree with any real psql output.
+        if [[ -n "${STUB_PG_ROLES:-}" ]]; then
+          printf '%s\n' "$STUB_PG_ROLES"
+        else
+          printf '%s\n' 'flowops_app|f|f|{app.rls_strict=on}' 'flowops_platform|f|f|{app.rls_strict=off}'
+        fi
         exit 0
       fi
       exit 0
@@ -333,6 +339,30 @@ if [[ $? -eq 0 ]] && [[ "$out" == *"PostgreSQL RLS role-split verified"* ]]; the
   ok "rls-provision --check passes on clean Phase-2 roles"
 else
   no "rls-provision --check failed on clean roles: $out"
+fi
+
+# The string a real host produced. psql rendered booleans via ::text as
+# "false" and the text[] as "{app.rls_strict=on}", while the assertion expected
+# "f|f|" and a bare "app.rls_strict=on" — so --enforce-rls could never complete
+# on real infrastructure. Captured from a live VPS run, not invented.
+out="$(PATH="$c6/bin:$PATH" STUB_LOG="$c6/docker.log" \
+  STUB_PG_ROLES=$'flowops_app|false|false|{app.rls_strict=on}\nflowops_platform|false|false|{app.rls_strict=off}' \
+  bash "$c6/repo/deploy/rls-provision.sh" --check 2>&1)"
+if [[ $? -eq 0 ]] && [[ "$out" == *"PostgreSQL RLS role-split verified"* ]]; then
+  ok "rls-provision --check accepts the row format a real server actually emits"
+else
+  no "rls-provision --check rejected the real server's own output: $out"
+fi
+
+# and the same row with a superuser is still refused — normalising must not
+# normalise away the thing the check exists to catch
+out="$(PATH="$c6/bin:$PATH" STUB_LOG="$c6/docker.log" \
+  STUB_PG_ROLES=$'flowops_app|true|false|{app.rls_strict=on}\nflowops_platform|f|f|{app.rls_strict=off}' \
+  bash "$c6/repo/deploy/rls-provision.sh" --check 2>&1)"
+if [[ $? -ne 0 ]] && [[ "$out" == *"Invalid flowops_app posture"* ]]; then
+  ok "normalisation does not mask a superuser role"
+else
+  no "a superuser flowops_app passed the check after normalisation"
 fi
 
 section "5. Legacy superuser DATABASE_URL auto-promotion under --enforce-rls / --init-env"
