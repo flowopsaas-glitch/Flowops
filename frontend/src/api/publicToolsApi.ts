@@ -79,6 +79,31 @@ function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : [];
 }
 
+/**
+ * Rows the page can actually render.
+ *
+ * `asArray` protects the container; a JSON body can still carry `null` or a
+ * primitive inside it (`{"results":[null]}`), and `null.category` throws in the
+ * exact place that used to throw. Dropping unusable rows shows the rest of the
+ * catalogue instead of a white screen.
+ */
+function asRows<T>(value: unknown): T[] {
+  return asArray<T>(value).filter(
+    (row) => typeof row === 'object' && row !== null,
+  );
+}
+
+/**
+ * A number, or the fallback.
+ *
+ * `?? 0` would pass a string through into something declared `number`, and a
+ * formatter handed `"1000"` renders R0.00 — a wrong figure presented as a
+ * computed one.
+ */
+function asNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
 export async function searchHsCodes(
   q: string,
   limit = 25,
@@ -87,11 +112,11 @@ export async function searchHsCodes(
     `/public/tools/hs-codes?q=${encodeURIComponent(q)}&limit=${limit}`,
   );
   if (Array.isArray(body)) {
-    return { results: body as HsCodeResult[], disclaimer: '' };
+    return { results: asRows<HsCodeResult>(body), disclaimer: '' };
   }
   const envelope = (body ?? {}) as { results?: unknown; disclaimer?: unknown };
   return {
-    results: asArray<HsCodeResult>(envelope.results),
+    results: asRows<HsCodeResult>(envelope.results),
     disclaimer: typeof envelope.disclaimer === 'string' ? envelope.disclaimer : '',
   };
 }
@@ -100,8 +125,8 @@ export async function fetchRates(): Promise<Rates> {
   const body = await getJson<Partial<Rates> | null>('/public/tools/rates');
   return {
     currency: typeof body?.currency === 'string' ? body.currency : 'ZAR',
-    vatRatePct: typeof body?.vatRatePct === 'number' ? body.vatRatePct : 15,
-    upliftmentPct: typeof body?.upliftmentPct === 'number' ? body.upliftmentPct : 0,
+    vatRatePct: asNumber(body?.vatRatePct, 15),
+    upliftmentPct: asNumber(body?.upliftmentPct, 0),
     disclaimer: typeof body?.disclaimer === 'string' ? body.disclaimer : '',
   };
 }
@@ -116,18 +141,18 @@ export function estimateImportDuty(
   }).then(async (res) => {
     if (!res.ok) throw new Error(`Request failed (${res.status})`);
     const body = (await res.json()) as Partial<DutyEstimate> | null;
-    const lines = asArray<DutyLineResult>(body?.lines);
+    const dutyLines = asRows<DutyLineResult>(body?.lines);
     return {
       currency: 'ZAR' as const,
-      vatRatePct: typeof body?.vatRatePct === 'number' ? body.vatRatePct : 15,
-      upliftmentPct: typeof body?.upliftmentPct === 'number' ? body.upliftmentPct : 0,
-      lines,
+      vatRatePct: asNumber(body?.vatRatePct, 15),
+      upliftmentPct: asNumber(body?.upliftmentPct, 0),
+      lines: dutyLines,
       totals: {
-        customsValue: body?.totals?.customsValue ?? 0,
-        duty: body?.totals?.duty ?? 0,
-        atv: body?.totals?.atv ?? 0,
-        vat: body?.totals?.vat ?? 0,
-        totalPayable: body?.totals?.totalPayable ?? 0,
+        customsValue: asNumber(body?.totals?.customsValue, 0),
+        duty: asNumber(body?.totals?.duty, 0),
+        atv: asNumber(body?.totals?.atv, 0),
+        vat: asNumber(body?.totals?.vat, 0),
+        totalPayable: asNumber(body?.totals?.totalPayable, 0),
       },
       disclaimer: typeof body?.disclaimer === 'string' ? body.disclaimer : '',
     };

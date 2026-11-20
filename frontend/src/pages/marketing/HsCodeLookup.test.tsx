@@ -89,6 +89,16 @@ describe("HsCodeLookup", () => {
     ).toBeInTheDocument();
   });
 
+  it("drops unusable rows instead of throwing on them", async () => {
+    // `{"results":[null]}` is not an array problem — it is an element problem,
+    // and `null.category` throws in the same place `undefined.reduce` did.
+    mockFetchOnce({ results: [null, ROW], disclaimer: "Indicative only." });
+    renderPage();
+
+    expect(await screen.findByText("8517.13")).toBeInTheDocument();
+    expect(await screen.findByText("Indicative only.")).toBeInTheDocument();
+  });
+
   it("accepts a bare array from an older API", async () => {
     mockFetchOnce([ROW]);
     renderPage();
