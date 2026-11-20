@@ -226,6 +226,30 @@ if [[ "${SKIP_GIT_PULL:-0}" != "1" ]]; then
   git pull --ff-only || die "git pull failed (commit/stash local changes first)"
 fi
 
+# ── 1b. Reclaim build cache before writing three images ──────────────────────
+# Three images need a few GB, and the Docker build cache is what fills this disk:
+# on 2026-11-20 it held 6.2GB of a 23GB filesystem (86% used). Nothing ever
+# pruned it — the guard existed but its "installation" was a comment suggesting
+# cron — so the deploy kept refilling a disk that was already too full, the API
+# reported itself degraded, and the post-deploy check then refused the release.
+#
+# --safe-only is deliberate: `image prune -a` would delete the previous release,
+# which is the rollback target. If cache reclaim alone cannot get under the hard
+# threshold, disk-guard exits 3 and we stop *before* writing images onto a
+# filesystem Postgres also writes to.
+log "Reclaiming Docker build cache"
+if [ -f "$SCRIPT_DIR/disk-guard.sh" ]; then
+  # Invoked through bash, not as a path: the exec bit is not what keeps the
+  # disk clean, and a checkout that lost it would silently skip the reclaim.
+  if ! bash "$SCRIPT_DIR/disk-guard.sh" --safe-only; then
+    die "disk is still above the hard threshold after reclaiming the build cache — free space before deploying (see above), then re-run"
+  fi
+else
+  # Hygiene, not safety: a missing guard must not stop a deploy, but it must say
+  # so, because the whole reason the disk filled up is that nobody noticed.
+  log "WARNING: deploy/disk-guard.sh not found — build cache not reclaimed"
+fi
+
 # ── 2. Build images from current source (frontend bakes VITE_API_URL) ────────
 log "Building images"
 $COMPOSE build

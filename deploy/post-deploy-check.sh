@@ -123,11 +123,61 @@ API_CODE="${API_META%% *}"
 API_TYPE="${API_META#* }"
 API_BODY="$(printf '%s' "$API_RAW" | sed '$d' | head -c 300)"
 
+# The internal probe is the only place the diagnostics survive: the public body
+# is deliberately redacted to {status,db,ts}. When the public probe says 503,
+# this is what tells an operator *why*. Best effort — it must never be the thing
+# that fails the check.
+API_INTERNAL="$($COMPOSE exec -T api node -e \
+  'fetch("http://localhost:3000/health").then(r=>r.text()).then(t=>process.stdout.write(t)).catch(()=>process.exit(0))' \
+  2>/dev/null | head -c 800 || true)"
+
+# Name the cause, rather than naming one hypothesis.
+#
+# The previous text said "The proxy path is broken, or the route is not
+# registered" for *any* non-200. On 2026-11-20 it was neither: the proxy was
+# fine, the route was fine, and the API was answering 503 because the disk was
+# 86% full — the API said so in the body the check had already printed, and the
+# error told the operator to go and look at nginx.
+why_not_serving() {
+  case "$API_INTERNAL" in
+    *"database unreachable"*|*'"db":"unreachable"'*)
+      printf '  → the API cannot reach the database (db: unreachable).\n' >&2
+      printf '    Check Postgres: %s ps postgres; %s logs --tail=50 api\n' "$COMPOSE" "$COMPOSE" >&2
+      return 0 ;;
+    *'"status":"down"'*)
+      printf '  → the API reports it cannot serve. %s\n' \
+        "The issues array above names the condition." >&2
+      return 0 ;;
+  esac
+  if [ -z "$API_INTERNAL" ]; then
+    printf '  → the api container did not answer its own /health, so this may be the\n' >&2
+    printf '    proxy or the route after all: nothing is listening to proxy to. Check:\n' >&2
+    printf '      %s ps api\n' "$COMPOSE" >&2
+    printf '      %s logs --tail=80 api\n' "$COMPOSE" >&2
+  else
+    printf '  → the API answered its own /health but the proxied route did not. That\n' >&2
+    printf '    is a proxy or route problem. Check:\n' >&2
+    printf '      %s exec frontend cat /etc/nginx/conf.d/default.conf\n' "$COMPOSE" >&2
+  fi
+}
+
 if [ "$API_CODE" != "200" ]; then
-  printf '\033[1;31m✗ /api/v1/health through the frontend proxy returned HTTP %s\033[0m\n' "$API_CODE" >&2
-  printf '    body: %s\n\n' "$API_BODY" >&2
-  printf '  The proxy path is broken, or the route is not registered. Check:\n' >&2
-  printf '    %s exec api wget -qO- http://localhost:3000/api/v1/health\n' "$COMPOSE" >&2
+  # The content type says who answered. nginx's SPA fallback answers text/html;
+  # anything JSON came from the API itself. So a JSON 503 means the API is up and
+  # reporting that it cannot serve — which is the opposite of "the route is not
+  # registered".
+  case "$API_TYPE" in
+    *application/json*)
+      printf '\033[1;31m✗ /api/v1/health answered HTTP %s: the API is reachable and reports it cannot serve\033[0m\n' "$API_CODE" >&2
+      ;;
+    *)
+      printf '\033[1;31m✗ /api/v1/health through the frontend proxy returned HTTP %s (%s)\033[0m\n' "$API_CODE" "'$API_TYPE'" >&2
+      ;;
+  esac
+  printf '    body: %s\n' "$API_BODY" >&2
+  printf '    api /health (internal, not proxied): %s\n\n' "${API_INTERNAL:-<no answer>}" >&2
+  why_not_serving
+  printf '\n  A deploy does not report success while the public probe is down.\n' >&2
   exit 1
 fi
 
@@ -143,13 +193,24 @@ esac
 
 # Match on the parsed intent, not on a byte-for-byte serialisation: JSON spacing
 # is not part of anyone's contract.
-if ! printf '%s' "$API_BODY" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
-  printf '\033[1;31m✗ API reports a non-ok status through the proxy\033[0m\n' >&2
+#
+# `degraded` is a 200 on purpose (see PublicHealthController): pressure that does
+# not stop the service. Failing here is how a disk at 86% blocked a deploy that
+# was otherwise fine — and it would have failed *after* the new release was
+# already running, leaving the operator with a half-rolled-out stack.
+if printf '%s' "$API_BODY" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+  ok "api /api/v1/health via the proxy: HTTP 200, ${API_TYPE}, status ok"
+elif printf '%s' "$API_BODY" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"degraded"'; then
+  warn "api /api/v1/health via the proxy: HTTP 200, but the API reports degraded"
+  printf '      api /health (internal): %s\n' "${API_INTERNAL:-<no answer>}"
+  printf '      Serving, so the deploy continues. Disk pressure at this size is\n'
+  printf '      usually the Docker build cache — ./deploy/disk-guard.sh reclaims it.\n'
+else
+  printf '\033[1;31m✗ API reports an unrecognised status through the proxy\033[0m\n' >&2
   printf '    body: %s\n' "$API_BODY" >&2
+  printf '    api /health (internal): %s\n' "${API_INTERNAL:-<no answer>}" >&2
   exit 1
 fi
-
-ok "api /api/v1/health via the proxy: HTTP 200, ${API_TYPE}, status ok"
 
 # ── 6. Driver Portal container check (when running) ──────────────────────────
 if $COMPOSE ps --status running --services 2>/dev/null | grep -qx 'driver-portal'; then

@@ -164,8 +164,35 @@ endpoints and only one of them is reachable from outside:
 nginx proxies only `/api/` and `/socket.io/`, so `/health` is invisible through the tunnel. And its
 SPA fallback (`try_files $uri $uri/ /index.html`) means **`https://<domain>/health` returns
 index.html with a 200** — a monitor pointed there reports the site healthy forever, including while
-the API is down. Always monitor `/api/v1/health`, which answers `200` when ready and `503` when the
-database is unreachable.
+the API is down. Always monitor `/api/v1/health`.
+
+What its status code means — and what it deliberately does not mean:
+
+| Response | Meaning |
+|---|---|
+| `200`, `{"status":"ok"}` | serving, nothing to report |
+| `200`, `{"status":"degraded"}` | **serving**, under pressure (disk 80–89%, heap high, slow database). Alert on it if you want, but do not page as an outage |
+| `503`, `{"status":"down"}` | cannot serve: database unreachable, or disk past the critical line |
+
+`503` used to mean "any issue at all", which made a disk at 80% look like an outage: on 2026-11-20 a
+host at 86% answered 503 for hours, so an uptime monitor would have called a working site down —
+and `vps-deploy.sh` refused to deploy, which is the only mechanism that clears the disk. A warning is
+not an outage. The body never carries diagnostics (no heap, no percentages, no error strings); the
+issues are on the internal probe only:
+
+```bash
+docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml \
+  exec -T api wget -qO- http://localhost:3000/health   # {"status":"degraded","issues":["Disk: warning (86% used)"],…}
+```
+
+Disk pressure at this size is usually the Docker build cache, and `vps-deploy.sh` now reclaims it
+before every build (`deploy/disk-guard.sh --safe-only`: dangling images + builder cache, never `-a`,
+never volumes). To reclaim by hand:
+
+```bash
+docker system df                 # what is actually using the space
+./deploy/disk-guard.sh           # soft prune, then aggressive prune if still above the hard line
+```
 
 Verifying from the host:
 
@@ -176,7 +203,8 @@ curl -fsS https://app.flowop.work/ | grep -oE '/assets/index-[^"]+\.js'
 # a deep link, straight into the SPA (not a Cloudflare 404)
 curl -sS -o /dev/null -w '%{http_code}\n' https://app.flowop.work/rail/coverage   # expect 200
 
-# the API through the ingress — expect {"status":"ok","db":"connected","ts":"…"}
+# the API through the ingress — expect {"status":"ok"|"degraded","db":"connected","ts":"…"}
+# `-f` turns a 503 into a non-zero exit, which is the point: 503 means cannot serve.
 curl -fsS https://app.flowop.work/api/v1/health
 ```
 
@@ -445,6 +473,17 @@ FlowOps backup jobs already exist in root's crontab.
 A full disk stops Postgres writes = total outage. This prunes dangling Docker
 images/build-cache at 75% and gets aggressive at 85%. It **never** prunes
 volumes, so DB data and backups are safe.
+
+**A deploy runs it for you.** `vps-deploy.sh` calls `disk-guard.sh --safe-only`
+before it builds, because the build cache is what fills the disk — on 2026-11-20
+it held 6.2 GB of a 23 GB disk, and nothing had ever pruned it, because until
+now the only "installation" was the cron line below. `--safe-only` never prunes
+`-a` (that deletes the previous release, i.e. the rollback target) and exits 3
+if cache reclaim alone cannot get under the hard line, so the deploy stops
+*before* writing images onto a filesystem Postgres also writes to.
+
+The cron line is still worth installing: it reclaims between deploys, at 04:17
+rather than at deploy time.
 
 ```bash
 sudo cp deploy/disk-guard.sh /usr/local/bin/flowops-disk-guard

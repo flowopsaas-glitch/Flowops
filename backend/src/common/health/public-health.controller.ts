@@ -36,7 +36,7 @@ export class PublicHealthController {
 
   @Public()
   @Get()
-  @ApiOperation({ summary: 'Public liveness probe (200 ok / 503 degraded)' })
+  @ApiOperation({ summary: 'Public probe — 200 serving (ok|degraded), 503 cannot serve (down)' })
   async check() {
     const probe = await this.healthSentinel.probe();
 
@@ -46,11 +46,16 @@ export class PublicHealthController {
       ts: probe.ts,
     };
 
-    // The status code is the whole point of a probe. Returning 200 with
-    // `status: "degraded"` in the body — which the internal route does — forces
-    // every monitor to parse JSON to notice an outage. A monitor that only reads
-    // the status code is the normal case, so answer in the status code.
-    if (probe.status !== 'ok') {
+    // The status code is the point of a probe, but only for the question a
+    // status code can answer: can this deployment serve? That is `critical` —
+    // database unreachable, or disk past the point where writes fail.
+    //
+    // It used to be "any issue at all", which made a disk at 80% answer 503.
+    // On 2026-11-20 a host at 86% sat in that state for hours: monitors would
+    // have reported a working site as down, and the deploy refused to run the
+    // very build that would have cleared the disk. Pressure is reported in the
+    // body (`status: "degraded"`) — an outage is reported in the status code.
+    if (probe.critical) {
       throw new HttpException(body, HttpStatus.SERVICE_UNAVAILABLE);
     }
 

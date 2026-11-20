@@ -725,11 +725,18 @@ do_patch() {
   else
     warn "stack not healthy — checking the API directly"
   fi
-  if stack_present && compose exec -T api sh -c 'wget -qO- http://localhost:3000/health' 2>/dev/null | grep -q '"status":"ok"'; then
-    ok "api /health reports ok"
-  else
-    warn "could not confirm api /health (container may be restarting after a library update)"
-  fi
+  # Report what the API says, rather than testing for one word and then naming a
+  # cause. `degraded` is a working API under pressure (disk 80–89%, heap high) —
+  # this printed "could not confirm api /health (container may be restarting)"
+  # for a host that was up and serving, which sends the operator to the wrong
+  # place at the moment they are already patching.
+  api_health="$(stack_present && compose exec -T api sh -c 'wget -qO- http://localhost:3000/health' 2>/dev/null || true)"
+  case "$api_health" in
+    *'"status":"ok"'*)       ok "api /health reports ok" ;;
+    *'"status":"degraded"'*) warn "api /health reports degraded (serving): ${api_health:0:240}" ;;
+    *'"status":"down"'*)     warn "api /health reports DOWN: ${api_health:0:240}" ;;
+    *)                       warn "api /health did not answer (container may be restarting after a library update)" ;;
+  esac
 
   # State reflects reality after the run, not before it.
   state_write "$security2" "$total2"

@@ -37,12 +37,77 @@ interface HealthStatus {
 
 /** Result of a live probe. Shared by the internal and public health routes. */
 export interface HealthProbe {
-  status: 'ok' | 'degraded';
+  /**
+   * `ok`      — no issues.
+   * `degraded` — pressure that does not stop the service (disk at 80–89%, heap
+   *              high, event loop slow, a slow database). Still serving.
+   * `down`     — cannot serve correctly: database unreachable, or the disk is
+   *              so full that Postgres writes are about to fail.
+   */
+  status: ProbeStatus;
   db: 'connected' | 'unreachable';
   uptime: number;
   /** Internal diagnostics. Never returned by the public route. */
   issues: string[];
+  /**
+   * True only for a `down` condition.
+   *
+   * This is the single input the public route uses to choose 503, and it exists
+   * because the previous rule — "any issue means degraded means 503" — took the
+   * platform out of rotation at 80% disk. On 2026-11-20 a host at 86% answered
+   * 503 on /api/v1/health for hours: every monitor would have called a working
+   * site down, and `vps-deploy.sh` refused to deploy, so the deploy that would
+   * have fixed it could not run. A warning is not an outage.
+   */
+  critical: boolean;
   ts: string;
+}
+
+export type ProbeStatus = 'ok' | 'degraded' | 'down';
+
+/** The subset of the sentinel's state the severity decision depends on. */
+export interface HealthInputs {
+  database: HealthStatus['database'];
+  memory: HealthStatus['memory'];
+  eventLoop: HealthStatus['eventLoop'];
+  disk: HealthStatus['disk'];
+  issues: string[];
+}
+
+/**
+ * Severity of a health snapshot — pure, so the rule can be tested exhaustively
+ * instead of inferred from a 503 seen in production.
+ *
+ * `critical` means "this deployment cannot serve correctly": the database is
+ * unreachable, or the disk is past the point where Postgres writes fail.
+ * Everything else is pressure, and pressure is reported without pretending to
+ * be an outage.
+ */
+export function assessHealth(h: HealthInputs): { status: ProbeStatus; critical: boolean } {
+  const databaseDown = h.database === 'down';
+  const diskOut = h.disk === 'critical';
+  if (databaseDown || diskOut) return { status: 'down', critical: true };
+  if (h.issues.length > 0) return { status: 'degraded', critical: false };
+  return { status: 'ok', critical: false };
+}
+
+/**
+ * Disk thresholds. On a small VPS a full disk stops Postgres writes = total
+ * outage, so the warning comes early (80%) and the critical line (90%) is where
+ * "serving" stops being true. Exported so the classifier and its spec share one
+ * definition — a test that hardcodes 80 proves nothing about this file.
+ */
+export const DISK_WARN_PCT = 80;
+export const DISK_CRITICAL_PCT = 90;
+
+/** Disk threshold classification. Pure: the boundaries are the contract. */
+export function classifyDisk(
+  usedPct: number | null,
+): 'healthy' | 'warning' | 'critical' | 'unknown' {
+  if (usedPct === null || !Number.isFinite(usedPct)) return 'unknown';
+  if (usedPct >= DISK_CRITICAL_PCT) return 'critical';
+  if (usedPct >= DISK_WARN_PCT) return 'warning';
+  return 'healthy';
 }
 
 @Injectable()
@@ -53,10 +118,8 @@ export class HealthSentinelService {
     disk: 'unknown', diskUsedPct: null,
     uptime: 0, lastCheck: new Date().toISOString(), issues: [],
   };
-  // Disk thresholds: on a small VPS a full disk stops Postgres writes = total
-  // outage, so we warn early and shout loudly before it gets critical.
-  private static readonly DISK_WARN_PCT = 80;
-  private static readonly DISK_CRITICAL_PCT = 90;
+  // Disk thresholds live at module scope (see DISK_WARN_PCT / DISK_CRITICAL_PCT)
+  // so the pure classifier and this service cannot drift apart.
   private consecutiveDbFailures = 0;
   private static readonly DB_FAILURE_THRESHOLD = 3; // Alert after 3 consecutive failures
 
@@ -158,17 +221,22 @@ export class HealthSentinelService {
   async probe(): Promise<HealthProbe> {
     const sentinel = this.getStatus();
     const ts = new Date().toISOString();
+    const uptime = Math.round(process.uptime());
 
-    if (!sentinel.healthy) {
-      return { status: 'degraded', db: sentinel.database === 'healthy' ? 'connected' : 'unreachable', uptime: Math.round(process.uptime()), issues: sentinel.issues, ts };
-    }
-
+    // A live query, not the cached background status. It is authoritative in
+    // both directions: if it fails the answer is `down` whatever the sentinel
+    // last saw, and if it succeeds a cached `down` from up to two minutes ago is
+    // stale — it must not keep the public probe at 503 after the database came
+    // back. (`degraded` = a slow database, which the live check cannot time.)
     try {
       await this.prisma.$queryRaw`SELECT 1`;
-      return { status: 'ok', db: 'connected', uptime: Math.round(process.uptime()), issues: [], ts };
     } catch {
-      return { status: 'degraded', db: 'unreachable', uptime: Math.round(process.uptime()), issues: ['database unreachable'], ts };
+      return { status: 'down', db: 'unreachable', uptime, issues: ['database unreachable'], critical: true, ts };
     }
+
+    const database = sentinel.database === 'degraded' ? 'degraded' : 'healthy';
+    const { status, critical } = assessHealth({ ...sentinel, database });
+    return { status, db: 'connected', uptime, issues: sentinel.issues, critical, ts };
   }
 
   private async checkDatabase(): Promise<'healthy' | 'degraded' | 'down'> {
@@ -244,9 +312,7 @@ export class HealthSentinelService {
       if (!match) return { status: 'unknown', usedPct: null };
       const usedPct = Number(match[1]);
       if (!Number.isFinite(usedPct)) return { status: 'unknown', usedPct: null };
-      if (usedPct >= HealthSentinelService.DISK_CRITICAL_PCT) return { status: 'critical', usedPct };
-      if (usedPct >= HealthSentinelService.DISK_WARN_PCT) return { status: 'warning', usedPct };
-      return { status: 'healthy', usedPct };
+      return { status: classifyDisk(usedPct), usedPct };
     } catch {
       return { status: 'unknown', usedPct: null };
     }
