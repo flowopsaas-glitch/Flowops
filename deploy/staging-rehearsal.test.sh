@@ -71,14 +71,53 @@ new_sandbox() {
 #!/usr/bin/env bash
 echo "$s \$*" >>"\$CALLS"
 [ -f "$d/fail-$s" ] && { echo "stub $s failing" >&2; exit 1; }
+if [ "$s" = "rls-provision" ] && [ "\${1:-}" = "--init-env" ]; then
+  grep -q '^DATABASE_URL=.*flowops_app' "$d/repo/.env" 2>/dev/null || \
+    echo "DATABASE_URL=postgresql://flowops_app:generated@postgres:5432/flowops?schema=public" >>"$d/repo/.env"
+  grep -q '^PLATFORM_DATABASE_URL=.*flowops_platform' "$d/repo/.env" 2>/dev/null || \
+    echo "PLATFORM_DATABASE_URL=postgresql://flowops_platform:generated@postgres:5432/flowops?schema=public" >>"$d/repo/.env"
+  grep -q '^MIGRATION_DATABASE_URL=.*' "$d/repo/.env" 2>/dev/null || \
+    echo "MIGRATION_DATABASE_URL=postgresql://flowops:generated@postgres:5432/flowops?schema=public" >>"$d/repo/.env"
+fi
 exit 0
 STUB
     chmod +x "$d/repo/deploy/$s.sh"
   done
 
-  # .env — valid by default; the bad-env case breaks three things at once so the
-  # preflight's "report every problem, not just the first" behaviour is provable.
-  if [ "$mode" = "bad-env" ]; then
+  # .env — "valid" is an already-provisioned host; "fresh" is what
+  # .env.production.example actually produces (no DATABASE_URL at all, blank
+  # platform/migration URLs, RLS_ENFORCE=false). The fresh case is the one that
+  # matters: a driver that rejects it cannot run on a new host.
+  if [ "$mode" = "fresh" ]; then
+    cat >"$d/repo/.env" <<'ENV'
+POSTGRES_USER=flowops
+POSTGRES_PASSWORD=Sup3r-secret-value
+POSTGRES_DB=flowops
+PLATFORM_DATABASE_URL=
+MIGRATION_DATABASE_URL=
+RLS_ENFORCE=false
+RBAC_STRICT=true
+INTEGRATIONS_ENC_KEY=Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE=
+CLOUDFLARE_R2_ACCESS_KEY_ID=ak
+CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk
+CLOUDFLARE_R2_BUCKET=flowops-backups
+ENV
+  elif [ "$mode" = "placeholder-key" ]; then
+    sed -e 's/^INTEGRATIONS_ENC_KEY=.*/INTEGRATIONS_ENC_KEY=CHANGE_ME_RUN_openssl_rand_base64_32/' <<'ENV' >"$d/repo/.env"
+DATABASE_URL=postgresql://flowops_app:pw@postgres:5432/flowops?schema=public
+PLATFORM_DATABASE_URL=postgresql://flowops_platform:pw@postgres:5432/flowops?schema=public
+MIGRATION_DATABASE_URL=postgresql://flowops:pw@postgres:5432/flowops?schema=public
+POSTGRES_USER=flowops
+POSTGRES_PASSWORD=Sup3r-secret-value
+RBAC_STRICT=true
+RLS_ENFORCE=true
+INTEGRATIONS_ENC_KEY=Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE=
+CLOUDFLARE_R2_ACCESS_KEY_ID=ak
+CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk
+CLOUDFLARE_R2_BUCKET=flowops-backups
+APP_URL=https://staging.example.test
+ENV
+  elif [ "$mode" = "bad-env" ]; then
     cat >"$d/repo/.env" <<'ENV'
 DATABASE_URL=postgresql://postgres:secret@postgres:5432/flowops?schema=public
 PLATFORM_DATABASE_URL=postgresql://wrong_role:pw@postgres:5432/flowops?schema=public
@@ -89,6 +128,8 @@ MIGRATION_DATABASE_URL=postgresql://flowops:secret@postgres:5432/flowops?schema=
 ENV
   else
     cat >"$d/repo/.env" <<'ENV'
+POSTGRES_USER=flowops
+POSTGRES_PASSWORD=Sup3r-secret-value
 DATABASE_URL=postgresql://flowops_app:pw@postgres:5432/flowops?schema=public
 PLATFORM_DATABASE_URL=postgresql://flowops_platform:pw@postgres:5432/flowops?schema=public
 MIGRATION_DATABASE_URL=postgresql://flowops:pw@postgres:5432/flowops?schema=public
@@ -265,6 +306,47 @@ run_driver "$D" --yes --from 1.10 --observability
 assert_eq "$RC" "0" "1.10 is addressable as a range bound"
 assert_contains "$OUT" "[1.10] Observability live" "1.10 ran (dotted ids compare correctly)"
 assert_not_contains "$OUT" "[1.9]" "1.9 was not pulled in by a numeric misread"
+
+# ── 7. a FRESH host — the case the driver exists for ────────────────────────
+section "fresh host (.env.production.example as shipped)"
+D="$(new_sandbox fresh)"
+run_driver "$D" --yes --to 1.3
+assert_eq "$RC" "0" "a fresh .env passes preflight and reaches the schema steps"
+assert_contains "$OUT" "fresh .env" "preflight recognises an unprovisioned host"
+assert_contains "$CALLS" "rls-provision --init-env" "step 1.1 provisions the roles it was missing"
+assert_contains "$CALLS" "rls-provision --grant-only" "step 1.3 runs after provisioning"
+assert_not_contains "$OUT" "Preflight failed" "preflight does not reject the state §1.1 exists to fix"
+
+# the api image is built before 1.2 needs it, so a build failure is not
+# reported as a migration failure
+D="$(new_sandbox fresh)"
+run_driver "$D" --yes --to 1.2
+assert_contains "$CALLS" "build api" "step 1.0 builds the api image that step 1.2 runs"
+
+# ── 8. a fresh host with no URL cannot prove health in the soak ─────────────
+section "soak without a target"
+D="$(new_sandbox fresh)"
+run_driver "$D" --yes --from 1.9 --to 1.9 --soak-seconds 2
+assert_eq "$RC" "0" "a soak with no health target is skipped, not failed"
+assert_row "$OUT" "1\.9" "SKIPPED" "the soak reports SKIPPED"
+assert_contains "$OUT" "half a result" "the skip reason explains what could not be proven"
+
+# ── 9. the forwarded report carries the skip reasons ───────────────────────
+section "report artifact"
+D="$(new_sandbox)"
+run_driver "$D" --yes --to 1.8 --report "$D/report.md"
+if [ -f "$D/report.md" ]; then ok "report written"; else no "report not written"; fi
+REPORT_TXT="$(cat "$D/report.md" 2>/dev/null || true)"
+assert_contains "$REPORT_TXT" "| Note |" "the report has a note column"
+assert_contains "$REPORT_TXT" "2/2 migrations applied" "the report keeps per-step evidence, not just verdicts"
+
+# ── 10. placeholders are refused before anything runs ──────────────────────
+section "example placeholders"
+D="$(new_sandbox placeholder-key)"
+run_driver "$D" --yes
+assert_eq "$RC" "3" "a CHANGE_ME encryption key fails preflight"
+assert_contains "$OUT" "placeholder" "the placeholder key is named as such"
+assert_not_contains "$CALLS" "up -d postgres" "nothing ran"
 
 # ── summary ─────────────────────────────────────────────────────────────────
 echo ""

@@ -87,7 +87,8 @@ fi
 
 hdr()  { printf '\n%s━━ %s%s\n' "$C_HDR" "$*" "$C_OFF"; }
 info() { printf '   %s\n' "$*"; }
-ok()   { printf '   %s✓ %s%s\n' "$C_OK" "$*" "$C_OFF"; }
+LAST_OK=""
+ok()   { LAST_OK="$*"; printf '   %s✓ %s%s\n' "$C_OK" "$*" "$C_OFF"; }
 warn() { printf '   %s! %s%s\n' "$C_WARN" "$*" "$C_OFF"; }
 bad()  { printf '   %s✗ %s%s\n' "$C_ERR" "$*" "$C_OFF" >&2; }
 
@@ -141,7 +142,7 @@ record() { R_IDS+=("$1"); R_TITLES+=("$2"); R_STATUS+=("$3"); R_SECS+=("$4"); R_
 # ── env helpers (mirror vps-deploy.sh, which is the source of truth) ─────────
 env_val() {
   [ -f .env ] || return 0
-  grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- \
+  grep -F "$1=" .env 2>/dev/null | grep -E "^$1=" | tail -1 | cut -d= -f2- \
     | tr -d '\r\n' | sed "s/^['\"]//; s/['\"]$//" || true
 }
 
@@ -190,23 +191,66 @@ preflight() {
   if [ ! -f .env ]; then
     problems+=(".env is missing at the repo root (copy .env.production.example and fill it in)")
   else
-    local db plat rbac rls enc
+    local db plat rbac rls enc mig pg_user pg_pass
     db="$(env_val DATABASE_URL)"; plat="$(env_val PLATFORM_DATABASE_URL)"
     rbac="$(env_val RBAC_STRICT)"; rls="$(env_val RLS_ENFORCE)"
-    enc="$(env_val INTEGRATIONS_ENC_KEY)"
+    enc="$(env_val INTEGRATIONS_ENC_KEY)"; mig="$(env_val MIGRATION_DATABASE_URL)"
+    pg_user="$(env_val POSTGRES_USER)"; pg_pass="$(env_val POSTGRES_PASSWORD)"
 
-    case "$db" in *"://flowops_app:"*) ;; *) problems+=("DATABASE_URL must connect as flowops_app (strict RLS app role), got user '$(extract_url_user "$db")'") ;; esac
-    case "$plat" in *"://flowops_platform:"*) ;; *) problems+=("PLATFORM_DATABASE_URL must connect as flowops_platform, got user '$(extract_url_user "$plat")'") ;; esac
+    # A FRESH host is the normal starting point, not an error: .env.production.example
+    # ships without DATABASE_URL, with PLATFORM_DATABASE_URL/MIGRATION_DATABASE_URL
+    # blank and RLS_ENFORCE=false, because §1.1 is what fills them in. An earlier
+    # version of this preflight demanded the finished state and therefore refused
+    # to run on the only host it was written for. What is required up front is the
+    # material §1.1 needs to build those URLs: the superuser credentials.
+    local have_superuser=false
+    [ -n "$pg_user" ] && [ -n "$pg_pass" ] && have_superuser=true
+
+    if [ -n "$db" ]; then
+      case "$db" in
+        *"://flowops_app:"*) : ;;
+        *"://${pg_user}:"*)   info "DATABASE_URL still points at the schema owner — §1.1 promotes it to MIGRATION_DATABASE_URL and issues a flowops_app URL" ;;
+        *) problems+=("DATABASE_URL connects as '$(extract_url_user "$db")' — expected flowops_app, or the POSTGRES_USER the rehearsal may promote") ;;
+      esac
+    else
+      $have_superuser || problems+=("DATABASE_URL is unset and POSTGRES_USER/POSTGRES_PASSWORD are not both set, so §1.1 has nothing to build the app URL from")
+    fi
+
+    if [ -n "$plat" ]; then
+      case "$plat" in
+        *"://flowops_platform:"*) : ;;
+        *) problems+=("PLATFORM_DATABASE_URL connects as '$(extract_url_user "$plat")' — expected flowops_platform") ;;
+      esac
+    else
+      $have_superuser || problems+=("PLATFORM_DATABASE_URL is blank and POSTGRES_USER/POSTGRES_PASSWORD are not both set, so §1.1 cannot create it")
+    fi
+
+    # migrations must run as the owner; either it is wired, or §1.1 can derive it
+    if [ -z "$mig" ]; then
+      $have_superuser || problems+=("MIGRATION_DATABASE_URL is unset and POSTGRES_USER/POSTGRES_PASSWORD are not both set, so §1.2 has no schema-owner connection")
+    fi
+
     [ "$rbac" = "true" ] || problems+=("RBAC_STRICT must be true, got '${rbac:-<unset>}'")
-    [ "$rls" = "true" ] || problems+=("RLS_ENFORCE must be true, got '${rls:-<unset>}'")
+    # Not an error: §1.1 sets RLS_ENFORCE=true itself. It is reported so the
+    # operator knows the driver is about to change .env.
+    [ "$rls" = "true" ] || info "RLS_ENFORCE is '${rls:-<unset>}' — §1.1 sets it to true"
+
     if [ -z "$enc" ]; then
       problems+=("INTEGRATIONS_ENC_KEY is unset — tenant integration secrets cannot be encrypted")
+    elif printf '%s' "$enc" | grep -q 'CHANGE_ME'; then
+      problems+=("INTEGRATIONS_ENC_KEY is still the example placeholder — generate one: openssl rand -base64 32")
     else
       local enc_len
       enc_len="$(printf '%s' "$enc" | wc -c | tr -d ' ')"
       # 32 random bytes in base64 is 44 chars; the runbook's cutover check expects 45.
       [ "$enc_len" -ge 44 ] || problems+=("INTEGRATIONS_ENC_KEY looks too short (${enc_len} chars; expected 44+)")
     fi
+
+    # A deploy with the example database password is a security hole, and the
+    # rehearsal is the last place it can be caught cheaply.
+    case "$pg_pass" in
+      ""|*CHANGE_ME*) problems+=("POSTGRES_PASSWORD is unset or still the example placeholder") ;;
+    esac
 
     # Steps 1.7/1.8 need an off-box destination. Report it now, not in 45 minutes.
     local r2a r2s r2b
@@ -228,13 +272,23 @@ preflight() {
   fi
 
   ok "docker + compose v2 present"
-  ok ".env: flowops_app / flowops_platform split, RBAC_STRICT=true, RLS_ENFORCE=true, INTEGRATIONS_ENC_KEY set"
+  ok ".env: RBAC_STRICT=true, a usable INTEGRATIONS_ENC_KEY, a real POSTGRES_PASSWORD"
+  case "$(env_val DATABASE_URL)" in
+    *"://flowops_app:"*) ok "Phase-2 URLs already present — §1.1 will verify rather than create them" ;;
+    *)                   ok "fresh .env — §1.1 will provision flowops_app / flowops_platform" ;;
+  esac
   return 0
 }
 
 # ── 1.0 infra up ─────────────────────────────────────────────────────────────
 step_infra_up() {
   run $COMPOSE up -d postgres redis || { bad "could not start postgres/redis"; return 1; }
+  # §1.2 runs prisma from the api image. On a fresh host that image does not
+  # exist yet, and `compose run` would build it there — turning a multi-minute
+  # build into what the log calls "prisma migrate deploy failed". Build here,
+  # where the failure is named correctly. Cached on every later run.
+  info "ensuring the api image exists (first run builds it; later runs hit the cache)"
+  $COMPOSE build api >>"$LOG" 2>&1 || { bad "docker compose build api failed — see $LOG"; return 1; }
   local i
   for i in $(seq 1 30); do
     if $COMPOSE exec -T postgres sh -c 'pg_isready -U "${POSTGRES_USER:-flowops}" >/dev/null 2>&1' >>"$LOG" 2>&1; then
@@ -261,8 +315,16 @@ step_rls_init() {
 step_migrate() {
   local migrate_url; migrate_url="$(env_val MIGRATION_DATABASE_URL)"
   if [ -z "$migrate_url" ]; then
-    bad "MIGRATION_DATABASE_URL is unset — migrations must run as the schema owner, never as flowops_app"
-    return 1
+    local u p db
+    u="$(env_val POSTGRES_USER)"; p="$(env_val POSTGRES_PASSWORD)"; db="$(env_val POSTGRES_DB)"
+    if [ -n "$u" ] && [ -n "$p" ]; then
+      db="${db:-flowops}"
+      migrate_url="postgresql://${u}:${p}@postgres:5432/${db}?schema=public"
+      info "MIGRATION_DATABASE_URL is blank; using POSTGRES_USER to migrate as the schema owner"
+    else
+      bad "no schema-owner connection: MIGRATION_DATABASE_URL is blank and POSTGRES_USER/POSTGRES_PASSWORD are not both set"
+      return 1
+    fi
   fi
   run $COMPOSE run --rm --no-deps -T -e MIGRATE_URL="$migrate_url" api sh -c '
     DATABASE_URL="$MIGRATE_URL" ./node_modules/.bin/prisma migrate deploy
@@ -333,7 +395,8 @@ step_e2e() {
     bad "frontend/node_modules missing — run 'npm ci --prefix frontend' before the rehearsal"
     return 1
   fi
-  run sh -c "cd '$REPO_ROOT/frontend' && E2E_BASE_URL='$url' CI=1 npx playwright test --config=playwright.live.config.ts" \
+  run sh -c 'cd "$1" && E2E_BASE_URL="$2" CI=1 npx playwright test --config=playwright.live.config.ts' \
+    _ "$REPO_ROOT/frontend" "$url" \
     || { bad "live E2E failed against $url (if the error is 'Executable doesn't exist', run: npx playwright install --with-deps chromium)"; return 1; }
   ok "live full-stack E2E passed against $url"
 }
@@ -356,11 +419,17 @@ step_soak() {
   if [ "$run_secs" -le 0 ]; then
     skip "no --soak-minutes/--soak-seconds given; memory trend, cron-lock starvation and webhook backlog are unproven"; return 3
   fi
+  local health_url="${E2E_URL%/}"
+  [ -n "$health_url" ] || health_url="$(env_val APP_URL)"
+  health_url="${health_url%/}"
+  if [ -z "$health_url" ]; then
+    skip "no --e2e-url/APP_URL: memory can be sampled but health cannot be proven, so the soak would report half a result"; return 3
+  fi
   local container="${API_CONTAINER:-flowops-api-1}"
   local end=$(( $(date +%s) + run_secs ))
   local samples=0 first_mem="" last_mem="" fails=0 m
   while [ "$(date +%s)" -lt "$end" ]; do
-    if ! curl -fsS --max-time 10 "${E2E_URL:-$(env_val APP_URL)}/api/v1/health" >/dev/null 2>&1; then
+    if ! curl -fsS --max-time 10 "$health_url/api/v1/health" >/dev/null 2>&1; then
       fails=$((fails + 1))
     fi
     m="$(mem_mib "$container")"
@@ -515,7 +584,7 @@ for row in "${planned[@]}"; do
   IFS='|' read -r id title fn <<<"$row"
   printf '\n%s[%s]%s %s\n' "$C_HDR" "$id" "$C_OFF" "$title"
   step_start=$SECONDS
-  SKIP_REASON=""
+  SKIP_REASON=""; LAST_OK=""
   if "$fn"; then
     rc=0
   else
@@ -524,7 +593,7 @@ for row in "${planned[@]}"; do
   elapsed=$(( SECONDS - step_start ))
 
   case "$rc" in
-    0) record "$id" "$title" "PASS" "$elapsed"; printf '   %sPASS%s (%ss)\n' "$C_OK" "$C_OFF" "$elapsed" ;;
+    0) record "$id" "$title" "PASS" "$elapsed" "$LAST_OK"; printf '   %sPASS%s (%ss)\n' "$C_OK" "$C_OFF" "$elapsed" ;;
     3) record "$id" "$title" "SKIPPED" "$elapsed" "$SKIP_REASON"; printf '   %sSKIPPED%s (%ss) — %s\n' "$C_WARN" "$C_OFF" "$elapsed" "$SKIP_REASON" ;;
     *)
       record "$id" "$title" "FAIL" "$elapsed" "see log"
@@ -573,9 +642,9 @@ fi
 if [ -n "$REPORT" ]; then
   {
     printf '# Staging rehearsal — %s\n\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    printf '| Step | What | Result | Time |\n|---|---|---|---|\n'
+    printf '| Step | What | Result | Time | Note |\n|---|---|---|---|---|\n'
     for i in "${!R_IDS[@]}"; do
-      printf '| %s | %s | %s | %ss |\n' "${R_IDS[$i]}" "${R_TITLES[$i]}" "${R_STATUS[$i]}" "${R_SECS[$i]}"
+      printf '| %s | %s | %s | %ss | %s |\n' "${R_IDS[$i]}" "${R_TITLES[$i]}" "${R_STATUS[$i]}" "${R_SECS[$i]}" "${R_NOTES[$i]}"
     done
     printf '\npassed %d · skipped %d · failed %d · not run %d\n' "$passed" "$skipped" "$failed" "$notrun"
   } >"$REPORT"

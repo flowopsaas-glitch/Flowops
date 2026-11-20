@@ -43,6 +43,14 @@ is never reported as passed. Use `--dry-run` to see the plan without changing
 anything, and `--require-all` on the real gate so that a skipped step fails the
 rehearsal instead of quietly reducing it.
 
+> **A fresh host is the normal starting state, not a broken one.**
+> `.env.production.example` ships *without* `DATABASE_URL`, with
+> `PLATFORM_DATABASE_URL` and `MIGRATION_DATABASE_URL` blank and
+> `RLS_ENFORCE=false`, because §1.1 is what creates them. The driver accepts
+> that state and refuses only genuine contradictions: a URL pointing at an
+> unrelated role, the example database password, or a placeholder
+> `INTEGRATIONS_ENC_KEY`.
+>
 > Two corrections were made to the table after the driver was written, both
 > because the original ordering could not execute on a fresh host: §1.0 did not
 > exist (nothing started Postgres, so §1.1 had nothing to connect to), and §1.4
