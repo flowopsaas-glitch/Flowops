@@ -1,0 +1,598 @@
+#!/usr/bin/env bash
+#
+# FlowOps — staging rehearsal driver (runbook §1.1–1.10).
+#
+# WHAT THIS IS
+#
+# `docs/PRODUCTION-READINESS-GO-LIVE-RUNBOOK-2026-11-19.md` §1 is a table of ten
+# manual steps that must pass on a real staging host before a cutover. Every
+# command in it already existed and is already tested individually. What did not
+# exist was anything that ran them in order, stopped at the first failure, and
+# printed a verdict — so "we did the rehearsal" was a claim about memory, and a
+# step could be silently skipped and still be reported as done.
+#
+# This drives the sequence. Each step is one existing, tested script or compose
+# command; the driver adds ordering, fail-fast, timing, and a summary where
+# SKIPPED is never printed as PASS.
+#
+# TWO CORRECTIONS TO THE RUNBOOK, MADE HERE DELIBERATELY
+#
+# 1. §1.1 needs a running Postgres, and nothing in §1 started one. On a fresh
+#    host `rls-provision.sh` had nothing to connect to and the rehearsal would
+#    have died at the first step for a reason that looks like a config error.
+#    Step 1.0 brings up `postgres` and `redis` only, then waits for health.
+#
+# 2. §1.4 was `post-deploy-check.sh --require-rls`, which begins by exec'ing
+#    into the *frontend container* and verifying the SPA bundle. On a fresh host
+#    no frontend container exists until §1.5 deploys, so the first-ever
+#    rehearsal could not run the table as written. The posture assertion itself
+#    is real — it reads pg_roles, is_superuser, rolbypassrls and app.rls_strict
+#    from inside the api container — but it belongs AFTER the deploy. The
+#    posture gate at §1.4 is therefore `rls-provision.sh --check`, which makes
+#    the same assertions from pg_roles directly, and `post-deploy-check.sh
+#    --require-rls` runs as the second half of step 1.5.
+#
+# WHAT THIS DOES NOT PROVE (stated here so the summary cannot imply otherwise)
+#
+#   - It does not prove the host is hardened. That is `deploy/harden-vps.sh`.
+#   - It does not prove TLS, DNS or the Cloudflare tunnel are correct. Step 1.5
+#     will fail if the stack cannot come up, but a valid certificate is checked
+#     by `curl -fsS "$E2E_BASE_URL/healthz"` — step 1.6 does that as a precondition.
+#   - Webhook backlog drain and cron-lock starvation are reported as MANUAL in
+#     the summary rather than asserted, because a wrong assertion is worse than
+#     an honest gap.
+#
+# USAGE
+#
+#   ./deploy/staging-rehearsal.sh --dry-run          # print the plan, change nothing
+#   ./deploy/staging-rehearsal.sh --yes              # run 1.0–1.8
+#   ./deploy/staging-rehearsal.sh --yes --soak-minutes 90
+#   ./deploy/staging-rehearsal.sh --yes --soak-seconds 30   # smoke-length soak
+#   ./deploy/staging-rehearsal.sh --yes --from 1.7 --to 1.8   # re-run only backup+restore
+#   ./deploy/staging-rehearsal.sh --yes --observability --prom-url http://localhost:9090
+#   ./deploy/staging-rehearsal.sh --yes --require-all # any SKIP fails the rehearsal
+#
+# Run it ON the staging host, in the repository checkout, with a real `.env`.
+# Exit: 0 all executed steps passed; 1 a step failed; 2 a step was skipped while
+# --require-all was set (the go-live gate); 3 preflight failed before anything ran.
+#
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT" || exit 3
+
+COMPOSE="${FLOWOPS_COMPOSE_CMD:-docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+LOG="${REHEARSAL_LOG:-$SCRIPT_DIR/rehearsal-$STAMP.log}"
+REPORT="${REHEARSAL_REPORT:-}"
+FROM_STEP=""
+TO_STEP=""
+SOAK_MINUTES=0
+SOAK_SECONDS=0
+DO_OBSERVABILITY=false
+PROM_URL="${PROM_URL:-}"
+JAEGER_URL="${JAEGER_URL:-}"
+ASSUME_YES=false
+DRY_RUN=false
+REQUIRE_ALL=false
+E2E_URL="${E2E_BASE_URL:-}"
+
+# ── output ───────────────────────────────────────────────────────────────────
+if [ -t 1 ]; then
+  C_HDR=$'\033[1;36m'; C_OK=$'\033[1;32m'; C_WARN=$'\033[1;33m'; C_ERR=$'\033[1;31m'; C_OFF=$'\033[0m'
+else
+  C_HDR=""; C_OK=""; C_WARN=""; C_ERR=""; C_OFF=""
+fi
+
+hdr()  { printf '\n%s━━ %s%s\n' "$C_HDR" "$*" "$C_OFF"; }
+info() { printf '   %s\n' "$*"; }
+ok()   { printf '   %s✓ %s%s\n' "$C_OK" "$*" "$C_OFF"; }
+warn() { printf '   %s! %s%s\n' "$C_WARN" "$*" "$C_OFF"; }
+bad()  { printf '   %s✗ %s%s\n' "$C_ERR" "$*" "$C_OFF" >&2; }
+
+# Every command's output goes to the log as well as the terminal. PIPESTATUS is
+# captured before anything else touches it.
+run() {
+  printf '\n$ %s\n' "$*" >>"$LOG"
+  "$@" 2>&1 | tee -a "$LOG"
+  return "${PIPESTATUS[0]}"
+}
+
+# A step can decline to run. Returning SKIP (3) records the reason verbatim; it
+# is never coerced into a pass and it is printed in the summary.
+SKIP_REASON=""
+skip() { SKIP_REASON="$*"; return 3; }
+
+# ── flags ────────────────────────────────────────────────────────────────────
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --from) FROM_STEP="${2:?--from needs a step id, e.g. 1.7}"; shift 2 ;;
+    --to) TO_STEP="${2:?--to needs a step id, e.g. 1.8}"; shift 2 ;;
+    --soak-minutes) SOAK_MINUTES="${2:?--soak-minutes needs a number}"; shift 2 ;;
+    --soak-seconds) SOAK_SECONDS="${2:?--soak-seconds needs a number}"; shift 2 ;;
+    --observability) DO_OBSERVABILITY=true; shift ;;
+    --prom-url) PROM_URL="${2:?--prom-url needs a URL}"; shift 2 ;;
+    --jaeger-url) JAEGER_URL="${2:?--jaeger-url needs a URL}"; shift 2 ;;
+    --e2e-url) E2E_URL="${2:?--e2e-url needs a URL}"; shift 2 ;;
+    --yes|-y) ASSUME_YES=true; shift ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    --require-all) REQUIRE_ALL=true; shift ;;
+    --log) LOG="${2:?--log needs a path}"; shift 2 ;;
+    --report) REPORT="${2:?--report needs a path}"; shift 2 ;;
+    -h|--help) sed -n '2,60p' "$0"; exit 0 ;;
+    *) printf 'unknown flag: %s (try --help)\n' "$1" >&2; exit 3 ;;
+  esac
+done
+
+case "$SOAK_MINUTES" in ''|*[!0-9]*) printf -- '--soak-minutes must be a whole number\n' >&2; exit 3 ;; esac
+case "$SOAK_SECONDS" in ''|*[!0-9]*) printf -- '--soak-seconds must be a whole number\n' >&2; exit 3 ;; esac
+SOAK_INTERVAL="${REHEARSAL_SOAK_INTERVAL:-30}"
+case "$SOAK_INTERVAL" in ''|*[!0-9]*|0) SOAK_INTERVAL=30 ;; esac
+
+: >"$LOG"
+printf 'FlowOps staging rehearsal — %s\nhost: %s\nrepo: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(hostname 2>/dev/null || echo unknown)" "$REPO_ROOT" >>"$LOG"
+
+# ── results ──────────────────────────────────────────────────────────────────
+R_IDS=(); R_TITLES=(); R_STATUS=(); R_SECS=(); R_NOTES=()
+
+record() { R_IDS+=("$1"); R_TITLES+=("$2"); R_STATUS+=("$3"); R_SECS+=("$4"); R_NOTES+=("${5:-}"); }
+
+# ── env helpers (mirror vps-deploy.sh, which is the source of truth) ─────────
+env_val() {
+  [ -f .env ] || return 0
+  grep -E "^$1=" .env 2>/dev/null | tail -1 | cut -d= -f2- \
+    | tr -d '\r\n' | sed "s/^['\"]//; s/['\"]$//" || true
+}
+
+extract_url_user() { printf '%s' "$1" | sed -E 's#^[a-zA-Z0-9+.-]+://([^:@/]+).*#\1#'; }
+
+# MiB used by a container, or empty when it cannot be read. `docker stats` is
+# used directly: `docker compose stats` is not present in every compose version
+# a host might have, and a soak that silently measures nothing is worse than one
+# that says it could not measure.
+mem_mib() {
+  local name="$1" raw
+  [ -n "$name" ] || return 0
+  raw="$(docker stats --no-stream --format '{{.MemUsage}}' "$name" 2>/dev/null)" || return 0
+  printf '%s' "$raw" | sed -E 's#^([0-9.]+)([KMG]?i?B).*#\1 \2#' \
+    | awk '{m=$1; if ($2 ~ /^K/) m/=1024; else if ($2 ~ /^G/) m*=1024; printf "%d", m}'
+}
+
+# Step ids are dotted ("1.10"), so they cannot be compared as numbers — awk would
+# read 1.10 as 1.1 and quietly reorder the sequence. Compare component-wise.
+step_ge() { # $1 >= $2
+  local a1=${1%%.*} a2=${1#*.} b1=${2%%.*} b2=${2#*.}
+  [ "${a2:-0}" -gt "${b2:-0}" ] && [ "$a1" -ge "$b1" ] && return 0
+  [ "$a1" -gt "$b1" ] && return 0
+  [ "$a1" -eq "$b1" ] && [ "${a2:-0}" -ge "${b2:-0}" ] && return 0
+  return 1
+}
+step_le() { # $1 <= $2
+  local a1=${1%%.*} a2=${1#*.} b1=${2%%.*} b2=${2#*.}
+  [ "$a1" -lt "$b1" ] && return 0
+  [ "$a1" -eq "$b1" ] && [ "${a2:-0}" -le "${b2:-0}" ] && return 0
+  return 1
+}
+
+# ── preflight ────────────────────────────────────────────────────────────────
+# Collects every problem before failing, because a host missing four things
+# should say so once rather than four times across an hour.
+preflight() {
+  hdr "Preflight"
+  local problems=()
+
+  command -v docker >/dev/null 2>&1 || problems+=("docker is not installed or not on PATH")
+  if command -v docker >/dev/null 2>&1; then
+    docker compose version >/dev/null 2>&1 || problems+=("docker compose v2 is not available ('docker compose version' failed)")
+  fi
+
+  if [ ! -f .env ]; then
+    problems+=(".env is missing at the repo root (copy .env.production.example and fill it in)")
+  else
+    local db plat rbac rls enc
+    db="$(env_val DATABASE_URL)"; plat="$(env_val PLATFORM_DATABASE_URL)"
+    rbac="$(env_val RBAC_STRICT)"; rls="$(env_val RLS_ENFORCE)"
+    enc="$(env_val INTEGRATIONS_ENC_KEY)"
+
+    case "$db" in *"://flowops_app:"*) ;; *) problems+=("DATABASE_URL must connect as flowops_app (strict RLS app role), got user '$(extract_url_user "$db")'") ;; esac
+    case "$plat" in *"://flowops_platform:"*) ;; *) problems+=("PLATFORM_DATABASE_URL must connect as flowops_platform, got user '$(extract_url_user "$plat")'") ;; esac
+    [ "$rbac" = "true" ] || problems+=("RBAC_STRICT must be true, got '${rbac:-<unset>}'")
+    [ "$rls" = "true" ] || problems+=("RLS_ENFORCE must be true, got '${rls:-<unset>}'")
+    if [ -z "$enc" ]; then
+      problems+=("INTEGRATIONS_ENC_KEY is unset — tenant integration secrets cannot be encrypted")
+    else
+      local enc_len
+      enc_len="$(printf '%s' "$enc" | wc -c | tr -d ' ')"
+      # 32 random bytes in base64 is 44 chars; the runbook's cutover check expects 45.
+      [ "$enc_len" -ge 44 ] || problems+=("INTEGRATIONS_ENC_KEY looks too short (${enc_len} chars; expected 44+)")
+    fi
+
+    # Steps 1.7/1.8 need an off-box destination. Report it now, not in 45 minutes.
+    local r2a r2s r2b
+    r2a="$(env_val CLOUDFLARE_R2_ACCESS_KEY_ID)"; r2s="$(env_val CLOUDFLARE_R2_SECRET_ACCESS_KEY)"
+    r2b="$(env_val CLOUDFLARE_R2_BUCKET)"
+    if [ -z "$r2a" ] || [ -z "$r2s" ] || [ -z "$r2b" ]; then
+      if command -v rclone >/dev/null 2>&1 && rclone listremotes 2>/dev/null | grep -q .; then
+        info "R2 credentials not in .env; rclone remote present — backup will use it"
+      else
+        problems+=("no off-box backup destination: set CLOUDFLARE_R2_ACCESS_KEY_ID / _SECRET_ACCESS_KEY / _BUCKET, or configure an rclone remote (steps 1.7–1.8)")
+      fi
+    fi
+  fi
+
+  if [ "${#problems[@]}" -gt 0 ]; then
+    for p in "${problems[@]}"; do bad "$p"; done
+    printf '\n%sPreflight failed — nothing was executed.%s\n' "$C_ERR" "$C_OFF" >&2
+    return 1
+  fi
+
+  ok "docker + compose v2 present"
+  ok ".env: flowops_app / flowops_platform split, RBAC_STRICT=true, RLS_ENFORCE=true, INTEGRATIONS_ENC_KEY set"
+  return 0
+}
+
+# ── 1.0 infra up ─────────────────────────────────────────────────────────────
+step_infra_up() {
+  run $COMPOSE up -d postgres redis || { bad "could not start postgres/redis"; return 1; }
+  local i
+  for i in $(seq 1 30); do
+    if $COMPOSE exec -T postgres sh -c 'pg_isready -U "${POSTGRES_USER:-flowops}" >/dev/null 2>&1' >>"$LOG" 2>&1; then
+      ok "postgres is accepting connections"
+      return 0
+    fi
+    sleep 2
+  done
+  bad "postgres did not become ready in 60s (last: see log)"
+  return 1
+}
+
+# ── 1.1 RLS roles + URLs ─────────────────────────────────────────────────────
+step_rls_init() {
+  run "$SCRIPT_DIR/rls-provision.sh" --init-env || { bad "rls-provision.sh --init-env failed"; return 1; }
+  case "$(env_val DATABASE_URL)" in
+    *"://flowops_app:"*) ;;
+    *) bad ".env DATABASE_URL did not become flowops_app after --init-env"; return 1 ;;
+  esac
+  ok "flowops_app / flowops_platform present in .env"
+}
+
+# ── 1.2 migrate as the schema owner ──────────────────────────────────────────
+step_migrate() {
+  local migrate_url; migrate_url="$(env_val MIGRATION_DATABASE_URL)"
+  if [ -z "$migrate_url" ]; then
+    bad "MIGRATION_DATABASE_URL is unset — migrations must run as the schema owner, never as flowops_app"
+    return 1
+  fi
+  run $COMPOSE run --rm --no-deps -T -e MIGRATE_URL="$migrate_url" api sh -c '
+    DATABASE_URL="$MIGRATE_URL" ./node_modules/.bin/prisma migrate deploy
+  ' || { bad "prisma migrate deploy failed"; return 1; }
+
+  # Applied-count assertion: "applied" is the claim, so count the evidence.
+  local expected actual
+  expected="$(find "$REPO_ROOT/backend/prisma/migrations" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' | wc -l | tr -d ' ')"
+  actual="$($COMPOSE exec -T postgres sh -c \
+    'psql -U "${POSTGRES_USER:-flowops}" -d "${POSTGRES_DB:-flowops}" -tAc "SELECT count(*) FROM \"_prisma_migrations\" WHERE finished_at IS NOT NULL"' \
+    2>>"$LOG" | tr -d '\r\n ')" || actual=""
+  if [ -z "$actual" ]; then
+    warn "could not read _prisma_migrations count; migrate exited 0"
+    return 0
+  fi
+  if [ "$actual" != "$expected" ]; then
+    bad "$actual migrations applied, $expected on disk — schema drift"
+    return 1
+  fi
+  ok "$actual/$expected migrations applied, no drift"
+}
+
+# ── 1.3 grants ───────────────────────────────────────────────────────────────
+step_grants() {
+  run "$SCRIPT_DIR/rls-provision.sh" --grant-only || { bad "rls-provision.sh --grant-only failed"; return 1; }
+  ok "grants re-applied for the app and platform roles"
+}
+
+# ── 1.4 posture (the real gate; see header §2) ───────────────────────────────
+step_posture() {
+  run "$SCRIPT_DIR/rls-provision.sh" --check || { bad "live DB posture rejected (superuser / bypassrls / rls_strict)"; return 1; }
+  ok "neither role is superuser or BYPASSRLS; app.rls_strict is on"
+}
+
+# ── 1.5 deploy + bundle/posture verification ─────────────────────────────────
+step_deploy() {
+  local args=(--enforce-rls)
+  $ASSUME_YES && args+=(--yes)
+  run "$SCRIPT_DIR/vps-deploy.sh" "${args[@]}" || { bad "vps-deploy.sh failed"; return 1; }
+  # post-deploy-check needs the stack this step just started — that is why the
+  # runbook's §1.4 ordering could not work, and why it runs here.
+  run "$SCRIPT_DIR/post-deploy-check.sh" --require-rls || { bad "post-deploy-check --require-rls failed (bundle or DB posture)"; return 1; }
+  ok "deployed; served bundle matches this checkout; RLS posture enforced"
+}
+
+# ── 1.6 live full-stack E2E ──────────────────────────────────────────────────
+step_e2e() {
+  local url="${E2E_URL%/}"
+  [ -n "$url" ] || url="$(env_val APP_URL)"; url="${url%/}"
+  if [ -z "$url" ]; then
+    skip "no E2E target: pass --e2e-url or set APP_URL in .env"; return 3
+  fi
+  case "$url" in
+    http://localhost*|http://127.0.0.1*)
+      skip "APP_URL is loopback ($url) — a rehearsal must exercise the deployed stack, not the host's dev server"; return 3 ;;
+  esac
+  if ! command -v curl >/dev/null 2>&1; then
+    skip "curl not installed; cannot precondition the target"; return 3
+  fi
+  # TLS/DNS/tunnel precondition, stated separately so a failure is unambiguous.
+  if ! curl -fsS --max-time 15 "$url/healthz" >/dev/null 2>&1; then
+    bad "$url/healthz did not answer — tunnel, DNS or TLS is wrong; E2E would test the wrong thing"
+    return 1
+  fi
+  ok "$url/healthz answers (tunnel + TLS + frontend)"
+
+  if [ ! -d "$REPO_ROOT/frontend/node_modules" ]; then
+    bad "frontend/node_modules missing — run 'npm ci --prefix frontend' before the rehearsal"
+    return 1
+  fi
+  run sh -c "cd '$REPO_ROOT/frontend' && E2E_BASE_URL='$url' CI=1 npx playwright test --config=playwright.live.config.ts" \
+    || { bad "live E2E failed against $url (if the error is 'Executable doesn't exist', run: npx playwright install --with-deps chromium)"; return 1; }
+  ok "live full-stack E2E passed against $url"
+}
+
+# ── 1.7 off-box backup ───────────────────────────────────────────────────────
+step_backup() {
+  run "$SCRIPT_DIR/backup-to-r2.sh" || { bad "backup-to-r2.sh failed — no off-box backup exists"; return 1; }
+  ok "fresh dump verified and uploaded off-box"
+}
+
+# ── 1.8 restore rehearsal ────────────────────────────────────────────────────
+step_restore() {
+  run "$SCRIPT_DIR/restore-verify.sh" --latest-local || { bad "restore rehearsal failed — the backup is a hypothesis"; return 1; }
+  ok "dump restored into a throwaway database and row counts checked"
+}
+
+# ── 1.9 soak ─────────────────────────────────────────────────────────────────
+step_soak() {
+  local run_secs=$(( SOAK_MINUTES * 60 + SOAK_SECONDS ))
+  if [ "$run_secs" -le 0 ]; then
+    skip "no --soak-minutes/--soak-seconds given; memory trend, cron-lock starvation and webhook backlog are unproven"; return 3
+  fi
+  local container="${API_CONTAINER:-flowops-api-1}"
+  local end=$(( $(date +%s) + run_secs ))
+  local samples=0 first_mem="" last_mem="" fails=0 m
+  while [ "$(date +%s)" -lt "$end" ]; do
+    if ! curl -fsS --max-time 10 "${E2E_URL:-$(env_val APP_URL)}/api/v1/health" >/dev/null 2>&1; then
+      fails=$((fails + 1))
+    fi
+    m="$(mem_mib "$container")"
+    [ -n "$m" ] || m="$(mem_mib api)"
+    if [ -n "$m" ]; then
+      [ -n "$first_mem" ] || first_mem="$m"
+      last_mem="$m"; samples=$((samples + 1))
+    fi
+    printf '  soak %s  health_failures=%s  api_mem_mib=%s\n' "$(date -u '+%H:%M:%SZ')" "$fails" "${m:-n/a}" >>"$LOG"
+    sleep "$SOAK_INTERVAL"
+  done
+
+  if [ "$fails" -gt 0 ]; then
+    bad "$fails health check(s) failed during the soak"
+    return 1
+  fi
+  if [ "$samples" -ge 3 ] && [ -n "$first_mem" ] && [ -n "$last_mem" ]; then
+    local growth=$(( last_mem - first_mem )) base=$first_mem pct=0
+    [ "$base" -gt 0 ] || base=1
+    pct=$(( growth * 100 / base ))
+    if [ "$growth" -gt 50 ] && [ "$pct" -gt 25 ]; then
+      bad "api memory grew ${growth}MiB (${first_mem}→${last_mem}) over ${run_secs}s — investigate before cutover"
+      return 1
+    fi
+    ok "no health failures; memory ${first_mem}→${last_mem}MiB over ${samples} samples"
+  else
+    warn "not enough memory samples (${samples}); only health was proven"
+  fi
+  # Named, not silently omitted: these two belong to the operator during the soak.
+  info "MANUAL during soak: watch webhook_deliveries for EXHAUSTED growth and cron locks for starvation"
+}
+
+# ── 1.10 observability ───────────────────────────────────────────────────────
+step_observability() {
+  if ! $DO_OBSERVABILITY; then
+    skip "not requested (--observability); metrics/alerts/traces unproven"; return 3
+  fi
+  local failed=0
+
+  # 1. /metrics answers, un-prefixed, from inside the api container.
+  if $COMPOSE exec -T api sh -c 'wget -qO- http://localhost:3000/metrics' 2>>"$LOG" | head -1 | grep -qE '^[#a-zA-Z]'; then
+    ok "/metrics answers from inside the api container"
+  else
+    bad "/metrics did not answer"; failed=1
+  fi
+
+  # 2. Prometheus agrees it is up, if a URL was given.
+  if [ -n "$PROM_URL" ]; then
+    if curl -fsS --max-time 10 "$PROM_URL/api/v1/query?query=up%7Bjob%3D%22flowops-backend%22%7D" 2>>"$LOG" \
+        | grep -q '"value":\[[^]]*,"1"'; then
+      ok "Prometheus reports up{job=\"flowops-backend\"} 1"
+    else
+      bad "Prometheus does not report the API as up"; failed=1
+    fi
+    if curl -fsS --max-time 10 "$PROM_URL/api/v1/rules" 2>>"$LOG" | grep -q '"name":"FlowOps'; then
+      ok "alert rules are loaded"
+    else
+      bad "no FlowOps alert rules loaded"; failed=1
+    fi
+  else
+    warn "no --prom-url given: scrape health and alert loading NOT proven"
+  fi
+
+  # 3. Correlation: the id returned to a client appears in the log.
+  local rid
+  rid="$(curl -si --max-time 10 "${E2E_URL:-$(env_val APP_URL)}/api/v1/health" 2>/dev/null \
+    | tr -d '\r' | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1)"
+  if [ -z "$rid" ]; then
+    bad "no x-request-id returned to the client"; failed=1
+  elif $COMPOSE logs api --since 5m 2>/dev/null | grep -q "$rid"; then
+    ok "x-request-id $rid found in api logs"
+  else
+    bad "x-request-id $rid not found in api logs"; failed=1
+  fi
+
+  # 4. Traces, only when a Jaeger URL is given.
+  if [ -n "$JAEGER_URL" ]; then
+    if curl -fsS --max-time 10 "$JAEGER_URL/api/services" 2>>"$LOG" | grep -q 'flowops-api'; then
+      ok "Jaeger lists flowops-api"
+    else
+      bad "Jaeger does not list flowops-api"; failed=1
+    fi
+  else
+    warn "no --jaeger-url given: trace export NOT proven"
+  fi
+
+  return "$failed"
+}
+
+# ── the sequence ─────────────────────────────────────────────────────────────
+# id | title | function. Order matters and is the point of this file.
+STEPS=(
+  "1.0|Infra up (postgres + redis)|step_infra_up"
+  "1.1|Provision Phase-2 RLS roles + URLs|step_rls_init"
+  "1.2|Apply schema as the DDL role|step_migrate"
+  "1.3|Grants after migrate|step_grants"
+  "1.4|Posture check (no superuser, rls_strict on)|step_posture"
+  "1.5|Full deploy + served-bundle/RBAC/RLS verification|step_deploy"
+  "1.6|Live full-stack E2E against the deployed stack|step_e2e"
+  "1.7|Off-box backup|step_backup"
+  "1.8|Restore rehearsal|step_restore"
+  "1.9|Soak|step_soak"
+  "1.10|Observability live|step_observability"
+)
+
+in_range() {
+  local id="$1"
+  if [ -n "$FROM_STEP" ]; then
+    step_ge "$id" "$FROM_STEP" || return 1
+  fi
+  if [ -n "$TO_STEP" ]; then
+    step_le "$id" "$TO_STEP" || return 1
+  fi
+  return 0
+}
+
+planned=()
+for row in "${STEPS[@]}"; do
+  IFS='|' read -r id title fn <<<"$row"
+  in_range "$id" || continue
+  planned+=("$row")
+done
+
+if [ "${#planned[@]}" -eq 0 ]; then
+  printf 'no steps matched --from %s --to %s\n' "$FROM_STEP" "$TO_STEP" >&2
+  exit 3
+fi
+
+if $DRY_RUN; then
+  hdr "Plan (dry run — nothing will be executed)"
+  for row in "${planned[@]}"; do
+    IFS='|' read -r id title fn <<<"$row"
+    printf '   %-5s %s\n' "$id" "$title"
+  done
+  printf '\n   soak: %s   observability: %s   require-all: %s\n' \
+    "$([ "$SOAK_MINUTES" -gt 0 ] && echo "${SOAK_MINUTES}m" || echo 'skipped')" \
+    "$($DO_OBSERVABILITY && echo 'yes' || echo 'skipped')" \
+    "$($REQUIRE_ALL && echo 'yes' || echo 'no')"
+  printf '   log would be written to %s\n' "$LOG"
+  exit 0
+fi
+
+if ! preflight; then
+  exit 3
+fi
+
+hdr "Staging rehearsal — ${#planned[@]} step(s), log: $LOG"
+
+started_all=$SECONDS
+FAILED_AT=""
+for row in "${planned[@]}"; do
+  IFS='|' read -r id title fn <<<"$row"
+  printf '\n%s[%s]%s %s\n' "$C_HDR" "$id" "$C_OFF" "$title"
+  step_start=$SECONDS
+  SKIP_REASON=""
+  if "$fn"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  elapsed=$(( SECONDS - step_start ))
+
+  case "$rc" in
+    0) record "$id" "$title" "PASS" "$elapsed"; printf '   %sPASS%s (%ss)\n' "$C_OK" "$C_OFF" "$elapsed" ;;
+    3) record "$id" "$title" "SKIPPED" "$elapsed" "$SKIP_REASON"; printf '   %sSKIPPED%s (%ss) — %s\n' "$C_WARN" "$C_OFF" "$elapsed" "$SKIP_REASON" ;;
+    *)
+      record "$id" "$title" "FAIL" "$elapsed" "see log"
+      printf '   %sFAIL%s (%ss)\n' "$C_ERR" "$C_OFF" "$elapsed"
+      FAILED_AT="$id"
+      break ;;
+  esac
+done
+
+# Steps that never ran because the loop stopped are reported as NOT RUN rather
+# than omitted: a summary that hides the unexecuted remainder is exactly the
+# false confidence this script exists to remove.
+for row in "${STEPS[@]}"; do
+  IFS='|' read -r id title fn <<<"$row"
+  [ -n "$FAILED_AT" ] || break
+  [ "$id" = "$FAILED_AT" ] && continue
+  step_ge "$id" "$FAILED_AT" || continue
+  in_range "$id" || continue
+  record "$id" "$title" "NOT RUN" "0" "stopped at $FAILED_AT"
+done
+
+total_secs=$(( SECONDS - started_all ))
+
+hdr "Summary"
+printf '   %-5s %-52s %-9s %s\n' "STEP" "WHAT" "RESULT" "TIME"
+for i in "${!R_IDS[@]}"; do
+  printf '   %-5s %-52s %-9s %ss\n' "${R_IDS[$i]}" "${R_TITLES[$i]}" "${R_STATUS[$i]}" "${R_SECS[$i]}"
+done
+
+passed=0; skipped=0; failed=0; notrun=0
+for s in "${R_STATUS[@]}"; do
+  case "$s" in PASS) passed=$((passed + 1)) ;; SKIPPED) skipped=$((skipped + 1)) ;; FAIL) failed=$((failed + 1)) ;; "NOT RUN") notrun=$((notrun + 1)) ;; esac
+done
+
+printf '\n   passed %d · skipped %d · failed %d · not run %d · %ss total\n' \
+  "$passed" "$skipped" "$failed" "$notrun" "$total_secs"
+
+if [ "$skipped" -gt 0 ]; then
+  printf '\n   %sNot proven by this run:%s\n' "$C_WARN" "$C_OFF"
+  for i in "${!R_IDS[@]}"; do
+    [ "${R_STATUS[$i]}" = "SKIPPED" ] || continue
+    printf '   - %s %s: %s\n' "${R_IDS[$i]}" "${R_TITLES[$i]}" "${R_NOTES[$i]}"
+  done
+fi
+
+if [ -n "$REPORT" ]; then
+  {
+    printf '# Staging rehearsal — %s\n\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    printf '| Step | What | Result | Time |\n|---|---|---|---|\n'
+    for i in "${!R_IDS[@]}"; do
+      printf '| %s | %s | %s | %ss |\n' "${R_IDS[$i]}" "${R_TITLES[$i]}" "${R_STATUS[$i]}" "${R_SECS[$i]}"
+    done
+    printf '\npassed %d · skipped %d · failed %d · not run %d\n' "$passed" "$skipped" "$failed" "$notrun"
+  } >"$REPORT"
+  printf '\n   report written to %s\n' "$REPORT"
+fi
+
+if [ "$failed" -gt 0 ] || [ "$notrun" -gt 0 ]; then
+  printf '\n%sRehearsal FAILED%s — stopped at %s. Nothing after it was exercised.\n' "$C_ERR" "$C_OFF" "$FAILED_AT"
+  exit 1
+fi
+
+if [ "$skipped" -gt 0 ] && $REQUIRE_ALL; then
+  printf '\n%sRehearsal INCOMPLETE%s — %d step(s) skipped and --require-all was set. This is not a go-live pass.\n' \
+    "$C_ERR" "$C_OFF" "$skipped"
+  exit 2
+fi
+
+printf '\n%sRehearsal passed%s — %d step(s) executed.\n' "$C_OK" "$C_OFF" "$passed"
+[ "$skipped" -gt 0 ] && printf '%sSkipped steps above are unproven, not passed.%s\n' "$C_WARN" "$C_OFF"
+exit 0

@@ -36,15 +36,28 @@ A cutover is green when all four hold *on the target host*:
 ## 1. Pre-cutover: staging rehearsal (manual, ~1 day)
 
 Run on a staging host that mirrors production (same Postgres major version,
-same reverse proxy). Every command below exists in the repo today.
+same reverse proxy). Every command below exists in the repo today, and the
+sequence is driven by **`./deploy/staging-rehearsal.sh`** — it runs these steps
+in order, stops at the first failure, and prints a summary where a skipped step
+is never reported as passed. Use `--dry-run` to see the plan without changing
+anything, and `--require-all` on the real gate so that a skipped step fails the
+rehearsal instead of quietly reducing it.
+
+> Two corrections were made to the table after the driver was written, both
+> because the original ordering could not execute on a fresh host: §1.0 did not
+> exist (nothing started Postgres, so §1.1 had nothing to connect to), and §1.4
+> ran `post-deploy-check.sh`, which execs into the **frontend** container that
+> §1.5 has not created yet. The posture assertion is real and is retained — it
+> simply belongs after the deploy, where it reads the live api container.
 
 | # | Step | Command | Pass condition |
 |---|------|---------|----------------|
+| 1.0 | Bring up Postgres + Redis only | `docker compose up -d postgres redis` | Both healthy before any schema work. | 
 | 1.1 | Provision Phase-2 RLS roles + URLs | `./deploy/rls-provision.sh --init-env` | Exits 0; `.env` now carries `flowops_app`, `flowops_platform`, `MIGRATION_DATABASE_URL`, `RLS_ENFORCE=true`. Idempotent on re-run. **Covered by `deploy/rls-deploy.test.sh` §5–§6.** |
 | 1.2 | Apply schema as the DDL role | `docker compose exec api npx prisma migrate deploy` (with `MIGRATION_DATABASE_URL`) | 48 migrations applied, no drift. |
 | 1.3 | Grants after migrate | `./deploy/rls-provision.sh --grant-only` | Exits 0. |
-| 1.4 | Posture check | `./deploy/post-deploy-check.sh --require-rls` | Rejects superuser, accepts the strict split. **Covered by §3 of the same test.** |
-| 1.5 | Full deploy | `./deploy/vps-deploy.sh --enforce-rls --yes` | Exits 0; no host ports published; `RBAC_STRICT` and `INTEGRATIONS_ENC_KEY` pre-flights pass. |
+| 1.4 | Posture check | `./deploy/rls-provision.sh --check` | Rejects superuser/BYPASSRLS, requires `app.rls_strict = on`. Reads `pg_roles` directly, so it does not need the stack §1.5 creates. |
+| 1.5 | Full deploy + live verification | `./deploy/vps-deploy.sh --enforce-rls --yes` then `./deploy/post-deploy-check.sh --require-rls` | Deploy exits 0; no host ports published; the served bundle matches this checkout **and** the live api container reports the strict role split. |
 | 1.6 | Live full-stack E2E | the `Full-Stack Live E2E` job, pointed at staging | All scenarios pass against the real DB. |
 | 1.7 | Backup | `./deploy/backup-to-r2.sh` | Exit 0; object present in R2; size sane. |
 | 1.8 | **Restore rehearsal** | `./deploy/restore-verify.sh` | Restored DB passes row-count + policy checks. **This is the gate most often skipped — do not skip it.** |
