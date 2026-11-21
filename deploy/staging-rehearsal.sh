@@ -126,6 +126,13 @@ request_id_of() {
 # the container had never started. A verdict about scraping, when the process is
 # not running, sends them to the wrong file. The container's own state is the
 # next thing anyone needs.
+# Random hex, for a W3C traceparent. `/dev/urandom` rather than $RANDOM: a trace
+# id has to be 32 hex characters and must not repeat across runs.
+random_hex() {
+  { od -An -N"$(($1 / 2))" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'; } \
+    | cut -c1-"$1"
+}
+
 # A correlation id chosen by the client. The API honours an inbound
 # x-request-id (backend/src/observability/logging.ts genReqId), which is what
 # makes a support conversation possible at all: the tenant quotes the id, the
@@ -769,10 +776,20 @@ step_observability() {
   # of a health probe is not. The second half is what keeps probes out of the
   # log budget, and it is the difference between this check and a tautology.
   local base="${E2E_URL:-$(env_val APP_URL)}"; base="${base%/}"
-  local rid silent_rid status sent trace_id="" rid_line="" rid_ts=0
+  local rid silent_rid status sent trace_id="" span_id="" rid_line="" rid_ts=0 logged_trace=""
+  # The trace id is CHOSEN HERE, not read back, and sent as a W3C traceparent
+  # with the sampled bit set. The API's sampler is
+  # ParentBasedSampler(root: TraceIdRatioBased), so a sampled parent is always
+  # recorded — which matters because the production ratio is 0.1, and a gate
+  # that depends on a coin flip is not a gate. It also removes any dependence
+  # on the shape of the log line.
   rid="$(new_request_id)"
+  trace_id="$(random_hex 32)"
+  span_id="$(random_hex 16)"
   rid_ts="$(date +%s)"
-  sent="$(curl -si --max-time 10 -H "x-request-id: ${rid}" \
+  sent="$(curl -si --max-time 10 \
+            -H "x-request-id: ${rid}" \
+            -H "traceparent: 00-${trace_id}-${span_id}-01" \
             "$base/api/v1/public/tools/rates" 2>/dev/null \
           | tr -d '\r' | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1)"
   if [ -z "$sent" ]; then
@@ -801,7 +818,18 @@ step_observability() {
     # what lets §1.10 ask about THIS request instead of "has the service ever
     # been seen", which is a weaker question with a longer answer.
     rid_line="$($COMPOSE logs api --since 5m 2>/dev/null | grep -- "$rid" | tail -1)"
-    trace_id="$(printf '%s' "$rid_line" | grep -o '"trace_id":"[0-9a-f]*"' | head -1 | cut -d'"' -f4)"
+    logged_trace="$(printf '%s' "$rid_line" | grep -o '"trace_id":"[0-9a-f]*"' | head -1 | cut -d'"' -f4)"
+    if [ -n "$logged_trace" ] && [ "$logged_trace" != "$trace_id" ]; then
+      # The API did not continue our traceparent. Follow ITS id: the trace that
+      # exists is the one worth asking Jaeger about.
+      warn "the log line carries trace ${logged_trace}, not the ${trace_id} we sent — the API minted its own"
+      trace_id="$logged_trace"
+    elif [ -z "$logged_trace" ]; then
+      # Normal: pino-http writes the access line in the context that existed
+      # before the interceptor opened the span. The trace id we chose is still
+      # the one to ask about.
+      :
+    fi
     silent_rid="$(request_id_of "$base/api/v1/health")"
     if [ -z "$silent_rid" ]; then
       warn "the health probe returned no x-request-id; probe silence was not checked"
@@ -858,12 +886,26 @@ step_observability() {
       if [ "${spans:-0}" -gt 0 ]; then
         ok "the trace of this run's own request is in Jaeger (trace ${trace_id}, ${spans} spans)"
       else
-        bad "trace ${trace_id} — the one the API created for our request — is not in Jaeger after ${TRACE_WAIT}s"
-        bad "  the API made the span (its log line carries the trace id); it never arrived. Either the"
-        bad "  collector is not forwarding (its traces pipeline exports to jaeger:4317) or the exporter"
-        bad "  cannot reach the collector at otel-collector:4318"
-        obs_state otel-collector jaeger
-        failed=1
+        # The id we chose is not there. Before concluding that export is broken,
+        # ask the weaker question: did ANY flowops-api trace start after this
+        # run's request? If yes, the API ignored our traceparent and minted its
+        # own — a propagation problem, not a pipeline problem, and worth saying
+        # so rather than failing with the wrong cause.
+        recent="$(curl -fsS --max-time 10 \
+                    "$JAEGER_URL/api/traces?service=flowops-api&limit=5&start=$(( rid_ts * 1000000 ))" 2>/dev/null \
+                  | grep -o '"traceID"' | wc -l | tr -d ' ')"
+        if [ "${recent:-0}" -gt 0 ]; then
+          warn "Jaeger has ${recent} flowops-api trace(s) from this run, but not the trace id we sent"
+          warn "  the API did not continue our W3C traceparent — a propagation gap, not a broken pipeline"
+        else
+          bad "no trace in Jaeger for this run after ${TRACE_WAIT}s (trace ${trace_id})"
+          bad "  the request was made with a sampled traceparent. Either the API is not exporting (its"
+          bad "  traces pipeline goes to jaeger:4317, via the collector at otel-collector:4318) or it is"
+          bad "  not tracing at all. The API states its decision at boot:"
+          info "  $($COMPOSE logs api 2>/dev/null | grep -m1 -o 'Tracing \(ON\).*\|Tracing off.*' || echo 'no Tracing line found in the api log')"
+          obs_state api otel-collector jaeger
+          failed=1
+        fi
       fi
     else
       # No trace id on the line — which is normal: pino-http registers its

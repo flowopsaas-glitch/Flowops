@@ -272,7 +272,13 @@ case "\$*" in
       printf '{\"reqId\":\"%s\"}\n' "\$rid"
     else
       # trace_id is snake_case: buildLoggerParams' mixin is traceContextFields().
-      printf '{\"reqId\":\"%s\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"span_id\":\"00f067aa0ba902b7\"}\n' "\$rid"
+      # It carries the id the drill SENT when a traceparent arrived — that is
+      # what propagation means. $d/log-own-trace models an API that mints its
+      # own id instead.
+      tid="\$(cat "$d/last-trace" 2>/dev/null || true)"
+      [ -n "\$tid" ] || tid='4bf92f3577b34da6a3ce929d0e0e4736'
+      [ -f "$d/log-own-trace" ] && tid='4bf92f3577b34da6a3ce929d0e0e4736'
+      printf '{\"reqId\":\"%s\",\"trace_id\":\"%s\",\"span_id\":\"00f067aa0ba902b7\"}\n' "\$rid" "\$tid"
     fi
     exit 0 ;;
   *printenv*LOG_LEVEL*)
@@ -312,7 +318,11 @@ echo "curl \$*" >>"\$CALLS"
 # Remember an inbound correlation id: the API echoes it back and logs it, which
 # is the whole reason a client-chosen id is useful.
 for a in "\$@"; do
-  case "\$a" in x-request-id:*) printf '%s' "\${a#x-request-id: }" >"$d/last-rid" ;; esac
+  case "\$a" in
+    x-request-id:*) printf '%s' "\${a#x-request-id: }" >"$d/last-rid" ;;
+    # W3C traceparent: 00-<32 hex trace>-<16 hex span>-01
+    traceparent:*) printf '%s' "\${a#traceparent: 00-}" | cut -d- -f1 >"$d/last-trace" ;;
+  esac
 done
 case "\$*" in
   # Prometheus and Jaeger, steerable because the step now tells "not running"
@@ -334,6 +344,15 @@ case "\$*" in
   # $d/trace-countdown models export lag — N "not yet" answers, then the trace.
   */api/traces/*)
     if [ -f "$d/trace-missing" ]; then printf '{"data":null}'; exit 0; fi
+    if [ -f "$d/trace-minted" ]; then printf '{"data":null}'; exit 0; fi
+    # Jaeger can only answer for a trace the API was actually told about. This
+    # is what makes the assertion meaningful: the drill must SEND the id it
+    # later queries, not invent one and ask anyway.
+    url=''
+    for a in "\$@"; do case "\$a" in *api/traces/*) url="\$a" ;; esac; done
+    want="\${url##*/api/traces/}"
+    have="\$(cat "$d/last-trace" 2>/dev/null || true)"
+    if [ -z "\$have" ] || [ "\$want" != "\$have" ]; then printf '{"data":null}'; exit 0; fi
     if [ -f "$d/trace-countdown" ]; then
       n="\$(cat "$d/trace-countdown")"
       if [ "\$n" -gt 0 ]; then
@@ -655,6 +674,7 @@ D="$(new_sandbox)"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability
 assert_eq "$RC" "0" "the drill passes when the api honours and logs the id"
 assert_contains "$CALLS" "-H x-request-id: reh-" "the correlation request carries an id we chose"
+assert_contains "$CALLS" "-H traceparent: 00-" "the request carries a sampled W3C traceparent"
 assert_contains "$OUT" "findable in api logs" "the id is found in the log"
 
 # A proxy that mints its own id is not fatal — the returned id is still the one a
@@ -767,19 +787,28 @@ run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://
 assert_eq "$RC" "0" "a stale service list alone does not fail the step"
 assert_contains "$OUT" "the trace of this run's own request is in Jaeger" "our own trace is the evidence, not a service list"
 
-# Tracing off AND nothing in Jaeger: the API never exported a span.
-D="$(new_sandbox)"; touch "$D/jaeger-empty" "$D/no-trace-id" "$D/tracing-off"
+# Nothing exported at all: no trace under our id, and none from this run.
+D="$(new_sandbox)"; touch "$D/trace-missing" "$D/no-trace-id" "$D/tracing-off"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
-assert_eq "$RC" "1" "no trace id and an empty trace store fails the step"
-assert_contains "$OUT" "no flowops-api trace in Jaeger that started after this run" "the gap is named, with the window"
+assert_eq "$RC" "1" "nothing exported fails the step"
+assert_contains "$OUT" "no trace in Jaeger for this run" "the gap is named, with the wait"
 assert_contains "$OUT" "Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)" "the API's own boot line is quoted, not paraphrased"
 
-# Tracing on, service present, but this request was not sampled: a warning, not
-# a failure — the pipeline works, this request simply is not in it.
+# The trace check no longer reads the log at all: the id is chosen by the drill
+# and sent as a sampled traceparent, so an access line without a trace_id does
+# not weaken it.
 D="$(new_sandbox)"; touch "$D/no-trace-id"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
-assert_eq "$RC" "0" "traces started after this run are enough when the log line has no trace id"
-assert_contains "$OUT" "flowops-api trace(s) started after this run's request" "the weaker but real evidence is stated"
+assert_eq "$RC" "0" "an access line without a trace id does not affect the trace check"
+assert_contains "$OUT" "the trace of this run's own request is in Jaeger" "the trace is found by the id we sent"
+
+# The API ignored our traceparent and minted its own: a propagation gap. The
+# drill must say that rather than accusing the export pipeline.
+D="$(new_sandbox)"; touch "$D/trace-minted" "$D/log-own-trace"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "0" "traces from this run are enough when the API mints its own id"
+assert_contains "$OUT" "but not the trace id we sent" "the propagation gap is stated"
+assert_contains "$OUT" "a propagation gap, not a broken pipeline" "the distinction is made explicit"
 
 section "§1.10 waits for the export pipeline instead of guessing"
 
@@ -797,7 +826,7 @@ fi
 D="$(new_sandbox)"; touch "$D/trace-missing"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
 assert_eq "$RC" "1" "a trace that never arrives fails the step"
-assert_contains "$OUT" "is not in Jaeger after" "the wait is stated, with the trace id"
+assert_contains "$OUT" "no trace in Jaeger for this run after" "the wait is stated, with the trace id"
 assert_contains "$OUT" "otel-collector: flowops-otel-collector" "the collector's state is printed"
 
 section "§1.10 refuses to publish the observability UIs on all interfaces"
