@@ -265,7 +265,21 @@ case "\$*" in
     rid="\$(cat "$d/last-rid" 2>/dev/null || true)"
     [ -n "\$rid" ] || rid='rid-rates'
     [ -f "$d/id-rewritten" ] && rid='rid-rewritten'
-    printf '{\"reqId\":\"%s\"}\n' "\$rid"
+    # The boot line is independent of the request lines: a process that decided
+    # not to trace still logs that decision, once, at startup.
+    [ -f "$d/tracing-off" ] && printf '{\"msg\":\"Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)\",\"level\":30}\n'
+    if [ -f "$d/no-trace-id" ]; then
+      printf '{\"reqId\":\"%s\"}\n' "\$rid"
+    else
+      # trace_id is snake_case: buildLoggerParams' mixin is traceContextFields().
+      # It carries the id the drill SENT when a traceparent arrived — that is
+      # what propagation means. $d/log-own-trace models an API that mints its
+      # own id instead.
+      tid="\$(cat "$d/last-trace" 2>/dev/null || true)"
+      [ -n "\$tid" ] || tid='4bf92f3577b34da6a3ce929d0e0e4736'
+      [ -f "$d/log-own-trace" ] && tid='4bf92f3577b34da6a3ce929d0e0e4736'
+      printf '{\"reqId\":\"%s\",\"trace_id\":\"%s\",\"span_id\":\"00f067aa0ba902b7\"}\n' "\$rid" "\$tid"
+    fi
     exit 0 ;;
   *printenv*LOG_LEVEL*)
     printf 'info\n'; exit 0 ;;
@@ -304,7 +318,11 @@ echo "curl \$*" >>"\$CALLS"
 # Remember an inbound correlation id: the API echoes it back and logs it, which
 # is the whole reason a client-chosen id is useful.
 for a in "\$@"; do
-  case "\$a" in x-request-id:*) printf '%s' "\${a#x-request-id: }" >"$d/last-rid" ;; esac
+  case "\$a" in
+    x-request-id:*) printf '%s' "\${a#x-request-id: }" >"$d/last-rid" ;;
+    # W3C traceparent: 00-<32 hex trace>-<16 hex span>-01
+    traceparent:*) printf '%s' "\${a#traceparent: 00-}" | cut -d- -f1 >"$d/last-trace" ;;
+  esac
 done
 case "\$*" in
   # Prometheus and Jaeger, steerable because the step now tells "not running"
@@ -321,6 +339,33 @@ case "\$*" in
   *api/v1/rules*)
     if [ -f "$d/no-rules" ]; then printf '{"data":{"groups":[]}}'
     else printf '{"data":{"groups":[{"rules":[{"name":"FlowOpsApiNotScraped"}]}]}}'; fi
+    exit 0 ;;
+  # GET /api/traces/<id>. Steerable: $d/trace-missing never delivers, and
+  # $d/trace-countdown models export lag — N "not yet" answers, then the trace.
+  */api/traces/*)
+    if [ -f "$d/trace-missing" ]; then printf '{"data":null}'; exit 0; fi
+    if [ -f "$d/trace-minted" ]; then printf '{"data":null}'; exit 0; fi
+    # Jaeger can only answer for a trace the API was actually told about. This
+    # is what makes the assertion meaningful: the drill must SEND the id it
+    # later queries, not invent one and ask anyway.
+    url=''
+    for a in "\$@"; do case "\$a" in *api/traces/*) url="\$a" ;; esac; done
+    want="\${url##*/api/traces/}"
+    have="\$(cat "$d/last-trace" 2>/dev/null || true)"
+    if [ -z "\$have" ] || [ "\$want" != "\$have" ]; then printf '{"data":null}'; exit 0; fi
+    if [ -f "$d/trace-countdown" ]; then
+      n="\$(cat "$d/trace-countdown")"
+      if [ "\$n" -gt 0 ]; then
+        printf '%s' "\$((n - 1))" >"$d/trace-countdown"
+        printf '{"data":null}'; exit 0
+      fi
+    fi
+    printf '{"data":[{"traceID":"x","spans":[{"spanID":"a"},{"spanID":"b"}]}]}'
+    exit 0 ;;
+  # The time-bounded query: any flowops-api trace started after this run.
+  */api/traces\?*)
+    if [ -f "$d/jaeger-empty" ] || [ -f "$d/trace-missing" ]; then printf '{"data":[]}'
+    else printf '{"data":[{"traceID":"abc"},{"traceID":"def"}]}'; fi
     exit 0 ;;
   *api/services*)
     if [ -f "$d/jaeger-down" ]; then
@@ -389,7 +434,10 @@ STUB
 
 run_driver() { # $1 = sandbox dir, rest = args. Sets OUT and RC.
   local d="$1"; shift
+  # REHEARSAL_TRACE_WAIT is the driver's export-lag budget; the suite keeps it
+  # small so a "never arrives" case costs seconds, not the 30s a host gets.
   OUT="$(cd "$d/repo" && CALLS="$d/calls" PATH="$d/bin:$PATH" REHEARSAL_SOAK_INTERVAL=1 \
+    REHEARSAL_TRACE_WAIT="${REHEARSAL_TRACE_WAIT:-2}" \
     ./deploy/staging-rehearsal.sh "$@" 2>&1)"
   RC=$?
   CALLS="$(cat "$d/calls" 2>/dev/null || true)"
@@ -626,6 +674,7 @@ D="$(new_sandbox)"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability
 assert_eq "$RC" "0" "the drill passes when the api honours and logs the id"
 assert_contains "$CALLS" "-H x-request-id: reh-" "the correlation request carries an id we chose"
+assert_contains "$CALLS" "-H traceparent: 00-" "the request carries a sampled W3C traceparent"
 assert_contains "$OUT" "findable in api logs" "the id is found in the log"
 
 # A proxy that mints its own id is not fatal — the returned id is still the one a
@@ -677,7 +726,7 @@ run_driver "$D" --yes --from 1.10 --to 1.10 --observability \
 assert_eq "$RC" "0" "a healthy observability stack passes with URLs given"
 assert_contains "$OUT" 'Prometheus reports up{job="flowops-backend"} 1' "the scrape target is up"
 assert_contains "$OUT" "alert rules are loaded" "the rules are loaded"
-assert_contains "$OUT" "Jaeger lists flowops-api" "the API is exporting traces"
+assert_contains "$OUT" "the trace of this run's own request is in Jaeger" "the API is exporting traces, for the request this run made"
 assert_contains "$OUT" "bound to loopback only" "the unauthenticated endpoints are not published"
 assert_contains "$CALLS" "/api/v1/query" "the drill actually queried Prometheus"
 
@@ -727,11 +776,58 @@ assert_eq "$RC" "1" "an unreachable Jaeger fails the step"
 assert_contains "$OUT" "Jaeger is not answering at http://jaeger.test" "the dead UI is named as dead"
 assert_contains "$OUT" "jaeger: flowops-jaeger" "the container state is printed"
 
+# An empty service list is NOT a failure when our own trace is there. This is
+# the case that failed on the host on 2026-11-21: /api/services answers "never,
+# in the retention window", while the trace for the request this run just made
+# was still in the SDK's 5-second batch. Export is asynchronous; the check now
+# polls for the trace it can name, instead of judging the pipeline on a snapshot
+# taken in the first second.
 D="$(new_sandbox)"; touch "$D/jaeger-empty"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
-assert_eq "$RC" "1" "a Jaeger with no flowops-api traces fails the step"
-assert_contains "$OUT" "has never seen flowops-api" "an empty trace store is not called a broken query"
-assert_contains "$OUT" "docker-compose.otel.yml" "the file that supplies the OTLP endpoint is named"
+assert_eq "$RC" "0" "a stale service list alone does not fail the step"
+assert_contains "$OUT" "the trace of this run's own request is in Jaeger" "our own trace is the evidence, not a service list"
+
+# Nothing exported at all: no trace under our id, and none from this run.
+D="$(new_sandbox)"; touch "$D/trace-missing" "$D/no-trace-id" "$D/tracing-off"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "nothing exported fails the step"
+assert_contains "$OUT" "no trace in Jaeger for this run" "the gap is named, with the wait"
+assert_contains "$OUT" "Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)" "the API's own boot line is quoted, not paraphrased"
+
+# The trace check no longer reads the log at all: the id is chosen by the drill
+# and sent as a sampled traceparent, so an access line without a trace_id does
+# not weaken it.
+D="$(new_sandbox)"; touch "$D/no-trace-id"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "0" "an access line without a trace id does not affect the trace check"
+assert_contains "$OUT" "the trace of this run's own request is in Jaeger" "the trace is found by the id we sent"
+
+# The API ignored our traceparent and minted its own: a propagation gap. The
+# drill must say that rather than accusing the export pipeline.
+D="$(new_sandbox)"; touch "$D/trace-minted" "$D/log-own-trace"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "0" "traces from this run are enough when the API mints its own id"
+assert_contains "$OUT" "but not the trace id we sent" "the propagation gap is stated"
+assert_contains "$OUT" "a propagation gap, not a broken pipeline" "the distinction is made explicit"
+
+section "§1.10 waits for the export pipeline instead of guessing"
+
+D="$(new_sandbox)"; printf '2' >"$D/trace-countdown"
+REHEARSAL_TRACE_WAIT=8 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "0" "a trace that arrives late still passes"
+assert_contains "$OUT" "the trace of this run's own request is in Jaeger" "the trace is found after the wait"
+TRACE_CALLS="$(printf '%s\n' "$CALLS" | grep -c 'api/traces')"
+if [ "${TRACE_CALLS:-0}" -ge 2 ]; then
+  ok "the drill polled ${TRACE_CALLS} times instead of judging the first second"
+else
+  no "the drill judged the first snapshot (${TRACE_CALLS} trace queries)"
+fi
+
+D="$(new_sandbox)"; touch "$D/trace-missing"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "a trace that never arrives fails the step"
+assert_contains "$OUT" "no trace in Jaeger for this run after" "the wait is stated, with the trace id"
+assert_contains "$OUT" "otel-collector: flowops-otel-collector" "the collector's state is printed"
 
 section "§1.10 refuses to publish the observability UIs on all interfaces"
 

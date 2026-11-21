@@ -126,6 +126,13 @@ request_id_of() {
 # the container had never started. A verdict about scraping, when the process is
 # not running, sends them to the wrong file. The container's own state is the
 # next thing anyone needs.
+# Random hex, for a W3C traceparent. `/dev/urandom` rather than $RANDOM: a trace
+# id has to be 32 hex characters and must not repeat across runs.
+random_hex() {
+  { od -An -N"$(($1 / 2))" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'; } \
+    | cut -c1-"$1"
+}
+
 # A correlation id chosen by the client. The API honours an inbound
 # x-request-id (backend/src/observability/logging.ts genReqId), which is what
 # makes a support conversation possible at all: the tenant quotes the id, the
@@ -199,6 +206,10 @@ done
 case "$SOAK_MINUTES" in ''|*[!0-9]*) printf -- '--soak-minutes must be a whole number\n' >&2; exit 3 ;; esac
 case "$SOAK_SECONDS" in ''|*[!0-9]*) printf -- '--soak-seconds must be a whole number\n' >&2; exit 3 ;; esac
 SOAK_INTERVAL="${REHEARSAL_SOAK_INTERVAL:-30}"
+# Export is asynchronous: a trace for a request made a second ago is not in
+# Jaeger yet. Polling is the honest check, not an immediate verdict.
+TRACE_WAIT="${REHEARSAL_TRACE_WAIT:-30}"
+case "$TRACE_WAIT" in ''|*[!0-9]*) TRACE_WAIT=30 ;; esac
 case "$SOAK_INTERVAL" in ''|*[!0-9]*|0) SOAK_INTERVAL=30 ;; esac
 
 : >"$LOG"
@@ -765,9 +776,20 @@ step_observability() {
   # of a health probe is not. The second half is what keeps probes out of the
   # log budget, and it is the difference between this check and a tautology.
   local base="${E2E_URL:-$(env_val APP_URL)}"; base="${base%/}"
-  local rid silent_rid status sent
+  local rid silent_rid status sent trace_id="" span_id="" rid_line="" rid_ts=0 logged_trace=""
+  # The trace id is CHOSEN HERE, not read back, and sent as a W3C traceparent
+  # with the sampled bit set. The API's sampler is
+  # ParentBasedSampler(root: TraceIdRatioBased), so a sampled parent is always
+  # recorded — which matters because the production ratio is 0.1, and a gate
+  # that depends on a coin flip is not a gate. It also removes any dependence
+  # on the shape of the log line.
   rid="$(new_request_id)"
-  sent="$(curl -si --max-time 10 -H "x-request-id: ${rid}" \
+  trace_id="$(random_hex 32)"
+  span_id="$(random_hex 16)"
+  rid_ts="$(date +%s)"
+  sent="$(curl -si --max-time 10 \
+            -H "x-request-id: ${rid}" \
+            -H "traceparent: 00-${trace_id}-${span_id}-01" \
             "$base/api/v1/public/tools/rates" 2>/dev/null \
           | tr -d '\r' | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1)"
   if [ -z "$sent" ]; then
@@ -791,6 +813,23 @@ step_observability() {
     : # already reported above; nothing to correlate
   elif $COMPOSE logs api --since 5m 2>/dev/null | grep -q -- "$rid"; then
     ok "x-request-id $rid returned to the client is findable in api logs"
+    # The same line carries the trace id when the OTel SDK is active
+    # (buildLoggerParams' mixin → traceContextFields). Taking it from here is
+    # what lets §1.10 ask about THIS request instead of "has the service ever
+    # been seen", which is a weaker question with a longer answer.
+    rid_line="$($COMPOSE logs api --since 5m 2>/dev/null | grep -- "$rid" | tail -1)"
+    logged_trace="$(printf '%s' "$rid_line" | grep -o '"trace_id":"[0-9a-f]*"' | head -1 | cut -d'"' -f4)"
+    if [ -n "$logged_trace" ] && [ "$logged_trace" != "$trace_id" ]; then
+      # The API did not continue our traceparent. Follow ITS id: the trace that
+      # exists is the one worth asking Jaeger about.
+      warn "the log line carries trace ${logged_trace}, not the ${trace_id} we sent — the API minted its own"
+      trace_id="$logged_trace"
+    elif [ -z "$logged_trace" ]; then
+      # Normal: pino-http writes the access line in the context that existed
+      # before the interceptor opened the span. The trace id we chose is still
+      # the one to ask about.
+      :
+    fi
     silent_rid="$(request_id_of "$base/api/v1/health")"
     if [ -z "$silent_rid" ]; then
       warn "the health probe returned no x-request-id; probe silence was not checked"
@@ -813,30 +852,87 @@ step_observability() {
     failed=1
   fi
 
-  # 4. Traces, only when a Jaeger URL is given — and with the same distinction
-  #    between "the query UI is not running" and "the UI is running and has
-  #    never been sent a span". They have different causes and different fixes.
-  local jae_err=""
+  # 4. Traces, only when a Jaeger URL is given.
+  #
+  # This used to ask /api/services whether flowops-api had EVER been seen. Two
+  # problems, and the host found both:
+  #
+  #   * It answered a different question from the one the runbook promises. A
+  #     service listed at some point in the retention window says nothing about
+  #     the request this run just made.
+  #   * It asked immediately. Export is asynchronous by design — the SDK batches
+  #     every 5s, the collector batches again — so a trace for a request made one
+  #     second ago is not in Jaeger yet. A healthy stack failed this check.
+  #
+  # Now: take the trace id out of the log line for OUR request and ask Jaeger for
+  # that trace, polling for up to --trace-wait seconds because the answer is
+  # "not yet" before it is "no".
+  local jae_err="" spans=0 deadline recent=0
   if [ -n "$JAEGER_URL" ]; then
-    if jae_err="$(curl -fsS --max-time 10 "$JAEGER_URL/api/services" 2>&1)"; then
-      case "$jae_err" in
-        *flowops-api*)
-          ok "Jaeger lists flowops-api"
-          ;;
-        *)
-          bad "Jaeger is answering but has never seen flowops-api"
-          bad "  either the API is not exporting traces or the collector is not forwarding them:"
-          bad "  the api container needs OTEL_EXPORTER_OTLP_ENDPOINT, which only comes from"
-          bad "  docker-compose.otel.yml (plain 'docker compose up' leaves it empty on purpose)."
-          obs_state api otel-collector
-          failed=1
-          ;;
-      esac
-    else
+    if ! jae_err="$(curl -fsS --max-time 10 "$JAEGER_URL/api/services" 2>&1)"; then
       bad "Jaeger is not answering at ${JAEGER_URL} — trace export was not proven either way"
       bad "  ${JAEGER_URL}/api/services said: ${jae_err%%$'\n'*}"
       obs_state jaeger otel-collector
       failed=1
+    elif [ -n "$trace_id" ]; then
+      deadline=$(( $(date +%s) + TRACE_WAIT ))
+      while :; do
+        spans="$(curl -fsS --max-time 10 "$JAEGER_URL/api/traces/${trace_id}" 2>/dev/null \
+                  | grep -o '"spanID"' | wc -l | tr -d ' ')"
+        [ "${spans:-0}" -gt 0 ] && break
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep 2
+      done
+      if [ "${spans:-0}" -gt 0 ]; then
+        ok "the trace of this run's own request is in Jaeger (trace ${trace_id}, ${spans} spans)"
+      else
+        # The id we chose is not there. Before concluding that export is broken,
+        # ask the weaker question: did ANY flowops-api trace start after this
+        # run's request? If yes, the API ignored our traceparent and minted its
+        # own — a propagation problem, not a pipeline problem, and worth saying
+        # so rather than failing with the wrong cause.
+        recent="$(curl -fsS --max-time 10 \
+                    "$JAEGER_URL/api/traces?service=flowops-api&limit=5&start=$(( rid_ts * 1000000 ))" 2>/dev/null \
+                  | grep -o '"traceID"' | wc -l | tr -d ' ')"
+        if [ "${recent:-0}" -gt 0 ]; then
+          warn "Jaeger has ${recent} flowops-api trace(s) from this run, but not the trace id we sent"
+          warn "  the API did not continue our W3C traceparent — a propagation gap, not a broken pipeline"
+        else
+          bad "no trace in Jaeger for this run after ${TRACE_WAIT}s (trace ${trace_id})"
+          bad "  the request was made with a sampled traceparent. Either the API is not exporting (its"
+          bad "  traces pipeline goes to jaeger:4317, via the collector at otel-collector:4318) or it is"
+          bad "  not tracing at all. The API states its decision at boot:"
+          info "  $($COMPOSE logs api 2>/dev/null | grep -m1 -o 'Tracing \(ON\).*\|Tracing off.*' || echo 'no Tracing line found in the api log')"
+          obs_state api otel-collector jaeger
+          failed=1
+        fi
+      fi
+    else
+      # No trace id on the line — which is normal: pino-http registers its
+      # response listener before the interceptor opens the span, so the access
+      # line is written in the context that existed before the span. Fall back
+      # to time-bounding instead of guessing: any flowops-api trace that STARTED
+      # after this run made its request is a trace of this run's traffic.
+      deadline=$(( $(date +%s) + TRACE_WAIT ))
+      recent=0
+      while :; do
+        recent="$(curl -fsS --max-time 10 \
+                    "$JAEGER_URL/api/traces?service=flowops-api&limit=5&start=$(( rid_ts * 1000000 ))" 2>/dev/null \
+                  | grep -o '"traceID"' | wc -l | tr -d ' ')"
+        [ "${recent:-0}" -gt 0 ] && break
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep 2
+      done
+      if [ "${recent:-0}" -gt 0 ]; then
+        ok "Jaeger has ${recent} flowops-api trace(s) started after this run's request"
+      else
+        bad "no flowops-api trace in Jaeger that started after this run (waited ${TRACE_WAIT}s)"
+        bad "  the API logs its tracing decision once at boot; this is what it said:"
+        info "  $($COMPOSE logs api 2>/dev/null | grep -m1 -o 'Tracing \(ON\).*\|Tracing off.*' || echo 'no Tracing line found in the api log')"
+        bad "  it needs OTEL_EXPORTER_OTLP_ENDPOINT, which only comes from docker-compose.otel.yml"
+        obs_state api otel-collector
+        failed=1
+      fi
     fi
   else
     warn "no --jaeger-url given: trace export NOT proven"
