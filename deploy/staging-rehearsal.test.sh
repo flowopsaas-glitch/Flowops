@@ -265,7 +265,15 @@ case "\$*" in
     rid="\$(cat "$d/last-rid" 2>/dev/null || true)"
     [ -n "\$rid" ] || rid='rid-rates'
     [ -f "$d/id-rewritten" ] && rid='rid-rewritten'
-    printf '{\"reqId\":\"%s\"}\n' "\$rid"
+    # The boot line is independent of the request lines: a process that decided
+    # not to trace still logs that decision, once, at startup.
+    [ -f "$d/tracing-off" ] && printf '{\"msg\":\"Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)\",\"level\":30}\n'
+    if [ -f "$d/no-trace-id" ]; then
+      printf '{\"reqId\":\"%s\"}\n' "\$rid"
+    else
+      # trace_id is snake_case: buildLoggerParams' mixin is traceContextFields().
+      printf '{\"reqId\":\"%s\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"span_id\":\"00f067aa0ba902b7\"}\n' "\$rid"
+    fi
     exit 0 ;;
   *printenv*LOG_LEVEL*)
     printf 'info\n'; exit 0 ;;
@@ -321,6 +329,24 @@ case "\$*" in
   *api/v1/rules*)
     if [ -f "$d/no-rules" ]; then printf '{"data":{"groups":[]}}'
     else printf '{"data":{"groups":[{"rules":[{"name":"FlowOpsApiNotScraped"}]}]}}'; fi
+    exit 0 ;;
+  # GET /api/traces/<id>. Steerable: $d/trace-missing never delivers, and
+  # $d/trace-countdown models export lag — N "not yet" answers, then the trace.
+  */api/traces/*)
+    if [ -f "$d/trace-missing" ]; then printf '{"data":null}'; exit 0; fi
+    if [ -f "$d/trace-countdown" ]; then
+      n="\$(cat "$d/trace-countdown")"
+      if [ "\$n" -gt 0 ]; then
+        printf '%s' "\$((n - 1))" >"$d/trace-countdown"
+        printf '{"data":null}'; exit 0
+      fi
+    fi
+    printf '{"data":[{"traceID":"x","spans":[{"spanID":"a"},{"spanID":"b"}]}]}'
+    exit 0 ;;
+  # The time-bounded query: any flowops-api trace started after this run.
+  */api/traces\?*)
+    if [ -f "$d/jaeger-empty" ] || [ -f "$d/trace-missing" ]; then printf '{"data":[]}'
+    else printf '{"data":[{"traceID":"abc"},{"traceID":"def"}]}'; fi
     exit 0 ;;
   *api/services*)
     if [ -f "$d/jaeger-down" ]; then
@@ -389,7 +415,10 @@ STUB
 
 run_driver() { # $1 = sandbox dir, rest = args. Sets OUT and RC.
   local d="$1"; shift
+  # REHEARSAL_TRACE_WAIT is the driver's export-lag budget; the suite keeps it
+  # small so a "never arrives" case costs seconds, not the 30s a host gets.
   OUT="$(cd "$d/repo" && CALLS="$d/calls" PATH="$d/bin:$PATH" REHEARSAL_SOAK_INTERVAL=1 \
+    REHEARSAL_TRACE_WAIT="${REHEARSAL_TRACE_WAIT:-2}" \
     ./deploy/staging-rehearsal.sh "$@" 2>&1)"
   RC=$?
   CALLS="$(cat "$d/calls" 2>/dev/null || true)"
@@ -677,7 +706,7 @@ run_driver "$D" --yes --from 1.10 --to 1.10 --observability \
 assert_eq "$RC" "0" "a healthy observability stack passes with URLs given"
 assert_contains "$OUT" 'Prometheus reports up{job="flowops-backend"} 1' "the scrape target is up"
 assert_contains "$OUT" "alert rules are loaded" "the rules are loaded"
-assert_contains "$OUT" "Jaeger lists flowops-api" "the API is exporting traces"
+assert_contains "$OUT" "the trace of this run's own request is in Jaeger" "the API is exporting traces, for the request this run made"
 assert_contains "$OUT" "bound to loopback only" "the unauthenticated endpoints are not published"
 assert_contains "$CALLS" "/api/v1/query" "the drill actually queried Prometheus"
 
@@ -727,11 +756,49 @@ assert_eq "$RC" "1" "an unreachable Jaeger fails the step"
 assert_contains "$OUT" "Jaeger is not answering at http://jaeger.test" "the dead UI is named as dead"
 assert_contains "$OUT" "jaeger: flowops-jaeger" "the container state is printed"
 
+# An empty service list is NOT a failure when our own trace is there. This is
+# the case that failed on the host on 2026-11-21: /api/services answers "never,
+# in the retention window", while the trace for the request this run just made
+# was still in the SDK's 5-second batch. Export is asynchronous; the check now
+# polls for the trace it can name, instead of judging the pipeline on a snapshot
+# taken in the first second.
 D="$(new_sandbox)"; touch "$D/jaeger-empty"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
-assert_eq "$RC" "1" "a Jaeger with no flowops-api traces fails the step"
-assert_contains "$OUT" "has never seen flowops-api" "an empty trace store is not called a broken query"
-assert_contains "$OUT" "docker-compose.otel.yml" "the file that supplies the OTLP endpoint is named"
+assert_eq "$RC" "0" "a stale service list alone does not fail the step"
+assert_contains "$OUT" "the trace of this run's own request is in Jaeger" "our own trace is the evidence, not a service list"
+
+# Tracing off AND nothing in Jaeger: the API never exported a span.
+D="$(new_sandbox)"; touch "$D/jaeger-empty" "$D/no-trace-id" "$D/tracing-off"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "no trace id and an empty trace store fails the step"
+assert_contains "$OUT" "no flowops-api trace in Jaeger that started after this run" "the gap is named, with the window"
+assert_contains "$OUT" "Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)" "the API's own boot line is quoted, not paraphrased"
+
+# Tracing on, service present, but this request was not sampled: a warning, not
+# a failure — the pipeline works, this request simply is not in it.
+D="$(new_sandbox)"; touch "$D/no-trace-id"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "0" "traces started after this run are enough when the log line has no trace id"
+assert_contains "$OUT" "flowops-api trace(s) started after this run's request" "the weaker but real evidence is stated"
+
+section "§1.10 waits for the export pipeline instead of guessing"
+
+D="$(new_sandbox)"; printf '2' >"$D/trace-countdown"
+REHEARSAL_TRACE_WAIT=8 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "0" "a trace that arrives late still passes"
+assert_contains "$OUT" "the trace of this run's own request is in Jaeger" "the trace is found after the wait"
+TRACE_CALLS="$(printf '%s\n' "$CALLS" | grep -c 'api/traces')"
+if [ "${TRACE_CALLS:-0}" -ge 2 ]; then
+  ok "the drill polled ${TRACE_CALLS} times instead of judging the first second"
+else
+  no "the drill judged the first snapshot (${TRACE_CALLS} trace queries)"
+fi
+
+D="$(new_sandbox)"; touch "$D/trace-missing"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "a trace that never arrives fails the step"
+assert_contains "$OUT" "is not in Jaeger after" "the wait is stated, with the trace id"
+assert_contains "$OUT" "otel-collector: flowops-otel-collector" "the collector's state is printed"
 
 section "§1.10 refuses to publish the observability UIs on all interfaces"
 

@@ -348,10 +348,32 @@ docker compose logs api --since 5m | grep "$ID"
 #     and that id does NOT appear in the log.
 curl -si https://api.<domain>/api/v1/health | grep -i x-request-id
 
-# 6. Traces, when an OTLP endpoint is configured (see §6)
-#    "Jaeger is answering but has never seen flowops-api" means the API is not
-#    exporting — the OTLP endpoint only comes from docker-compose.otel.yml.
-curl -s 'http://localhost:16686/api/services' | grep -o 'flowops-api'
+# 6. Traces — ask for the trace of THIS request, not for the service.
+#
+#    The API logs `trace_id` on every request line (buildLoggerParams' mixin),
+#    so the id of the request you just made is in the log. Querying Jaeger for
+#    that id is the check; /api/services only says a service was seen at some
+#    point in the retention window, which is not the same claim.
+#
+#    Export is asynchronous (SDK batch 5s, then the collector's own batch), so
+#    poll for a few seconds instead of judging the first one:
+TRACE=$(docker compose logs api --since 2m | grep -o '"trace_id":"[0-9a-f]*"' | tail -1 | cut -d'"' -f4)
+for i in $(seq 1 15); do curl -fsS "http://localhost:16686/api/traces/$TRACE" | grep -q spanID && break; sleep 2; done
+curl -s "http://localhost:16686/api/traces/$TRACE" | head -c 200
+#
+#    §1.10 does this, waiting up to 30s (REHEARSAL_TRACE_WAIT). It reports the
+#    three cases separately, because they have three different fixes:
+#
+#      the trace named in the log line is in Jaeger -> proven, one request deep
+#      no trace_id on the access line, but Jaeger has flowops-api traces that
+#        STARTED after this run's request             -> also proven, one step
+#        weaker. Absent trace_id is normal: pino-http registers its response
+#        listener before the interceptor opens the span, so the access line is
+#        written in the context that existed before the span.
+#      neither                                        -> spans are created but
+#        not arriving (collector pipeline, jaeger:4317), or tracing is off —
+#        and the API says which at boot: "Tracing ON → …" / "Tracing off (…)",
+#        which §1.10 quotes verbatim rather than guessing
 
 # 7. Nothing here has authentication. All three must be loopback-only.
 ss -ltn | grep -E ':(9090|16686|4318)\b'      # 127.0.0.1, never 0.0.0.0
