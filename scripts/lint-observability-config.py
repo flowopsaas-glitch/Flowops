@@ -357,6 +357,40 @@ def check_compose(doc: Any, listeners: dict[str, str], f: Findings) -> None:
 
 
 # ── the run ─────────────────────────────────────────────────────────────────
+VPS_DEPLOY = ROOT / "deploy" / "vps-deploy.sh"
+
+
+def check_deploy_uses_overlay(text: str, where: str, f: Findings) -> None:
+    """The deploy script must build/start the SAME compose model as production.
+
+    On 2026-11-21 the host deploy ran without docker-compose.otel.yml, recreated
+    the api container with OTEL_EXPORTER_OTLP_ENDPOINT empty (the base file
+    defaults it to empty), and left the collector/prometheus/jaeger containers
+    as "orphans" — so tracing switched off silently. The deploy still printed
+    "no container publishes a port on 0.0.0.0" because the port check had been
+    run against the narrower file set. The stack that was validated was not the
+    stack that shipped, and §1.10 then failed 40 minutes later with an empty
+    Jaeger, three steps away from the cause.
+
+    Two properties, both cheap to check statically:
+      1. the file set the deploy builds/starts includes the observability
+         overlay;
+      2. the port check receives the same file set (so the loopback bindings it
+         is told to expect are in scope), rather than a hand-written pair.
+    """
+    overlay = "docker-compose.otel.yml"
+    file_set = re.search(r"^COMPOSE_FILES=\(([^)]*)\)", text, re.MULTILINE)
+    if not file_set:
+        f.error(where, "no COMPOSE_FILES array — the deploy has more than one compose invocation, and they can drift")
+        return
+    if overlay not in file_set.group(1):
+        f.error(where, f"the deploy never references {overlay} — the api it starts would have an empty OTEL endpoint")
+    if "ALLOWED_LOOPBACK_SERVICES" not in text:
+        f.error(where, "the port check is not told which services may bind loopback (ALLOWED_LOOPBACK_SERVICES)")
+    if not re.search(r'"\$\{COMPOSE_FILES\[@\]\}"', text):
+        f.error(where, "the port check does not consume the same compose file set the deploy uses")
+
+
 def run() -> Findings:
     f = Findings()
     otel = load(OTEL_CONFIG, f)
@@ -364,11 +398,42 @@ def run() -> Findings:
     check_alerts(load(ALERTS, f), f)
     check_prometheus_config(load(PROM_CONFIG, f), listeners, f)
     check_compose(load(OTEL_COMPOSE, f), listeners, f)
+    try:
+        check_deploy_uses_overlay(VPS_DEPLOY.read_text(encoding="utf-8"), str(VPS_DEPLOY.name), f)
+    except OSError as exc:  # pragma: no cover
+        f.error("vps-deploy.sh", f"cannot read it: {exc}")
     return f
 
 
 # ── self-test ───────────────────────────────────────────────────────────────
+_DEPLOY_GOOD = """
+COMPOSE_FILES=(-f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml)
+COMPOSE="${FLOWOPS_COMPOSE_CMD:-docker compose ${COMPOSE_FILES[*]}}"
+OBS_SERVICES="prometheus,jaeger,otel-collector"
+ALLOWED_LOOPBACK_SERVICES="$OBS_SERVICES" ./scripts/check-compose-ports.sh "${COMPOSE_FILES[@]}"
+"""
+_DEPLOY_NO_OVERLAY = _DEPLOY_GOOD.replace(" -f docker-compose.otel.yml", "")
+_DEPLOY_LOOSE = _DEPLOY_GOOD.replace(
+    'ALLOWED_LOOPBACK_SERVICES="$OBS_SERVICES" ./scripts/check-compose-ports.sh "${COMPOSE_FILES[@]}"',
+    "./scripts/check-compose-ports.sh -f docker-compose.yml -f deploy/docker-compose.vps.yml",
+)
+
 SELF_TESTS: list[tuple[str, Callable[[Findings], None], bool]] = [
+    (
+        "a deploy that omits the observability overlay is rejected (the 2026-11-21 bug)",
+        lambda f: check_deploy_uses_overlay(_DEPLOY_NO_OVERLAY, "self-test", f),
+        True,
+    ),
+    (
+        "a port check run on a narrower file set is rejected",
+        lambda f: check_deploy_uses_overlay(_DEPLOY_LOOSE, "self-test", f),
+        True,
+    ),
+    (
+        "the deploy that includes the overlay and the same file set is accepted",
+        lambda f: check_deploy_uses_overlay(_DEPLOY_GOOD, "self-test", f),
+        False,
+    ),
     (
         "range selector after a closing paren is rejected (the 2026-11-20 bug)",
         lambda f: check_promql(

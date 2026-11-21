@@ -197,6 +197,22 @@ docker compose -f docker-compose.yml -f docker-compose.otel.yml up -d
 docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml up -d
 ```
 
+**`./deploy/vps-deploy.sh` now includes the observability overlay itself.** It
+did not before 2026-11-21, and that produced a silent failure worth recording:
+the deploy built and started the stack without this file, so `up` recreated the
+`api` container with `OTEL_EXPORTER_OTLP_ENDPOINT` empty (the base file defaults
+it to empty), the collector/prometheus/jaeger containers showed up as "orphans",
+tracing switched itself off, and the deploy still printed a clean port posture —
+because its port check had been pointed at the narrower file set. §1.10 then
+failed 40 minutes later with an empty Jaeger.
+
+The lesson generalises: **a gate that inspects a model nobody runs is not a
+gate.** `deploy/vps-deploy.sh` now derives one `COMPOSE_FILES` array, uses it for
+`build`, `up`, and the port check, and the port check takes an explicit
+`ALLOWED_LOOPBACK_SERVICES=prometheus,jaeger,otel-collector` so the documented
+loopback bindings are the only exception it grants. `scripts/lint-observability-config.py`
+fails CI if that wiring is ever narrowed again.
+
 The overlay sets `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318`,
 `OTEL_SERVICE_NAME=flowops-api` and `OTEL_TRACES_SAMPLER_ARG=1` on the `api`
 service. In production, set the endpoint yourself and sample:
@@ -210,7 +226,26 @@ service. In production, set the endpoint yourself and sample:
 
 Sampling is head-based and parent-respecting: an inbound `traceparent` decides,
 so a caller that already sampled the request gets a complete trace rather than a
-second, unrelated decision.
+second, unrelated decision. The interceptor extracts that header
+(`propagation.extract`) and starts the SERVER span under it, so a multi-hop
+request is one trace rather than one per service.
+
+### What §1.10 asks when the trace is missing
+
+In order, and never skipping to a verdict:
+
+1. **Is the process even configured?** `printenv OTEL_EXPORTER_OTLP_ENDPOINT`
+   *inside the container*. An empty value means no SDK, no spans, nothing to
+   debug downstream — and it is the failure the deploy-script defect above
+   produces.
+2. **What did it decide at boot?** The API logs `Tracing ON → <url> …` or
+   `Tracing off (<reason>)` once. If the log no longer holds it (the container
+   started longer ago than the log window), the drill says so and tells you to
+   restart and read the first line, rather than printing a stale one.
+3. **How old is the newest trace Jaeger holds?** Jaeger's own `startTime`, which
+   is how a trace from an earlier run is distinguished from this one. The count
+   of traces is filtered on those timestamps, not on the `start=` query
+   parameter — the parameter is a request, not a guarantee.
 
 ### What a span carries
 

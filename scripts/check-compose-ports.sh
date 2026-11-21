@@ -14,6 +14,16 @@
 #
 # Env:
 #   ALLOW_LOOPBACK=1   permit ports bound explicitly to 127.0.0.1 / ::1
+#   ALLOWED_LOOPBACK_SERVICES=prometheus,jaeger,otel-collector
+#                      permit loopback-only bindings, but only for the named
+#                      services. Every other service must still publish nothing.
+#                      This exists because the deploy script used to run this
+#                      check WITHOUT the observability overlay and report a
+#                      clean bill of health for a compose model that was not the
+#                      one running; then the real `up` used the overlay, which
+#                      binds 127.0.0.1 on purpose, and the posture was never
+#                      re-verified. Naming the services keeps the exception as
+#                      narrow as the documented one.
 #   COMPOSE_MIN_VERSION  minimum Docker Compose release (default 2.24.4 —
 #                        the release that understands !reset / !override)
 #
@@ -29,6 +39,7 @@ cd "$REPO_ROOT"
 
 COMPOSE_MIN_VERSION="${COMPOSE_MIN_VERSION:-2.24.4}"
 ALLOW_LOOPBACK="${ALLOW_LOOPBACK:-0}"
+ALLOWED_LOOPBACK_SERVICES="${ALLOWED_LOOPBACK_SERVICES:-}"
 
 if [[ $# -eq 0 ]]; then
   echo "usage: $0 -f <compose file> [-f <compose file> ...]" >&2
@@ -64,10 +75,16 @@ CONFIG_JSON="$(docker compose "$@" config --format json 2>&1)" \
 $CONFIG_JSON"
 
 # ── 3. Assert no host-facing ports ───────────────────────────────────────────
-printf '%s' "$CONFIG_JSON" | ALLOW_LOOPBACK="$ALLOW_LOOPBACK" python3 -c '
+printf '%s' "$CONFIG_JSON" | ALLOW_LOOPBACK="$ALLOW_LOOPBACK" \
+  ALLOWED_LOOPBACK_SERVICES="$ALLOWED_LOOPBACK_SERVICES" python3 -c '
 import json, os, sys
 
 allow_loopback = os.environ.get("ALLOW_LOOPBACK") == "1"
+allowed_services = {
+    name.strip()
+    for name in (os.environ.get("ALLOWED_LOOPBACK_SERVICES") or "").split(",")
+    if name.strip()
+}
 try:
     cfg = json.load(sys.stdin)
 except json.JSONDecodeError as exc:
@@ -85,13 +102,14 @@ for name, svc in sorted((cfg.get("services") or {}).items()):
         target = port.get("target")
         proto = port.get("protocol") or "tcp"
         entry = "%-16s %s:%s -> %s/%s" % (name, host_ip, published, target, proto)
-        if host_ip in ("127.0.0.1", "::1", "localhost") and allow_loopback:
+        loopback_only = host_ip in ("127.0.0.1", "::1", "localhost")
+        if loopback_only and (allow_loopback or name in allowed_services):
             allowed.append(entry)
         else:
             offenders.append(entry)
 
 if allowed:
-    print("Loopback-only bindings (permitted by ALLOW_LOOPBACK=1):")
+    print("Loopback-only bindings (permitted by ALLOW_LOOPBACK / ALLOWED_LOOPBACK_SERVICES):")
     for entry in allowed:
         print("  " + entry)
     print()

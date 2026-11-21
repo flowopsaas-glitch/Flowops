@@ -277,6 +277,66 @@ else
   no "did not reject RLS_ENFORCE=true without URLs (rc=$rc)"
 fi
 
+section "1b. The deploy builds and starts ONE compose model — the production one"
+
+# 2026-11-21: ./deploy/vps-deploy.sh built and started the stack WITHOUT
+# docker-compose.otel.yml. The `up` therefore recreated `api` with
+# OTEL_EXPORTER_OTLP_ENDPOINT empty (the base file defaults it to empty), the
+# collector/prometheus/jaeger containers were reported as "orphans", tracing
+# switched off silently — and the deploy still reported a clean port posture,
+# because the port check had been pointed at the narrower file set. §1.10 failed
+# 40 minutes later with an empty Jaeger, three steps from the cause.
+#
+# These assertions are about the SECOND argument of every compose call and the
+# first argument of the port check, because that is exactly what was wrong.
+
+c_ot="$(new_sandbox)"
+write_base_env "$c_ot/repo/.env"
+printf 'DATABASE_URL=postgresql://flowops_app:apppw@postgres:5432/flowops?schema=public\n' >>"$c_ot/repo/.env"
+printf 'PLATFORM_DATABASE_URL=postgresql://flowops_platform:platpw@postgres:5432/flowops?schema=public\n' >>"$c_ot/repo/.env"
+out="$(PATH="$c_ot/bin:$PATH" STUB_LOG="$c_ot/docker.log" STUB_REPO="$c_ot/repo" STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$c_ot/none" bash "$c_ot/repo/deploy/vps-deploy.sh" --enforce-rls --yes 2>&1)"
+rc=$?
+
+BUILD_LINE="$(grep -E '^compose .* build$' "$c_ot/docker.log" | head -1)"
+UP_LINE="$(grep -E '^compose .* up -d$' "$c_ot/docker.log" | head -1)"
+
+case "$BUILD_LINE" in
+  *docker-compose.otel.yml*) ok "the image build names the observability overlay" ;;
+  *) no "the build does not include docker-compose.otel.yml: ${BUILD_LINE:-<no build call>}" ;;
+esac
+case "$UP_LINE" in
+  *docker-compose.otel.yml*) ok "the stack start names the observability overlay" ;;
+  *) no "the stack start does not include docker-compose.otel.yml: ${UP_LINE:-<no up call>}" ;;
+esac
+case "$BUILD_LINE" in
+  *deploy/docker-compose.vps.yml*) ok "the build keeps the VPS overlay too" ;;
+  *) no "the build lost deploy/docker-compose.vps.yml: ${BUILD_LINE:-<no build call>}" ;;
+esac
+
+# The port check must see the same files, and be told which services are
+# permitted to bind loopback — otherwise it either passes a model nobody runs
+# or fails on the observability ports it was never told about.
+# The port check is a script, not a docker call, so assert on the wiring that
+# feeds it: the same file set the deploy builds, plus a named loopback
+# exception. Without the first it validates a model nobody runs; without the
+# second it fails on the observability ports it was never told about.
+if grep -q 'ALLOWED_LOOPBACK_SERVICES="$OBS_SERVICES"' "$c_ot/repo/deploy/vps-deploy.sh" \
+   && grep -q 'check-compose-ports.sh "${COMPOSE_FILES\[@\]}"' "$c_ot/repo/deploy/vps-deploy.sh"; then
+  ok "the port check runs on the deploy's own file set, with a named loopback exception"
+else
+  no "the port check is not wired to the deploy's file set"
+fi
+
+# The exception must be narrow: the overlay publishes exactly three services on
+# loopback, and the deploy names exactly those.
+OBS_NAMES="$(printf '%s' "prometheus,jaeger,otel-collector" | tr ',' '\n')"
+OBS_IN_COMPOSE="$(grep -cE '^  (prometheus|jaeger|otel-collector):' "$REPO_ROOT/docker-compose.otel.yml")"
+if [[ "$OBS_IN_COMPOSE" -eq 3 ]]; then
+  ok "the overlay still defines the three observable services the deploy exempts"
+else
+  no "the overlay defines ${OBS_IN_COMPOSE} of the 3 services the deploy exempts"
+fi
+
 section "2. --enforce-rls cutover ordering, grant refresh, .env persistence & live probe"
 
 c4="$(new_sandbox)"
