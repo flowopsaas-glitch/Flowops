@@ -225,6 +225,48 @@ describe('PortIntelService — the daily ceiling', () => {
     expect(svc.creditsSpentToday()).toBe(0);
   });
 
+  it('counts a call that failed mid-pagination — it was still paid for', async () => {
+    // Page 1 succeeds, page 2 throws. Two calls, 100 credits, no reading. A
+    // budget that only counted completed readings would under-report the day's
+    // spend by exactly the failures — and failures are when it matters.
+    const p = fakeProvider({ inPort: 3 });
+    let page = 0;
+    p.fetchPortCalls = jest.fn(async (_q: { kind: string; page?: number }) => {
+      page++;
+      if (page === 1) {
+        return { list: [{ vesselKey: 'a' }, { vesselKey: 'b' }], total: 9, pages: 3, page: 1 };
+      }
+      throw new PortIntelError('NETWORK', 'socket hang up on page 2');
+    });
+    const svc = service({}, p);
+
+    await svc.congestionForPort(durban, { refresh: true });
+
+    expect(p.fetchPortCalls).toHaveBeenCalledTimes(2);
+    expect(svc.creditsSpentToday()).toBe(100);
+  });
+
+  it('deduplicates a vessel that appears on two pages', async () => {
+    // Pagination is not snapshot-consistent: a vessel that berths mid-walk shows
+    // up twice. The sample size IS the number the customer sees, so a duplicate
+    // inflates the reading rather than merely bloating a list.
+    const p = fakeProvider();
+    p.fetchPortCalls = jest.fn(async (q: { kind: string; page?: number }) => {
+      const shared = { vesselKey: 'IMO9999999' };
+      const list = (q.page ?? 1) === 1
+        ? [shared, { vesselKey: 'IMO1' }, { vesselKey: 'IMO2' }]
+        : [shared, { vesselKey: 'IMO3' }, { vesselKey: 'IMO4' }];
+      return { list, total: 6, pages: 2, page: q.page ?? 1 };
+    });
+    const svc = service({}, p);
+
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    // 6 records, 5 distinct vessels.
+    expect(reading.sampleSize).toBe(5);
+    expect(reading.vesselsInPort).toBe(5);
+  });
+
   it('tracks credits spent and resets on a new UTC day', async () => {
     const provider = fakeProvider();
     const svc = service({ PORT_INTEL_MAX_PAGES: '1' }, provider);

@@ -220,10 +220,11 @@ export class PortIntelService {
     }
 
     try {
-      const inPort = await this.fetchAllPages(port, 'in_port');
-      const expected = this.fetchExpected ? await this.fetchAllPages(port, 'expected') : null;
-      const calls = inPort.calls + (expected?.calls ?? 0);
-      this.recordSpend(calls, now);
+      // Spend is recorded PER CALL inside fetchAllPages, not once at the end:
+      // a page 2 that throws still cost 50 credits, and a budget that only
+      // counts completed readings under-spends by exactly the calls that failed.
+      const inPort = await this.fetchAllPages(port, 'in_port', now);
+      const expected = this.fetchExpected ? await this.fetchAllPages(port, 'expected', now) : null;
 
       const value = congestionFromInPort(port, inPort.list, expected ? expected.list : null, {
         source: this.provider.name,
@@ -243,20 +244,40 @@ export class PortIntelService {
     }
   }
 
-  private async fetchAllPages(port: PortRef, kind: 'in_port' | 'expected'): Promise<{ list: PortCall[]; calls: number }> {
-    const collected: PortCall[] = [];
+  private async fetchAllPages(
+    port: PortRef,
+    kind: 'in_port' | 'expected',
+    now: Date,
+  ): Promise<{ list: PortCall[]; calls: number }> {
+    const byVessel = new Map<string, PortCall>();
     let calls = 0;
     for (let page = 1; page <= this.maxPages; page++) {
-      const result = await this.provider.fetchPortCalls({ port, kind, page });
+      // Spend is recorded BEFORE the call, not after it. After the await is too
+      // late: a call that throws never reaches that line, so a provider that
+      // fails every request would report zero credits and blow the ceiling
+      // silently. (A test caught exactly that — the counter read 50 for two
+      // calls, one of which threw.)
+      this.recordSpend(1, now);
       calls++;
-      collected.push(...result.list);
+      const result = await this.provider.fetchPortCalls({ port, kind, page });
+
+      // DEDUPLICATED BY VESSEL. Provider pagination is not guaranteed to be
+      // snapshot-consistent — a vessel that berths mid-walk can appear on both
+      // page 1 and page 2. A duplicate is not a cosmetic issue here: the sample
+      // size IS the congestion figure, so double-counting one ship inflates the
+      // reading that a customer is shown.
+      for (const call of result.list) {
+        const key = call.vesselKey ?? `${call.name ?? 'unknown'}#${byVessel.size}`;
+        if (!byVessel.has(key)) byVessel.set(key, call);
+      }
+
       // Stop on the last page, on an empty page, or when the provider's own
       // total says we have everything. A pagination bug must not loop.
       if (result.list.length === 0) break;
       if (page >= result.pages) break;
-      if (collected.length >= result.total) break;
+      if (byVessel.size >= result.total) break;
     }
-    return { list: collected, calls };
+    return { list: [...byVessel.values()], calls };
   }
 
   private fresh(port: PortRef, now: Date): PortCongestion | null {
