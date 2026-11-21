@@ -294,6 +294,15 @@ correlation, and the OTLP/JSON envelope a collector parses.
 
 ## 7. Verifying the whole chain
 
+**Inbound traces are continued, not restarted.** Until 2026-11-21 the API's
+tracing interceptor opened a SERVER span without extracting the caller's
+`traceparent`, so every hop began a new root trace: the frontend's span and the
+API's span for one click were two unrelated traces, and `tracing.ts`'s comment
+about "honouring a decision made upstream" described a sampler that was never
+handed a parent. `TracingInterceptor` now calls
+`propagation.extract(...)` and starts the span under it — which is also what
+lets the rehearsal choose a trace id and then find it in Jaeger.
+
 The rehearsal runs all of this for you — and asks one question these snippets
 did not: **is the endpoint running at all?**
 
