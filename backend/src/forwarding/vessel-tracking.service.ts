@@ -293,9 +293,23 @@ export class VesselTrackingService {
   }
 
   /**
-   * Static-only variant, for callers that must not spend credits or wait on a
-   * provider (the 6-hourly sweep, when a feed is already the bottleneck).
-   * Same labelling, same nullable figure.
+   * The last known reading for a port, without touching the network.
+   *
+   * This is what a bulk sweep uses: the poller owns the provider, so a loop over
+   * a thousand shipment files reads the cache a thousand times for free. When
+   * there is no reading it returns a labelled static answer with
+   * `avgWaitDays: null` — which callers must handle, rather than assume zero.
+   */
+  peekPortCongestion(portCode: string): PortCongestion | null {
+    const port = this.portIntel.resolvePort(portCode);
+    if (!port) return null;
+    return this.toPortCongestion(this.portIntel.readCached(port));
+  }
+
+  /**
+   * Static-only variant, for a caller that explicitly wants the reference
+   * baseline (never a measurement). Kept because "what did we assume before we
+   * had data" is a legitimate question — asked deliberately, not by accident.
    */
   getStaticPortCongestion(portCode: string): PortCongestion | null {
     const port = this.portIntel.resolvePort(portCode);
@@ -476,16 +490,22 @@ export class VesselTrackingService {
       // across them is not.
       const criticalUpdates: Array<{ id: string; companyId: string; aiRiskScore: number; aiRiskNote: string }> = [];
       for (const file of departedFiles) {
-        // Static-only on purpose: this sweep runs over up to 1,000 files and
-        // must not spend a credit per file. The live, budgeted reading is
-        // refreshed by the port-intel poller and read from cache by the UI.
-        const congestion = this.getStaticPortCongestion(file.pod || '');
+        // CACHE-ONLY read, over up to 1,000 files. This must not spend a credit
+        // per file — but it must also not be a static table, or this sweep can
+        // never fire. (It did: `getStaticPortCongestion` always returns
+        // `avgWaitDays: null`, so the risk score would have stopped updating
+        // entirely while every test stayed green. The poller spends the credits;
+        // this reads what the poller measured.)
+        const congestion = this.peekPortCongestion(file.pod || '');
         if (congestion?.avgWaitDays != null && congestion.congestionLevel === 'CRITICAL' && file.eta) {
           criticalUpdates.push({
             id: file.id,
             companyId: file.companyId,
             aiRiskScore: Math.min(100, congestion.avgWaitDays * 8),
-            aiRiskNote: `Port ${congestion.portName} critically congested (${congestion.avgWaitDays}d avg wait, ${congestion.sampleSize} vessels, source: ${congestion.source}). Expect ${congestion.avgWaitDays} additional days beyond carrier ETA. Demurrage risk HIGH.`,
+            // Provenance in the note, because a risk score an operator acts on
+            // should say what moved it: a measured occupancy figure today, or a
+            // static baseline when no reading exists.
+            aiRiskNote: `Port ${congestion.portName} critically congested (${congestion.avgWaitDays}d, ${congestion.sampleSize} vessels, source: ${congestion.source}). Expect ${congestion.avgWaitDays} additional days beyond carrier ETA. Demurrage risk HIGH.`,
           });
         }
       }

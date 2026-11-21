@@ -136,6 +136,20 @@ describe('no invented port data — the static congestion figure cannot come bac
     expect(occurrences).toHaveLength(1);
   });
 
+  it('the risk sweep reads a reading, not the static baseline', () => {
+    // The regression this pins: pointing the 6-hourly sweep at the static
+    // reading made its CRITICAL branch unreachable — risk scores silently
+    // stopped updating and nothing failed. A static reading always has
+    // `avgWaitDays: null`, so a sweep that reads one can never fire.
+    const code = stripComments(read(VESSEL_TRACKING));
+    const sweep = methodBody(code, 'async monitorInTransitVessels()');
+    expect(sweep).toContain('peekPortCongestion');
+    expect(sweep).not.toContain('getStaticPortCongestion');
+    // And it must not spend a credit per file.
+    expect(sweep).not.toMatch(/getPortCongestion\(/);
+    expect(sweep).not.toContain('refresh: true');
+  });
+
   it('the read path cannot reach the network', () => {
     const src = read(PORT_INTEL_SERVICE);
     const body = methodBody(src, 'readCached(');
