@@ -259,6 +259,23 @@ services:
       # Get a free key at https://aisstream.io/authenticate. If unset, live
       # vessel tracking is simply disabled (platform runs normally).
       AISSTREAM_API_KEY: ${AISSTREAM_API_KEY:-}
+      # ── Port intelligence (Data Docked) ───────────────────────────────
+      # Port-call data: congestion, vessels in port, expected arrivals. Costs
+      # 50 credits per call, so it is cached and budget-capped inside
+      # PortIntelService — this key alone cannot spend, the cache is what
+      # decides when to ask. Empty = static fallback, labelled as such.
+      DATADOCKED_API_KEY: ${DATADOCKED_API_KEY:-}
+      DATADOCKED_BASE_URL: ${DATADOCKED_BASE_URL:-https://datadocked.com/api/vessels_operations}
+      # A page a user can load must never reach the network: these bound the
+      # spend. Only the poller and an explicit ?refresh=true call the provider.
+      # 360 min = a reading stays current for 6 hours; 12 calls/day = 600
+      # credits/day at 50 credits a call, i.e. half a Deckhand plan (6,000
+      # credits/€80) even if every sweep runs to the ceiling.
+      PORT_INTEL_CACHE_MINUTES: ${PORT_INTEL_CACHE_MINUTES:-360}
+      PORT_INTEL_DAILY_CALL_BUDGET: ${PORT_INTEL_DAILY_CALL_BUDGET:-12}
+      # SECOND QUESTION = SECOND 50 CREDITS. Off, so `expectedArrivals` is null
+      # ("we did not ask") rather than 0 ("no ships are coming").
+      PORT_INTEL_FETCH_EXPECTED: ${PORT_INTEL_FETCH_EXPECTED:-false}
 
       # ── Driver web-push (VAPID) ───────────────────────────────────────
       # Generate once: npx web-push generate-vapid-keys  (or any P-256 keypair,

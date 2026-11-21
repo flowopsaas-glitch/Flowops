@@ -1,0 +1,323 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { PortIntelService } from './port-intel.service';
+import { PortIntelError, PortRef, TRACKED_PORTS } from './port-intel.port';
+import { DataDockedProvider } from './datadocked.provider';
+
+/**
+ * The cache, the budget, and the read path.
+ *
+ * The property under test throughout is the same one: **a number the platform
+ * shows must be one it measured, or the platform must say it did not.** Every
+ * case below is a way that property has been broken in this codebase before —
+ * a static table presented as live, a failure retried into a zero, a missing
+ * value rendering as "no congestion".
+ */
+
+const durban = TRACKED_PORTS.find((p) => p.code === 'ZADUR') as PortRef;
+
+const configOf = (env: Record<string, string> = {}) => ({
+  get: (key: string): any => env[key],
+});
+
+/** A provider stand-in that records every call, so "did not call" is assertable. */
+function fakeProvider(opts: { configured?: boolean; inPort?: number; expected?: number } = {}) {
+  const calls: Array<{ kind: string; page: number }> = [];
+  const stub = {
+    calls,
+    throwOn: null as PortIntelError | null,
+    name: 'datadocked',
+    creditsPerCall: 50,
+    isConfigured: () => opts.configured !== false,
+    fetchPortCalls: jest.fn(async (q: { kind: string; page?: number }) => {
+      calls.push({ kind: q.kind, page: q.page ?? 1 });
+      if (stub.throwOn) throw stub.throwOn;
+      const n = q.kind === 'in_port' ? (opts.inPort ?? 12) : (opts.expected ?? 3);
+      return { list: Array.from({ length: n }, () => ({})), total: n, pages: 1, page: 1 };
+    }),
+  };
+  return stub;
+}
+
+const service = (env: Record<string, string> = {}, provider = fakeProvider()) =>
+  new PortIntelService(configOf(env) as any, provider as unknown as DataDockedProvider);
+
+describe('PortIntelService — no key configured', () => {
+  it('answers from the labelled static fallback and never calls the provider', async () => {
+    const provider = fakeProvider({ configured: false });
+    const svc = service({}, provider);
+
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(provider.fetchPortCalls).not.toHaveBeenCalled();
+    expect(reading.source).toBe('static');
+    // The old table's figure survives as a clearly-labelled baseline…
+    expect(reading.staticBaselineDays).toBe(3);
+    // …and never as the measurement.
+    expect(reading.avgWaitDays).toBeNull();
+    expect(reading.sampleSize).toBe(0);
+    expect(reading.unknownReason).toContain('no provider key');
+  });
+});
+
+describe('PortIntelService — a working provider', () => {
+  it('reports a measured reading with provenance, sample size and fetch time', async () => {
+    const now = new Date('2026-11-21T12:00:00Z');
+    const svc = service({}, fakeProvider({ inPort: 12 }));
+    const reading = await svc.congestionForPort(durban, { refresh: true, now });
+
+    expect(reading.source).toBe('datadocked');
+    expect(reading.vesselsInPort).toBe(12);
+    expect(reading.sampleSize).toBe(12);
+    expect(reading.fetchedAt).toEqual(now);
+    expect(typeof reading.avgWaitDays).toBe('number');
+  });
+
+  it('does not ask the inbound question unless asked to (it doubles the cost)', async () => {
+    const provider = fakeProvider();
+    const svc = service({}, provider);
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(provider.calls.map((c) => c.kind)).toEqual(['in_port']);
+    // Null, not 0: we never asked, so we do not know.
+    expect(reading.expectedArrivals).toBeNull();
+  });
+
+  it('asks for inbound vessels when the flag is on', async () => {
+    const provider = fakeProvider({ inPort: 9, expected: 4 });
+    const svc = service({ PORT_INTEL_FETCH_EXPECTED: 'true' }, provider);
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(provider.calls.map((c) => c.kind)).toEqual(['in_port', 'expected']);
+    expect(reading.expectedArrivals).toBe(4);
+  });
+});
+
+describe('PortIntelService — a page load cannot spend a credit', () => {
+  it('readCached never calls the provider, even with no reading at all', () => {
+    const provider = fakeProvider();
+    const svc = service({}, provider);
+
+    const reading = svc.readCached(durban, new Date('2026-11-21T12:00:00Z'));
+
+    expect(provider.fetchPortCalls).not.toHaveBeenCalled();
+    expect(reading.source).toBe('static');
+    expect(reading.avgWaitDays).toBeNull();
+    expect(reading.unknownReason).toContain('poller has not refreshed');
+  });
+
+  it('congestionForAll is synchronous and pure', () => {
+    const provider = fakeProvider();
+    const svc = service({}, provider);
+
+    const readings = svc.congestionForAll();
+
+    expect(Array.isArray(readings)).toBe(true);
+    expect(readings).toHaveLength(TRACKED_PORTS.length);
+    expect(provider.fetchPortCalls).not.toHaveBeenCalled();
+  });
+
+  it('a fresh cache hit is served without a network call', async () => {
+    const provider = fakeProvider();
+    const svc = service({}, provider);
+    const now = new Date('2026-11-21T12:00:00Z');
+
+    await svc.congestionForPort(durban, { refresh: true, now });
+    const callsAfterFetch = provider.calls.length;
+    await svc.congestionForPort(durban, { now });
+
+    expect(provider.calls.length).toBe(callsAfterFetch);
+  });
+
+  it('serves a reading past its TTL as stale, and says how old it is', async () => {
+    const provider = fakeProvider();
+    const svc = service({ PORT_INTEL_CACHE_MINUTES: '60' }, provider);
+    const fetchedAt = new Date('2026-11-21T06:00:00Z');
+
+    const fresh = await svc.congestionForPort(durban, { refresh: true, now: fetchedAt });
+    expect(fresh.avgWaitDays).not.toBeNull();
+
+    // 7 hours later: still what we know, but no longer presented as current.
+    const stale = svc.readCached(durban, new Date('2026-11-21T13:00:00Z'));
+    expect(stale.vesselsInPort).toBe(fresh.vesselsInPort);
+    expect(stale.unknownReason).toContain('420 min old');
+
+    // Within the TTL it is served without a caveat.
+    const stillFresh = svc.readCached(durban, new Date('2026-11-21T06:30:00Z'));
+    expect(stillFresh.unknownReason).toBeUndefined();
+  });
+
+  it('the service source contains no scheduler — the poller is the only spender', () => {
+    // Structural assertion: if someone adds @Cron to the service, reads and
+    // spends share an object again and the argument above stops holding.
+    const src = readFileSync(join(__dirname, 'port-intel.service.ts'), 'utf8');
+    expect(src).not.toContain('@Cron');
+    expect(src).not.toContain('@nestjs/schedule');
+  });
+});
+
+describe('PortIntelService — failure degrades, never invents', () => {
+  it('a provider error becomes the labelled fallback naming the error class', async () => {
+    const provider = fakeProvider();
+    provider.throwOn = new PortIntelError('RATE_LIMITED', 'provider rate limit hit (HTTP 429)', 429);
+    const svc = service({}, provider);
+
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(reading.source).toBe('static');
+    expect(reading.avgWaitDays).toBeNull();
+    expect(reading.unknownReason).toContain('RATE_LIMITED');
+  });
+
+  it('after a good reading, a later failure serves the last known reading and says it is stale', async () => {
+    const provider = fakeProvider({ inPort: 10 });
+    const svc = service({}, provider);
+    const good = await svc.congestionForPort(durban, { refresh: true, now: new Date('2026-11-21T10:00:00Z') });
+
+    provider.throwOn = new PortIntelError('NETWORK', 'socket hang up');
+    const stale = await svc.congestionForPort(durban, { refresh: true, now: new Date('2026-11-21T11:00:00Z') });
+
+    expect(stale.vesselsInPort).toBe(good.vesselsInPort);
+    expect(stale.unknownReason).toContain('socket hang up');
+  });
+
+  it('reports UNKNOWN, not zero, when the provider returns nothing at all', async () => {
+    const svc = service({}, fakeProvider({ inPort: 0 }));
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(reading.avgWaitDays).toBeNull();
+    expect(reading.level).toBe('UNKNOWN');
+    expect(reading.sampleSize).toBe(0);
+  });
+});
+
+describe('PortIntelService — the daily ceiling', () => {
+  it('stops calling the provider once the day’s budget is spent', async () => {
+    const provider = fakeProvider({ inPort: 6 });
+    // Budget of 1 call = 50 credits, while one reading costs up to maxPages calls.
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '1', PORT_INTEL_MAX_PAGES: '1' }, provider);
+
+    await svc.congestionForPort(TRACKED_PORTS[0], { refresh: true });
+    const afterFirst = provider.calls.length;
+    expect(afterFirst).toBe(1);
+
+    await svc.congestionForPort(TRACKED_PORTS[1], { refresh: true });
+    expect(provider.calls.length).toBe(afterFirst);
+
+    const fallback = await svc.congestionForPort(TRACKED_PORTS[1], { refresh: true });
+    expect(fallback.source).toBe('static');
+    expect(fallback.unknownReason).toContain('budget');
+  });
+
+  it('refuses a reading that would overspend the ceiling, instead of exceeding it', async () => {
+    // One reading here costs maxPages (2) × 50 = 100 credits, but the day allows
+    // only one call (50). A budget that checks "have we spent anything?" rather
+    // than "can we afford this reading?" overspends by exactly the difference —
+    // and the ceiling stops being a ceiling.
+    const provider = fakeProvider();
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '1', PORT_INTEL_MAX_PAGES: '2' }, provider);
+
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(provider.calls).toHaveLength(0);
+    expect(reading.source).toBe('static');
+    expect(reading.unknownReason).toContain('budget');
+    expect(svc.creditsSpentToday()).toBe(0);
+  });
+
+  it('tracks credits spent and resets on a new UTC day', async () => {
+    const provider = fakeProvider();
+    const svc = service({ PORT_INTEL_MAX_PAGES: '1' }, provider);
+    const day1 = new Date('2026-11-21T23:00:00Z');
+
+    await svc.congestionForPort(durban, { refresh: true, now: day1 });
+    expect(svc.creditsSpentToday(day1)).toBe(50);
+    expect(svc.creditsSpentToday(new Date('2026-11-22T01:00:00Z'))).toBe(0);
+  });
+
+  it('refreshAll spends the budget on the STALEST port first, so no port is starved', async () => {
+    // Budget for exactly one reading per day. Without stalest-first ordering the
+    // array order decides every day, and the same port is always the loser.
+    const provider = fakeProvider({ inPort: 7 });
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '1', PORT_INTEL_MAX_PAGES: '1' }, provider);
+
+    const first = await svc.refreshAll({ refresh: true, now: new Date('2026-11-21T06:00:00Z') });
+    const measuredFirst = first.filter((r) => r.source === 'datadocked').map((r) => r.port.code);
+    expect(measuredFirst).toEqual([TRACKED_PORTS[0].code]);
+
+    // A second sweep on the same day has no budget left; that is the ceiling
+    // working, and the port list is still complete.
+    const sameDay = await svc.refreshAll({ refresh: true, now: new Date('2026-11-21T12:00:00Z') });
+    expect(provider.calls.length).toBe(1);
+    expect(sameDay).toHaveLength(TRACKED_PORTS.length);
+
+    // Next day, the port that already has a reading is the freshest one, so
+    // today's single reading goes to somebody else. Repeat until every port has
+    // been measured at least once — that is what "not starved" means.
+    const measuredAcrossDays: string[] = [...measuredFirst];
+    for (let day = 1; day <= TRACKED_PORTS.length; day++) {
+      const readings = await svc.refreshAll({
+        refresh: true,
+        now: new Date(`2026-11-${21 + day}T06:00:00Z`),
+      });
+      measuredAcrossDays.push(
+        ...readings.filter((r) => r.source === 'datadocked' && !measuredAcrossDays.includes(r.port.code)).map((r) => r.port.code),
+      );
+    }
+    expect(measuredAcrossDays.sort()).toEqual(TRACKED_PORTS.map((p) => p.code).sort());
+  });
+
+  it('returns ports in the caller’s order even when the refresh order differed', async () => {
+    // refreshAll sorts by staleness internally. Returning that order would make
+    // the port list reshuffle on every refresh — a UI that jumps is a UI nobody
+    // trusts, and a snapshot test that only ever runs on a cold cache misses it.
+    const svc = service({});
+    const t0 = new Date('2026-11-21T06:00:00Z');
+
+    // Give the FIRST port a reading, which makes it the freshest — and therefore
+    // sorts it LAST in the next sweep.
+    await svc.congestionForPort(TRACKED_PORTS[0], { refresh: true, now: t0 });
+    const readings = await svc.refreshAll({ now: new Date('2026-11-21T07:00:00Z') });
+
+    expect(readings.map((r) => r.port.code)).toEqual(TRACKED_PORTS.map((p) => p.code));
+  });
+
+  it('returns every tracked port every time, measured or not', async () => {
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '1', PORT_INTEL_MAX_PAGES: '1' });
+    const readings = await svc.refreshAll({ refresh: true });
+
+    // A dropped row reads as "no congestion at that port"; a labelled row does not.
+    expect(readings.map((r) => r.port.code)).toEqual(TRACKED_PORTS.map((p) => p.code));
+    for (const r of readings) {
+      expect(r.source).toBeDefined();
+      expect(r.fetchedAt).toBeInstanceOf(Date);
+    }
+  });
+});
+
+describe('PortIntelService — port resolution', () => {
+  const svc = service({});
+
+  it('resolves a UN/LOCODE', () => {
+    expect(svc.resolvePort('ZADUR')?.name).toBe('Durban');
+  });
+
+  it('resolves a lowercase name fragment', () => {
+    expect(svc.resolvePort('durban')?.code).toBe('ZADUR');
+  });
+
+  it('resolves a legacy port it no longer polls, so it still gets a labelled answer', () => {
+    const port = svc.resolvePort('KEMBA');
+    expect(port?.name).toBe('Mombasa');
+    expect(svc.staticReading(port!, 'not polled').staticBaselineDays).toBe(5);
+  });
+
+  it('refuses to guess at a string too short to be a port', () => {
+    expect(svc.resolvePort('')).toBeNull();
+    expect(svc.resolvePort('po')).toBeNull();
+  });
+
+  it('returns null for something it genuinely does not know', () => {
+    expect(svc.resolvePort('ZZZZZ')).toBeNull();
+  });
+});

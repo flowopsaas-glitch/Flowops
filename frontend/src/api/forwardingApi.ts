@@ -299,7 +299,25 @@ export interface VesselTracking {
   predictedEta: string | null;
   etaDifferenceDays: number | null;
   vesselPosition: VesselPosition | null;
-  portCongestion: { portName: string; country: string; avgWaitDays: number; congestionLevel: string } | null;
+  /**
+   * Port congestion at the discharge port, with its provenance.
+   *
+   * `avgWaitDays` is null whenever nothing measured it — a static baseline is
+   * never promoted into this field. The UI must render the absence, not a 0:
+   * "no live figure" is a fact a forwarder can act on, "0 day wait" is not.
+   */
+  portCongestion: {
+    portCode: string;
+    portName: string;
+    country: string;
+    avgWaitDays: number | null;
+    sampleSize: number;
+    congestionLevel: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | "UNKNOWN";
+    /** 'datadocked' for a live reading, 'static' for the labelled fallback. */
+    source: string;
+    lastUpdated: string;
+    unknownReason?: string;
+  } | null;
   distanceRemainingNm: number | null;
   percentComplete: number;
   daysAtSea: number;

@@ -937,9 +937,35 @@ function VesselTrackingPanel({ fileId, file, onChange }: { fileId: string; file:
       ) : (
         <p className="text-xs text-white/40">
           {q === "NO_MMSI" && "Enter the vessel MMSI above to start live position tracking."}
-          {q === "FEED_OFF" && "Live AIS feed is not configured on this server (set AISSTREAM_API_KEY). ETA still uses port-congestion estimates."}
+          {q === "FEED_OFF" && "Live AIS feed is not configured on this server (set AISSTREAM_API_KEY). ETA falls back to the carrier's schedule plus any port wait we can actually measure."}
           {q === "AWAITING" && "Live tracking is on — waiting for the vessel's first AIS position report (can take a few minutes, or longer mid-ocean)."}
         </p>
+      )}
+
+      {/* Port congestion at the discharge port. The figure is only shown when
+          something measured it; otherwise the panel says so in words, because a
+          blank where a number belongs reads as zero. */}
+      {track?.portCongestion && (
+        <div className="mt-3 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2">
+          <div className="flex items-center gap-2 flex-wrap text-[11px]">
+            <span className="font-bold text-white/70">{track.portCongestion.portName}</span>
+            {track.portCongestion.avgWaitDays != null ? (
+              <span className="text-white/55">
+                {track.portCongestion.avgWaitDays}d indicative wait · {track.portCongestion.congestionLevel.toLowerCase()} congestion
+              </span>
+            ) : (
+              <span className="text-white/40">no live congestion figure</span>
+            )}
+            <span className="rounded-full border border-white/10 px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-white/40">
+              {track.portCongestion.source === "static" ? "reference only" : track.portCongestion.source}
+            </span>
+          </div>
+          <p className="mt-1 text-[10px] text-white/35">
+            {track.portCongestion.avgWaitDays != null
+              ? `From ${track.portCongestion.sampleSize} vessels in port · fetched ${new Date(track.portCongestion.lastUpdated).toLocaleString("en-ZA")}`
+              : track.portCongestion.unknownReason ?? "No reading available for this port."}
+          </p>
+        </div>
       )}
 
       {/* Honest alerts from the backend */}

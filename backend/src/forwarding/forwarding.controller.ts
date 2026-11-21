@@ -233,7 +233,10 @@ export class ForwardingController {
   }
 
   @Get('ports/congestion')
-  @ApiOperation({ summary: 'Port congestion levels for all major African + Asian ports' })
+  @ApiOperation({
+    summary:
+      'Port congestion for tracked ports. Every reading carries `source` (datadocked|static), `fetchedAt` and `sampleSize`; `avgWaitDays` is null when nothing measured it.',
+  })
   portCongestion() {
     return this.vessel.getAllPortCongestion();
   }
