@@ -120,6 +120,134 @@ request_id_of() {
     | tr -d '\r' | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1
 }
 
+# The API's own words about its tracing decision, or empty.
+#
+# Three defects this replaces, all visible in one host run:
+#   * `grep -o 'Tracing off.*'` matched to END OF LINE inside a JSON log record,
+#     so the citation printed as `Tracing off (…)…is not set)"}` — a quote with
+#     the record's closing punctuation stuck to it;
+#   * `grep -m1` stops reading, `$COMPOSE logs` exits 141 (SIGPIPE), and under
+#     `set -uo pipefail` the `||` branch fired even though the grep had matched —
+#     the drill cited a line it had just found and labelled it "no Tracing line
+#     found in the api log";
+#   * it quoted as if it were the whole line.
+# Now: the last matching LINE (not a substring), `msg` unwrapped from the JSON
+# envelope when it is one, control characters stripped because this text goes
+# straight to a terminal, and an empty answer stays empty so the caller can
+# decide what absence means.
+# Does the running api process have an OTLP endpoint at all?
+#
+# The single most likely cause of an empty Jaeger is not a broken pipeline: it
+# is that the container was created by a compose invocation WITHOUT the
+# observability overlay, so OTEL_EXPORTER_OTLP_ENDPOINT is empty and the SDK
+# never starts. §1.10 can ask the process this question directly instead of
+# only quoting a log line it may no longer have.
+api_otel_endpoint() {
+  $COMPOSE exec -T api printenv OTEL_EXPORTER_OTLP_ENDPOINT 2>/dev/null | tr -d '\r\n'
+}
+
+# How long ago the newest flowops-api trace started, in words.
+newest_report_trace_age() {
+  local started
+  started="$(curl -fsS --max-time 10 \
+               "$JAEGER_URL/api/traces?service=flowops-api&limit=5" 2>/dev/null \
+             | grep -o '"startTime":[0-9]*' | cut -d: -f2 | sort -n | tail -1)"
+  if [ -z "$started" ]; then
+    printf 'no trace at all was readable'
+  else
+    printf '%ss' "$(( $(date +%s) - started / 1000000 ))"
+  fi
+}
+
+# How many flowops-api traces started at or after $2 (epoch seconds), read from
+# Jaeger's OWN `startTime` field.
+#
+# The query string's `start=` parameter looks like it does this, and the host
+# run showed why we cannot rely on that alone: the drill reported "2 traces from
+# this run" for a request made seconds earlier. Counting the timestamps we got
+# back is the difference between asking a question and accepting an answer.
+count_traces_since() {
+  local since="$1" body
+  body="$(curl -fsS --max-time 10 \
+            "$JAEGER_URL/api/traces?service=flowops-api&limit=20&start=$(( since * 1000000 ))" 2>/dev/null)"
+  printf '%s' "$body" | grep -o '"startTime":[0-9]*' \
+    | cut -d: -f2 \
+    | awk -v since="$(( since * 1000000 ))" '$1 >= since' \
+    | wc -l | tr -d ' '
+}
+
+# The newest flowops-api trace Jaeger is holding: `traceID` and `startTime`, so
+# the operator can see WHAT it was and WHEN.
+#
+# The host run before this displayed the fingerprint of an older drill:
+# `Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)"}` — a line this build
+# can no longer print, because the JSON unwrapping and the SIGPIPE fix are both
+# newer than that container. A stale line presented as current evidence is worse
+# than no line: it sends the operator to the wrong layer with confidence. Now
+# the id and start time are shown, and the age is stated when the log window has
+# rotated the boot line away.
+newest_report_trace() {
+  local body tid started
+  body="$(curl -fsS --max-time 10 \
+            "$JAEGER_URL/api/traces?service=flowops-api&limit=5&start=$(( rid_ts * 1000000 ))" 2>/dev/null)"
+  tid="$(printf '%s' "$body" | grep -o '"traceID":"[0-9a-f]*"' | head -1 | cut -d'"' -f4)"
+  started="$(printf '%s' "$body" | grep -o '"startTime":[0-9]*' | head -1 | cut -d: -f2)"
+  if [ -z "$tid" ]; then
+    printf 'none readable from the Jaeger query API'
+  elif [ -n "$started" ]; then
+    # µs since epoch, from Jaeger's own record — not from our clock.
+    printf '%s (started %s, %ss before this check)' "$tid" \
+      "$(date -u -d "@$((started / 1000000))" '+%H:%M:%SZ' 2>/dev/null || echo unknown)" \
+      "$(( ($(date +%s) - started / 1000000) ))"
+  else
+    printf '%s' "$tid"
+  fi
+}
+
+# Everything worth knowing when nothing reached Jaeger: the process's endpoint,
+# the boot decision, and the deploy command that empties the endpoint.
+#
+# Shared by both branches so the two cannot drift — the first version of this
+# printed the endpoint in one branch and the deploy cause in the other, and the
+# host run landed in the branch that had neither.
+cite_export_failure() {
+  bad "    OTEL_EXPORTER_OTLP_ENDPOINT=[$(api_otel_endpoint)]"
+  bad "  and what it decided at boot:"
+  cite_tracing_boot
+  bad "  it needs OTEL_EXPORTER_OTLP_ENDPOINT, which only comes from docker-compose.otel.yml"
+  bad "  (a deploy run without that file recreates api with the endpoint EMPTY, which is"
+  bad "  why ./deploy/vps-deploy.sh now includes the overlay in every compose command)"
+}
+
+# Print the boot decision, or say plainly that the log has none and say what to
+# do about it. A boot line is written once; a container older than the log
+# window has rotated it away, and `--since 30m` then truthfully finds nothing.
+cite_tracing_boot() {
+  local boot
+  boot="$(tracing_boot_line)"
+  if [ -n "$boot" ]; then
+    info "  ${boot}"
+  else
+    info "  no 'Tracing ON/off' line in the api log for the last 30 minutes."
+    info "  The API writes it once, at boot: a container started earlier has rotated"
+    info "  it out. Restart it and read the first line, or ask the process directly:"
+    info "    $COMPOSE exec -T api printenv OTEL_EXPORTER_OTLP_ENDPOINT"
+  fi
+}
+
+tracing_boot_line() {
+  local raw line
+  raw="$($COMPOSE logs api --since 30m 2>/dev/null | grep -F 'Tracing ' | tail -1 || true)"
+  [ -n "$raw" ] || return 0
+  # The record is JSON; take msg (or the bare text if it was not JSON), then
+  # remove the envelope's punctuation and anything a terminal could execute.
+  line="$(printf '%s' "$raw" \
+    | sed -n 's/.*"msg":"\([^"]*\)".*/\1/p;t;s/.*\(Tracing .*\)/\1/p' \
+    | tr -d '\000-\037\177' \
+    | sed 's/[",}[:space:]]*$//')"
+  printf '%s\n' "$line"
+}
+
 # The api's log line for one request id, or empty after LOG_WAIT seconds.
 wait_for_log_line() {
   local want="$1" deadline line=""
@@ -921,18 +1049,18 @@ step_observability() {
         # run's request? If yes, the API ignored our traceparent and minted its
         # own — a propagation problem, not a pipeline problem, and worth saying
         # so rather than failing with the wrong cause.
-        recent="$(curl -fsS --max-time 10 \
-                    "$JAEGER_URL/api/traces?service=flowops-api&limit=5&start=$(( rid_ts * 1000000 ))" 2>/dev/null \
-                  | grep -o '"traceID"' | wc -l | tr -d ' ')"
+        recent="$(count_traces_since "$rid_ts")"
         if [ "${recent:-0}" -gt 0 ]; then
           warn "Jaeger has ${recent} flowops-api trace(s) from this run, but not the trace id we sent"
+          warn "  newest of them: $(newest_report_trace)"
           warn "  the API did not continue our W3C traceparent — a propagation gap, not a broken pipeline"
         else
           bad "no trace in Jaeger for this run after ${TRACE_WAIT}s (trace ${trace_id})"
+          bad "  newest flowops-api trace started $(newest_report_trace_age) before this check"
           bad "  the request was made with a sampled traceparent. Either the API is not exporting (its"
           bad "  traces pipeline goes to jaeger:4317, via the collector at otel-collector:4318) or it is"
-          bad "  not tracing at all. The API states its decision at boot:"
-          info "  $($COMPOSE logs api 2>/dev/null | grep -m1 -o 'Tracing \(ON\).*\|Tracing off.*' || echo 'no Tracing line found in the api log')"
+          bad "  not tracing at all. What the running process says:"
+          cite_export_failure
           obs_state api otel-collector jaeger
           failed=1
         fi
@@ -946,9 +1074,7 @@ step_observability() {
       deadline=$(( $(date +%s) + TRACE_WAIT ))
       recent=0
       while :; do
-        recent="$(curl -fsS --max-time 10 \
-                    "$JAEGER_URL/api/traces?service=flowops-api&limit=5&start=$(( rid_ts * 1000000 ))" 2>/dev/null \
-                  | grep -o '"traceID"' | wc -l | tr -d ' ')"
+        recent="$(count_traces_since "$rid_ts")"
         [ "${recent:-0}" -gt 0 ] && break
         [ "$(date +%s)" -ge "$deadline" ] && break
         sleep 2
@@ -957,9 +1083,8 @@ step_observability() {
         ok "Jaeger has ${recent} flowops-api trace(s) started after this run's request"
       else
         bad "no flowops-api trace in Jaeger that started after this run (waited ${TRACE_WAIT}s)"
-        bad "  the API logs its tracing decision once at boot; this is what it said:"
-        info "  $($COMPOSE logs api 2>/dev/null | grep -m1 -o 'Tracing \(ON\).*\|Tracing off.*' || echo 'no Tracing line found in the api log')"
-        bad "  it needs OTEL_EXPORTER_OTLP_ENDPOINT, which only comes from docker-compose.otel.yml"
+        bad "  the API logs its tracing decision once at boot. First, is it even configured?"
+        cite_export_failure
         obs_state api otel-collector
         failed=1
       fi

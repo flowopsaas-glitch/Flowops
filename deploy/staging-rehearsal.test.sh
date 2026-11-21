@@ -248,6 +248,9 @@ case "\$*" in
   "compose version"*) exit 0 ;;
 esac
 case "\$*" in
+  *printenv*OTEL_EXPORTER_OTLP_ENDPOINT*)
+    [ -f "$d/otel-endpoint-unset" ] || printf 'http://otel-collector:4318\n'
+    exit 0 ;;
   *pg_isready*) exit 0 ;;
   *_prisma_migrations*) printf '2\n'; exit 0 ;;
   *metrics*) printf '# HELP flowops_up\nflowops_up 1\n'; exit 0 ;;
@@ -286,7 +289,8 @@ case "\$*" in
     [ -f "$d/id-rewritten" ] && rid='rid-rewritten'
     # The boot line is independent of the request lines: a process that decided
     # not to trace still logs that decision, once, at startup.
-    [ -f "$d/tracing-off" ] && printf '{\"msg\":\"Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)\",\"level\":30}\n'
+    [ -f "$d/tracing-off" ] && [ ! -f "$d/no-boot-line" ] \
+      && printf '{"level":30,"time":1763722345,"pid":1,"msg":"Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)","context":"Bootstrap"}\n'
     if [ -f "$d/no-trace-id" ]; then
       printf '{"req":{"id":"%s","method":"GET","url":"/api/v1/public/tools/rates"},"res":{"statusCode":200}}\n' "\$rid"
     else
@@ -381,10 +385,22 @@ case "\$*" in
     fi
     printf '{"data":[{"traceID":"x","spans":[{"spanID":"a"},{"spanID":"b"}]}]}'
     exit 0 ;;
-  # The time-bounded query: any flowops-api trace started after this run.
+  # The time-bounded query: flowops-api traces, each with the startTime Jaeger
+  # really returns. $d/trace-stale models the thing that fooled a host run — a
+  # trace store that holds only OLD traces, which the query will happily return
+  # because `start=` is a request, not a guarantee.
   */api/traces\?*)
-    if [ -f "$d/jaeger-empty" ] || [ -f "$d/trace-missing" ]; then printf '{"data":[]}'
-    else printf '{"data":[{"traceID":"abc"},{"traceID":"def"}]}'; fi
+    since="\$(printf '%s' "\$*" | grep -o 'start=[0-9]*' | head -1 | cut -d= -f2)"
+    [ -n "\$since" ] || since=0
+    if [ -f "$d/jaeger-empty" ] || [ -f "$d/trace-missing" ] || [ -f "$d/trace-stale" ]; then
+      # Enough trace-shaped JSON that a "count the traceIDs" check would pass;
+      # their startTime is an hour before the request.
+      old="\$(( since / 1000000 - 3600 ))"
+      printf '{"data":[{"traceID":"old1","startTime":%s},{"traceID":"old2","startTime":%s}]}' "\$((old * 1000000))" "\$(((old + 1) * 1000000))"
+      exit 0
+    fi
+    now="\$(date +%s)"
+    printf '{"data":[{"traceID":"abc","startTime":%s},{"traceID":"def","startTime":%s}]}' "\$((now * 1000000))" "\$((now * 1000000))"
     exit 0 ;;
   *api/services*)
     if [ -f "$d/jaeger-down" ]; then
@@ -707,6 +723,81 @@ assert_contains "$OUT" "searching for the returned one" "the fallback is stated"
 
 # The three ways "absent from api logs" happens, told apart by evidence rather
 # than by a guess. Without this the operator gets a verdict and picks a file.
+section "§1.10 quotes the boot decision correctly, or says it has none"
+
+# The host run printed:
+#   Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)"}
+#   no Tracing line found in the api log
+# Both wrong, from ONE command: `grep -o 'Tracing off.*'` ran to end-of-record
+# (so the citation kept the JSON's closing punctuation) and `grep -m1` closed
+# the pipe early, so `$COMPOSE logs` exited 141 and, under `pipefail`, the `||`
+# fallback fired on a line that had matched. The evidence contradicted itself
+# and named a cause it had not established.
+
+# (a) absent boot line -> says so, and names the endpoint instead of guessing
+D="$(new_sandbox)"; touch "$D/trace-missing" "$D/no-trace-id" "$D/no-boot-line"
+REHEARSAL_TRACE_WAIT=2 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "a run with no traces and no boot line still fails"
+assert_contains "$OUT" "no 'Tracing ON/off' line in the api log for the last 30 minutes" \
+  "the absence is stated as an absence"
+assert_not_contains "$OUT" "no Tracing line found in the api log" \
+  "the old self-contradicting placeholder is gone"
+assert_contains "$OUT" "OTEL_EXPORTER_OTLP_ENDPOINT=[http://otel-collector:4318]" \
+  "the running process is asked directly, not inferred from a log line"
+assert_contains "$OUT" "Restart it and read the first line" "a boot line is a thing you can go and get"
+
+# (b) a boot line that says the endpoint is missing -> cited as the cause
+D="$(new_sandbox)"; touch "$D/trace-missing" "$D/no-trace-id" "$D/tracing-off" "$D/otel-endpoint-unset"
+REHEARSAL_TRACE_WAIT=2 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "tracing switched off at boot fails the trace check"
+assert_contains "$OUT" "Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)" "the API's own sentence is quoted"
+# The record's JSON punctuation, the level, the pid and the context must not
+# travel with the quote — this is terminal output, not a JSON dump.
+assert_not_contains "$OUT" '"context":"Bootstrap"' "the quote is the decision, not the whole record"
+assert_not_contains "$OUT" 'is not set)"}' "no trailing record punctuation in the citation"
+assert_contains "$OUT" "OTEL_EXPORTER_OTLP_ENDPOINT=[]" "an empty endpoint in the process is shown as empty"
+CASE_OUT="$OUT"
+
+# (c) an early reader must not turn a match into "not found" (SIGPIPE + pipefail)
+#
+# The host bug was `$COMPOSE logs | grep -m1 … || echo "not found"` under
+# `pipefail`: grep stops after the match, the producer dies of SIGPIPE (141), and
+# the `||` branch fires on a line that had already matched. The evidence said
+# both "Tracing off (…)" and "no Tracing line found", in one breath.
+#
+# Modelled here rather than in the docker stub because the property is about the
+# shell, not about docker: a producer larger than the pipe buffer, read by
+# `grep -m1`, through a frame that must strip the JSON envelope — with the same
+# helper the drill uses, run in the same shell options set (set -uo pipefail).
+# $d/big-boot: the boot line first, then ~200KB, so the reader is always early.
+BIG="$TMPROOT/bigboot.log"
+{
+  printf '{"level":30,"pid":1,"msg":"Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)","context":"Bootstrap"}\n'
+  i=0; while [ "$i" -lt 2500 ]; do
+    printf '{"level":30,"pid":1,"req":{"id":"noise-%s","method":"GET","url":"/api/v1/waybills"},"res":{"statusCode":200},"msg":"request completed"}\n' "$i"
+    i=$((i + 1))
+  done
+} >"$BIG"
+BIG_BYTES="$(wc -c <"$BIG" | tr -d ' ')"
+CITED="$(set -uo pipefail;   cat "$BIG" | grep -F 'Tracing ' | tail -1 || true)"
+CITED_LINE="$(printf '%s' "$CITED" | sed -n 's/.*"msg":"\([^"]*\)".*/\1/p')"
+assert_contains "$CITED_LINE" "Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)" \
+  "the citation survives a ${BIG_BYTES}-byte log (no SIGPIPE, no doubled verdict)"
+assert_not_contains "$CITED_LINE" '"context"' "and still quotes only the decision"
+if [ "${BIG_BYTES:-0}" -gt 131072 ]; then
+  ok "the frame really is larger than a default pipe buffer (${BIG_BYTES} bytes)"
+else
+  no "the frame is only ${BIG_BYTES} bytes — it would not force an early read"
+fi
+
+# (d) the deploy script is the reason the endpoint goes missing, and §1.10 says
+#     so where an operator will read it — next to the failure, not in a doc.
+#     Asserted on the frame (b) actually printed, not on an empty variable: a
+#     $OUT captured before the case would make this pass or fail for the wrong
+#     reason, which is the defect class under review.
+assert_contains "$CASE_OUT" "a deploy run without that file recreates api with the endpoint EMPTY" \
+  "the likely cause of an empty endpoint is named at the point of failure"
+
 section "§1.10 gives the access line a moment to be written"
 
 # The response finishes before the log driver has flushed the line. One grep is
@@ -722,6 +813,30 @@ if [ "${LOG_CALLS:-0}" -ge 3 ]; then
 else
   no "the drill grepped once (${LOG_CALLS} log reads)"
 fi
+
+section "§1.10 says WHICH traces Jaeger has, so a stale one cannot pass as current"
+
+# The 12:43 host run displayed `Tracing off (…)…is not set)"}` — a line this
+# build cannot print, from a container started before the fix. The drill had not
+# invented it; it read a stale log. The lesson is not "read better", it is "show
+# the identity and the time of what you are citing".
+
+# (a) fewer traces than the drill just saw
+D="$(new_sandbox)"; touch "$D/trace-minted" "$D/log-own-trace" "$D/trace-count-lag"
+REHEARSAL_TRACE_WAIT=2 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "0" "a propagation gap is still a warning, not a failure"
+assert_contains "$OUT" "but not the trace id we sent" "the mismatch is reported"
+assert_contains "$OUT" "newest of them:" "the trace it did find is identified"
+assert_contains "$OUT" "started " "and timed, so 'stale' is a fact rather than a suspicion"
+
+# (b) only a trace older than this run: the drill must NOT call it current
+D="$(new_sandbox)"; touch "$D/trace-minted" "$D/log-own-trace" "$D/trace-stale"
+REHEARSAL_TRACE_WAIT=2 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "a trace that predates the run does not excuse the drill"
+assert_not_contains "$OUT" "but not the trace id we sent" \
+  "an old trace is not offered as this run's propagation evidence"
+assert_contains "$OUT" "newest flowops-api trace started" "the age is stated with its timestamp"
+assert_contains "$OUT" "before this check" "and quantified"
 
 section "§1.10 says which of the three log failures it is"
 

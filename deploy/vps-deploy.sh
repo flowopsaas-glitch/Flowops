@@ -38,7 +38,29 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-COMPOSE="${FLOWOPS_COMPOSE_CMD:-docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml}"
+# ── One compose model, used by every later command ───────────────────────────
+# The observability overlay is part of production, not an accessory:
+#   - it is the ONLY place the API gets OTEL_EXPORTER_OTLP_ENDPOINT, so without
+#     it the API logs "Tracing off" at boot and Jaeger stays empty;
+#   - its three services bind 127.0.0.1 on purpose, which is why the port check
+#     below has to see those bindings to say anything true about them.
+#
+# This script used to build and start the stack WITHOUT the overlay and then run
+# the port check on that narrower model. The stack it validated was not the
+# stack it deployed: `up` recreated `api` with OTEL_EXPORTER_OTLP_ENDPOINT
+# unset (the base file defaults it to empty), the collector/prometheus/jaeger
+# containers were reported as "orphans", tracing silently switched off, and the
+# reheat-scheduled §1.10 failed with "no trace in Jaeger" on a deploy that had
+# printed "✓ No container publishes a port on 0.0.0.0".
+#
+# A gate that inspects a model nobody runs is not a gate.
+COMPOSE_FILES=(-f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml)
+COMPOSE_BASE="${FLOWOPS_COMPOSE_CMD:-docker compose ${COMPOSE_FILES[*]}}"
+COMPOSE="$COMPOSE_BASE"
+
+# Services allowed to bind a host port, LOOPBACK ONLY. Anything else must
+# publish nothing at all.
+OBS_SERVICES="prometheus,jaeger,otel-collector"
 log()  { printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
 ok()   { printf '\033[1;32m✓ %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m! %s\033[0m\n' "$*"; }
@@ -133,7 +155,10 @@ fi
 # Renders the merged compose model and fails if any service still publishes a
 # port on a non-loopback interface. Cheap, and it runs BEFORE the stack moves.
 log "Verifying merged compose config publishes no host ports"
-./scripts/check-compose-ports.sh -f docker-compose.yml -f deploy/docker-compose.vps.yml
+# Runs against the SAME file set the deploy uses, so the observability bindings
+# are in scope — and refused if any of them is not loopback-only.
+ALLOWED_LOOPBACK_SERVICES="$OBS_SERVICES" \
+  ./scripts/check-compose-ports.sh "${COMPOSE_FILES[@]}"
 
 # Critical env sanity — these are the exact traps that bit us in dev.
 grep -q '^VITE_API_URL=/api/v1' .env \
