@@ -1,5 +1,5 @@
 import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nestjs/common';
-import { context, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
+import { context, propagation, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
 import { Observable } from 'rxjs';
 import { getTracer } from './tracing';
 import { isInstrumentationPath, normalizePath, resolveRouteLabel } from './metrics.interceptor';
@@ -68,10 +68,26 @@ export class TracingInterceptor implements NestInterceptor {
       attributes['server.address'] = request.headers.host;
     }
 
-    const span = getTracer().startSpan(`${method} ${normalizePath(rawPath)}`, {
-      kind: SpanKind.SERVER,
-      attributes,
-    });
+    /**
+     * Continue an inbound W3C trace, or start a new one.
+     *
+     * `propagation.extract` reads the `traceparent` header with the global
+     * W3CTraceContextPropagator (tracing.ts installs it) and returns a context
+     * carrying that span. Without it every hop started a fresh root trace: the
+     * frontend's span and the API's span for one click were two unrelated
+     * traces, and a caller that passed a traceparent — a load balancer, another
+     * service, the rehearsal's trace check — was silently ignored.
+     *
+     * This is what `tracing.ts` already promised in its comment about the
+     * parent-based sampler honouring a decision made upstream. The sampler was
+     * parent-based; nothing ever handed it a parent.
+     */
+    const parent = propagation.extract(context.active(), request?.headers ?? {});
+    const span = getTracer().startSpan(
+      `${method} ${normalizePath(rawPath)}`,
+      { kind: SpanKind.SERVER, attributes },
+      parent,
+    );
 
     let finished = false;
     const finish = (error?: unknown) => {
@@ -100,7 +116,9 @@ export class TracingInterceptor implements NestInterceptor {
 
       // Subscribe inside the context so the handler — and everything it awaits
       // — sees this span as active.
-      const unsubscribeInner = context.with(trace.setSpan(context.active(), span), () => {
+      // setSpan under the EXTRACTED parent, not context.active(): the handler
+      // must inherit the caller's baggage as well as the span.
+      const unsubscribeInner = context.with(trace.setSpan(parent, span), () => {
         inner = next.handle().subscribe({
           next: (value) => subscriber.next(value),
           error: (err) => {

@@ -120,6 +120,18 @@ request_id_of() {
     | tr -d '\r' | awk 'tolower($1)=="x-request-id:"{print $2}' | tail -1
 }
 
+# The api's log line for one request id, or empty after LOG_WAIT seconds.
+wait_for_log_line() {
+  local want="$1" deadline line=""
+  deadline=$(( $(date +%s) + LOG_WAIT ))
+  while :; do
+    line="$($COMPOSE logs api --since 5m 2>/dev/null | grep -- "$want" | tail -1)"
+    [ -n "$line" ] && { printf '%s\n' "$line"; return 0; }
+    [ "$(date +%s)" -ge "$deadline" ] && return 0
+    sleep 1
+  done
+}
+
 # What compose thinks of one observability service, for the failure paths only.
 # On the host this step was written for, the operator saw "Prometheus does not
 # report the API as up" while `ss -ltn` showed 9090 was not listening at all —
@@ -146,20 +158,34 @@ new_request_id() {
 # "absent from api logs" has three causes and three different fixes. Counting
 # the lines separates them; nothing else on the host does.
 api_log_evidence() {
-  local lines reqids
-  lines="$($COMPOSE logs api --since 5m 2>/dev/null | wc -l | tr -d ' ')"
-  reqids="$($COMPOSE logs api --since 5m 2>/dev/null | grep -o '"reqId":"[^"]*"' | tail -3 | tr '\n' ' ')"
+  local window lines access reqids url_hits sample
+  window="$($COMPOSE logs api --since 5m 2>/dev/null)"
+  lines="$(printf '%s' "$window" | grep -c '' 2>/dev/null || true)"
+  # The request line's shape is {"req":{"id":"…","method":"GET","url":…}} — the
+  # serializers in buildLoggerParams, not a top-level reqId. Counting only
+  # "reqId" once reported "the pino request logger is not in the request path"
+  # on a stack whose access lines were right there in the same window.
+  access="$(printf '%s\n' "$window" | grep -c '"req":{"id"' 2>/dev/null || true)"
+  reqids="$(printf '%s\n' "$window" | grep -o '"req":{"id":"[^"]*"' 2>/dev/null | tail -3 | tr '\n' ' ' || true)"
+  url_hits="$(printf '%s\n' "$window" | grep -c 'public/tools/rates' 2>/dev/null || true)"
+  sample="$(printf '%s\n' "$window" | grep '"req":{"id"' 2>/dev/null | tail -1 | cut -c1-200 || true)"
+
   info "  LOG_LEVEL in the api container: $($COMPOSE exec -T api printenv LOG_LEVEL 2>/dev/null || echo unknown)"
-  info "  api log lines in the last 5 minutes: ${lines:-0}"
+  info "  api log lines in the last 5 minutes: ${lines:-0}  (request lines: ${access:-0})"
+  [ -n "$sample" ] && info "  last request line: ${sample}"
   if [ "${lines:-0}" -eq 0 ]; then
     info "  verdict: the api wrote NOTHING to stdout — logging is not installed, or"
     info "           'docker compose logs api' is not reading the container serving requests"
-  elif [ -z "$reqids" ]; then
-    info "  verdict: the api is logging, but no line carries a reqId — the pino request"
-    info "           logger is not in the request path"
+  elif [ "${access:-0}" -eq 0 ]; then
+    info "  verdict: the api is logging (${lines} lines) but none is a request line —"
+    info "           the pino request logger is not in the path"
+  elif [ "${url_hits:-0}" -eq 0 ]; then
+    info "  verdict: no request line for /api/v1/public/tools/rates in this window —"
+    info "           the request never reached THIS container (proxy cache, a second"
+    info "           container answering 'api', or a different upstream)"
   else
-    info "  verdict: the api is logging other requests (${reqids% }) but not this one —"
-    info "           the id is replaced downstream, or the request never reached this container"
+    info "  verdict: the api served this path but logged other ids (${reqids% }) — the"
+    info "           id the client sees is not the id this process logged"
   fi
 }
 
@@ -210,6 +236,11 @@ SOAK_INTERVAL="${REHEARSAL_SOAK_INTERVAL:-30}"
 # Jaeger yet. Polling is the honest check, not an immediate verdict.
 TRACE_WAIT="${REHEARSAL_TRACE_WAIT:-30}"
 case "$TRACE_WAIT" in ''|*[!0-9]*) TRACE_WAIT=30 ;; esac
+# Docker's log driver writes the access line asynchronously; on a container
+# that has just started it can trail the response by a moment. Grepping once
+# and declaring the id missing is how a healthy stack fails.
+LOG_WAIT="${REHEARSAL_LOG_WAIT:-5}"
+case "$LOG_WAIT" in ''|*[!0-9]*) LOG_WAIT=5 ;; esac
 case "$SOAK_INTERVAL" in ''|*[!0-9]*|0) SOAK_INTERVAL=30 ;; esac
 
 : >"$LOG"
@@ -811,13 +842,12 @@ step_observability() {
   fi
   if [ -z "$sent" ]; then
     : # already reported above; nothing to correlate
-  elif $COMPOSE logs api --since 5m 2>/dev/null | grep -q -- "$rid"; then
+  elif rid_line="$(wait_for_log_line "$rid")"; [ -n "$rid_line" ]; then
     ok "x-request-id $rid returned to the client is findable in api logs"
     # The same line carries the trace id when the OTel SDK is active
     # (buildLoggerParams' mixin → traceContextFields). Taking it from here is
     # what lets §1.10 ask about THIS request instead of "has the service ever
     # been seen", which is a weaker question with a longer answer.
-    rid_line="$($COMPOSE logs api --since 5m 2>/dev/null | grep -- "$rid" | tail -1)"
     logged_trace="$(printf '%s' "$rid_line" | grep -o '"trace_id":"[0-9a-f]*"' | head -1 | cut -d'"' -f4)"
     if [ -n "$logged_trace" ] && [ "$logged_trace" != "$trace_id" ]; then
       # The API did not continue our traceparent. Follow ITS id: the trace that

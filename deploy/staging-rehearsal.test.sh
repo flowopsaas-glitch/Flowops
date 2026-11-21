@@ -261,7 +261,26 @@ case "\$*" in
     # and it is what makes the propagation assertion meaningful instead of a
     # comparison between two strings the stub made up independently.
     [ -f "$d/logs-silent" ] && exit 0
-    if [ -f "$d/logs-other-ids" ]; then printf '{\"reqId\":\"someone-else\"}\n'; exit 0; fi
+    # $d/log-lag: N empty answers, then the line — Docker's log driver writes
+    # asynchronously, and a cold container trails the response by a moment.
+    if [ -f "$d/log-lag" ]; then
+      lag="\$(cat "$d/log-lag" 2>/dev/null || true)"
+      if [ "\${lag:-0}" -gt 0 ]; then
+        printf '%s' "\$((lag - 1))" >"$d/log-lag"
+        exit 0
+      fi
+    fi
+    # The real shape: pino-http's serializers produce {"req":{"id":…}}, not a
+    # top-level reqId. A stub with the wrong shape let the drill's evidence
+    # function "prove" the request logger was absent on a stack that had it.
+    if [ -f "$d/logs-other-ids" ]; then
+      printf '{"req":{"id":"someone-else","method":"GET","url":"/api/v1/public/tools/rates"},"res":{"statusCode":200}}\n'
+      exit 0
+    fi
+    if [ -f "$d/logs-other-url" ]; then
+      printf '{"req":{"id":"someone-else","method":"GET","url":"/api/v1/waybills"},"res":{"statusCode":200}}\n'
+      exit 0
+    fi
     rid="\$(cat "$d/last-rid" 2>/dev/null || true)"
     [ -n "\$rid" ] || rid='rid-rates'
     [ -f "$d/id-rewritten" ] && rid='rid-rewritten'
@@ -269,7 +288,7 @@ case "\$*" in
     # not to trace still logs that decision, once, at startup.
     [ -f "$d/tracing-off" ] && printf '{\"msg\":\"Tracing off (OTEL_EXPORTER_OTLP_ENDPOINT is not set)\",\"level\":30}\n'
     if [ -f "$d/no-trace-id" ]; then
-      printf '{\"reqId\":\"%s\"}\n' "\$rid"
+      printf '{"req":{"id":"%s","method":"GET","url":"/api/v1/public/tools/rates"},"res":{"statusCode":200}}\n' "\$rid"
     else
       # trace_id is snake_case: buildLoggerParams' mixin is traceContextFields().
       # It carries the id the drill SENT when a traceparent arrived — that is
@@ -278,7 +297,7 @@ case "\$*" in
       tid="\$(cat "$d/last-trace" 2>/dev/null || true)"
       [ -n "\$tid" ] || tid='4bf92f3577b34da6a3ce929d0e0e4736'
       [ -f "$d/log-own-trace" ] && tid='4bf92f3577b34da6a3ce929d0e0e4736'
-      printf '{\"reqId\":\"%s\",\"trace_id\":\"%s\",\"span_id\":\"00f067aa0ba902b7\"}\n' "\$rid" "\$tid"
+      printf '{"req":{"id":"%s","method":"GET","url":"/api/v1/public/tools/rates"},"res":{"statusCode":200},"trace_id":"%s","span_id":"00f067aa0ba902b7"}\n' "\$rid" "\$tid"
     fi
     exit 0 ;;
   *printenv*LOG_LEVEL*)
@@ -688,6 +707,22 @@ assert_contains "$OUT" "searching for the returned one" "the fallback is stated"
 
 # The three ways "absent from api logs" happens, told apart by evidence rather
 # than by a guess. Without this the operator gets a verdict and picks a file.
+section "§1.10 gives the access line a moment to be written"
+
+# The response finishes before the log driver has flushed the line. One grep is
+# a race; the drill polls LOG_WAIT seconds. This models a container that trails
+# by two reads.
+D="$(new_sandbox)"; printf '2' >"$D/log-lag"
+REHEARSAL_LOG_WAIT=6 run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "0" "a log line that arrives late still correlates"
+assert_contains "$OUT" "findable in api logs" "the id is found after the wait"
+LOG_CALLS="$(printf '%s\n' "$CALLS" | grep -c 'logs api')"
+if [ "${LOG_CALLS:-0}" -ge 3 ]; then
+  ok "the drill retried the log read (${LOG_CALLS} reads)"
+else
+  no "the drill grepped once (${LOG_CALLS} log reads)"
+fi
+
 section "§1.10 says which of the three log failures it is"
 
 D="$(new_sandbox)"; touch "$D/logs-silent"
@@ -700,8 +735,19 @@ assert_not_contains "$OUT" "the id is replaced downstream" "the wrong diagnosis 
 D="$(new_sandbox)"; touch "$D/logs-other-ids"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability
 assert_eq "$RC" "1" "other ids but not ours fails the step"
-assert_contains "$OUT" "logging other requests" "the partial log is named as such"
+assert_contains "$OUT" "served this path but logged other ids" "the partial log is named as such"
 assert_contains "$OUT" "someone-else" "the ids it did log are quoted"
+assert_contains "$OUT" "last request line:" "a redacted access line is shown, so the shape is not a guess"
+
+# Request lines exist, but none for OUR path: the request never reached this
+# container. That is a different failure from "served but logged another id",
+# and it is the one a proxy cache or a second container on the network name
+# produces.
+D="$(new_sandbox)"; touch "$D/logs-other-url"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability
+assert_eq "$RC" "1" "a path the api never logged fails the step"
+assert_contains "$OUT" "the request never reached THIS container" "the reachability distinction is made"
+assert_not_contains "$OUT" "served this path but logged other ids" "the wrong diagnosis is not offered"
 assert_not_contains "$OUT" "wrote NOTHING to stdout" "a non-empty log is not called empty"
 
 # ── 6c. §1.10 must name the cause, not the verdict ──────────────────────────

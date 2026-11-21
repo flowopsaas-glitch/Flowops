@@ -179,6 +179,52 @@ describe('tracing wiring', () => {
     expect(requestLine?.trace_id).toBe(traceId);
   });
 
+  it('continues an inbound W3C traceparent instead of starting a new trace', async () => {
+    // A caller that already started the trace — another service, a load
+    // balancer, or deploy/staging-rehearsal.sh §1.10, which sends a sampled
+    // traceparent and then asks Jaeger for that exact id.
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const parentSpanId = '00f067aa0ba902b7';
+
+    const res = await fetch(`${base}/waybills/wb-tp`, {
+      headers: { traceparent: `00-${traceId}-${parentSpanId}-01` },
+    });
+    expect(res.status).toBe(200);
+    await flush();
+
+    const span = exporter.getFinishedSpans()[0];
+    expect(span.spanContext().traceId).toBe(traceId);
+    expect(span.parentSpanContext?.spanId).toBe(parentSpanId);
+
+    // The log line for the same request joins that trace too: one id across
+    // the caller, the span and the log.
+    const parsed = logs.lines
+      .map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    const requestLine = parsed.find((line: any) => line.req?.url === '/waybills/wb-tp');
+    expect(requestLine?.trace_id).toBe(traceId);
+  });
+
+  it('still serves a request whose traceparent is nonsense', async () => {
+    const res = await fetch(`${base}/waybills/wb-bad-tp`, {
+      headers: { traceparent: 'not-a-traceparent' },
+    });
+    expect(res.status).toBe(200);
+    await flush();
+
+    const span = exporter.getFinishedSpans()[0];
+    // A new root, not a dropped request: a bad header from a caller is their
+    // bug, not an outage.
+    expect(span.parentSpanContext?.spanId).toBeUndefined();
+    expect(span.spanContext().traceId).not.toBe('4bf92f3577b34da6a3ce929d0e0e4736');
+  });
+
   it('never puts the query string in a span — public links carry tokens there', async () => {
     await fetch(`${base}/waybills/wb-q?token=super-secret-token`);
     await flush();
