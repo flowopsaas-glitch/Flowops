@@ -21,11 +21,13 @@ const configOf = (env: Record<string, string> = {}) => ({
 });
 
 /** A provider stand-in that records every call, so "did not call" is assertable. */
-function fakeProvider(opts: { configured?: boolean; inPort?: number; expected?: number } = {}) {
+function fakeProvider(
+  opts: { configured?: boolean; inPort?: number; expected?: number; throwOn?: PortIntelError } = {},
+) {
   const calls: Array<{ kind: string; page: number }> = [];
   const stub = {
     calls,
-    throwOn: null as PortIntelError | null,
+    throwOn: (opts.throwOn ?? null) as PortIntelError | null,
     name: 'datadocked',
     creditsPerCall: 50,
     isConfigured: () => opts.configured !== false,
@@ -555,5 +557,123 @@ describe('PortIntelService — the budget is sized against a real plan', () => {
 
     const negative = service({ PORT_INTEL_DAILY_CALL_BUDGET: '-5' });
     expect(negative.describeBudget().dailyCallBudget).toBe(20);
+  });
+});
+
+describe('PortIntelService — a paid answer is never thrown away', () => {
+  /**
+   * WHY THESE EXIST
+   * ---------------
+   * The `in_port` half of a reading costs 50 credits and is complete before the
+   * optional `expected` half is attempted. Three failure modes each destroyed it:
+   *
+   *   - the inbound query throws  -> the whole reading fell to the static fallback
+   *   - page 2 of 3 throws        -> page 1, already billed, was discarded
+   *   - budget runs out mid-walk  -> same discard, on the small plans where it is
+   *                                  the NORMAL path
+   *
+   * Every one of them paid twice for one reading and showed the customer less
+   * than we bought. The tests below pin the keeping, and pin the honesty that
+   * makes keeping it safe: a partial sample is labelled a partial sample.
+   */
+
+  it('keeps the in-port reading when the inbound query fails', async () => {
+    const provider = fakeProvider();
+    const ok = provider.fetchPortCalls;
+    provider.fetchPortCalls = jest.fn(async (q: { kind: string; page?: number }) => {
+      if (q.kind === 'expected') throw new PortIntelError('NETWORK', 'inbound endpoint timed out');
+      return ok(q as never);
+    }) as never;
+
+    const svc = service({ PORT_INTEL_FETCH_EXPECTED: 'true' }, provider);
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    // The measurement we paid for survives…
+    expect(reading.source).toBe('datadocked');
+    expect(reading.vesselsInPort).toBe(12);
+    expect(reading.avgWaitDays).not.toBeNull();
+    // …the half we could not get is absent in words, NOT zero…
+    expect(reading.expectedArrivals).toBeNull();
+    expect(reading.expectedUnavailableReason).toContain('timed out');
+    // …and the caller can tell "asked and failed" from "never asked".
+    expect(reading.unknownReason).toBeUndefined();
+  });
+
+  it('still distinguishes never-asked from asked-and-failed', async () => {
+    const notAsked = await service({}, fakeProvider()).congestionForPort(durban, { refresh: true });
+    expect(notAsked.expectedArrivals).toBeNull();
+    expect(notAsked.expectedUnavailableReason).toBeUndefined();
+  });
+
+  it('keeps the pages already paid for when a later page fails', async () => {
+    const provider = fakeProvider({ inPort: 4 });
+    // Page 1 answers, page 2 throws: this is the exact sequence that used to
+    // discard a billed page and report "no reading".
+    provider.fetchPortCalls = jest.fn(async (q: { kind: string; page?: number }) => {
+      if ((q.page ?? 1) === 1) {
+        return { list: Array.from({ length: 4 }, (_, i) => ({ vesselKey: `v${i}` })), total: 9, pages: 3, page: 1 };
+      }
+      throw new PortIntelError('NETWORK', 'connection reset');
+    }) as never;
+
+    const svc = service({ PORT_INTEL_MAX_PAGES: '3' }, provider);
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(reading.source).toBe('datadocked');
+    // Four vessels were seen and four are reported — a FLOOR, not a total.
+    expect(reading.vesselsInPort).toBe(4);
+    expect(reading.sampleSize).toBe(4);
+    expect(reading.sampleTruncatedReason).toContain('page 2 failed');
+    expect(reading.sampleTruncatedReason).toContain('floor');
+  });
+
+  it('discards nothing but never claims completeness when the budget stops the walk', async () => {
+    // 4 calls/day: page 1 passes the per-call check, page 2 does not. This is the
+    // Deckhand configuration, i.e. the normal case for a small customer.
+    const provider = fakeProvider();
+    provider.fetchPortCalls = jest.fn(async (q: { kind: string; page?: number }) => ({
+      list: Array.from({ length: 3 }, (_, i) => ({ vesselKey: `p${q.page}-${i}` })),
+      total: 9,
+      pages: 3,
+      page: q.page ?? 1,
+    })) as never;
+
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '1', PORT_INTEL_MAX_PAGES: '3' }, provider);
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(reading.source).toBe('datadocked');
+    expect(reading.vesselsInPort).toBe(3);
+    expect(reading.sampleTruncatedReason).toContain('budget');
+    // One call was affordable, and exactly one was paid for.
+    expect(svc.creditsSpentToday()).toBe(50);
+  });
+
+  it('refuses to invent a reading when the FIRST page fails', async () => {
+    // The flip side of keeping partial samples: with no sample at all there is
+    // nothing to keep, and the port must fall back to the labelled static answer.
+    const provider = fakeProvider({ throwOn: new PortIntelError('NETWORK', 'dns failure') });
+    const svc = service({}, provider);
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(reading.source).toBe('static');
+    expect(reading.avgWaitDays).toBeNull();
+    expect(reading.unknownReason).toContain('dns failure');
+  });
+
+  it('charges for the inbound call even when it fails', async () => {
+    // Recording spend BEFORE the call is what makes this true; after the await,
+    // a failed inbound query would be free, and a provider failing every inbound
+    // request would let us spend without limit.
+    const provider = fakeProvider();
+    const ok = provider.fetchPortCalls;
+    provider.fetchPortCalls = jest.fn(async (q: { kind: string; page?: number }) => {
+      if (q.kind === 'expected') throw new PortIntelError('NETWORK', 'down');
+      return ok(q as never);
+    }) as never;
+
+    const svc = service({ PORT_INTEL_FETCH_EXPECTED: 'true' }, provider);
+    await svc.congestionForPort(durban, { refresh: true });
+
+    expect(svc.creditsSpentToday()).toBe(100); // one in_port + one failed expected
   });
 });

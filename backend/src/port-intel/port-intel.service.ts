@@ -303,11 +303,32 @@ export class PortIntelService {
       // a page 2 that throws still cost 50 credits, and a budget that only
       // counts completed readings under-spends by exactly the calls that failed.
       const inPort = await this.fetchAllPages(port, 'in_port', now);
-      const expected = this.fetchExpected ? await this.fetchAllPages(port, 'expected', now) : null;
+
+      // THE SECOND QUESTION IS OPTIONAL, AND ITS FAILURE IS NOT THE FIRST ONE'S.
+      // The `in_port` answer above is already PAID FOR. Letting a failed
+      // `expected` call throw out of this block discarded a measurement we had
+      // been billed for and replaced it with the static fallback — paying twice
+      // for one reading and showing the customer less than we bought. The
+      // inbound half is simply absent, in words, and `expectedArrivals` stays
+      // null rather than becoming the 0 that reads as "no ships are coming".
+      let expected: { list: PortCall[]; calls: number } | null = null;
+      let expectedUnavailableReason: string | undefined;
+      if (this.fetchExpected) {
+        try {
+          expected = await this.fetchAllPages(port, 'expected', now);
+        } catch (err) {
+          expectedUnavailableReason = describe(err);
+          this.logger.warn(
+            `port ${port.code}: inbound query failed — keeping the paid in-port reading (${expectedUnavailableReason})`,
+          );
+        }
+      }
 
       const value = congestionFromInPort(port, inPort.list, expected ? expected.list : null, {
         source: this.provider.name,
         fetchedAt: now,
+        ...(expectedUnavailableReason ? { expectedUnavailableReason } : {}),
+        ...(inPort.truncatedReason ? { sampleTruncatedReason: inPort.truncatedReason } : {}),
       });
       this.cache.set(port.code, { at: now.getTime(), value });
       return value;
@@ -333,9 +354,22 @@ export class PortIntelService {
     port: PortRef,
     kind: 'in_port' | 'expected',
     now: Date,
-  ): Promise<{ list: PortCall[]; calls: number }> {
+  ): Promise<{ list: PortCall[]; calls: number; truncatedReason?: string }> {
     const byVessel = new Map<string, PortCall>();
     let calls = 0;
+    // WHY A PARTIAL WALK IS NOT AN ERROR ANY MORE
+    // -------------------------------------------
+    // Page 2 of 3 throwing used to throw away page 1 — a page that was already
+    // PAID FOR — and the port fell to the static fallback with nothing to show
+    // for the credits. Worse, it hid the honest outcome: we genuinely did see
+    // 12 vessels, and reporting "no reading" instead of "12 vessels, sample
+    // truncated" is less true, not more careful.
+    //
+    // The danger in keeping a partial sample is the opposite one: an incomplete
+    // count understates congestion, because the level and the wait are computed
+    // FROM the count. So the reading carries `sampleTruncatedReason` and the
+    // figure is never presented as a complete one. A page-1 failure still throws:
+    // there is no sample at all in that case, and no reading to be honest about.
     for (let page = 1; page <= this.maxPages; page++) {
       // PER-CALL BUDGET CHECK — the ceiling is enforced here, not only once per
       // reading. Without it `maxPages` calls go out back-to-back and the last
@@ -347,7 +381,16 @@ export class PortIntelService {
         this.logger.warn(
           `port ${port.code}/${kind}: budget reached after ${calls} call(s) — using a partial sample`,
         );
-        break;
+        return {
+          list: [...byVessel.values()],
+          calls,
+          // Budget truncation is the expected outcome on a small plan, not a
+          // fault — but a customer looking at the figure still needs to know the
+          // count is a floor. It only applies once we have something to report.
+          ...(calls > 0
+            ? { truncatedReason: `daily budget reached after ${calls} page(s) — sample is a floor` }
+            : {}),
+        };
       }
 
       // Spend is recorded BEFORE the call, not after it. After the await is too
@@ -357,7 +400,15 @@ export class PortIntelService {
       // calls, one of which threw.)
       this.recordSpend(1, now);
       calls++;
-      const result = await this.provider.fetchPortCalls({ port, kind, page });
+      let result: { list: PortCall[]; total: number; pages: number; page: number };
+      try {
+        result = await this.provider.fetchPortCalls({ port, kind, page });
+      } catch (err) {
+        if (page === 1) throw err;
+        const truncatedReason = `page ${page} failed after ${calls - 1} page(s) — sample is a floor (${describe(err)})`;
+        this.logger.warn(`port ${port.code}/${kind}: ${truncatedReason}`);
+        return { list: [...byVessel.values()], calls, truncatedReason };
+      }
 
       // DEDUPLICATED BY VESSEL. Provider pagination is not guaranteed to be
       // snapshot-consistent — a vessel that berths mid-walk can appear on both

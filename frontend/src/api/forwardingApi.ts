@@ -317,6 +317,15 @@ export interface VesselTracking {
     source: string;
     lastUpdated: string;
     unknownReason?: string;
+    /**
+     * Set when the count did not cover the whole port (a page failed, or the
+     * daily budget stopped the walk). `sampleSize` is a FLOOR in that case: the
+     * level and the wait are derived from it, so the UI must not present an
+     * incomplete count as a total.
+     */
+    sampleTruncatedReason?: string;
+    /** Set when the inbound half was asked for and failed, vs never asked. */
+    expectedUnavailableReason?: string;
   } | null;
   distanceRemainingNm: number | null;
   percentComplete: number;

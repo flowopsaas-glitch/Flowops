@@ -67,6 +67,18 @@ export interface PortCongestion {
   vesselsInPort: number;
   /** Why there is no figure, when there is not one. */
   unknownReason?: string;
+  /**
+   * Set when the count behind the figure did not cover the whole port — a later
+   * page failed, or the daily budget stopped the walk. The level and the wait are
+   * computed FROM this count, so an incomplete sample understates congestion; the
+   * UI must be able to say "at least this many" instead of implying a total.
+   */
+  sampleTruncatedReason?: string;
+  /**
+   * Set when the inbound half was ASKED FOR and failed, as opposed to never
+   * asked. `expectedArrivals: null` alone cannot tell those apart.
+   */
+  expectedUnavailableReason?: string;
 }
 
 export interface VesselTrackingResult {
@@ -332,7 +344,12 @@ export class VesselTrackingService {
       congestionLevel: reading.level,
       lastUpdated: reading.fetchedAt.toISOString(),
       source: reading.source,
+      expectedArrivals: reading.expectedArrivals,
       ...(reading.unknownReason ? { unknownReason: reading.unknownReason } : {}),
+      ...(reading.sampleTruncatedReason ? { sampleTruncatedReason: reading.sampleTruncatedReason } : {}),
+      ...(reading.expectedUnavailableReason
+        ? { expectedUnavailableReason: reading.expectedUnavailableReason }
+        : {}),
     };
   }
 

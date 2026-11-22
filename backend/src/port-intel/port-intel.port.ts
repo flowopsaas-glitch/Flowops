@@ -107,8 +107,31 @@ export interface PortCongestion {
    * read as "no ships are coming to Durban".
    */
   expectedArrivals: number | null;
+  /**
+   * Set when the inbound (`expected`) question was asked and FAILED after we had
+   * already paid for the `in_port` answer.
+   *
+   * Without this the only options were to report `expectedArrivals: 0` — a
+   * fabricated "no ships are coming", the exact class of bug this module exists
+   * to remove — or to throw the whole reading away, discarding an observation we
+   * had already been billed for. The reading keeps what we actually saw and
+   * records the failure in words. Present iff `fetchExpected` is on and the
+   * inbound call failed.
+   */
+  expectedUnavailableReason?: string;
   /** Size of the sample the wait estimate used. 0 means "no estimate". */
   sampleSize: number;
+  /**
+   * Set when the sample is INCOMPLETE — a later page failed, or the budget ran
+   * out mid-walk — so `sampleSize` is a floor, not a total.
+   *
+   * This matters because both the level and the wait figure are computed FROM
+   * the sample: a sweep that saw page 1 of 3 reports fewer vessels than the port
+   * holds, which understates congestion rather than overstating it. Silently
+   * truncating would present an incomplete count as a complete one; the reading
+   * says so instead, and the figure keeps its sample size beside it.
+   */
+  sampleTruncatedReason?: string;
   /** 'datadocked' | 'static' | anything a future provider reports. */
   source: string;
   fetchedAt: Date;
@@ -193,9 +216,23 @@ export const MIN_CONGESTION_SAMPLE = 5;
 export function congestionFromInPort(
   port: PortRef,
   inPort: PortCall[],
-  /** Null = the `expected` query was not made (as opposed to made and empty). */
+  /**
+   * Null = the `expected` query was not made (as opposed to made and empty).
+   *
+   * A failed inbound query is also passed as null, with `expectedUnavailableReason`
+   * in `opts` — the reading keeps the occupancy figure we paid for and says the
+   * inbound half is missing instead of claiming it was never asked for.
+   */
   expected: PortCall[] | null,
-  opts: { source: string; fetchedAt: Date; busyThresholds?: { medium: number; high: number; critical: number } },
+  opts: {
+    source: string;
+    fetchedAt: Date;
+    busyThresholds?: { medium: number; high: number; critical: number };
+    /** Set when `expected` was REQUESTED and failed; null means never asked. */
+    expectedUnavailableReason?: string;
+    /** Set when the in-port sample did not cover every page. */
+    sampleTruncatedReason?: string;
+  },
 ): PortCongestion {
   const sampleSize = inPort.length;
   const expectedArrivals = expected === null ? null : expected.length;
@@ -207,6 +244,8 @@ export function congestionFromInPort(
     expectedArrivals,
     source: opts.source,
     fetchedAt: opts.fetchedAt,
+    ...(opts.expectedUnavailableReason ? { expectedUnavailableReason: opts.expectedUnavailableReason } : {}),
+    ...(opts.sampleTruncatedReason ? { sampleTruncatedReason: opts.sampleTruncatedReason } : {}),
   };
 
   if (sampleSize === 0 && (expectedArrivals === 0 || expectedArrivals === null)) {
@@ -217,7 +256,9 @@ export function congestionFromInPort(
       sampleSize: 0,
       unknownReason:
         expectedArrivals === null
-          ? 'the provider returned no vessels in port (inbound query not requested)'
+          ? opts.expectedUnavailableReason
+            ? `the provider returned no vessels in port (inbound query failed: ${opts.expectedUnavailableReason})`
+            : 'the provider returned no vessels in port (inbound query not requested)'
           : 'the provider returned no vessels in port and none expected',
     };
   }

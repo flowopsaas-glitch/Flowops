@@ -962,9 +962,19 @@ function VesselTrackingPanel({ fileId, file, onChange }: { fileId: string; file:
           </div>
           <p className="mt-1 text-[10px] text-white/35">
             {track.portCongestion.avgWaitDays != null
-              ? `From ${track.portCongestion.sampleSize} vessels in port · fetched ${new Date(track.portCongestion.lastUpdated).toLocaleString("en-ZA")}`
+              ? `From ${track.portCongestion.sampleSize} vessels${
+                  track.portCongestion.sampleTruncatedReason ? " at least" : ""
+                } in port · fetched ${new Date(track.portCongestion.lastUpdated).toLocaleString("en-ZA")}`
               : track.portCongestion.unknownReason ?? "No reading available for this port."}
           </p>
+          {/* An incomplete count understates congestion, because the level and
+              the wait are both computed from it. Say the figure is a floor
+              rather than letting four of nine vessels read as four of four. */}
+          {track.portCongestion.sampleTruncatedReason && (
+            <p className="mt-1 text-[10px] text-amber-300/60">
+              Partial sample — {track.portCongestion.sampleTruncatedReason}
+            </p>
+          )}
         </div>
       )}
 

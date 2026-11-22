@@ -1,5 +1,5 @@
 import { PortIntelService } from '../port-intel/port-intel.service';
-import { PortRef, TRACKED_PORTS } from '../port-intel/port-intel.port';
+import { PortCongestion as PortCongestionReading, PortRef, TRACKED_PORTS } from '../port-intel/port-intel.port';
 import { VesselTrackingService } from './vessel-tracking.service';
 
 /**
@@ -207,5 +207,64 @@ describe('VesselTrackingService — congestion handoff', () => {
       expect(reading!.avgWaitDays).toBeNull();
       expect(reading!.congestionLevel).toBe('UNKNOWN');
     });
+  });
+});
+
+describe('toPortCongestion — the fields that stop a partial sample reading as a total', () => {
+  /**
+   * The port-intel layer can now return a reading built from an INCOMPLETE
+   * sample (page 2 failed, or the budget stopped the walk). That is only safe if
+   * the truncation survives the trip to the API: the level and the wait are
+   * computed from the count, so a lost flag turns "at least 4 of 9 vessels" into
+   * "4 of 4 vessels" — understating congestion with no visible sign of it.
+   *
+   * `expectedUnavailableReason` exists for the sibling mistake: `expectedArrivals:
+   * null` cannot distinguish "never asked" from "asked and failed", and a UI that
+   * cannot tell them will eventually render both as zero.
+   */
+  const port: PortRef = { code: 'ZADUR', name: 'Durban', country: 'ZA' };
+  const readings = () => portIntel().svc;
+  const mapper = () => (tracking(readings()) as any).toPortCongestion as (r: PortCongestionReading) => any;
+
+  it('passes sampleTruncatedReason through to the API shape', () => {
+    const reading: PortCongestionReading = {
+      port,
+      avgWaitDays: 0.4,
+      level: 'MEDIUM',
+      vesselsInPort: 4,
+      expectedArrivals: null,
+      expectedUnavailableReason: 'inbound endpoint timed out',
+      sampleSize: 4,
+      sampleTruncatedReason: 'page 2 failed after 1 page(s) — sample is a floor',
+      source: 'datadocked',
+      fetchedAt: new Date('2026-01-01T00:00:00Z'),
+    };
+
+    const out = mapper()(reading);
+
+    expect(out.sampleTruncatedReason).toContain('floor');
+    expect(out.expectedUnavailableReason).toContain('timed out');
+    // The number itself is unchanged: keeping the sample must not inflate it.
+    expect(out.avgWaitDays).toBe(0.4);
+    expect(out.sampleSize).toBe(4);
+  });
+
+  it('omits both fields entirely when there is nothing truncated', () => {
+    // Absent, not null-with-a-message: a clean reading must not carry a field
+    // that renders an empty warning strip.
+    const reading: PortCongestionReading = {
+      port,
+      avgWaitDays: null,
+      level: 'UNKNOWN',
+      vesselsInPort: 0,
+      expectedArrivals: null,
+      sampleSize: 0,
+      source: 'static',
+      fetchedAt: new Date('2026-01-01T00:00:00Z'),
+    };
+
+    const out = mapper()(reading);
+    expect('sampleTruncatedReason' in out).toBe(false);
+    expect('expectedUnavailableReason' in out).toBe(false);
   });
 });
