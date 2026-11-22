@@ -44,9 +44,16 @@ export class PortIntelService {
 
   /**
    * Hard ceiling on provider calls per UTC day. 0 disables the ceiling.
-   * Default 12 × 50 credits = 600 credits/day, which fits a Deckhand plan
-   * (6,000 credits) even at full spend — a subscription that cannot be
-   * exhausted by a bug is worth more than a cleverer cache.
+   *
+   * THE PLAN COMPARISON USED TO BE WRONG HERE, and only arithmetic catches it:
+   * the comment claimed 600 credits/day "fits a Deckhand plan (6,000 credits)".
+   * 600/day is 18,000 per 30-day period — three times that plan — so the
+   * setting that was supposed to make exhaustion impossible would have
+   * exhausted it in ten days. Corrected to what the numbers actually say, and
+   * pinned by `port-intel.service.spec.ts` so the claim cannot drift again.
+   *
+   * 20 calls/day (1,000 credits/day, 30,000/period) fits Flagship
+   * (500,000 credits) with 16× headroom.
    */
   private readonly dailyCallBudget: number;
 
@@ -83,8 +90,12 @@ export class PortIntelService {
     const ttlMinutes = Number(this.config.get<string>('PORT_INTEL_CACHE_MINUTES') ?? 360);
     this.ttlMs = (Number.isFinite(ttlMinutes) && ttlMinutes > 0 ? ttlMinutes : 360) * 60_000;
 
-    const budget = Number(this.config.get<string>('PORT_INTEL_DAILY_CALL_BUDGET') ?? 12);
-    this.dailyCallBudget = Number.isFinite(budget) && budget >= 0 ? budget : 12;
+    // 20 = one full 5-port sweep per 6-hour slot, i.e. the cron cadence is
+    // actually sustainable. At the old default of 12 a sweep could not complete:
+    // 5 ports x 4 slots/day needs 20 calls, so the 6-hourly schedule was spending
+    // its ceiling by slot three and leaving ports on fallback overnight.
+    const budget = Number(this.config.get<string>('PORT_INTEL_DAILY_CALL_BUDGET') ?? 20);
+    this.dailyCallBudget = Number.isFinite(budget) && budget >= 0 ? budget : 20;
 
     // Off by default: it doubles the cost of every reading for a number the
     // congestion figure does not need. `expectedArrivals: null` says so.

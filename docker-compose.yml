@@ -268,11 +268,13 @@ services:
       DATADOCKED_BASE_URL: ${DATADOCKED_BASE_URL:-https://datadocked.com/api/vessels_operations}
       # A page a user can load must never reach the network: these bound the
       # spend. Only the poller and an explicit ?refresh=true call the provider.
-      # 360 min = a reading stays current for 6 hours; 12 calls/day = 600
-      # credits/day at 50 credits a call, i.e. half a Deckhand plan (6,000
-      # credits/€80) even if every sweep runs to the ceiling.
+      # 360 min = a reading stays current for 6 hours. 20 calls/day at 50
+      # credits = 1,000 credits/day, which is the 5 ports x 4 six-hourly sweeps
+      # the cron actually asks for. NOTE the plan maths: 1,000/day is 30,000 per
+      # 30-day period, so this does NOT fit Deckhand (6,000 credits = 120 calls,
+      # i.e. 4 calls/day). Check the plan before raising the budget.
       PORT_INTEL_CACHE_MINUTES: ${PORT_INTEL_CACHE_MINUTES:-360}
-      PORT_INTEL_DAILY_CALL_BUDGET: ${PORT_INTEL_DAILY_CALL_BUDGET:-12}
+      PORT_INTEL_DAILY_CALL_BUDGET: ${PORT_INTEL_DAILY_CALL_BUDGET:-20}
       # SECOND QUESTION = SECOND 50 CREDITS. Off, so `expectedArrivals` is null
       # ("we did not ask") rather than 0 ("no ships are coming").
       PORT_INTEL_FETCH_EXPECTED: ${PORT_INTEL_FETCH_EXPECTED:-false}

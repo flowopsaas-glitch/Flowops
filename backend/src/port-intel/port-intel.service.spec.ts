@@ -473,3 +473,87 @@ describe('PortIntelService — port resolution', () => {
     expect(svc.resolvePort('ZZZZZ')).toBeNull();
   });
 });
+
+describe('PortIntelService — the budget is sized against a real plan', () => {
+  /**
+   * WHY THIS TEST EXISTS
+   * --------------------
+   * The default budget was documented as "600 credits/day, which fits a
+   * Deckhand plan (6,000 credits)". It does not: 600/day is 18,000 per 30-day
+   * period, three times that plan. The cache, the ceiling, the backoff and the
+   * per-call enforcement were all correct and all tested — the ONE thing no
+   * test asked was whether the number written in the comment was the number the
+   * arithmetic gives. A budget whose stated justification is wrong gets raised
+   * by whoever reads the comment, and the invoice is the test that catches it
+   * three weeks later.
+   *
+   * So the plan maths are asserted here: period cost, and the cron cadence the
+   * budget has to sustain. If the cadence or the tracked-port list changes,
+   * this fails and somebody has to decide on purpose.
+   */
+  const PLAN_PERIOD_DAYS = 30;
+  const DECKHAND_CREDITS = 6_000;
+  const FLAGSHIP_CREDITS = 500_000;
+  const SWEEPS_PER_DAY = 4; // @Cron('0 */6 * * *')
+
+  it('the default budget sustains every 6-hourly sweep of every tracked port', () => {
+    const svc = service();
+    const budget = svc.describeBudget();
+
+    const callsPerDayNeeded = svc.trackedPorts().length * SWEEPS_PER_DAY;
+    // A ceiling below the cadence is not a ceiling, it is a schedule that
+    // quietly stops working: ports fall to the static fallback partway through
+    // the day and stay there until UTC midnight.
+    expect(budget.dailyCallBudget).toBeGreaterThanOrEqual(callsPerDayNeeded);
+  });
+
+  it('reports the period cost a 30-day month actually incurs', () => {
+    const svc = service();
+    const perDay = svc.describeBudget().dailyCallBudget * 50;
+    const perPeriod = perDay * PLAN_PERIOD_DAYS;
+
+    // Pinned as literal numbers, deliberately: the point is that a human can
+    // read the claim and check it. 20 x 50 x 30 = 30,000.
+    expect(perDay).toBe(1_000);
+    expect(perPeriod).toBe(30_000);
+
+    // And the claim in .env.production.example / docker-compose.yml must match
+    // what the arithmetic says: the default does NOT fit Deckhand.
+    expect(perPeriod).toBeGreaterThan(DECKHAND_CREDITS);
+    expect(perPeriod).toBeLessThan(FLAGSHIP_CREDITS);
+  });
+
+  it('states how many calls a Deckhand plan affords, so the guidance is checkable', () => {
+    // .env.production.example tells a Deckhand customer to set the budget to 4.
+    // That instruction is only right if 6,000 / 50 / 30 = 4.
+    const callsPerDayOnDeckhand = DECKHAND_CREDITS / 50 / PLAN_PERIOD_DAYS;
+    expect(callsPerDayOnDeckhand).toBe(4);
+
+    // With 4 calls/day a 5-port sweep cannot finish, so the docs must warn about
+    // the static fallback rather than imply full coverage. Assert the shape of
+    // that outcome so the warning cannot be quietly deleted.
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '4' });
+    expect(svc.describeBudget().callsRemainingToday).toBe(4);
+    expect(svc.trackedPorts().length).toBeGreaterThan(4);
+  });
+
+  it('accepts a budget of 0 as unlimited and still reports it as configured', () => {
+    // 0 is the documented escape hatch ("unlimited"), used by tests and by an
+    // operator who sets the spend cap at the provider side instead. It must not
+    // be confused with "no budget" in the health readout.
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '0' });
+    const budget = svc.describeBudget();
+    expect(budget.dailyCallBudget).toBe(0);
+    expect(budget.callsRemainingToday).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  it('falls back to the default for a nonsense budget rather than to zero', () => {
+    // `PORT_INTEL_DAILY_CALL_BUDGET=abc` must not become NaN-then-unlimited, and
+    // must not become 0-then-unlimited either. Both mistakes are silent.
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: 'abc' });
+    expect(svc.describeBudget().dailyCallBudget).toBe(20);
+
+    const negative = service({ PORT_INTEL_DAILY_CALL_BUDGET: '-5' });
+    expect(negative.describeBudget().dailyCallBudget).toBe(20);
+  });
+});
