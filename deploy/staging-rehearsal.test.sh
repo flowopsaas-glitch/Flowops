@@ -355,6 +355,16 @@ case "\$*" in
       echo "curl: (7) Failed to connect to prom.test port 9090" >&2; exit 7
     fi
     printf 'Prometheus is Healthy.\n'; exit 0 ;;
+  # Two queries reach this group now: the target's value, and the age of that
+  # value (time() - timestamp(up)). A single canned up=1 answer cannot tell a
+  # live scrape from a 19-hour-old last-known state — which is exactly the
+  # failure the age check exists to catch — so the age query is steerable on
+  # its own, and this branch must match it BEFORE the generic one below.
+  *api/v1/query*timestamp*)
+    if [ -f "$d/prom-no-age" ]; then printf '{"data":{"result":[]}}'
+    elif [ -f "$d/prom-stale" ]; then printf '{"data":{"result":[{"value":[1700000000,"69556.2"]}]}}'
+    else printf '{"data":{"result":[{"value":[1700000000,"12.4"]}]}}'; fi
+    exit 0 ;;
   *api/v1/query*)
     if [ -f "$d/prom-not-up" ]; then printf '{"data":{"result":[{"value":[1,"0"]}]}}'
     else printf '{"data":{"result":[{"value":[1,"1"]}]}}'; fi
@@ -494,7 +504,12 @@ section "happy path (1.0–1.8)"
 D="$(new_sandbox)"
 run_driver "$D" --yes --to 1.8
 assert_eq "$RC" "0" "rehearsal exits 0"
-assert_contains "$CALLS" "docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml up -d postgres redis" "step 1.0 brings infra up"
+# THE OVERLAY BELONGS IN THIS ASSERTION. It used to expect the narrower file set,
+# which is how the driver came to run §1.0 against a compose model that omitted
+# docker-compose.otel.yml — reporting the observability containers as orphans and
+# then, at §1.10, finding no traces and blaming the deploy. The test encoded the
+# bug and passed. Assert the model that actually runs.
+assert_contains "$CALLS" "docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml up -d postgres redis" "step 1.0 brings infra up on the DEPLOYED compose model"
 assert_contains "$CALLS" "rls-provision --init-env" "step 1.1 provisions roles"
 assert_contains "$CALLS" "run --rm --no-deps -T -e MIGRATE_URL=" "step 1.2 migrates as the DDL role"
 assert_contains "$CALLS" "rls-provision --grant-only" "step 1.3 re-grants"
@@ -911,6 +926,56 @@ D="$(new_sandbox)"; touch "$D/prom-down" "$D/ps-prom-exited"
 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
 assert_eq "$RC" "1" "a dead container is not a pass"
 assert_contains "$OUT" "Exited (1)" "the exit status is shown, not hidden by a running-only view"
+
+section "§1.10 refuses a last-known 'up' that has stopped being scraped"
+
+# The exact host run, 2026-11-20: a green tick next to a trace 69,556 s old.
+# Prometheus keeps the last value of `up` forever, so up=1 on its own only says
+# the API was scrapeable at some point. The step must look at WHEN, not just WHAT.
+D="$(new_sandbox)"; touch "$D/prom-stale"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test --jaeger-url http://jaeger.test
+assert_eq "$RC" "1" "a stale sample fails the step even though up=1"
+assert_contains "$OUT" "up=1 but the newest sample is 69556s old" "the age and the value are reported together"
+assert_contains "$OUT" "limit 300s" "the bound it was judged against is stated"
+assert_contains "$OUT" "the target is stale, not healthy" "the verdict names the real condition"
+assert_contains "$OUT" "the last successful scrape, whenever that was" "the meaning of a cached 'up' is spelled out"
+assert_not_contains "$OUT" "Prometheus reports up{job=\"flowops-backend\"} 1, sampled" "no green tick for a stale target"
+
+# A fresh sample must carry its age, so the operator can see the check is live
+# rather than assume a tick means "forever". The happy path above asserts the
+# pass; this asserts it is quantified.
+D="$(new_sandbox)"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_contains "$OUT" "sampled 12s ago" "the passing verdict carries the sample age"
+
+# An empty answer to the age query means the timestamp could not be read. That is
+# unproven freshness, and it must not fall through to the other branch's pass.
+D="$(new_sandbox)"; touch "$D/prom-no-age"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_eq "$RC" "1" "an unreadable sample timestamp fails rather than passing"
+assert_contains "$OUT" "returned no sample timestamp" "the missing measurement is named"
+assert_contains "$OUT" "scrape age unproven" "the limit of the evidence is stated"
+
+# The threshold is configurable, because 300s is a judgement about scrape
+# interval + scrape timeout, not a law. Prove the override is honoured.
+D="$(new_sandbox)"; touch "$D/prom-stale"
+PROM_UP_MAX_AGE_SECONDS=999999 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_contains "$OUT" "sampled 69556s ago" "a raised threshold accepts an old-but-known sample"
+assert_contains "$OUT" "within 999999s" "the override is the bound actually applied"
+
+# A threshold that is not a number of seconds must not be silently coerced. awk
+# would read "5m" as 5 and the step would then enforce a five-SECOND bound while
+# printing it as though someone had asked for it — a limit nobody meant.
+D="$(new_sandbox)"; touch "$D/prom-stale"
+PROM_UP_MAX_AGE_SECONDS=5m run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_contains "$OUT" "is not a positive whole number of seconds" "a malformed threshold is called out"
+assert_contains "$OUT" "using 300" "the fallback used instead is stated"
+assert_contains "$OUT" "limit 300s" "the fallback is the bound actually applied"
+
+# Zero would make every scrape "too old" and read as a permanent outage.
+D="$(new_sandbox)"; touch "$D/prom-stale"
+PROM_UP_MAX_AGE_SECONDS=0 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_contains "$OUT" "is not a positive whole number of seconds" "zero is rejected rather than enforced"
 
 section "§1.10 still diagnoses a live Prometheus with a bad scrape target"
 

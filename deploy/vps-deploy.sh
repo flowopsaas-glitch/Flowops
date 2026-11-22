@@ -414,7 +414,7 @@ ok "api container is running with RBAC_STRICT=true"
 ENC_LIVE="$($COMPOSE exec -T api printenv INTEGRATIONS_ENC_KEY 2>/dev/null | tr -d '\r\n')"
 ENC_LIVE_BYTES="$(printf '%s' "$ENC_LIVE" | base64 -d 2>/dev/null | wc -c | tr -d ' ')"
 if [[ "$ENC_LIVE_BYTES" != "32" ]]; then
-  die "The api container's INTEGRATIONS_ENC_KEY is not a 32-byte key (${ENC_LIVE_BYTES:-0} bytes, value: '${ENC_LIVE:-<unset>}').\n       .env holds a valid one but it did not reach the process — the stack is UP\n       and integration secret storage is silently disabled.\n       Check that docker-compose.yml still carries INTEGRATIONS_ENC_KEY in the\n       api environment allowlist, then re-run:\n         docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml up -d --force-recreate api"
+  die "The api container's INTEGRATIONS_ENC_KEY is not a 32-byte key (${ENC_LIVE_BYTES:-0} bytes, value: '${ENC_LIVE:-<unset>}').\n       .env holds a valid one but it did not reach the process — the stack is UP\n       and integration secret storage is silently disabled.\n       Check that docker-compose.yml still carries INTEGRATIONS_ENC_KEY in the\n       api environment allowlist, then re-run:\n         docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml \\\n           -f docker-compose.otel.yml up -d --force-recreate api"
 fi
 ok "api container has a 32-byte INTEGRATIONS_ENC_KEY ($ENC_LIVE_BYTES bytes)"
 

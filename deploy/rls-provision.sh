@@ -20,7 +20,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-COMPOSE="${FLOWOPS_COMPOSE_CMD:-docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml}"
+# The observability overlay is part of the deployed model, not an accessory:
+# docker-compose.yml defaults OTEL_EXPORTER_OTLP_ENDPOINT to empty and only
+# docker-compose.otel.yml sets it. A command run without the overlay inspects a
+# stack that does not exist — the same class of bug that made ./deploy/vps-deploy.sh
+# validate one compose model and start another. Kept in step with COMPOSE_FILES in
+# that script; scripts/check-deploy-compose-model.test.sh fails CI if these drift.
+COMPOSE="${FLOWOPS_COMPOSE_CMD:-docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml}"
 RLS_SQL="$REPO_ROOT/backend/scripts/rls-roles.sql"
 
 log()  { printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
