@@ -62,9 +62,27 @@ make_stub() { # $1 = sandbox dir
   cat >"$d/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 # `docker compose version` must work for the version gate.
+#
+# THE STUB USED TO LIE, AND THAT COST A DEPLOY.
+# It answered `compose version --short` with a bare "v2.29.7". The production
+# host does not implement `--short` at all and prints the banner
+# "Docker Compose version v5.5.1" instead — a string the old gate compared
+# lexically, accepting every version in existence. The suite was green because
+# the stub only ever produced the shape the script happened to handle. Model the
+# host: `--short` is a usage error, the banner is what comes back.
 if [ "$1" = "compose" ] && [ "$2" = "version" ]; then
-  echo "${STUB_COMPOSE_VERSION:-v2.29.7}"
-  exit 0
+  case "${3:-}" in
+    --short)
+      if [ "${STUB_HAS_SHORT:-0}" = "1" ]; then
+        echo "${STUB_COMPOSE_VERSION:-2.29.7}"
+        exit 0
+      fi
+      echo "unknown flag: --short" >&2
+      exit 1 ;;
+    *)
+      echo "Docker Compose version v${STUB_COMPOSE_VERSION:-2.29.7}"
+      exit 0 ;;
+  esac
 fi
 if [ "$1" = "compose" ] && [[ " $* " == *" config "* ]]; then
   [ -n "${STUB_STDERR:-}" ] && printf '%s\n' "$STUB_STDERR" >&2
@@ -168,6 +186,37 @@ OUT="$(cat "$D/out")"
 assert_eq "$RC" "0" "the named observability service may bind loopback"
 assert_contains "$OUT" "Loopback-only bindings" "and the exception is stated out loud"
 
+# THE MISSPELLING THAT COST AN OPERATOR A ROUND TRIP.
+#
+# The documented name is ALLOWED_LOOPBACK_SERVICES (with a D). On 2026-11-22 an
+# operator debugging a deploy typed ALLOW_LOOPBACK_SERVICES — no D — which reads
+# better and matches ALLOW_LOOPBACK. It was silently ignored, the observability
+# ports were reported as offenders, and the output looked like a port-binding
+# regression rather than a typo. Accepted now, and said out loud so the next
+# person learns the real name.
+D="$TMPROOT/loopalias"; mkdir -p "$D"; make_stub "$D"
+(
+  cd "$D" && PATH="$D/bin:$PATH" STUB_STDOUT="$STUB_STDOUT" STUB_RC=0 \
+    ALLOW_LOOPBACK_SERVICES="prometheus,jaeger,otel-collector" \
+    "$SCRIPT_DIR/check-compose-ports.sh" "${COMPOSE_ARGS[@]}" >"$D/out" 2>&1
+)
+RC=$?
+OUT="$(cat "$D/out")"
+assert_eq "$RC" "0" "the undocumented spelling is honoured rather than silently ignored"
+assert_contains "$OUT" "ALLOW_LOOPBACK_SERVICES is not the documented name" "and the real name is stated"
+
+# The documented name must still win when both are set, or precedence becomes a
+# coin toss decided by which line someone edited last.
+D="$TMPROOT/loopboth"; mkdir -p "$D"; make_stub "$D"
+(
+  cd "$D" && PATH="$D/bin:$PATH" STUB_STDOUT='{"services":{"api":{"ports":[{"target":3000,"published":"3000","host_ip":"127.0.0.1","protocol":"tcp"}]}}}' STUB_RC=0 \
+    ALLOWED_LOOPBACK_SERVICES="" ALLOW_LOOPBACK_SERVICES="api" \
+    "$SCRIPT_DIR/check-compose-ports.sh" "${COMPOSE_ARGS[@]}" >"$D/out" 2>&1
+)
+RC=$?
+OUT="$(cat "$D/out")"
+assert_eq "$RC" "0" "an empty documented value falls back to the alias"
+
 section "a loopback exception on ONE service does not license another"
 D="$TMPROOT/loopmix"; mkdir -p "$D"; make_stub "$D"
 STUB_STDOUT='{"services":{"prometheus":{"ports":[{"target":9090,"published":"9090","host_ip":"127.0.0.1"}]},"api":{"ports":[{"target":3000,"published":"3000","host_ip":"127.0.0.1"}]}}}'
@@ -185,7 +234,7 @@ assert_contains "$OUT" "api" "and it is identified"
 section "an old Compose is refused before the config is even read"
 D="$TMPROOT/old"; mkdir -p "$D"; make_stub "$D"
 STUB_STDOUT="$CLEAN_JSON"
-STUB_COMPOSE_VERSION=v2.20.0
+STUB_COMPOSE_VERSION=2.20.0
 (
   cd "$D" && PATH="$D/bin:$PATH" STUB_COMPOSE_VERSION=v2.20.0 STUB_STDOUT="$CLEAN_JSON" \
     "$SCRIPT_DIR/check-compose-ports.sh" "${COMPOSE_ARGS[@]}" >"$D/out" 2>&1
@@ -196,10 +245,58 @@ assert_eq "$RC" "1" "old Compose fails"
 assert_contains "$OUT" "2.24.4 required" "names the minimum"
 assert_contains "$OUT" "!reset" "explains why"
 
+# THE CASE THAT WAS MISSING, AND THE ONE THAT MATTERS.
+#
+# Older Compose builds do not implement `version --short`. Every one of them used
+# to sail through this gate, because the fallback captured the banner line and
+# `sort -V` ordered it by the letters in "Docker". A deploy would then run
+# `ports: !reset` on a Compose that does not understand it, leaving 8080/8081
+# published on 0.0.0.0 — the exact posture the tunnel-only design exists to
+# prevent. Tested through the banner, with no --short support at all.
+for old_version in 2.1.0 2.20.0 2.24.3; do
+  D="$TMPROOT/old-$old_version"; mkdir -p "$D"; make_stub "$D"
+  (
+    cd "$D" && PATH="$D/bin:$PATH" STUB_COMPOSE_VERSION="$old_version" \
+      STUB_HAS_SHORT=0 STUB_STDOUT="$CLEAN_JSON" \
+      "$SCRIPT_DIR/check-compose-ports.sh" "${COMPOSE_ARGS[@]}" >"$D/out" 2>&1
+  )
+  RC=$?
+  OUT="$(cat "$D/out")"
+  assert_eq "$RC" "1" "$old_version without --short support is refused"
+  assert_contains "$OUT" "2.24.4 required" "$old_version: the minimum is named"
+done
+
+# The gate must read the version out of the banner, not compare banner text.
+D="$TMPROOT/banner"; mkdir -p "$D"; make_stub "$D"
+(
+  cd "$D" && PATH="$D/bin:$PATH" STUB_COMPOSE_VERSION=5.5.1 STUB_HAS_SHORT=0 \
+    STUB_STDOUT="$CLEAN_JSON" \
+    "$SCRIPT_DIR/check-compose-ports.sh" "${COMPOSE_ARGS[@]}" >"$D/out" 2>&1
+)
+RC=$?
+OUT="$(cat "$D/out")"
+assert_eq "$RC" "0" "the host's banner-only output is understood"
+assert_contains "$OUT" "✓ Docker Compose 5.5.1 (>= 2.24.4)" "and the parsed version is echoed cleanly, not the banner"
+
+# A Compose that prints no version at all must stop the run, not pass it.
+D="$TMPROOT/noversion"; mkdir -p "$D/bin"
+cat >"$D/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "docker compose: command not found" >&2; exit 1; fi
+exit 0
+STUB
+chmod +x "$D/bin/docker"
+(
+  cd "$D" && PATH="$D/bin:$PATH" "$SCRIPT_DIR/check-compose-ports.sh" "${COMPOSE_ARGS[@]}" >"$D/out" 2>&1
+)
+RC=$?
+OUT="$(cat "$D/out")"
+assert_eq "$RC" "1" "an unparseable version stops the run"
+
 section "the production version reported by the host is accepted"
 D="$TMPROOT/v5"; mkdir -p "$D"; make_stub "$D"
 (
-  cd "$D" && PATH="$D/bin:$PATH" STUB_COMPOSE_VERSION=v5.5.1 STUB_STDOUT="$CLEAN_JSON" \
+  cd "$D" && PATH="$D/bin:$PATH" STUB_COMPOSE_VERSION=5.5.1 STUB_STDOUT="$CLEAN_JSON" \
     "$SCRIPT_DIR/check-compose-ports.sh" "${COMPOSE_ARGS[@]}" >"$D/out" 2>&1
 )
 RC=$?

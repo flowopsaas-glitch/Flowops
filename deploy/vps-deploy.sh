@@ -109,9 +109,17 @@ docker compose version >/dev/null || die "docker compose v2 not installed"
 # list instead of clearing it, which silently re-publishes 8080/8081 on
 # 0.0.0.0 and defeats the tunnel-only design. Check before touching the stack.
 COMPOSE_MIN_VERSION="2.24.4"
+# Parse a version OUT of whatever the command prints — see the long note in
+# scripts/check-compose-ports.sh. `version --short` is not implemented on every
+# build, and taking the banner line verbatim made this gate accept every version
+# ever released: "2.24.4" sorts before "Docker Compose version v5.5.1" because of
+# the letters in "Docker". This check is what protects `ports: !reset`.
 COMPOSE_VERSION="$(docker compose version --short 2>/dev/null || true)"
-COMPOSE_VERSION="${COMPOSE_VERSION#v}"
-[[ -n "$COMPOSE_VERSION" ]] || die "Could not determine the Docker Compose version"
+if ! printf '%s' "$COMPOSE_VERSION" | grep -qE '[0-9]+\.[0-9]+'; then
+  COMPOSE_VERSION="$(docker compose version 2>/dev/null || true)"
+fi
+COMPOSE_VERSION="$(printf '%s' "$COMPOSE_VERSION" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)"
+[[ -n "$COMPOSE_VERSION" ]] || die "Could not determine the Docker Compose version — 'docker compose version' printed nothing parseable"
 if ! printf '%s\n%s\n' "$COMPOSE_MIN_VERSION" "$COMPOSE_VERSION" | sort -V -C; then
   die "Docker Compose >= ${COMPOSE_MIN_VERSION} required, found ${COMPOSE_VERSION}.
        deploy/docker-compose.vps.yml uses !reset to unbind host ports.
