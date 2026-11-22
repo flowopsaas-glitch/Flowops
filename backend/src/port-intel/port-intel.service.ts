@@ -1,5 +1,7 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type Redis from 'ioredis';
+import { REDIS_CLIENT } from '../redis/redis.module';
 import {
   congestionFromInPort,
   PortCall,
@@ -79,14 +81,46 @@ export class PortIntelService {
   /** How long to stand down after a 429. Fixed and short: the limit resets in a minute. */
   private static readonly RATE_LIMIT_BACKOFF_MS = 60_000;
 
-  /** UTC day (YYYY-MM-DD) → credits spent that day. Process lifetime. */
+  /**
+   * THE SPEND COUNTER IS DURABLE, AND IT DID NOT USED TO BE.
+   *
+   * It was two private fields — `spendDay` and `creditsSpent` — documented as
+   * "process lifetime". That made the daily ceiling a per-process ceiling, which
+   * is not a ceiling at all:
+   *
+   *   - N replicas => N x budget. The cron lock stops two replicas running the
+   *     SAME sweep, but nothing stopped each replica from spending its own full
+   *     allowance, every day.
+   *   - A restart mid-day started the count again. A crash loop is the cheapest
+   *     way to spend without limit, and it is not an exotic scenario: it is what
+   *     a bad deploy looks like.
+   *
+   * The vendor bills per call. "Mostly bounded" is not a property you can take to
+   * a finance conversation, so the counter is now a RESERVATION in Redis:
+   * atomic, shared by every replica, and self-expiring at UTC midnight.
+   *
+   * The previous values are kept as the FALLBACK. With no Redis, or with Redis
+   * unreachable, behaviour is exactly what it was before — degraded, not broken —
+   * and `describeBudget().budgetShared` says which mode is in force instead of
+   * letting an operator believe they have a guarantee that is not there.
+   */
   private spendDay = '';
   private creditsSpent = 0;
+
+  /** Redis client, absent in unit tests and in any deployment without Redis. */
+  private readonly redis: Redis | null;
 
   constructor(
     private readonly config: ConfigService,
     private readonly provider: DataDockedProvider,
+    /**
+     * Optional so every existing construction — `new PortIntelService(cfg, prov)`
+     * in tests, and any host that embeds this service — keeps working. Nest
+     * injects it in the app because `RedisModule` is `@Global`.
+     */
+    @Optional() @Inject(REDIS_CLIENT) redis?: Redis | null,
   ) {
+    this.redis = redis ?? null;
     const ttlMinutes = Number(this.config.get<string>('PORT_INTEL_CACHE_MINUTES') ?? 360);
     this.ttlMs = (Number.isFinite(ttlMinutes) && ttlMinutes > 0 ? ttlMinutes : 360) * 60_000;
 
@@ -206,8 +240,23 @@ export class PortIntelService {
     return this.trackedPorts().map((port) => this.readCached(port, now));
   }
 
-  creditsSpentToday(now: Date = new Date()): number {
+  /**
+   * Credits spent today, from the SHARED counter when one exists.
+   *
+   * Async because the truth now lives in Redis. The last value read is mirrored
+   * into `creditsSpent` so `describeBudgetLine()` can stay synchronous for the
+   * poller's log line without inventing a number.
+   */
+  async creditsSpentToday(now: Date = new Date()): Promise<number> {
     this.rollDay(now);
+    if (!this.redis) return this.creditsSpent;
+    const shared = await this.readSharedSpend(now);
+    this.creditsSpent = shared;
+    return shared;
+  }
+
+  /** The mirrored value, for logging. Never the enforcement path. */
+  get creditsSpentCached(): number {
     return this.creditsSpent;
   }
 
@@ -220,22 +269,33 @@ export class PortIntelService {
    * claim a call was available while the gate refused the reading that needed
    * it — the same class of bug as two freshness predicates deciding staleness.
    */
-  creditsRemainingToday(now: Date = new Date()): number {
-    this.rollDay(now);
+  async creditsRemainingToday(now: Date = new Date()): Promise<number> {
     if (this.dailyCallBudget === 0) return Number.POSITIVE_INFINITY;
-    return Math.max(0, this.dailyCallBudget * this.provider.creditsPerCall - this.creditsSpent);
+    const spent = await this.creditsSpentToday(now);
+    return Math.max(0, this.dailyCallBudget * this.provider.creditsPerCall - spent);
   }
 
   /** Provider calls still affordable today (whole calls). */
-  callsRemainingToday(now: Date = new Date()): number {
-    const credits = this.creditsRemainingToday(now);
+  async callsRemainingToday(now: Date = new Date()): Promise<number> {
+    const credits = await this.creditsRemainingToday(now);
     return credits === Number.POSITIVE_INFINITY
       ? Number.POSITIVE_INFINITY
       : Math.floor(credits / this.provider.creditsPerCall);
   }
 
+  /**
+   * Is one more reading affordable? Advisory — see `reserveCall` for the gate.
+   *
+   * Reads the SHARED counter when Redis is available, so a consultant reading the
+   * health endpoint on replica A sees what replica B spent.
+   */
+  private async canAffordReading(now: Date): Promise<boolean> {
+    if (this.dailyCallBudget === 0) return true;
+    return this.costPerReading() <= (await this.creditsRemainingToday(now));
+  }
+
   /** Read-only view of what the service is configured to do (health/debug). */
-  describeBudget(now: Date = new Date()): {
+  async describeBudget(now: Date = new Date()): Promise<{
     dailyCallBudget: number;
     creditsSpentToday: number;
     callsRemainingToday: number;
@@ -244,16 +304,26 @@ export class PortIntelService {
     maxPages: number;
     providerConfigured: boolean;
     rateLimitedUntil: string | null;
-  } {
+    /**
+     * True when the daily ceiling is enforced across replicas in Redis.
+     *
+     * False means the count is per process — N replicas spend N x the budget and
+     * a restart starts again. That is the pre-existing behaviour, and an operator
+     * reading this endpoint needs to know which one they have rather than
+     * assuming the stronger one.
+     */
+    budgetShared: boolean;
+  }> {
     return {
       dailyCallBudget: this.dailyCallBudget,
-      creditsSpentToday: this.creditsSpentToday(now),
-      callsRemainingToday: this.callsRemainingToday(now),
+      creditsSpentToday: await this.creditsSpentToday(now),
+      callsRemainingToday: await this.callsRemainingToday(now),
       cacheMinutes: Math.round(this.ttlMs / 60_000),
       fetchExpected: this.fetchExpected,
       maxPages: this.maxPages,
       providerConfigured: this.provider.isConfigured(),
       rateLimitedUntil: this.backoffUntil > 0 ? new Date(this.backoffUntil).toISOString() : null,
+      budgetShared: this.redis !== null && !this.sharedBudgetDegraded,
     };
   }
 
@@ -288,9 +358,12 @@ export class PortIntelService {
       return this.staticFallback(port, now, 'no provider key configured');
     }
 
-    const cost = this.costPerReading();
-
-    if (!this.canSpend(cost, now)) {
+    // ADVISORY ONLY. This read is not the ceiling: between here and the first
+    // provider call another replica may spend the remainder, and the check that
+    // actually enforces the cap is the atomic reservation inside
+    // `fetchAllPages`. Keeping this early return just avoids a pointless network
+    // round trip when the budget is already visibly gone.
+    if (!(await this.canAffordReading(now))) {
       const cached = this.cache.get(port.code);
       if (cached) {
         return { ...cached.value, unknownReason: 'provider budget exhausted for today — serving the last known reading' };
@@ -377,10 +450,27 @@ export class PortIntelService {
       // provider that reports five pages would have walked all five. Stopping
       // mid-walk is deliberate and honest: the sample is what we actually saw,
       // and `sampleSize` reports it.
-      if (!this.canSpend(this.provider.creditsPerCall, now)) {
+      // ONE STEP: reserve and charge atomically. Two replicas can no longer both
+      // read "50 credits left" and both spend it.
+      const affordable = await this.reserveCall(now);
+      if (!affordable) {
         this.logger.warn(
           `port ${port.code}/${kind}: budget reached after ${calls} call(s) — using a partial sample`,
         );
+        // NOTHING RESERVED BEFORE THE FIRST PAGE MEANS WE NEVER ASKED.
+        // Returning an empty sample here produced `source: 'datadocked'` with
+        // `vesselsInPort: 0` — a reading attributed to a provider we never
+        // called, describing an empty port. That is the exact defect this module
+        // exists to remove, wearing the opposite mask: not "a guess as a
+        // measurement" but "no answer at all as a measurement of zero".
+        // Throwing lets the caller serve the cache or the labelled static
+        // fallback, which are both honest about what they are.
+        if (calls === 0) {
+          throw new PortIntelError(
+            'BUDGET',
+            `daily provider budget (${this.dailyCallBudget} calls) exhausted before ${port.code}/${kind}`,
+          );
+        }
         return {
           list: [...byVessel.values()],
           calls,
@@ -393,12 +483,11 @@ export class PortIntelService {
         };
       }
 
-      // Spend is recorded BEFORE the call, not after it. After the await is too
-      // late: a call that throws never reaches that line, so a provider that
-      // fails every request would report zero credits and blow the ceiling
+      // The reservation above charges BEFORE the call, not after. After the await
+      // is too late: a call that throws never reaches that line, so a provider
+      // that fails every request would report zero credits and blow the ceiling
       // silently. (A test caught exactly that — the counter read 50 for two
       // calls, one of which threw.)
-      this.recordSpend(1, now);
       calls++;
       let result: { list: PortCall[]; total: number; pages: number; page: number };
       try {
@@ -448,17 +537,133 @@ export class PortIntelService {
     return cached ? now.getTime() - cached.at : NEVER_READ;
   }
 
-  private canSpend(credits: number, now: Date): boolean {
-    return credits <= this.creditsRemainingToday(now);
+  /**
+   * RESERVE budget for one provider call — check and charge are ONE step.
+   *
+   * They used to be two: `canSpend()` then, after the request, `recordSpend()`.
+   * That is a check-then-act race. Two replicas (or two concurrent readings in
+   * one process) both read "50 credits left", both pass, both spend, and the
+   * ceiling is exceeded by exactly the concurrency. The old code narrowed the
+   * window by charging BEFORE the call, which makes failures count — but it does
+   * not make the READ and the WRITE atomic.
+   *
+   * Charging before the call is still deliberate and is preserved here: a call
+   * that throws has already cost 50 credits at the vendor, so it must cost 50
+   * here too. Under-charging failures is how a failing provider becomes an
+   * unbounded spend.
+   *
+   * Returns false when the call is not affordable, in which case NOTHING was
+   * charged.
+   */
+  private async reserveCall(now: Date): Promise<boolean> {
+    const cost = this.provider.creditsPerCall;
+    const cap = this.dailyCallBudget * cost;
+
+    if (this.dailyCallBudget === 0) {
+      // 0 = no ceiling. Nothing to reserve, but the spend is still counted so the
+      // health readout is honest about how much was used.
+      await this.charge(cost, now);
+      return true;
+    }
+
+    if (this.redis) {
+      const key = this.spendKey(now);
+      try {
+        // INCRBY then compare-and-roll-back is NOT atomic, so the ceiling is
+        // enforced by a Lua script instead: one round trip, no window. The key is
+        // created with a TTL that lands just after UTC midnight, so the counter
+        // resets itself and a forgotten key cannot carry yesterday's spend into
+        // today.
+        const allowed = await this.redis.eval(
+          RESERVE_CALL_SCRIPT,
+          1,
+          key,
+          String(cost),
+          String(cap),
+          String(this.msUntilUtcMidnight(now)),
+        );
+        if (Number(allowed) !== 1) return false;
+        // Mirror into the local fields so the in-process readouts stay warm.
+        this.spendDay = this.utcDay(now);
+        this.creditsSpent = await this.readSharedSpend(now);
+        return true;
+      } catch (err) {
+        // A Redis failure must not silently become unlimited spending NOR a total
+        // outage of port intelligence. Fall back to the process-local counter and
+        // SAY SO once — `budgetShared` then reports false, so the health readout
+        // cannot keep claiming a distributed guarantee it is not honouring.
+        this.logger.warn(
+          `port intelligence: shared budget unavailable (${String((err as Error)?.message ?? err)}) — falling back to the per-process counter; the daily ceiling is per replica until Redis is reachable`,
+        );
+        this.sharedBudgetDegraded = true;
+        return this.reserveLocal(cost, cap, now);
+      }
+    }
+
+    return this.reserveLocal(cost, cap, now);
+  }
+
+  /** The pre-Redis path: process-local, honest about being process-local. */
+  private reserveLocal(cost: number, cap: number, now: Date): boolean {
+    this.rollDay(now);
+    if (this.creditsSpent + cost > cap) return false;
+    this.creditsSpent += cost;
+    return true;
+  }
+
+  /** Charge without a ceiling check (used when the ceiling is disabled). */
+  private async charge(cost: number, now: Date): Promise<void> {
+    this.rollDay(now);
+    this.creditsSpent += cost;
+    if (!this.redis) return;
+    try {
+      const key = this.spendKey(now);
+      await this.redis.incrby(key, cost);
+      await this.redis.pexpire(key, this.msUntilUtcMidnight(now));
+    } catch {
+      this.sharedBudgetDegraded = true;
+    }
+  }
+
+  /** Set once a shared-budget operation fails, so the readout can stop lying. */
+  private sharedBudgetDegraded = false;
+
+  private spendKey(now: Date): string {
+    return `flowops:portintel:spend:${this.utcDay(now)}`;
+  }
+
+  private utcDay(now: Date): string {
+    return now.toISOString().slice(0, 10);
+  }
+
+  /**
+   * Milliseconds until the counter must expire.
+   *
+   * One minute past UTC midnight, so a replica whose clock is slightly behind is
+   * still reading the same key when it charges its last call of the day.
+   */
+  private msUntilUtcMidnight(now: Date): number {
+    const midnight = Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate() + 1,
+    ) + 60_000;
+    return Math.max(1_000, midnight - now.getTime());
+  }
+
+  private async readSharedSpend(now: Date): Promise<number> {
+    if (!this.redis) return this.creditsSpent;
+    try {
+      const raw = await this.redis.get(this.spendKey(now));
+      const n = Number(raw ?? 0);
+      return Number.isFinite(n) ? n : 0;
+    } catch {
+      return this.creditsSpent;
+    }
   }
 
   private inBackoff(now: Date): boolean {
     return now.getTime() < this.backoffUntil;
-  }
-
-  private recordSpend(calls: number, now: Date): void {
-    this.rollDay(now);
-    this.creditsSpent += calls * this.provider.creditsPerCall;
   }
 
   private rollDay(now: Date): void {
@@ -537,6 +742,37 @@ export class PortIntelService {
 }
 
 /** Larger than any plausible age, but finite so comparisons stay ordered. */
+/**
+ * The atomic reservation. One round trip, no read-modify-write window.
+ *
+ *   KEYS[1] = today's counter key
+ *   ARGV[1] = cost of one call      ARGV[2] = per-day cap
+ *   ARGV[3] = TTL in ms (until just past UTC midnight)
+ *
+ * Returns 1 when the call is affordable and charged, 0 when it is not — in which
+ * case NOTHING was charged.
+ *
+ * Two parts of this body are load-bearing and are asserted as text in the spec,
+ * because no test in this repo executes Lua (there is no Redis in the unit test
+ * environment; `CronLockService` has the same gap):
+ *
+ *   `spent + cost > cap`  — the ceiling includes THIS call. Comparing `spent >
+ *                           cap` would let the day overspend by one call, on
+ *                           every replica, every day.
+ *   `PEXPIRE`             — without it the counter never resets, and a stale key
+ *                           silently converts a daily budget into a lifetime one.
+ *
+ * A text assertion is weaker than execution, and is labelled as such rather than
+ * presented as a proof.
+ */
+export const RESERVE_CALL_SCRIPT = `local spent = tonumber(redis.call('GET', KEYS[1]) or '0')
+local cost = tonumber(ARGV[1])
+local cap = tonumber(ARGV[2])
+if spent + cost > cap then return 0 end
+redis.call('INCRBY', KEYS[1], cost)
+redis.call('PEXPIRE', KEYS[1], ARGV[3])
+return 1`;
+
 const NEVER_READ = Number.MAX_SAFE_INTEGER;
 
 function describe(err: unknown): string {

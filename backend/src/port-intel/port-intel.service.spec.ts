@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PortIntelService } from './port-intel.service';
+import { PortIntelService, RESERVE_CALL_SCRIPT } from './port-intel.service';
 import { PortIntelError, PortRef, TRACKED_PORTS } from './port-intel.port';
 import { DataDockedProvider } from './datadocked.provider';
 
@@ -228,7 +228,7 @@ describe('PortIntelService — the daily ceiling', () => {
 
     // No new call went out…
     expect(provider.calls).toHaveLength(1);
-    expect(svc.creditsSpentToday()).toBe(50);
+    expect(await svc.creditsSpentToday()).toBe(50);
     // …and because the first port HAS a reading, the last known one is served,
     // flagged, rather than a blank or a fabricated zero. (The static fallback is
     // for ports with no reading at all — tested separately below.)
@@ -252,7 +252,7 @@ describe('PortIntelService — the daily ceiling', () => {
     const reading = await svc.congestionForPort(durban, { refresh: true });
 
     expect(p.fetchPortCalls).toHaveBeenCalledTimes(2);
-    expect(svc.creditsSpentToday()).toBe(100);
+    expect(await svc.creditsSpentToday()).toBe(100);
     // Partial but truthful: 4 vessels observed, source is still the provider.
     expect(reading.sampleSize).toBe(4);
     expect(reading.source).toBe('datadocked');
@@ -264,19 +264,19 @@ describe('PortIntelService — the daily ceiling', () => {
     // agree, which is why the earlier version of this test passed while a
     // mutation to the readout survived. Assert the arithmetic in credits.
     const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '2' }, fakeProvider());
-    expect(svc.creditsRemainingToday()).toBe(100);
-    expect(svc.callsRemainingToday()).toBe(2);
+    expect(await svc.creditsRemainingToday()).toBe(100);
+    expect(await svc.callsRemainingToday()).toBe(2);
 
     await svc.congestionForPort(durban, { refresh: true });
-    const spent = svc.creditsSpentToday();
+    const spent = await svc.creditsSpentToday();
     expect(spent).toBe(50);
     // Credits, not calls: this is the quantity the gate actually compares.
-    expect(svc.creditsRemainingToday()).toBe(100 - spent);
-    expect(svc.callsRemainingToday()).toBe(Math.floor((100 - spent) / 50));
+    expect(await svc.creditsRemainingToday()).toBe(100 - spent);
+    expect(await svc.callsRemainingToday()).toBe(Math.floor((100 - spent) / 50));
 
-    const budget = svc.describeBudget();
+    const budget = await svc.describeBudget();
     expect(budget.creditsSpentToday).toBe(spent);
-    expect(budget.callsRemainingToday).toBe(svc.callsRemainingToday());
+    expect(budget.callsRemainingToday).toBe(await svc.callsRemainingToday());
     expect(budget.providerConfigured).toBe(true);
     expect(budget.rateLimitedUntil).toBeNull();
   });
@@ -292,16 +292,16 @@ describe('PortIntelService — the daily ceiling', () => {
     // has to be pinned too — otherwise the setup is silently discarded.
     (svc as any).spendDay = new Date().toISOString().slice(0, 10);
     (svc as any).creditsSpent = 30; // 1.6 calls' worth
-    expect(svc.creditsRemainingToday()).toBe(70); // not 100 (two whole calls rounded up)
-    expect(svc.callsRemainingToday()).toBe(1); // one whole call left, honestly
+    expect(await svc.creditsRemainingToday()).toBe(70); // not 100 (two whole calls rounded up)
+    expect(await svc.callsRemainingToday()).toBe(1); // one whole call left, honestly
   });
 
   it('a budget of zero means unlimited, and says so', async () => {
     // `0` disabling the ceiling is a deliberate escape hatch. It must not read
     // as "no calls allowed" — the two meanings of zero are not interchangeable.
     const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '0' }, fakeProvider());
-    expect(svc.creditsRemainingToday()).toBe(Number.POSITIVE_INFINITY);
-    expect(svc.callsRemainingToday()).toBe(Number.POSITIVE_INFINITY);
+    expect(await svc.creditsRemainingToday()).toBe(Number.POSITIVE_INFINITY);
+    expect(await svc.callsRemainingToday()).toBe(Number.POSITIVE_INFINITY);
   });
 
   it('counts a call that failed mid-pagination — it was still paid for', async () => {
@@ -322,7 +322,7 @@ describe('PortIntelService — the daily ceiling', () => {
     await svc.congestionForPort(durban, { refresh: true });
 
     expect(p.fetchPortCalls).toHaveBeenCalledTimes(2);
-    expect(svc.creditsSpentToday()).toBe(100);
+    expect(await svc.creditsSpentToday()).toBe(100);
   });
 
   it('deduplicates a vessel that appears on two pages', async () => {
@@ -370,7 +370,7 @@ describe('PortIntelService — the daily ceiling', () => {
       now: new Date('2026-11-21T12:00:30Z'),
     });
     expect(reading.unknownReason).toContain('backoff');
-    expect(svc.describeBudget(new Date('2026-11-21T12:00:30Z')).rateLimitedUntil).toBe(
+    expect((await svc.describeBudget(new Date('2026-11-21T12:00:30Z'))).rateLimitedUntil).toBe(
       '2026-11-21T12:01:00.000Z',
     );
 
@@ -385,8 +385,8 @@ describe('PortIntelService — the daily ceiling', () => {
     const day1 = new Date('2026-11-21T23:00:00Z');
 
     await svc.congestionForPort(durban, { refresh: true, now: day1 });
-    expect(svc.creditsSpentToday(day1)).toBe(50);
-    expect(svc.creditsSpentToday(new Date('2026-11-22T01:00:00Z'))).toBe(0);
+    expect(await svc.creditsSpentToday(day1)).toBe(50);
+    expect(await svc.creditsSpentToday(new Date('2026-11-22T01:00:00Z'))).toBe(0);
   });
 
   it('refreshAll spends the budget on the STALEST port first, so no port is starved', async () => {
@@ -498,9 +498,9 @@ describe('PortIntelService — the budget is sized against a real plan', () => {
   const FLAGSHIP_CREDITS = 500_000;
   const SWEEPS_PER_DAY = 4; // @Cron('0 */6 * * *')
 
-  it('the default budget sustains every 6-hourly sweep of every tracked port', () => {
+  it('the default budget sustains every 6-hourly sweep of every tracked port', async () => {
     const svc = service();
-    const budget = svc.describeBudget();
+    const budget = await svc.describeBudget();
 
     const callsPerDayNeeded = svc.trackedPorts().length * SWEEPS_PER_DAY;
     // A ceiling below the cadence is not a ceiling, it is a schedule that
@@ -509,9 +509,9 @@ describe('PortIntelService — the budget is sized against a real plan', () => {
     expect(budget.dailyCallBudget).toBeGreaterThanOrEqual(callsPerDayNeeded);
   });
 
-  it('reports the period cost a 30-day month actually incurs', () => {
+  it('reports the period cost a 30-day month actually incurs', async () => {
     const svc = service();
-    const perDay = svc.describeBudget().dailyCallBudget * 50;
+    const perDay = (await svc.describeBudget()).dailyCallBudget * 50;
     const perPeriod = perDay * PLAN_PERIOD_DAYS;
 
     // Pinned as literal numbers, deliberately: the point is that a human can
@@ -525,7 +525,7 @@ describe('PortIntelService — the budget is sized against a real plan', () => {
     expect(perPeriod).toBeLessThan(FLAGSHIP_CREDITS);
   });
 
-  it('states how many calls a Deckhand plan affords, so the guidance is checkable', () => {
+  it('states how many calls a Deckhand plan affords, so the guidance is checkable', async () => {
     // .env.production.example tells a Deckhand customer to set the budget to 4.
     // That instruction is only right if 6,000 / 50 / 30 = 4.
     const callsPerDayOnDeckhand = DECKHAND_CREDITS / 50 / PLAN_PERIOD_DAYS;
@@ -535,28 +535,28 @@ describe('PortIntelService — the budget is sized against a real plan', () => {
     // the static fallback rather than imply full coverage. Assert the shape of
     // that outcome so the warning cannot be quietly deleted.
     const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '4' });
-    expect(svc.describeBudget().callsRemainingToday).toBe(4);
+    expect((await svc.describeBudget()).callsRemainingToday).toBe(4);
     expect(svc.trackedPorts().length).toBeGreaterThan(4);
   });
 
-  it('accepts a budget of 0 as unlimited and still reports it as configured', () => {
+  it('accepts a budget of 0 as unlimited and still reports it as configured', async () => {
     // 0 is the documented escape hatch ("unlimited"), used by tests and by an
     // operator who sets the spend cap at the provider side instead. It must not
     // be confused with "no budget" in the health readout.
     const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '0' });
-    const budget = svc.describeBudget();
+    const budget = await svc.describeBudget();
     expect(budget.dailyCallBudget).toBe(0);
     expect(budget.callsRemainingToday).toBe(Number.POSITIVE_INFINITY);
   });
 
-  it('falls back to the default for a nonsense budget rather than to zero', () => {
+  it('falls back to the default for a nonsense budget rather than to zero', async () => {
     // `PORT_INTEL_DAILY_CALL_BUDGET=abc` must not become NaN-then-unlimited, and
     // must not become 0-then-unlimited either. Both mistakes are silent.
     const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: 'abc' });
-    expect(svc.describeBudget().dailyCallBudget).toBe(20);
+    expect((await svc.describeBudget()).dailyCallBudget).toBe(20);
 
     const negative = service({ PORT_INTEL_DAILY_CALL_BUDGET: '-5' });
-    expect(negative.describeBudget().dailyCallBudget).toBe(20);
+    expect((await negative.describeBudget()).dailyCallBudget).toBe(20);
   });
 });
 
@@ -645,7 +645,7 @@ describe('PortIntelService — a paid answer is never thrown away', () => {
     expect(reading.vesselsInPort).toBe(3);
     expect(reading.sampleTruncatedReason).toContain('budget');
     // One call was affordable, and exactly one was paid for.
-    expect(svc.creditsSpentToday()).toBe(50);
+    expect(await svc.creditsSpentToday()).toBe(50);
   });
 
   it('refuses to invent a reading when the FIRST page fails', async () => {
@@ -674,6 +674,278 @@ describe('PortIntelService — a paid answer is never thrown away', () => {
     const svc = service({ PORT_INTEL_FETCH_EXPECTED: 'true' }, provider);
     await svc.congestionForPort(durban, { refresh: true });
 
-    expect(svc.creditsSpentToday()).toBe(100); // one in_port + one failed expected
+    expect(await svc.creditsSpentToday()).toBe(100); // one in_port + one failed expected
+  });
+});
+
+/**
+ * A Redis stand-in that implements the same CONTRACT as the Lua script: a
+ * compare-and-charge that cannot exceed the cap, whatever the interleaving.
+ *
+ * Deliberately not `jest.fn()` returning `1` — a mock that always says yes
+ * cannot tell you whether the ceiling holds, and the ceiling is the whole point.
+ * This one records every reservation so concurrent spend is observable.
+ */
+function fakeRedis() {
+  const store = new Map<string, number>();
+  const ttl = new Map<string, number>();
+  const log: Array<{ key: string; cost: number; allowed: boolean; spentAfter: number }> = [];
+  return {
+    store,
+    ttl,
+    log,
+    /**
+     * Mirrors the production Lua, INCLUDING the PEXPIRE — a fake that skips half
+     * the script cannot tell you whether the other half is right.
+     */
+    async eval(_script: string, _numKeys: number, key: string, cost: string, capArg: string, ttlMs: string) {
+      const c = Number(cost);
+      const ceiling = Number(capArg);
+      const spent = store.get(key) ?? 0;
+      if (spent + c > ceiling) {
+        log.push({ key, cost: c, allowed: false, spentAfter: spent });
+        return 0;
+      }
+      store.set(key, spent + c);
+      ttl.set(key, Number(ttlMs));
+      log.push({ key, cost: c, allowed: true, spentAfter: spent + c });
+      return 1;
+    },
+    async incrby(key: string, n: number) {
+      store.set(key, (store.get(key) ?? 0) + n);
+      return store.get(key)!;
+    },
+    async pexpire(key: string, ms: number) {
+      ttl.set(key, ms);
+      return 1;
+    },
+    async get(key: string) {
+      const v = store.get(key);
+      return v === undefined ? null : String(v);
+    },
+  };
+}
+
+const shared = (env: Record<string, string>, redis: any, provider = fakeProvider()) =>
+  new PortIntelService(
+    configOf(env) as any,
+    provider as unknown as DataDockedProvider,
+    redis as any,
+  );
+
+describe('PortIntelService — the daily ceiling is shared, not per process', () => {
+  /**
+   * WHY THIS EXISTS
+   * ---------------
+   * The spend counter was two private fields, documented "process lifetime".
+   * That makes the ceiling a per-process ceiling, which is not a ceiling:
+   * N replicas spend N x the budget, and a restart mid-day starts the count
+   * again — so a crash loop is the cheapest way to spend without limit.
+   *
+   * The fix is a reservation in Redis, so these tests are about the two
+   * properties that make it a guarantee rather than a hope: it is ATOMIC (two
+   * replicas cannot both pass the check) and it EXPIRES (yesterday's spend
+   * cannot block today).
+   */
+
+  it('two replicas cannot both spend the last call', async () => {
+    // One call of budget left, two replicas, both try. Exactly one must win —
+    // this is the race the old check-then-act could not close.
+    const redis = fakeRedis();
+    const env = { PORT_INTEL_DAILY_CALL_BUDGET: '1', PORT_INTEL_MAX_PAGES: '1' };
+    const a = shared(env, redis);
+    const b = shared(env, redis);
+
+    const [ra, rb] = await Promise.all([
+      a.congestionForPort(durban, { refresh: true }),
+      b.congestionForPort(durban, { refresh: true }),
+    ]);
+
+    const measured = [ra, rb].filter((r) => r.source === 'datadocked');
+    expect(measured).toHaveLength(1);
+    // And the loser says why, rather than reporting a fabricated reading.
+    const loser = [ra, rb].find((r) => r.avgWaitDays === null)!;
+    expect(loser.unknownReason).toContain('budget');
+    // And the winner's reading is the measured one, not a shared zero.
+    const winner = [ra, rb].find((r) => r.avgWaitDays !== null)!;
+    expect(winner.vesselsInPort).toBe(12);
+  });
+
+  it('spend written by one replica is visible to the other', async () => {
+    const redis = fakeRedis();
+    const env = { PORT_INTEL_DAILY_CALL_BUDGET: '10', PORT_INTEL_MAX_PAGES: '1' };
+    const a = shared(env, redis);
+    const b = shared(env, redis);
+
+    await a.congestionForPort(durban, { refresh: true });
+
+    // Not "eventually" — the readout a consultant sees must include the other
+    // replica's spend, or the health endpoint describes a machine nobody is using.
+    expect(await b.creditsSpentToday()).toBe(50);
+    expect(await b.callsRemainingToday()).toBe(9);
+  });
+
+  it('a restart does not reset the count', async () => {
+    // The crash-loop scenario, expressed as process death: a new service
+    // instance on the same Redis must inherit the day's spend.
+    const redis = fakeRedis();
+    const env = { PORT_INTEL_DAILY_CALL_BUDGET: '2', PORT_INTEL_MAX_PAGES: '1' };
+
+    const beforeRestart = shared(env, redis);
+    await beforeRestart.congestionForPort(durban, { refresh: true });
+
+    const afterRestart = shared(env, redis); // same day, new process
+    expect(await afterRestart.creditsSpentToday()).toBe(50);
+
+    await afterRestart.congestionForPort(durban, { refresh: true });
+    const third = shared(env, redis);
+    const reading = await third.congestionForPort(durban, { refresh: true });
+
+    expect(await third.creditsSpentToday()).toBe(100);
+    expect(reading.source).not.toBe('datadocked'); // ceiling reached, honestly
+  });
+
+  it('the counter expires just after UTC midnight, so yesterday cannot block today', async () => {
+    const redis = fakeRedis();
+    const svc = shared({ PORT_INTEL_DAILY_CALL_BUDGET: '10', PORT_INTEL_MAX_PAGES: '1' }, redis);
+
+    await svc.congestionForPort(durban, {
+      refresh: true,
+      now: new Date('2026-11-21T23:59:00Z'),
+    });
+
+    const key = [...redis.ttl.keys()][0];
+    expect(key).toBe('flowops:portintel:spend:2026-11-21');
+    const ms = redis.ttl.get(key)!;
+    // 23:59 -> midnight is 60s, plus the 60s guard = ~120s. A TTL that outlives
+    // the day would carry spend into tomorrow; a missing one never resets.
+    expect(ms).toBeGreaterThan(60_000);
+    expect(ms).toBeLessThanOrEqual(121_000);
+  });
+
+  it('keys the counter by UTC day, so a fresh day starts from zero', async () => {
+    const redis = fakeRedis();
+    const svc = shared({ PORT_INTEL_DAILY_CALL_BUDGET: '1', PORT_INTEL_MAX_PAGES: '1' }, redis);
+
+    await svc.congestionForPort(durban, { refresh: true, now: new Date('2026-11-21T10:00:00Z') });
+    const nextDay = await svc.congestionForPort(durban, {
+      refresh: true,
+      now: new Date('2026-11-22T10:00:00Z'),
+    });
+
+    expect(redis.store.get('flowops:portintel:spend:2026-11-21')).toBe(50);
+    expect(redis.store.get('flowops:portintel:spend:2026-11-22')).toBe(50);
+    expect(nextDay.source).toBe('datadocked');
+  });
+
+  it('reports budgetShared=true when it really is shared', async () => {
+    const svc = shared({ PORT_INTEL_DAILY_CALL_BUDGET: '10' }, fakeRedis());
+    expect((await svc.describeBudget()).budgetShared).toBe(true);
+  });
+
+  it('says budgetShared=false without Redis, instead of implying a guarantee', async () => {
+    // The pre-existing behaviour, and it must remain reachable: a deployment
+    // without Redis keeps working. What it must not do is report the stronger
+    // property it does not have.
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '10' });
+    expect((await svc.describeBudget()).budgetShared).toBe(false);
+  });
+
+  it('degrades to the local counter when Redis throws, and stops claiming it is shared', async () => {
+    // A Redis outage must not become (a) unlimited spending or (b) no port
+    // intelligence at all. It degrades to exactly what shipped before the fix,
+    // and the health readout tells the truth about which mode is in force.
+    const broken = {
+      eval: async () => {
+        throw new Error('READONLY You cant write against a read only replica');
+      },
+      incrby: async () => {
+        throw new Error('down');
+      },
+      pexpire: async () => {
+        throw new Error('down');
+      },
+      get: async () => {
+        throw new Error('down');
+      },
+    };
+    const provider = fakeProvider();
+    const svc = shared({ PORT_INTEL_DAILY_CALL_BUDGET: '2', PORT_INTEL_MAX_PAGES: '1' }, broken, provider);
+
+    const first = await svc.congestionForPort(durban, { refresh: true });
+    expect(first.source).toBe('datadocked'); // still works
+    expect((await svc.describeBudget()).budgetShared).toBe(false); // but says so
+
+    // And the local fallback STILL enforces a ceiling — degrading to "unlimited"
+    // would be the expensive direction to fail in.
+    await svc.congestionForPort(durban, { refresh: true });
+    const third = await svc.congestionForPort(durban, { refresh: true });
+    // The third call cannot afford a request, so it must not make one — and it
+    // keeps the last reading we paid for, flagged as unrefreshed rather than
+    // presented as current.
+    expect(third.unknownReason).toContain('budget exhausted');
+    expect(provider.fetchPortCalls).toHaveBeenCalledTimes(2);
+  });
+
+  it('charges a failed call to the shared counter, not just the local one', async () => {
+    // A provider failing every request is the worst case for the invoice: the
+    // vendor still bills. The reservation happens before the call, so the shared
+    // counter must reflect it.
+    const redis = fakeRedis();
+    const provider = fakeProvider({ throwOn: new PortIntelError('NETWORK', 'down') });
+    const env = { PORT_INTEL_DAILY_CALL_BUDGET: '10', PORT_INTEL_MAX_PAGES: '1' };
+    const svc = shared(env, redis, provider);
+
+    await svc.congestionForPort(durban, { refresh: true });
+
+    expect([...redis.store.values()][0]).toBe(50);
+  });
+});
+
+describe('PortIntelService — the reservation script itself', () => {
+  /**
+   * WHAT THIS CAN AND CANNOT CLAIM
+   * ------------------------------
+   * There is no Redis in this test environment, so the Lua body is never
+   * EXECUTED here. Two mutations proved the gap empirically: deleting the
+   * PEXPIRE, and loosening the ceiling check from `spent + cost > cap` to
+   * `spent > cap`, both left the whole suite green — because the fake implements
+   * its own arithmetic instead of running the script.
+   *
+   * That is a real hole and worth naming. `CronLockService` has the same one.
+   * Closing it properly needs a live Redis in CI, which is a decision about the
+   * test infrastructure rather than something to smuggle into a feature PR.
+   *
+   * What is asserted here is the next best thing, and is labelled as the weaker
+   * claim it is: the script's TEXT carries both load-bearing behaviours. That
+   * catches an edit or a deletion; it cannot catch a subtly wrong expression.
+   */
+  const script = RESERVE_CALL_SCRIPT;
+
+  it('compares against the cap INCLUSIVE of this call', () => {
+    // `spent > cap` lets the day overspend by one call per replica per day.
+    expect(script).toMatch(/spent\s*\+\s*cost\s*>\s*cap/);
+    expect(script).not.toMatch(/if\s+spent\s*>\s*cap/);
+  });
+
+  it('sets an expiry, so a stale key cannot turn a daily budget into a lifetime one', () => {
+    expect(script).toContain('PEXPIRE');
+    expect(script).toMatch(/PEXPIRE['"],\s*KEYS\[1\],\s*ARGV\[3\]/);
+  });
+
+  it('charges only when the call is allowed — the return paths are mutually exclusive', () => {
+    // The increment must sit AFTER the refusal, or a refused call would still be
+    // billed; and the script must return before incrementing on refusal.
+    const refusalAt = script.indexOf('return 0');
+    const incrementAt = script.indexOf('INCRBY');
+    expect(refusalAt).toBeGreaterThan(-1);
+    expect(incrementAt).toBeGreaterThan(-1);
+    expect(refusalAt).toBeLessThan(incrementAt);
+  });
+
+  it('reads with a default, so a missing key is 0 and not a failed comparison', () => {
+    // `tonumber(nil)` is nil and `nil + cost` would error inside Redis, turning
+    // every first call of the day into a reservation failure.
+    expect(script).toMatch(/GET['"],\s*KEYS\[1\]\)\s*or\s*'0'/);
   });
 });

@@ -54,11 +54,11 @@ export class PortIntelPoller {
       const result = await this.cronLock.run('port-intel:refresh', PortIntelPoller.LOCK_TTL_MS, async () => {
         const readings = await this.portIntel.refreshAll({ refresh: true });
         const measured = readings.filter((r) => r.source !== 'static').length;
-        const budget = this.portIntel.describeBudget();
+        const budget = await this.portIntel.describeBudget();
         this.logger.log(
           `PORT INTELLIGENCE: refreshed ${measured}/${readings.length} ports from the provider; ` +
             `${readings.length - measured} on fallback. Credits today: ${budget.creditsSpentToday} ` +
-            `(${budget.callsRemainingToday} calls left).`,
+            `(${budget.callsRemainingToday} calls left, ${budget.budgetShared ? 'shared across replicas' : 'per-process only'}).`,
         );
         return readings.length;
       });
