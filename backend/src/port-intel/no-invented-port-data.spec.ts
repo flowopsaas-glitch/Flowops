@@ -85,8 +85,15 @@ describe('no invented port data — the static congestion figure cannot come bac
     // a days→ms conversion, and scaling it into a 0-100 risk score is a scoring
     // decision — both are fine. Turning it into "how many ships are waiting" is
     // an invented observation.
+    // THE SCAN MUST PROVE IT READ THE FILE. This used to assert that at least
+    // one `avgWaitDays`-multiplying line existed — which made the test pass only
+    // while a multiplication was present, and fail the moment the last one was
+    // removed for being wrong. A vacuity guard has to check the thing it depends
+    // on (we opened the right file), not a property of the code under test.
+    expect(code.length).toBeGreaterThan(2_000);
+    expect(code).toContain('class VesselTrackingService');
+
     const lines = code.split('\n').filter((l) => /avgWaitDays/.test(l) && /\*/.test(l) && !/86_400_000/.test(l));
-    expect(lines.length).toBeGreaterThan(0); // the scan found the file, not an empty string
     for (const line of lines) {
       expect(line).not.toMatch(/queue|vessel/i);
     }

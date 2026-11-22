@@ -514,15 +514,40 @@ export class VesselTrackingService {
         // entirely while every test stayed green. The poller spends the credits;
         // this reads what the poller measured.)
         const congestion = this.peekPortCongestion(file.pod || '');
-        if (congestion?.avgWaitDays != null && congestion.congestionLevel === 'CRITICAL' && file.eta) {
+        if (congestion?.congestionLevel === 'CRITICAL' && file.eta) {
+          // WHY THE SCORE IS NOT `avgWaitDays * 8`
+          // --------------------------------------
+          // `avgWaitDays` is (vessels - 8) x 0.1, i.e. 1.7 days at CRITICAL's
+          // 25-vessel threshold. Times eight that is 13.6, and every CRITICAL
+          // port scored 13-25 — while this note said "Demurrage risk HIGH".
+          // `ForwardingOverviewService` treats >= 50 as at-risk and >= 75 as high
+          // severity, so the platform under-reported the one case it had
+          // measured. Reachable 100 was 133 vessels in port, which a real port
+          // can hold but which no reading in this feed is likely to show.
+          //
+          // A port meeting our own CRITICAL threshold IS high risk; the sample
+          // size then pushes it toward the ceiling. Anchored at 60 (>= 50 =
+          // at-risk, >= 75 = high severity for a busy port) and proportional
+          // beyond it, so the number and the sentence agree.
+          const base = 60;
+          const fromSample = Math.round(Math.min(40, congestion.sampleSize));
+          const score = Math.min(100, base + fromSample);
+          const truncated = congestion.sampleTruncatedReason
+            ? ` Sample is a floor — ${congestion.sampleTruncatedReason}.`
+            : '';
           criticalUpdates.push({
             id: file.id,
             companyId: file.companyId,
-            aiRiskScore: Math.min(100, congestion.avgWaitDays * 8),
+            aiRiskScore: score,
             // Provenance in the note, because a risk score an operator acts on
-            // should say what moved it: a measured occupancy figure today, or a
-            // static baseline when no reading exists.
-            aiRiskNote: `Port ${congestion.portName} critically congested (${congestion.avgWaitDays}d, ${congestion.sampleSize} vessels, source: ${congestion.source}). Expect ${congestion.avgWaitDays} additional days beyond carrier ETA. Demurrage risk HIGH.`,
+            // should say what moved it. And NO ETA DELTA: this service reads the
+            // cache and knows nothing about the carrier's schedule, so the old
+            // "Expect N additional days beyond carrier ETA" was asserting a
+            // delay it had never compared. It names the observation instead.
+            aiRiskNote:
+              `Port ${congestion.portName} critically congested — ${congestion.sampleSize} vessels in port, ` +
+              `occupancy pressure ${congestion.avgWaitDays}d, source: ${congestion.source}. ` +
+              `Berth wait not measured. Demurrage risk HIGH.${truncated}`,
           });
         }
       }

@@ -136,9 +136,39 @@ describe('VesselTrackingService — congestion handoff', () => {
       await svc.monitorInTransitVessels();
 
       expect(updates.length).toBeGreaterThan(0);
-      expect(updates[0].data.aiRiskScore).toBeGreaterThan(0);
+      // THE SCORE MUST AGREE WITH ITS OWN SENTENCE. It used to be
+      // `avgWaitDays * 8`, which is 13.6 at the 25-vessel CRITICAL threshold, so
+      // a note reading "Demurrage risk HIGH" was filed at a score the overview
+      // treats as NOT at risk (< 50). Pinned as a floor, not an equality: the
+      // number may be tuned, the contradiction may not come back.
+      expect(updates[0].data.aiRiskScore).toBeGreaterThanOrEqual(50);
+      expect(updates[0].data.aiRiskNote).toContain('Demurrage risk HIGH');
       // The note names its source, so a score an operator acts on is auditable.
       expect(updates[0].data.aiRiskNote).toContain('source: datadocked');
+      // And it must not claim a comparison with the carrier ETA that this
+      // cache-only sweep has no way of making.
+      expect(updates[0].data.aiRiskNote).not.toMatch(/beyond carrier ETA/);
+      expect(updates[0].data.aiRiskNote).toContain('Berth wait not measured');
+    });
+
+    it('scores a busier critically-congested port higher, and caps at 100', async () => {
+      // The score is anchored at 60 + sample size (capped), so it must be
+      // MONOTONE in the observation — a busier port cannot score lower.
+      const scored = async (vessels: number) => {
+        const { svc: intel } = portIntel({ inPort: vessels });
+        await intel.congestionForPort(durban, { refresh: true });
+        const { svc, updates } = sweep(intel);
+        await svc.monitorInTransitVessels();
+        return updates[0].data.aiRiskScore as number;
+      };
+
+      const at25 = await scored(25); // exactly the CRITICAL threshold
+      const at40 = await scored(40);
+      const at200 = await scored(200); // far past any real berth count
+
+      expect(at25).toBeGreaterThanOrEqual(50);
+      expect(at40).toBeGreaterThan(at25);
+      expect(at200).toBe(100); // never 800 from an uncapped multiply
     });
 
     it('writes nothing when there is no reading — a static baseline is not a measurement', async () => {
