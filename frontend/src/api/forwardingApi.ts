@@ -299,7 +299,34 @@ export interface VesselTracking {
   predictedEta: string | null;
   etaDifferenceDays: number | null;
   vesselPosition: VesselPosition | null;
-  portCongestion: { portName: string; country: string; avgWaitDays: number; congestionLevel: string } | null;
+  /**
+   * Port congestion at the discharge port, with its provenance.
+   *
+   * `avgWaitDays` is null whenever nothing measured it — a static baseline is
+   * never promoted into this field. The UI must render the absence, not a 0:
+   * "no live figure" is a fact a forwarder can act on, "0 day wait" is not.
+   */
+  portCongestion: {
+    portCode: string;
+    portName: string;
+    country: string;
+    avgWaitDays: number | null;
+    sampleSize: number;
+    congestionLevel: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL" | "UNKNOWN";
+    /** 'datadocked' for a live reading, 'static' for the labelled fallback. */
+    source: string;
+    lastUpdated: string;
+    unknownReason?: string;
+    /**
+     * Set when the count did not cover the whole port (a page failed, or the
+     * daily budget stopped the walk). `sampleSize` is a FLOOR in that case: the
+     * level and the wait are derived from it, so the UI must not present an
+     * incomplete count as a total.
+     */
+    sampleTruncatedReason?: string;
+    /** Set when the inbound half was asked for and failed, vs never asked. */
+    expectedUnavailableReason?: string;
+  } | null;
   distanceRemainingNm: number | null;
   percentComplete: number;
   daysAtSea: number;
@@ -361,12 +388,36 @@ export interface TradeCorridor {
   provenance?: ReferenceProvenance;
 }
 export interface WalvisVsDurban {
+  /** `portWait` is a hand-typed constant, NOT a measured wait. */
   walvisBay: { transitDays: number; portWait: number; borderWait: number; totalDays: number; cost: number; risk: string };
   durban: { transitDays: number; portWait: number; borderWait: number; totalDays: number; cost: number; risk: string };
   recommendation: string;
   savingsDays: number;
   savingsCost: number;
   provenance?: ReferenceProvenance;
+  /** Provenance for the `portWait` figures specifically. */
+  portWaitProvenance?: PortWaitProvenance;
+}
+
+/**
+ * Provenance for the port-wait half of the Walvis-vs-Durban comparison.
+ *
+ * The tile used to render "Port wait: 3d" with the same weight as a measured
+ * figure, inside a page whose header says the numbers are unverified constants.
+ * A header is not a per-figure label: the reader is looking at a number, and the
+ * number looked observed. Port wait is a hard-coded constant per port, so it
+ * carries its own provenance — the same rule the port-intel module enforces.
+ *
+ * `liveReading: null` means this module has no measurement to offer, which is
+ * the accurate description. A live figure would replace the constant; it must
+ * never be blended into it.
+ */
+export interface PortWaitProvenance {
+  source: "STATIC_REFERENCE";
+  observed: false;
+  liveReading: null;
+  /** The sentence to show next to the port-wait figure. */
+  basis: string;
 }
 
 export const getBorderPosts = async (): Promise<BorderPost[]> => {

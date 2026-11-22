@@ -259,6 +259,34 @@ services:
       # Get a free key at https://aisstream.io/authenticate. If unset, live
       # vessel tracking is simply disabled (platform runs normally).
       AISSTREAM_API_KEY: ${AISSTREAM_API_KEY:-}
+      # ── Port intelligence (Data Docked) ───────────────────────────────
+      # Port-call data: congestion, vessels in port, expected arrivals. Costs
+      # 50 credits per call, so it is cached and budget-capped inside
+      # PortIntelService — this key alone cannot spend, the cache is what
+      # decides when to ask. Empty = static fallback, labelled as such.
+      DATADOCKED_API_KEY: ${DATADOCKED_API_KEY:-}
+      DATADOCKED_BASE_URL: ${DATADOCKED_BASE_URL:-https://datadocked.com/api/vessels_operations}
+      # A page a user can load must never reach the network: these bound the
+      # spend. Only the poller and an explicit ?refresh=true call the provider.
+      #
+      # THE BUDGET IS ENFORCED IN REDIS, NOT IN PROCESS MEMORY. It was per
+      # process, which meant N replicas spent N x this number and a restart
+      # started the day again. It is now one atomic reservation per call against
+      # a key that expires just past UTC midnight, so this number is the real
+      # daily ceiling for the whole deployment. `GET /port-intel/budget` reports
+      # `budgetShared`; if that says false, Redis is unreachable and the ceiling
+      # has silently fallen back to per-process — worth an alert.
+      #
+      # 360 min = a reading stays current for 6 hours. 20 calls/day at 50
+      # credits = 1,000 credits/day, which is the 5 ports x 4 six-hourly sweeps
+      # the cron actually asks for. NOTE the plan maths: 1,000/day is 30,000 per
+      # 30-day period, so this does NOT fit Deckhand (6,000 credits = 120 calls,
+      # i.e. 4 calls/day). Check the plan before raising the budget.
+      PORT_INTEL_CACHE_MINUTES: ${PORT_INTEL_CACHE_MINUTES:-360}
+      PORT_INTEL_DAILY_CALL_BUDGET: ${PORT_INTEL_DAILY_CALL_BUDGET:-20}
+      # SECOND QUESTION = SECOND 50 CREDITS. Off, so `expectedArrivals` is null
+      # ("we did not ask") rather than 0 ("no ships are coming").
+      PORT_INTEL_FETCH_EXPECTED: ${PORT_INTEL_FETCH_EXPECTED:-false}
 
       # ── Driver web-push (VAPID) ───────────────────────────────────────
       # Generate once: npx web-push generate-vapid-keys  (or any P-256 keypair,

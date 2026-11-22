@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { PortIntelModule } from '../port-intel/port-intel.module';
 import { PrismaModule } from '../prisma/prisma.module';
 import { ForwardingController } from './forwarding.controller';
 import { ShipmentFileService } from './shipment-file.service';
@@ -29,7 +30,7 @@ import { DirectSarsEdiTransport } from './customs-edi/transports/direct-sars-edi
  * EmailService, AuditService, ConfigService and PrismaService are all global.
  */
 @Module({
-  imports: [PrismaModule],
+  imports: [PrismaModule, PortIntelModule],
   controllers: [ForwardingController],
   providers: [
     ShipmentFileService, ContainersService, ChargesService, ForwardingAiService,
