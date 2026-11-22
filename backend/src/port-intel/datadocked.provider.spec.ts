@@ -139,6 +139,10 @@ describe('DataDockedProvider — HTTP status becomes a typed error', () => {
         .catch((e) => e);
       expect(err).toBeInstanceOf(PortIntelError);
       expect(err.message).toContain('no fetch implementation');
+      // The message must not point at configuration that does not exist: it once
+      // said "set DATADOCKED_FETCH", a key no environment can express, while the
+      // operator was already staring at a broken deployment.
+      expect(err.message).not.toContain('DATADOCKED_FETCH');
     } finally {
       (global as any).fetch = saved;
     }
@@ -176,5 +180,51 @@ describe('DataDockedProvider — HTTP status becomes a typed error', () => {
       .catch((e) => e);
 
     expect(err.kind).toBe('BAD_RESPONSE');
+  });
+});
+
+
+describe('DataDockedProvider — the fetch seam', () => {
+  it('uses an injected fetchImpl when the runtime provides none', async () => {
+    // The alternative to a seam is patching a global, which is what the test
+    // above has to do. This proves a host can supply undici explicitly.
+    const saved = (global as any).fetch;
+    (global as any).fetch = undefined;
+    try {
+      const p = provider({ DATADOCKED_API_KEY: 'k' });
+      p.fetchImpl = jest.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ total: 0, pages: 1, page: 1, list: [] }),
+      })) as any;
+
+      const page = await p.fetchPortCalls({ port: durban, kind: 'in_port' });
+
+      expect(p.fetchImpl).toHaveBeenCalledTimes(1);
+      expect(page.list).toEqual([]);
+    } finally {
+      (global as any).fetch = saved;
+    }
+  });
+
+  it('prefers the injected impl over the global', async () => {
+    const p = provider({ DATADOCKED_API_KEY: 'k' });
+    const globalFetch = jest.fn();
+    const saved = (global as any).fetch;
+    (global as any).fetch = globalFetch;
+    try {
+      p.fetchImpl = jest.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ total: 0, pages: 1, page: 1, list: [] }),
+      })) as any;
+
+      await p.fetchPortCalls({ port: durban, kind: 'in_port' });
+
+      expect(p.fetchImpl).toHaveBeenCalledTimes(1);
+      expect(globalFetch).not.toHaveBeenCalled();
+    } finally {
+      (global as any).fetch = saved;
+    }
   });
 });

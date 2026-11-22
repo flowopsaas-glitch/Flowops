@@ -45,6 +45,12 @@ export class DataDockedProvider implements PortIntelProvider {
   private readonly apiKey: string | null;
   private readonly timeoutMs: number;
 
+  /**
+   * Override for the runtime's `fetch`. A seam, not configuration: it exists so a
+   * test (or an embedding host) can supply undici without patching a global.
+   */
+  fetchImpl: typeof fetch | undefined;
+
   constructor(private readonly config: ConfigService) {
     this.baseUrl = (
       this.config.get<string>('DATADOCKED_BASE_URL') || 'https://datadocked.com/api/vessels_operations'
@@ -86,12 +92,20 @@ export class DataDockedProvider implements PortIntelProvider {
       // time: the API image is node:20-alpine, where the global is not stable, and
       // silently becoming `undefined` would throw a TypeError that this catch
       // would report as NETWORK — "the provider is down" when the truth is "our
-      // runtime has no fetch". A deployment that needs undici can inject it.
-      const doFetch = (globalThis as { fetch?: typeof fetch }).fetch ?? this.config.get<typeof fetch>('DATADOCKED_FETCH');
+      // runtime has no fetch".
+      //
+      // `this.fetchImpl` is a real seam (a test can assign it, and an embedding
+      // host can set it before the module initialises). It used to read a
+      // `DATADOCKED_FETCH` config key here, which no environment can express: it
+      // is only reachable as a Nest provider override. The error message told an
+      // operator to set an env var that nothing reads — a false affordance at the
+      // worst possible moment, since the only people who see this message are the
+      // ones already looking at a broken deployment.
+      const doFetch = this.fetchImpl ?? (globalThis as { fetch?: typeof fetch }).fetch;
       if (typeof doFetch !== 'function') {
         throw new PortIntelError(
           'NETWORK',
-          'no fetch implementation available — set DATADOCKED_FETCH or upgrade the runtime',
+          'no fetch implementation available on this runtime — the API requires Node 18+ or a fetch impl injected via DataDockedProvider.fetchImpl',
         );
       }
       res = await doFetch(url, {
