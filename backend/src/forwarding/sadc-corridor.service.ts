@@ -72,6 +72,36 @@ export interface ReferenceProvenance {
   basis: string;
 }
 
+/**
+ * Provenance for the PORT-WAIT half of the Walvis-vs-Durban comparison.
+ *
+ * That tile shows "Port wait: 3d" next to a measured-looking layout, inside a
+ * page whose header says the figures are unverified constants. A page-level
+ * disclaimer is not a per-figure label: the reader is looking at one number, and
+ * a number with no label reads as observed.
+ *
+ * `liveReading: null` is the accurate statement — this module has no
+ * measurement. When the port-intel poller has a live reading for the port, it
+ * REPLACES the constant rather than being blended into it; two numbers averaged
+ * together is how a measurement gets laundered back into a guess.
+ */
+export interface PortWaitProvenance {
+  source: 'STATIC_REFERENCE';
+  observed: false;
+  liveReading: null;
+  basis: string;
+}
+
+export const PORT_WAIT_PROVENANCE: PortWaitProvenance = {
+  source: 'STATIC_REFERENCE',
+  observed: false,
+  liveReading: null,
+  basis:
+    'Port wait is a fixed reference constant per port (Walvis Bay 1.5d, Durban 3d), ' +
+    'not a measurement of berth or anchorage waiting time. No live port reading is ' +
+    'used in this comparison.',
+};
+
 export const SADC_REFERENCE_PROVENANCE: ReferenceProvenance = {
   source: 'STATIC_REFERENCE',
   observed: false,
@@ -451,6 +481,7 @@ export class SadcCorridorService {
     savingsDays: number;
     savingsCost: number;
     provenance: ReferenceProvenance;
+    portWaitProvenance: PortWaitProvenance;
   } {
     const dest = destination.toUpperCase();
 
@@ -494,6 +525,7 @@ export class SadcCorridorService {
       savingsDays,
       savingsCost,
       provenance: SADC_REFERENCE_PROVENANCE,
+      portWaitProvenance: PORT_WAIT_PROVENANCE,
     };
   }
 

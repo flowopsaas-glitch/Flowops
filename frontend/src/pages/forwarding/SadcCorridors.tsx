@@ -199,7 +199,17 @@ export default function SadcCorridors() {
                       <div className="grid grid-cols-2 gap-2 text-[11px]">
                         <Stat icon={Clock} label="Total days" value={`${r.d.totalDays}`} />
                         <Stat icon={Truck} label="Cost est." value={`$${r.d.cost.toLocaleString()}`} />
-                        <Stat icon={Anchor} label="Port wait" value={`${r.d.portWait}d`} />
+                        {/* Labelled AT THE NUMBER. The page header already says
+                            these are reference figures, but a header is not a
+                            per-figure label: "Port wait: 3d" in a measured-looking
+                            tile reads as an observation, and port wait here is a
+                            hard-coded constant. */}
+                        <Stat
+                          icon={Anchor}
+                          label="Port wait (ref)"
+                          value={`${r.d.portWait}d`}
+                          title={cmp.portWaitProvenance?.basis ?? "Fixed reference constant — not a measured berth wait"}
+                        />
                         <Stat icon={MapPin} label="Border wait" value={`${r.d.borderWait}h`} />
                       </div>
                       <div className={`mt-2 text-[11px] font-black ${RISK_CLS[r.d.risk] ?? "text-white/50"}`}>{r.d.risk} risk</div>
@@ -208,7 +218,14 @@ export default function SadcCorridors() {
                 </div>
                 <div className="mt-3 rounded-2xl border border-cyan-500/25 bg-cyan-500/8 px-4 py-3 text-sm font-bold text-cyan-200">
                   {cmp.recommendation}
-                  {cmp.savingsDays > 0 && <span className="text-white/60 font-normal"> · saves ~{cmp.savingsDays} days, ${cmp.savingsCost.toLocaleString()}</span>}
+                  {cmp.savingsDays > 0 && <span className="text-white/60 font-normal"> · reference shows ~{cmp.savingsDays} days, ${cmp.savingsCost.toLocaleString()}</span>}
+                  {/* "saves" asserts an outcome against a baseline nobody
+                      measured; "reference shows" says what the table contains. */}
+                  {cmp.portWaitProvenance && (
+                    <span className="mt-1 block text-[10px] font-normal text-white/40">
+                      {cmp.portWaitProvenance.basis}
+                    </span>
+                  )}
                 </div>
               </>
             )}
@@ -219,9 +236,9 @@ export default function SadcCorridors() {
   );
 }
 
-function Stat({ icon: Icon, label, value }: { icon: LucideIcon; label: string; value: string }) {
+function Stat({ icon: Icon, label, value, title }: { icon: LucideIcon; label: string; value: string; title?: string }) {
   return (
-    <div className="flex items-center gap-1.5 text-white/70">
+    <div className="flex items-center gap-1.5 text-white/70" title={title}>
       <Icon className="h-3 w-3 text-white/30" />
       <span className="text-white/40">{label}:</span>
       <span className="font-bold text-white/85">{value}</span>

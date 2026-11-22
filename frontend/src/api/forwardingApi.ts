@@ -388,12 +388,36 @@ export interface TradeCorridor {
   provenance?: ReferenceProvenance;
 }
 export interface WalvisVsDurban {
+  /** `portWait` is a hand-typed constant, NOT a measured wait. */
   walvisBay: { transitDays: number; portWait: number; borderWait: number; totalDays: number; cost: number; risk: string };
   durban: { transitDays: number; portWait: number; borderWait: number; totalDays: number; cost: number; risk: string };
   recommendation: string;
   savingsDays: number;
   savingsCost: number;
   provenance?: ReferenceProvenance;
+  /** Provenance for the `portWait` figures specifically. */
+  portWaitProvenance?: PortWaitProvenance;
+}
+
+/**
+ * Provenance for the port-wait half of the Walvis-vs-Durban comparison.
+ *
+ * The tile used to render "Port wait: 3d" with the same weight as a measured
+ * figure, inside a page whose header says the numbers are unverified constants.
+ * A header is not a per-figure label: the reader is looking at a number, and the
+ * number looked observed. Port wait is a hard-coded constant per port, so it
+ * carries its own provenance — the same rule the port-intel module enforces.
+ *
+ * `liveReading: null` means this module has no measurement to offer, which is
+ * the accurate description. A live figure would replace the constant; it must
+ * never be blended into it.
+ */
+export interface PortWaitProvenance {
+  source: "STATIC_REFERENCE";
+  observed: false;
+  liveReading: null;
+  /** The sentence to show next to the port-wait figure. */
+  basis: string;
 }
 
 export const getBorderPosts = async (): Promise<BorderPost[]> => {

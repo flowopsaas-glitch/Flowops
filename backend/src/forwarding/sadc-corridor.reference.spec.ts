@@ -16,8 +16,18 @@ import { SADC_REFERENCE_PROVENANCE, SadcCorridorService } from './sadc-corridor.
 const svc = new SadcCorridorService({} as any);
 
 /** Strip the provenance blocks so the remaining payload can be scanned for claims. */
+/**
+ * Serialise a payload with its provenance blocks STRIPPED.
+ *
+ * The scan below fails a payload for live-data wording, and provenance is where
+ * such wording legitimately appears ("not a live feed"). Stripping only the key
+ * literally named `provenance` was a hole: adding `portWaitProvenance` — a second,
+ * more specific provenance block — made this guard fail for saying the very thing
+ * it wants said. Any key ending in `provenance` is a provenance block, so match
+ * the suffix rather than one spelling of it.
+ */
 const withoutProvenance = (value: unknown): string =>
-  JSON.stringify(value, (key, val) => (key === 'provenance' ? undefined : val)) ?? '';
+  JSON.stringify(value, (key, val) => (/provenance$/i.test(key) ? undefined : val)) ?? '';
 
 const CLAIMS_OBSERVATION = /real-?time|\blive\b|current congestion|as observed|gate reading/i;
 
@@ -108,6 +118,32 @@ describe('SADC corridor data is labelled as reference, not as observation', () =
       expect(typeof res.savingsDays).toBe('number');
       expect(typeof res.savingsCost).toBe('number');
       expect(res.walvisBay.borderWait).toBeGreaterThan(0);
+    });
+
+    it('labels the PORT-WAIT figure separately, because it is its own constant', () => {
+      // The page header says the whole response is a reference table, but a
+      // header is not a label on a number. "Port wait: 3d" sat in a tile next to
+      // cost and transit figures and read as an observation; it is a hard-coded
+      // constant per port that nothing measures.
+      const res = svc.walvisBayVsDurban('Lusaka');
+
+      expect(res.portWaitProvenance.source).toBe('STATIC_REFERENCE');
+      expect(res.portWaitProvenance.observed).toBe(false);
+      // Null, explicitly: this module has no measurement to offer. Blending a
+      // live reading into the constant would launder it back into a guess.
+      expect(res.portWaitProvenance.liveReading).toBeNull();
+      expect(res.portWaitProvenance.basis).toMatch(/not a measurement/i);
+      expect(res.portWaitProvenance.basis).toMatch(/1\.5d|3d/);
+    });
+
+    it('uses the same port-wait constants whatever the destination', () => {
+      // They are per-PORT, not per-destination. Silently varying them by
+      // destination would make them look like a routed estimate.
+      for (const dest of ['Lusaka', 'Gaborone', 'Harare', 'Lubumbashi', 'Unknown']) {
+        const res = svc.walvisBayVsDurban(dest);
+        expect(res.walvisBay.portWait).toBe(1.5);
+        expect(res.durban.portWait).toBe(3);
+      }
     });
 
     it('labels the document list, including for a corridor it does not know', () => {
