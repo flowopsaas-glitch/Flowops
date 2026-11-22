@@ -704,12 +704,13 @@ function fakeRedis() {
       const spent = store.get(key) ?? 0;
       if (spent + c > ceiling) {
         log.push({ key, cost: c, allowed: false, spentAfter: spent });
-        return 0;
+        return -1;
       }
-      store.set(key, spent + c);
+      const total = spent + c;
+      store.set(key, total);
       ttl.set(key, Number(ttlMs));
-      log.push({ key, cost: c, allowed: true, spentAfter: spent + c });
-      return 1;
+      log.push({ key, cost: c, allowed: true, spentAfter: total });
+      return total; // the script returns the new total, not 1
     },
     async incrby(key: string, n: number) {
       store.set(key, (store.get(key) ?? 0) + n);
@@ -734,6 +735,29 @@ const shared = (env: Record<string, string>, redis: any, provider = fakeProvider
   );
 
 describe('PortIntelService — the daily ceiling is shared, not per process', () => {
+  it('recovers budgetShared after a blip instead of staying pessimistic forever', async () => {
+    // A degraded flag that is only ever SET is a lie in the other direction: one
+    // dropped connection would pin budgetShared to false for the life of the
+    // process, understating a guarantee that had long since recovered. Operators
+    // would learn to ignore the field.
+    const redis = fakeRedis();
+    const realEval = redis.eval.bind(redis);
+    let failing = true;
+    (redis as any).eval = async (...args: unknown[]) => {
+      if (failing) throw new Error('connection reset');
+      return (realEval as (...a: unknown[]) => Promise<number>)(...args);
+    };
+
+    const svc = shared({ PORT_INTEL_DAILY_CALL_BUDGET: '10', PORT_INTEL_MAX_PAGES: '1' }, redis);
+
+    await svc.congestionForPort(durban, { refresh: true });
+    expect((await svc.describeBudget()).budgetShared).toBe(false); // degraded, said so
+
+    failing = false;
+    await svc.congestionForPort(durban, { refresh: true });
+    expect((await svc.describeBudget()).budgetShared).toBe(true); // recovered, says so
+  });
+
   /**
    * WHY THIS EXISTS
    * ---------------
@@ -933,10 +957,18 @@ describe('PortIntelService — the reservation script itself', () => {
     expect(script).toMatch(/PEXPIRE['"],\s*KEYS\[1\],\s*ARGV\[3\]/);
   });
 
+  it('returns the running total, so one round trip answers both questions', () => {
+    // A script returning a bare `1` would force the caller to GET the total
+    // separately, and a concurrent charge from another replica could land in
+    // between. The contract is: the number returned IS the new total.
+    expect(script).toMatch(/return total/);
+    expect(script).toMatch(/local total = redis\.call\('INCRBY',\s*KEYS\[1\],\s*cost\)/);
+  });
+
   it('charges only when the call is allowed — the return paths are mutually exclusive', () => {
     // The increment must sit AFTER the refusal, or a refused call would still be
     // billed; and the script must return before incrementing on refusal.
-    const refusalAt = script.indexOf('return 0');
+    const refusalAt = script.indexOf('return -1');
     const incrementAt = script.indexOf('INCRBY');
     expect(refusalAt).toBeGreaterThan(-1);
     expect(incrementAt).toBeGreaterThan(-1);
@@ -1017,5 +1049,36 @@ describe('PortIntelService — one sweep at a time', () => {
 
     expect((provider.fetchPortCalls as jest.Mock).mock.calls.length).toBeGreaterThan(callsBefore);
     expect(second).toHaveLength(5);
+  });
+});
+
+describe('PortIntelService — unlimited mode is still accounting', () => {
+  it('budget 0 uses the same atomic path, so the counter still gets an expiry', async () => {
+    // "Unlimited" means no ceiling check — it does NOT mean no bookkeeping. A
+    // separate INCRBY + PEXPIRE pair for this path is two commands with a crash
+    // window between them, and a counter that never expires converts tomorrow's
+    // 'unlimited' into today's leftover total.
+    const redis = fakeRedis();
+    const svc = shared({ PORT_INTEL_DAILY_CALL_BUDGET: '0', PORT_INTEL_MAX_PAGES: '1' }, redis);
+
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(reading.source).toBe('datadocked');
+    expect([...redis.store.values()][0]).toBe(50); // still counted
+    expect([...redis.ttl.values()][0]).toBeGreaterThan(0); // still expires
+  });
+
+  it('reports the true total, not just the verdict, from one round trip', async () => {
+    // The script returns the new running total. A boolean would force a second
+    // GET, and another replica's charge could land in between — leaving the
+    // health readout showing a number this caller never caused.
+    const redis = fakeRedis();
+    const svc = shared({ PORT_INTEL_DAILY_CALL_BUDGET: '10', PORT_INTEL_MAX_PAGES: '1' }, redis);
+
+    await svc.congestionForPort(durban, { refresh: true });
+    expect(await svc.creditsSpentToday()).toBe(50);
+
+    await svc.congestionForPort(durban, { refresh: true });
+    expect(await svc.creditsSpentToday()).toBe(100);
   });
 });

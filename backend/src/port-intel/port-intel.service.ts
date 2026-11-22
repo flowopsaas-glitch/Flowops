@@ -589,12 +589,12 @@ export class PortIntelService {
     const cost = this.provider.creditsPerCall;
     const cap = this.dailyCallBudget * cost;
 
-    if (this.dailyCallBudget === 0) {
-      // 0 = no ceiling. Nothing to reserve, but the spend is still counted so the
-      // health readout is honest about how much was used.
-      await this.charge(cost, now);
-      return true;
-    }
+    // 0 = no ceiling. The cap is a number Redis can compare against, so the
+    // unlimited path uses the SAME script rather than a separate INCRBY+PEXPIRE
+    // pair: two commands is two chances for a process to die between them and
+    // leave a counter that never expires. The spend is still counted, so the
+    // health readout stays honest about what was used.
+    const effectiveCap = this.dailyCallBudget === 0 ? Number.MAX_SAFE_INTEGER : cap;
 
     if (this.redis) {
       const key = this.spendKey(now);
@@ -609,13 +609,19 @@ export class PortIntelService {
           1,
           key,
           String(cost),
-          String(cap),
+          String(effectiveCap),
           String(this.msUntilUtcMidnight(now)),
         );
-        if (Number(allowed) !== 1) return false;
-        // Mirror into the local fields so the in-process readouts stay warm.
+        const total = Number(allowed);
+        if (!Number.isFinite(total) || total < 0) return false;
+        // Mirror into the local fields so the in-process readouts stay warm
+        // without another round trip.
         this.spendDay = this.utcDay(now);
-        this.creditsSpent = await this.readSharedSpend(now);
+        this.creditsSpent = total;
+        // A SUCCESSFUL call clears the degraded flag. Leaving it set would pin
+        // budgetShared to false for the life of the process after a single blip,
+        // permanently understating a guarantee that had recovered.
+        this.sharedBudgetDegraded = false;
         return true;
       } catch (err) {
         // A Redis failure must not silently become unlimited spending NOR a total
@@ -626,11 +632,11 @@ export class PortIntelService {
           `port intelligence: shared budget unavailable (${String((err as Error)?.message ?? err)}) — falling back to the per-process counter; the daily ceiling is per replica until Redis is reachable`,
         );
         this.sharedBudgetDegraded = true;
-        return this.reserveLocal(cost, cap, now);
+        return this.reserveLocal(cost, effectiveCap, now);
       }
     }
 
-    return this.reserveLocal(cost, cap, now);
+    return this.reserveLocal(cost, effectiveCap, now);
   }
 
   /** The pre-Redis path: process-local, honest about being process-local. */
@@ -639,20 +645,6 @@ export class PortIntelService {
     if (this.creditsSpent + cost > cap) return false;
     this.creditsSpent += cost;
     return true;
-  }
-
-  /** Charge without a ceiling check (used when the ceiling is disabled). */
-  private async charge(cost: number, now: Date): Promise<void> {
-    this.rollDay(now);
-    this.creditsSpent += cost;
-    if (!this.redis) return;
-    try {
-      const key = this.spendKey(now);
-      await this.redis.incrby(key, cost);
-      await this.redis.pexpire(key, this.msUntilUtcMidnight(now));
-    } catch {
-      this.sharedBudgetDegraded = true;
-    }
   }
 
   /** Set once a shared-budget operation fails, so the readout can stop lying. */
@@ -779,8 +771,14 @@ export class PortIntelService {
  *   ARGV[1] = cost of one call      ARGV[2] = per-day cap
  *   ARGV[3] = TTL in ms (until just past UTC midnight)
  *
- * Returns 1 when the call is affordable and charged, 0 when it is not — in which
- * case NOTHING was charged.
+ * Returns the new running total when the call is affordable and charged, or -1
+ * when it is not — in which case NOTHING was charged.
+ *
+ * Returning the total rather than a boolean is deliberate: the caller needs both
+ * the verdict and the new figure, and asking for the figure in a second round
+ * trip would let another replica's charge land in between, so the number the
+ * health endpoint reports could be one the caller never caused. One call, one
+ * answer.
  *
  * Two parts of this body are load-bearing and are asserted as text in the spec,
  * because no test in this repo executes Lua (there is no Redis in the unit test
@@ -798,10 +796,10 @@ export class PortIntelService {
 export const RESERVE_CALL_SCRIPT = `local spent = tonumber(redis.call('GET', KEYS[1]) or '0')
 local cost = tonumber(ARGV[1])
 local cap = tonumber(ARGV[2])
-if spent + cost > cap then return 0 end
-redis.call('INCRBY', KEYS[1], cost)
+if spent + cost > cap then return -1 end
+local total = redis.call('INCRBY', KEYS[1], cost)
 redis.call('PEXPIRE', KEYS[1], ARGV[3])
-return 1`;
+return total`;
 
 const NEVER_READ = Number.MAX_SAFE_INTEGER;
 
