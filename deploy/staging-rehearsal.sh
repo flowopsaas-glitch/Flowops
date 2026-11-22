@@ -74,7 +74,29 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT" || exit 3
 
-COMPOSE="${FLOWOPS_COMPOSE_CMD:-docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml}"
+# THE OBSERVABILITY OVERLAY IS PART OF PRODUCTION, NOT AN ACCESSORY.
+#
+# This used to list only docker-compose.yml and the vps overlay, so every compose
+# command in this driver — `up`, `exec`, `logs` — ran against a model WITHOUT
+# docker-compose.otel.yml. docker-compose.yml defaults OTEL_EXPORTER_OTLP_ENDPOINT
+# to empty and the otel overlay is the only thing that sets it to
+# http://otel-collector:4318, so:
+#
+#   §1.0  `up -d postgres redis` on the narrower model reports the collector,
+#         Prometheus and Jaeger as ORPHANS. Compose does not stop orphans on a
+#         partial `up`, so in this case they survived — but the model under test
+#         was not the model that runs, and a `--remove-orphans` elsewhere in the
+#         pipeline would have deleted the whole observability stack;
+#   §1.10 reaches the real, running container and finds
+#         OTEL_EXPORTER_OTLP_ENDPOINT=[] and no traces, then correctly reports
+#         "it needs OTEL_EXPORTER_OTLP_ENDPOINT, which only comes from
+#         docker-compose.otel.yml" — blaming the deploy for a gap this script
+#         created in its own view of it.
+#
+# ./deploy/vps-deploy.sh was fixed to include the overlay for exactly this reason
+# (see its COMPOSE_FILES comment). The rehearsal driver, post-deploy-check.sh and
+# rls-provision.sh were not, which is the same bug holding a different pen.
+COMPOSE="${FLOWOPS_COMPOSE_CMD:-docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG="${REHEARSAL_LOG:-$SCRIPT_DIR/rehearsal-$STAMP.log}"
 REPORT="${REHEARSAL_REPORT:-}"
@@ -891,9 +913,58 @@ step_observability() {
   local prom_err=""
   if [ -n "$PROM_URL" ]; then
     if prom_err="$(curl -fsS --max-time 10 "$PROM_URL/-/healthy" 2>&1)"; then
-      if curl -fsS --max-time 10 "$PROM_URL/api/v1/query?query=up%7Bjob%3D%22flowops-backend%22%7D" 2>>"$LOG" \
+      # `up == 1` IS A STATE, NOT A SCRAPE.
+      #
+      # The host run that motivated this printed:
+      #
+      #   ✓ Prometheus reports up{job="flowops-backend"} 1
+      #   ✗ no trace in Jaeger ...
+      #
+      # — a tick for a target whose newest sample was 19 hours old. Prometheus
+      # keeps the last value of `up` and reports it forever, so `up == 1` proves
+      # the API was scrapeable AT SOME POINT, not that it is being scraped now.
+      # A check that says "up" while nothing has been collected for most of a day
+      # is worse than no check: it is the reassuring half of the same failure.
+      #
+      # So ask for the SAMPLE AGE too, and require it to be recent in the same
+      # response. The comparison happens server-side (`time() - timestamp(up)`),
+      # so it is Prometheus's own clock against its own sample — no skew between
+      # the host and the container can make a stale scrape look fresh.
+      # The bound is a judgement about scrape_interval + scrape_timeout, not a
+      # law, so it is overridable — but only with something that is actually a
+      # number of seconds. A typo like `PROM_UP_MAX_AGE_SECONDS=5m` would
+      # otherwise be coerced by awk to 5 and reported as "limit 5ms": a limit
+      # nobody meant, expressed in a unit that does not exist.
+      local prom_up_age_threshold=${PROM_UP_MAX_AGE_SECONDS:-300}
+      if ! [[ "$prom_up_age_threshold" =~ ^[0-9]+$ ]] || [ "$prom_up_age_threshold" -le 0 ]; then
+        warn "PROM_UP_MAX_AGE_SECONDS='${prom_up_age_threshold}' is not a positive whole number of seconds — using 300"
+        prom_up_age_threshold=300
+      fi
+      local prom_up_q='up%7Bjob%3D%22flowops-backend%22%7D'
+      if curl -fsS --max-time 10 "$PROM_URL/api/v1/query?query=${prom_up_q}" 2>>"$LOG" \
           | grep -q '"value":\[[^]]*,"1"'; then
-        ok "Prometheus reports up{job=\"flowops-backend\"} 1"
+        # Now the age of that sample, in seconds.
+        local sample_age
+        sample_age="$(curl -fsS --max-time 10 \
+          "$PROM_URL/api/v1/query?query=time()%20-%20timestamp(up%7Bjob%3D%22flowops-backend%22%7D)" 2>>"$LOG" \
+          | grep -o '"value":\[[^]]*,"[0-9.]*"' | tail -1 | sed 's/.*,"//; s/"$//')"
+        if [ -z "$sample_age" ]; then
+          bad "Prometheus reports the API as up but returned no sample timestamp — scrape age unproven"
+          obs_state prometheus
+          failed=1
+        elif awk -v age="$sample_age" -v max="$prom_up_age_threshold" 'BEGIN{exit !(age > max)}'; then
+          bad "Prometheus reports up=1 but the newest sample is ${sample_age%.*}s old (limit ${prom_up_age_threshold}s)"
+          bad "  the target is stale, not healthy: scrape_interval or the scrape itself stopped."
+          bad "  A last-known 'up' shows the last successful scrape, whenever that was."
+          bad "  Targets: ${PROM_URL}/targets"
+          obs_state prometheus
+          failed=1
+        else
+          # The bound is printed on the PASS too. "sampled 69556s ago" as a tick
+          # is alarming on its own; without the threshold beside it an operator
+          # cannot tell a comfortable margin from a check about to start failing.
+          ok "Prometheus reports up{job=\"flowops-backend\"} 1, sampled ${sample_age%.*}s ago (within ${prom_up_age_threshold}s)"
+        fi
       else
         bad "Prometheus is answering but does not report the API as up"
         bad "  the target exists and is failing, or was never added. Targets: ${PROM_URL}/targets"

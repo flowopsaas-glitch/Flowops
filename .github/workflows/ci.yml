@@ -136,6 +136,30 @@ jobs:
           chmod +x deploy/staging-rehearsal.sh deploy/staging-rehearsal.test.sh
           ./deploy/staging-rehearsal.test.sh
 
+      # Every script that talks to the production stack must use the SAME compose
+      # model as the deploy. On 2026-11-20 the rehearsal ran §1.0 against a file
+      # set that omitted docker-compose.otel.yml, so `up -d postgres redis` left
+      # the observability containers as orphans, every later step inspected a
+      # stack that was not deployed, and §1.10 reported "no trace" — blaming the
+      # deploy for a gap the DRIVER created. The deploy itself had already been
+      # fixed for exactly this and the fix was never propagated; there was no
+      # mechanism, only a comment asking people to keep them in step.
+      - name: Deploy scripts share the deploy's compose model
+        run: |
+          chmod +x scripts/check-deploy-compose-model.test.sh
+          ./scripts/check-deploy-compose-model.test.sh
+
+      # scripts/check-compose-ports.sh is the pre-flight that runs BEFORE a
+      # deploy, so a wrong answer from it costs a whole deploy cycle. It parsed
+      # `docker compose config --format json 2>&1`, which on the VPS — whose .env
+      # is incomplete, so Compose prints WARN[...] to stderr — produced a
+      # document starting with "W" and died in json.load with column 1 char 0.
+      # Invisible on any developer machine with a complete .env. Stubbed here.
+      - name: Port pre-flight behaviour (scripts/check-compose-ports.test.sh)
+        run: |
+          chmod +x scripts/check-compose-ports.sh scripts/check-compose-ports.test.sh
+          ./scripts/check-compose-ports.test.sh
+
       # GitHub validates the YAML of a workflow but not the bash inside a
       # `run:` block. A syntax error there is invisible until a whole run is
       # spent discovering it — and on a private repo those runs are billed.

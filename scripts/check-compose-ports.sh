@@ -48,6 +48,7 @@ fi
 
 die() { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 ok()  { printf '\033[1;32m✓ %s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33m! %s\033[0m\n' "$*"; }
 
 command -v python3 >/dev/null || die "python3 is required to parse the merged compose config"
 
@@ -70,9 +71,45 @@ fi
 ok "Docker Compose ${COMPOSE_VERSION} (>= ${COMPOSE_MIN_VERSION})"
 
 # ── 2. Resolve the merged config ─────────────────────────────────────────────
-CONFIG_JSON="$(docker compose "$@" config --format json 2>&1)" \
-  || die "docker compose config failed for: $*
-$CONFIG_JSON"
+#
+# STDOUT AND STDERR ARE CAPTURED SEPARATELY, AND THAT IS THE WHOLE POINT.
+#
+# This used to be `config --format json 2>&1`, which folded Compose's
+# diagnostics into the document being parsed. Compose warns on stderr whenever
+# the host .env is incomplete — the production VPS emits
+#
+#     WARN[0000] The "SMTP_PASS" variable is not set. Defaulting to a blank string.
+#
+# — so the merged stream began with that line instead of `{` and json.load
+# failed with "Expecting value: line 1 column 1 (char 0)". The deploy died in
+# pre-flight blaming the compose files, and it failed on exactly the host that
+# matters and nowhere else, because everywhere else the .env is complete.
+#
+# A warning is not a failure and must not become one: stdout is the document,
+# stderr is a note, and only a non-zero exit is an error.
+CONFIG_ERR="$(mktemp)"
+trap 'rm -f "$CONFIG_ERR"' EXIT
+
+if ! CONFIG_JSON="$(docker compose "$@" config --format json 2>"$CONFIG_ERR")"; then
+  die "docker compose config failed for: $*
+$(cat "$CONFIG_ERR")"
+fi
+
+# Compose warnings are worth SHOWING — swallowing the SMTP_PASS line would just
+# move the surprise to whichever step reads that variable next — but they are
+# context, never part of the JSON.
+if [[ -s "$CONFIG_ERR" ]]; then
+  warn "docker compose wrote to stderr while rendering the config (not fatal, not parsed):"
+  sed 's/^/    /' "$CONFIG_ERR" >&2
+fi
+
+# Belt and braces: something that does not begin with `{` is not the document,
+# and saying so here beats a json traceback (or a silent PASS on empty input,
+# which `json.load` of an empty string would also have produced as an error —
+# but which a future `|| true` could turn into a green check).
+if [[ "${CONFIG_JSON:0:1}" != "{" ]]; then
+  die "docker compose config produced no JSON object on stdout (got: ${CONFIG_JSON:0:120})"
+fi
 
 # ── 3. Assert no host-facing ports ───────────────────────────────────────────
 printf '%s' "$CONFIG_JSON" | ALLOW_LOOPBACK="$ALLOW_LOOPBACK" \
