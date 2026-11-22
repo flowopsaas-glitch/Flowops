@@ -98,7 +98,14 @@ compose_version_string() {
     raw="$(docker compose version 2>/dev/null || true)"
   fi
   # First match of a dotted number anywhere in the string.
-  printf '%s' "$raw" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1
+  #
+  # `|| true` IS LOAD-BEARING. Under `set -euo pipefail` a failing command
+  # substitution kills the whole script — so when there was no number to find,
+  # this pipeline exited 1 and took the script with it, printing NOTHING. The
+  # caller's `die "could not determine the docker compose version"` never ran,
+  # and the operator got a bare `rc=1` with no explanation. Found by running the
+  # script against a stub that reports a version string containing no digits.
+  printf '%s' "$raw" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true
 }
 COMPOSE_VERSION="$(compose_version_string)"
 [[ -n "$COMPOSE_VERSION" ]] || die "could not determine the docker compose version — 'docker compose version' printed nothing parseable"

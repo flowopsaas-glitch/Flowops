@@ -362,6 +362,7 @@ case "\$*" in
   # its own, and this branch must match it BEFORE the generic one below.
   *api/v1/query*timestamp*)
     if [ -f "$d/prom-no-age" ]; then printf '{"data":{"result":[]}}'
+    elif [ -f "$d/prom-nan-age" ]; then printf '{"data":{"result":[{"value":[1700000000,"NaN"]}]}}'
     elif [ -f "$d/prom-stale" ]; then printf '{"data":{"result":[{"value":[1700000000,"69556.2"]}]}}'
     else printf '{"data":{"result":[{"value":[1700000000,"12.4"]}]}}'; fi
     exit 0 ;;
@@ -976,6 +977,16 @@ assert_contains "$OUT" "limit 300s" "the fallback is the bound actually applied"
 D="$(new_sandbox)"; touch "$D/prom-stale"
 PROM_UP_MAX_AGE_SECONDS=0 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
 assert_contains "$OUT" "is not a positive whole number of seconds" "zero is rejected rather than enforced"
+
+# A non-numeric age must be refused, not coerced. Prometheus can answer NaN for
+# a computed expression, and `awk -v age=NaN 'BEGIN{exit !(age > max)}'` compares
+# NaN as 0 — which PASSES. A target whose age cannot be read must never be
+# reported as fresh.
+D="$(new_sandbox)"; touch "$D/prom-nan-age"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_eq "$RC" "1" "a non-numeric sample age fails the step"
+assert_contains "$OUT" "non-numeric sample age" "the unreadable value is named"
+assert_not_contains "$OUT" "sampled" "and no green tick is printed for it"
 
 section "§1.10 still diagnoses a live Prometheus with a bad scrape target"
 

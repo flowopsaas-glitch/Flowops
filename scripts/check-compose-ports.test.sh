@@ -293,6 +293,29 @@ RC=$?
 OUT="$(cat "$D/out")"
 assert_eq "$RC" "1" "an unparseable version stops the run"
 
+# AND IT MUST SAY SO. Under `set -euo pipefail` a failing command substitution
+# takes the script down with it, so the extraction `grep ... | head -1` exited 1
+# and the caller's die never ran: the script stopped with rc=1 and printed
+# nothing at all. A deploy that aborts in silence is worse than one that aborts
+# with a bad reason, because there is nothing to act on. Guarded with `|| true`
+# at both the helper and the inline copy in deploy/vps-deploy.sh.
+D="$TMPROOT/silentversion"; mkdir -p "$D/bin"
+cat >"$D/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+# Exits 0 but reports a version string with no digits in it.
+if [ "$1" = "compose" ] && [ "$2" = "version" ]; then echo "Docker Compose (development build)"; exit 0; fi
+exit 0
+STUB
+chmod +x "$D/bin/docker"
+(
+  cd "$D" && PATH="$D/bin:$PATH" "$SCRIPT_DIR/check-compose-ports.sh" "${COMPOSE_ARGS[@]}" >"$D/out" 2>&1
+)
+RC=$?
+OUT="$(cat "$D/out")"
+assert_eq "$RC" "1" "a version string with no number stops the run"
+assert_contains "$OUT" "printed nothing parseable" "and explains why instead of dying silently"
+assert_contains "$OUT" "✗" "the failure is reported as a failure, not as empty output"
+
 section "the production version reported by the host is accepted"
 D="$TMPROOT/v5"; mkdir -p "$D"; make_stub "$D"
 (

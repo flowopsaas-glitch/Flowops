@@ -118,7 +118,10 @@ COMPOSE_VERSION="$(docker compose version --short 2>/dev/null || true)"
 if ! printf '%s' "$COMPOSE_VERSION" | grep -qE '[0-9]+\.[0-9]+'; then
   COMPOSE_VERSION="$(docker compose version 2>/dev/null || true)"
 fi
-COMPOSE_VERSION="$(printf '%s' "$COMPOSE_VERSION" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)"
+# `|| true` is load-bearing: under `set -euo pipefail`, a command substitution
+# that fails kills the script, so a version string with no digits would exit 1
+# and print nothing — the die below would never run.
+COMPOSE_VERSION="$(printf '%s' "$COMPOSE_VERSION" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)"
 [[ -n "$COMPOSE_VERSION" ]] || die "Could not determine the Docker Compose version — 'docker compose version' printed nothing parseable"
 if ! printf '%s\n%s\n' "$COMPOSE_MIN_VERSION" "$COMPOSE_VERSION" | sort -V -C; then
   die "Docker Compose >= ${COMPOSE_MIN_VERSION} required, found ${COMPOSE_VERSION}.
@@ -204,7 +207,16 @@ grep -q '^RBAC_STRICT=true$' .env \
 # Note this STRIPS a trailing \r rather than rejecting it, unlike RBAC_STRICT:
 # Node's base64 decoder ignores it, so a CRLF-edited .env still yields a valid
 # key, and blocking a working deploy over a line ending would be wrong.
-INTEGRATIONS_ENC_KEY="$(grep '^INTEGRATIONS_ENC_KEY=' .env | tail -1 | cut -d= -f2- | tr -d '\r\n')"; [ "$(printf '%s' "$INTEGRATIONS_ENC_KEY" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" = "32" ] \
+# `|| true` IS NOT DECORATION HERE.
+#
+# `grep '^INTEGRATIONS_ENC_KEY=' .env` exits 1 when the key is absent — which is
+# the exact case this block exists to explain. Under `set -euo pipefail` that
+# failing command substitution took the script down before the `die` on the next
+# line could run, so the deploy aborted with rc=1 and printed NOTHING. The whole
+# carefully-written message below — what is wrong, why a green deploy is still
+# broken, how to generate a key, how to verify it reached the process — was
+# unreachable code. Found by running the block against an empty .env.
+INTEGRATIONS_ENC_KEY="$(grep '^INTEGRATIONS_ENC_KEY=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"; [ "$(printf '%s' "$INTEGRATIONS_ENC_KEY" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" = "32" ] \
   || die "INTEGRATIONS_ENC_KEY in .env must be base64 decoding to exactly 32 bytes.\n       Found: '${INTEGRATIONS_ENC_KEY:-<absent>}'.\n       Without it the api boots healthy and silently refuses to store ANY\n       integration secret — a green deploy with a broken feature.\n       Generate and set one (replaces any existing or commented-out line):\n         KEY=$(openssl rand -base64 32)\n         grep -v '^INTEGRATIONS_ENC_KEY=' .env | grep -v '^#INTEGRATIONS_ENC_KEY=' > .env.tmp\n         printf 'INTEGRATIONS_ENC_KEY=%s\\n' \"$KEY\" >> .env.tmp\n         mv .env.tmp .env\n       Then re-run this script. Expect 45 from:\n         docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml \\\\n           exec -T api printenv INTEGRATIONS_ENC_KEY | wc -c"
 
 # ── 0f. Phase-2 RLS role-split posture pre-flight ───────────────────────────
@@ -409,7 +421,10 @@ echo "api /health -> ${HEALTH:-<no response>}"
 # The pre-flight read the file; this reads the CONTAINER. A value in .env that
 # never reaches the process is the failure mode that started all of this, so the
 # deploy proves the running api, not the config it was rendered from.
-RBAC_LIVE="$($COMPOSE exec -T api printenv RBAC_STRICT 2>/dev/null | tr -d '\r\n')"
+# `|| true` for the same reason as the file read in 0e: `printenv` exits 1 when
+# the variable is unset — the exact case the message below describes — and under
+# `set -e` that would abort before the die could explain it.
+RBAC_LIVE="$($COMPOSE exec -T api printenv RBAC_STRICT 2>/dev/null | tr -d '\r\n' || true)"
 if [[ "$RBAC_LIVE" != "true" ]]; then
   die "The api container reports RBAC_STRICT='${RBAC_LIVE:-<unset>}' but .env says true.\n       The value did not reach the process — the stack is UP but not strict.\n       Check that docker-compose.yml still carries RBAC_STRICT in the api\n       environment allowlist, and re-run: docker compose ... up -d --force-recreate api"
 fi
@@ -419,8 +434,10 @@ ok "api container is running with RBAC_STRICT=true"
 # `.env` can hold a perfectly good key that never reaches the api — that is
 # precisely how the empty-key incident happened. printenv inside the container
 # is the only evidence that counts.
-ENC_LIVE="$($COMPOSE exec -T api printenv INTEGRATIONS_ENC_KEY 2>/dev/null | tr -d '\r\n')"
-ENC_LIVE_BYTES="$(printf '%s' "$ENC_LIVE" | base64 -d 2>/dev/null | wc -c | tr -d ' ')"
+ENC_LIVE="$($COMPOSE exec -T api printenv INTEGRATIONS_ENC_KEY 2>/dev/null | tr -d '\r\n' || true)"
+# base64 -d exits non-zero on malformed input; under `set -e` that would kill the
+# script instead of reporting "0 bytes", which is what the operator needs to see.
+ENC_LIVE_BYTES="$(printf '%s' "$ENC_LIVE" | base64 -d 2>/dev/null | wc -c | tr -d ' ' || echo 0)"
 if [[ "$ENC_LIVE_BYTES" != "32" ]]; then
   die "The api container's INTEGRATIONS_ENC_KEY is not a 32-byte key (${ENC_LIVE_BYTES:-0} bytes, value: '${ENC_LIVE:-<unset>}').\n       .env holds a valid one but it did not reach the process — the stack is UP\n       and integration secret storage is silently disabled.\n       Check that docker-compose.yml still carries INTEGRATIONS_ENC_KEY in the\n       api environment allowlist, then re-run:\n         docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml \\\n           -f docker-compose.otel.yml up -d --force-recreate api"
 fi

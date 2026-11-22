@@ -141,7 +141,13 @@ case "$R2_TRANSPORT" in
   rclone)
     command -v rclone >/dev/null 2>&1 || die "rclone transport selected but rclone is not installed"
     if [ -z "$R2_RCLONE_REMOTE" ]; then
-      REMOTES="$(rclone listremotes 2>/dev/null | tr -d ':')"
+      # `|| true`: `rclone listremotes` exits non-zero on a broken config or a
+      # bad binary. Under `set -e` that aborted the backup with no output at all,
+      # so the two diagnostics below ("no rclone remotes configured" / "multiple
+      # remotes found") could never print — the failing case was the silent one.
+      # A backup that stops without saying why is worse than one that says the
+      # wrong thing, because nobody knows to look.
+      REMOTES="$(rclone listremotes 2>/dev/null | tr -d ':' || true)"
       REMOTE_COUNT="$(printf '%s\n' "$REMOTES" | grep -c . || true)"
       [ "$REMOTE_COUNT" -ge 1 ] || die "no rclone remotes configured (see: rclone listremotes)"
       [ "$REMOTE_COUNT" -eq 1 ] || die "multiple rclone remotes found — set R2_RCLONE_REMOTE to one of: $(printf '%s ' $REMOTES)"
