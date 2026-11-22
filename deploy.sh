@@ -27,13 +27,37 @@ error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 # never publish 0.0.0.0:8080/8081 or fight the tunnel-only design on the VPS.
 # On hosts without the VPS overlay, fall back to the generic production
 # overlay (loopback-only bindings for a host reverse proxy).
+#
+# THE OBSERVABILITY OVERLAY IS NOT OPTIONAL, AND THIS SCRIPT IS WHY IT MATTERS.
+#
+# docker-compose.otel.yml is part of the deployed model: docker-compose.yml
+# defaults OTEL_EXPORTER_OTLP_ENDPOINT to empty and only the otel overlay sets
+# it. Running compose WITHOUT that overlay does not merely produce a narrower
+# view — it makes the collector, Prometheus and Jaeger ORPHANS, and every
+# command in this script passes --remove-orphans:
+#
+#     $COMPOSE up -d --build --remove-orphans   # deletes the observability stack
+#     $COMPOSE down --remove-orphans            # same
+#
+# A production deploy through this script would therefore have quietly removed
+# tracing from the host, and the next observability check would have reported
+# "no trace in Jaeger" against a stack that had been deleted by the deploy.
+# The overlay is included below whenever it exists, which it always does in a
+# full checkout; if it is missing the deploy stops rather than guessing.
 if [[ -f deploy/docker-compose.vps.yml ]]; then
   COMPOSE="docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml"
-  info "Using VPS topology (deploy/docker-compose.vps.yml — tunnel-only, no host ports)"
+  TOPOLOGY="VPS (deploy/docker-compose.vps.yml — tunnel-only, no host ports)"
 else
   COMPOSE="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
-  info "Using generic production topology (docker-compose.prod.yml)"
+  TOPOLOGY="generic production (docker-compose.prod.yml)"
 fi
+if [[ -f docker-compose.otel.yml ]]; then
+  COMPOSE="$COMPOSE -f docker-compose.otel.yml"
+else
+  error "docker-compose.otel.yml is missing. It is part of the deployed model: without it the API exports no traces and --remove-orphans below would delete prometheus/jaeger/otel-collector. Refusing to run."
+fi
+info "Using $TOPOLOGY"
+info "Observability overlay included (docker-compose.otel.yml)"
 
 # ── Preflight checks ───────────────────────────────────────────────────────
 [[ -f .env ]] || error ".env not found. Copy .env.production.example → .env and fill in all CHANGE_ME values."
@@ -110,7 +134,9 @@ echo -e "  Platform:   ${GREEN}https://app.flowop.work${NC}"
 echo -e "  Marketing:  ${GREEN}https://www.flowop.work${NC}"
 echo -e "  API Health: ${GREEN}${API_HEALTH:-<no response>}${NC}   (checked inside the api container — no host port is published)"
 echo ""
-echo -e "  Useful commands:"
+echo -e "  Useful commands (these print the full file set — keep it if you copy one,"
+echo -e "  because a compose command without docker-compose.otel.yml treats the"
+echo -e "  observability containers as orphans):"
 echo -e "  ${YELLOW}$COMPOSE logs -f api${NC}        → backend logs"
 echo -e "  ${YELLOW}$COMPOSE logs -f frontend${NC}   → nginx logs"
 echo -e "  ${YELLOW}$COMPOSE exec api sh${NC}        → shell into backend"

@@ -67,7 +67,14 @@ esac
 # ── 2. Every script that reaches the production stack uses it ────────────────
 # These are the scripts that run `compose` against the VPS stack. Each must
 # include the overlay in its default command.
+# deploy.sh is the one-command entry point named in the README and in
+# setup-vps.sh's final instructions; it was running `up -d --build
+# --remove-orphans` and `down --remove-orphans` WITHOUT the overlay, which on a
+# real host removes prometheus, jaeger and otel-collector. Recipe-style scripts
+# that only print a suggested command are not listed here: they are covered by
+# the printed-command scan in section 3, which does not assume a variable name.
 SCRIPTS="
+deploy.sh
 deploy/vps-deploy.sh
 deploy/staging-rehearsal.sh
 deploy/post-deploy-check.sh
@@ -81,6 +88,18 @@ for script in $SCRIPTS; do
   # either is fine, and both are the ${FLOWOPS_COMPOSE_CMD:-...} fallback that
   # decides what runs when the operator does not override it.
   default_cmd="$(grep -E '^(COMPOSE|COMPOSE_BASE)="\$\{FLOWOPS_COMPOSE_CMD:-' "$script" | head -1)"
+
+  # deploy.sh assembles its command conditionally instead of defaulting a single
+  # variable: topology first, then the overlay appended. Handle that shape
+  # explicitly rather than excluding the entry point from the check.
+  if [ -z "$default_cmd" ] && grep -qE '^[[:space:]]*COMPOSE="docker compose -f' "$script"; then
+    if grep -qE 'COMPOSE="\$COMPOSE -f docker-compose\.otel\.yml"' "$script"; then
+      ok "$(basename "$script") assembles its compose command including the overlay"
+      continue
+    fi
+    fail "$(basename "$script") assembles a compose command without docker-compose.otel.yml"
+    continue
+  fi
 
   if [ -z "$default_cmd" ]; then
     fail "$script has no COMPOSE/COMPOSE_BASE default command — cannot verify its compose model"
@@ -111,19 +130,70 @@ for script in $SCRIPTS; do
   esac
 done
 
-# ── 3. No second, hardcoded compose invocation sends the reader astray ───────
-# An error message telling an operator to run a compose command without the
-# overlay recreates the fault by hand, at the moment they are already debugging.
-# Only commands that RECREATE containers matter — `logs`, `config` and `ps` are
-# read-only, and quoting a shorter form for those is not a hazard.
-bad_hints="$(grep -nE 'docker compose -f docker-compose\.yml -f deploy/docker-compose\.vps\.yml[[:space:]]+\\\\?$' -A2 deploy/*.sh 2>/dev/null \
-  | grep -E 'up -d|force-recreate|restart' | head -5 || true)"
+# ── 3. No printed compose command recreates the stack without the overlay ────
+#
+# An error message or a setup banner telling an operator to run `up -d` or
+# `down --remove-orphans` without docker-compose.otel.yml does not just mislead:
+# executed verbatim, it DELETES the observability stack (they are orphans to that
+# model) — while the next check reports "no trace in Jaeger" and blames the app.
+#
+# Read-only verbs are deliberately exempt. `exec`, `logs`, `ps`, `config` against
+# the shorter file set address the same running containers and cannot remove
+# anything; demanding the overlay in every log-tailing hint would be noise, and
+# noise is how a guard gets deleted.
+#
+# The previous implementation of this section required a trailing backslash and
+# could never match. It was probe-tested: injecting a `up -d --force-recreate`
+# hint left the suite green. This one is scanned per line across all deploy
+# scripts and the entry point, and does not assume a variable name.
+DESTRUCTIVE_RE='(^|[^a-z-])(up[[:space:]]+-d|down[[:space:]]|--remove-orphans|--force-recreate)'
+bad_hints=""
+for candidate in deploy/*.sh deploy.sh; do
+  [ -f "$candidate" ] || continue
+  # Skip the test files: they deliberately contain bad strings as fixtures, and
+  # the driver itself is not an operator-facing instruction.
+  case "$candidate" in *.test.sh) continue ;; esac
+  while IFS= read -r line; do
+    case "$line" in
+      *docker-compose.vps.yml*) ;;
+      *) continue ;;
+    esac
+    case "$line" in
+      # Already carries the overlay: correct, whatever the verb.
+      *docker-compose.otel.yml*) continue ;;
+    esac
+    # A compose invocation that is not preceded by the overlay.
+    case "$line" in
+      *"docker compose -f"*) ;;
+      *) continue ;;
+    esac
+    if printf '%s' "$line" | grep -qE "$DESTRUCTIVE_RE"; then
+      bad_hints="${bad_hints}${candidate}: $(printf '%s' "$line" | sed 's/^[[:space:]]*//')
+"
+    fi
+  done < "$candidate"
+done
 
 if [ -n "$bad_hints" ]; then
-  fail "a suggested command would recreate the stack without the otel overlay:
-$bad_hints"
+  fail "a compose command without docker-compose.otel.yml can recreate or delete the observability stack:
+${bad_hints%%
+}
+  Add -f docker-compose.otel.yml, or use the script that already builds the full set."
 else
-  ok "no suggested command recreates the stack without the overlay"
+  ok "no printed compose command recreates the stack without the overlay"
+fi
+
+# deploy.sh is the entry point most likely to be run by hand, and it uses
+# --remove-orphans on every up and down. Assert its composed command, assembled
+# by a conditional rather than a single line.
+if grep -qE 'COMPOSE="\$COMPOSE -f docker-compose\.otel\.yml"' deploy.sh; then
+  ok "deploy.sh appends the observability overlay to its compose command"
+else
+  fail "deploy.sh does not append docker-compose.otel.yml — its --remove-orphans would delete the observability stack"
+fi
+
+if grep -qE 'up[[:space:]]+-d[[:space:]]+--build[[:space:]]+--remove-orphans' deploy.sh; then
+  ok "deploy.sh's destructive verbs are the reason the overlay assertion above matters"
 fi
 
 # ── 4. The rehearsal's own claim about the overlay stays true ────────────────
