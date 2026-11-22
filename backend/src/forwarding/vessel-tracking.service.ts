@@ -68,6 +68,17 @@ export interface PortCongestion {
   /** Why there is no figure, when there is not one. */
   unknownReason?: string;
   /**
+   * Vessels announced as inbound at the port, or null.
+   *
+   * Null means "not known", and there are three different reasons for it: the
+   * inbound question was never asked (off by default — it is a second paid call),
+   * it was asked and failed (`expectedUnavailableReason` says so), or the port has
+   * no reading at all (`source: 'static'`). It is never 0 unless the provider
+   * genuinely reported no inbound vessels: 0 renders as "nothing is coming",
+   * which is a claim, not an absence.
+   */
+  expectedArrivals: number | null;
+  /**
    * Set when the count behind the figure did not cover the whole port — a later
    * page failed, or the daily budget stopped the walk. The level and the wait are
    * computed FROM this count, so an incomplete sample understates congestion; the
