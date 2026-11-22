@@ -123,8 +123,13 @@ say "✓ all ${#ROUTES[@]} routes present in the deployed bundle"
 # fallback (`try_files $uri $uri/ /index.html`) answers any other path with
 # index.html + 200 — so a wrong health URL looks healthy forever. Check the
 # public probe through the proxy, and insist that it is JSON.
+# `|| true`: a failed `docker compose exec` (frontend container absent or
+# restarting) exits non-zero, and under `set -e` that aborted the whole check with
+# no output — so the branch below that reports "could not reach the proxy" was
+# unreachable precisely when it was needed. Capture the failure and let it be
+# diagnosed, instead of dying silently.
 API_RAW="$($COMPOSE exec -T frontend sh -c \
-  'curl -sS -m 15 -w "\n%{http_code} %{content_type}" http://localhost:80/api/v1/health' | tr -d '\r')"
+  'curl -sS -m 15 -w "\n%{http_code} %{content_type}" http://localhost:80/api/v1/health' 2>/dev/null | tr -d '\r' || true)"
 API_META="$(printf '%s' "$API_RAW" | tail -1)"
 API_CODE="${API_META%% *}"
 API_TYPE="${API_META#* }"

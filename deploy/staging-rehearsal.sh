@@ -945,9 +945,31 @@ step_observability() {
           | grep -q '"value":\[[^]]*,"1"'; then
         # Now the age of that sample, in seconds.
         local sample_age
+        # The capture is deliberately permissive ("[^"]*" rather than "[0-9.]*"):
+        # a "numeric-only" class SILENTLY DROPS a non-numeric answer such as
+        # "NaN", so the value came back empty and the step reported "no sample
+        # timestamp" — true, but it hid the fact that Prometheus HAD answered
+        # with something unusable. Capture what is there, then judge it.
+        #
+        # `|| true` matters under `set -u`/`pipefail`-style strictness: if curl
+        # fails or the expression errors, the pipeline exits non-zero and this
+        # assignment would abort the step instead of reaching the explicit
+        # "scrape age unproven" branch below. An unanswerable question must be
+        # reported, not thrown.
         sample_age="$(curl -fsS --max-time 10 \
           "$PROM_URL/api/v1/query?query=time()%20-%20timestamp(up%7Bjob%3D%22flowops-backend%22%7D)" 2>>"$LOG" \
-          | grep -o '"value":\[[^]]*,"[0-9.]*"' | tail -1 | sed 's/.*,"//; s/"$//')"
+          | grep -o '"value":\[[^]]*,"[^"]*"' | tail -1 | sed 's/.*,"//; s/"$//' || true)"
+        # A sample value that is not a plain number is not a measurement:
+        # Prometheus can answer NaN / +Inf for computed expressions, and awk
+        # coerces non-numerics to 0, which would PASS the staleness test on a
+        # target whose age is unknown. Refuse the value, do not interpret it.
+        if [ -n "$sample_age" ] && ! printf '%s' "$sample_age" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
+          bad "Prometheus returned a non-numeric sample age ('${sample_age}') — scrape age unproven"
+          bad "  an age that cannot be read as seconds is not a fresh scrape"
+          obs_state prometheus
+          failed=1
+          sample_age=""
+        fi
         if [ -z "$sample_age" ]; then
           bad "Prometheus reports the API as up but returned no sample timestamp — scrape age unproven"
           obs_state prometheus

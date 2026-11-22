@@ -39,8 +39,6 @@ cd "$REPO_ROOT"
 
 COMPOSE_MIN_VERSION="${COMPOSE_MIN_VERSION:-2.24.4}"
 ALLOW_LOOPBACK="${ALLOW_LOOPBACK:-0}"
-ALLOWED_LOOPBACK_SERVICES="${ALLOWED_LOOPBACK_SERVICES:-}"
-
 if [[ $# -eq 0 ]]; then
   echo "usage: $0 -f <compose file> [-f <compose file> ...]" >&2
   exit 2
@@ -50,6 +48,20 @@ die() { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 ok()  { printf '\033[1;32m✓ %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m! %s\033[0m\n' "$*"; }
 
+# TWO SPELLINGS ARE ACCEPTED, DELIBERATELY.
+#
+# The name this script has always documented is ALLOWED_LOOPBACK_SERVICES (with
+# a D). Reaching for `ALLOW_LOOPBACK_SERVICES` is the obvious mistake — it reads
+# better and matches ALLOW_LOOPBACK above — and on 2026-11-22 that is exactly
+# what an operator typed while debugging a deploy. The variable was silently
+# ignored, the observability ports were reported as offenders, and the failure
+# looked like a port-binding regression rather than a typo. An unset allowlist
+# and a misspelt one must not be the same thing.
+ALLOWED_LOOPBACK_SERVICES="${ALLOWED_LOOPBACK_SERVICES:-${ALLOW_LOOPBACK_SERVICES:-}}"
+if [ -n "${ALLOW_LOOPBACK_SERVICES:-}" ]; then
+  warn "ALLOW_LOOPBACK_SERVICES is not the documented name; using it anyway (the script reads ALLOWED_LOOPBACK_SERVICES with a D)"
+fi
+
 command -v python3 >/dev/null || die "python3 is required to parse the merged compose config"
 
 # ── 1. Compose version gate ──────────────────────────────────────────────────
@@ -58,9 +70,45 @@ command -v python3 >/dev/null || die "python3 is required to parse the merged co
 command -v docker >/dev/null      || die "docker not installed"
 docker compose version >/dev/null || die "docker compose v2 plugin not installed"
 
-COMPOSE_VERSION="$(docker compose version --short 2>/dev/null || true)"
-COMPOSE_VERSION="${COMPOSE_VERSION#v}"
-[[ -n "$COMPOSE_VERSION" ]] || die "could not determine docker compose version"
+# VERSION PARSING, AND WHY IT IS WRITTEN THIS CAREFULLY.
+#
+# This used to be `docker compose version --short`, falling back to nothing. On
+# the production host `--short` is NOT implemented, so the fallback captured the
+# whole banner line:
+#
+#     Docker Compose version v5.5.1
+#
+# `${VAR#v}` strips a leading "v" — this string does not start with one — so the
+# gate compared "2.24.4" against "Docker Compose version v5.5.1". `sort -V`
+# orders that by the letters in "Docker", so EVERY version passed: 2.1.0
+# passed, 2.20.0 passed, 2.24.3 passed. The gate could not fail, and it is the
+# gate that protects `ports: !reset` (Compose < 2.24 APPENDS port lists instead
+# of clearing them, silently re-publishing 8080/8081 on 0.0.0.0 and defeating the
+# tunnel-only design). A gate that cannot fail is worse than no gate, because it
+# is reported as a tick.
+#
+# Extract the first dotted number from whatever the command prints, and refuse
+# the run if there is not one.
+compose_version_string() {
+  # --short first (fast, unambiguous, and what modern builds support).
+  local raw
+  raw="$(docker compose version --short 2>/dev/null || true)"
+  if ! printf '%s' "$raw" | grep -qE '[0-9]+\.[0-9]+'; then
+    # Fall back to the banner, which carries the version mid-sentence.
+    raw="$(docker compose version 2>/dev/null || true)"
+  fi
+  # First match of a dotted number anywhere in the string.
+  #
+  # `|| true` IS LOAD-BEARING. Under `set -euo pipefail` a failing command
+  # substitution kills the whole script — so when there was no number to find,
+  # this pipeline exited 1 and took the script with it, printing NOTHING. The
+  # caller's `die "could not determine the docker compose version"` never ran,
+  # and the operator got a bare `rc=1` with no explanation. Found by running the
+  # script against a stub that reports a version string containing no digits.
+  printf '%s' "$raw" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true
+}
+COMPOSE_VERSION="$(compose_version_string)"
+[[ -n "$COMPOSE_VERSION" ]] || die "could not determine the docker compose version — 'docker compose version' printed nothing parseable"
 
 if ! printf '%s\n%s\n' "$COMPOSE_MIN_VERSION" "$COMPOSE_VERSION" | sort -V -C; then
   die "Docker Compose >= ${COMPOSE_MIN_VERSION} required, found ${COMPOSE_VERSION}.
