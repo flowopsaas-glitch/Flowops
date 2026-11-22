@@ -1,8 +1,10 @@
 import { RequestMethod } from '@nestjs/common';
-import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
+import { GUARDS_METADATA, METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import { UserRole } from '@prisma/client';
 import { ROLES_KEY } from '../common/decorators/roles.decorator';
+import { REQUIRE_FEATURE_KEY } from '../billing/require-feature.decorator';
 import { PortIntelController } from './port-intel.controller';
+import { FeatureGuard as FeatureGuardClass } from '../billing/feature.guard';
 
 /**
  * Route-level contract for port intelligence, written against the ROUTE TABLE
@@ -53,6 +55,21 @@ describe('PortIntelController — access decisions and no writes', () => {
 
   it('exposes exactly the two documented routes', () => {
     expect(handlers().map((n) => route(n).path).sort()).toEqual(['congestion', 'ports']);
+  });
+
+  it('requires the freightForwarding entitlement, like the forwarding surface it belongs to', () => {
+    // Without this the controller was readable by ANY authenticated plan: the
+    // entitlement decorator could be deleted and every test still passed, because
+    // nothing asserted the metadata. `entitlement-audit.mjs` only checks that the
+    // file is classified, not that the runtime gate is attached.
+    expect(Reflect.getMetadata(REQUIRE_FEATURE_KEY, PortIntelController)).toBe('freightForwarding');
+  });
+
+  it('installs the FeatureGuard', () => {
+    // GUARDS_METADATA, not a hand-written key: the guard list is what Nest reads,
+    // so asserting anything else would be checking my own string.
+    const guards = (Reflect.getMetadata(GUARDS_METADATA, PortIntelController) ?? []) as unknown[];
+    expect(guards).toContain(FeatureGuardClass);
   });
 
   it('is mounted under port-intel', () => {

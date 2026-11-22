@@ -58,6 +58,20 @@ export class PortIntelService {
 
   private readonly cache = new Map<string, { at: number; value: PortCongestion }>();
 
+  /**
+   * Set when the provider answers 429. Until it passes, no call goes out at all.
+   *
+   * Without this a rate-limited provider produces one 429 per port per sweep:
+   * the remaining ports are all attempted, each fails, each logs, and the
+   * provider's own limit is ignored while we do it. The vendor documents 15
+   * req/min on the port endpoints — a five-port sweep at three pages is 15,
+   * which is exactly at the limit, so this is a real path, not a defensive one.
+   */
+  private backoffUntil = 0;
+
+  /** How long to stand down after a 429. Fixed and short: the limit resets in a minute. */
+  private static readonly RATE_LIMIT_BACKOFF_MS = 60_000;
+
   /** UTC day (YYYY-MM-DD) → credits spent that day. Process lifetime. */
   private spendDay = '';
   private creditsSpent = 0;
@@ -186,22 +200,76 @@ export class PortIntelService {
     return this.creditsSpent;
   }
 
-  /** Remaining provider calls allowed today, for an operator-facing health check. */
-  callsRemainingToday(now: Date = new Date()): number {
+  /**
+   * Credits the ceiling still allows today.
+   *
+   * ONE expression, used by both `canSpend` and the health readout. Written the
+   * other way round twice (`callsRemaining` floored per call while `canSpend`
+   * compared a whole reading's cost) they could disagree: the readout would
+   * claim a call was available while the gate refused the reading that needed
+   * it — the same class of bug as two freshness predicates deciding staleness.
+   */
+  creditsRemainingToday(now: Date = new Date()): number {
     this.rollDay(now);
-    if (this.dailyCallBudget === 0) return Infinity;
-    return Math.max(0, this.dailyCallBudget - Math.floor(this.creditsSpent / this.provider.creditsPerCall));
+    if (this.dailyCallBudget === 0) return Number.POSITIVE_INFINITY;
+    return Math.max(0, this.dailyCallBudget * this.provider.creditsPerCall - this.creditsSpent);
+  }
+
+  /** Provider calls still affordable today (whole calls). */
+  callsRemainingToday(now: Date = new Date()): number {
+    const credits = this.creditsRemainingToday(now);
+    return credits === Number.POSITIVE_INFINITY
+      ? Number.POSITIVE_INFINITY
+      : Math.floor(credits / this.provider.creditsPerCall);
+  }
+
+  /** Read-only view of what the service is configured to do (health/debug). */
+  describeBudget(now: Date = new Date()): {
+    dailyCallBudget: number;
+    creditsSpentToday: number;
+    callsRemainingToday: number;
+    cacheMinutes: number;
+    fetchExpected: boolean;
+    maxPages: number;
+    providerConfigured: boolean;
+    rateLimitedUntil: string | null;
+  } {
+    return {
+      dailyCallBudget: this.dailyCallBudget,
+      creditsSpentToday: this.creditsSpentToday(now),
+      callsRemainingToday: this.callsRemainingToday(now),
+      cacheMinutes: Math.round(this.ttlMs / 60_000),
+      fetchExpected: this.fetchExpected,
+      maxPages: this.maxPages,
+      providerConfigured: this.provider.isConfigured(),
+      rateLimitedUntil: this.backoffUntil > 0 ? new Date(this.backoffUntil).toISOString() : null,
+    };
   }
 
   // ── internals ─────────────────────────────────────────────────────────────
 
-  /** Credits one full reading costs: one call per page, times the questions asked. */
+  /**
+   * Credits one reading costs at minimum — ONE page per question asked.
+   *
+   * Not `maxPages`: most ports fit on a single page, and reserving the worst
+   * case up front refused readings that would have cost 50 credits and left
+   * 550 unused. The ceiling is enforced per call inside `fetchAllPages` (which
+   * checks before every call), so a multi-page reading still cannot overspend —
+   * it simply stops when the budget runs out, and the partial sample is honest
+   * about its size.
+   */
   private costPerReading(): number {
-    const calls = (this.fetchExpected ? 2 : 1) * this.maxPages;
-    return calls * this.provider.creditsPerCall;
+    return (this.fetchExpected ? 2 : 1) * this.provider.creditsPerCall;
   }
 
   private async fetchInto(port: PortRef, now: Date): Promise<PortCongestion> {
+    if (this.inBackoff(now)) {
+      const cached = this.cache.get(port.code);
+      const reason = `provider rate limit backoff until ${new Date(this.backoffUntil).toISOString()}`;
+      if (cached) return { ...cached.value, unknownReason: `${reason} — serving the last known reading` };
+      return this.staticFallback(port, now, reason);
+    }
+
     if (!this.provider.isConfigured()) {
       // No key: do not even attempt a call. The provider would throw
       // UNAUTHORIZED and we would log a failure for a deployment that simply has
@@ -235,6 +303,12 @@ export class PortIntelService {
     } catch (err) {
       const detail = describe(err);
       this.logger.warn(`port intelligence for ${port.code} failed — ${detail}`);
+      if (err instanceof PortIntelError && err.kind === 'RATE_LIMITED') {
+        this.backoffUntil = now.getTime() + PortIntelService.RATE_LIMIT_BACKOFF_MS;
+        this.logger.warn(
+          `provider rate limited — no further calls for ${PortIntelService.RATE_LIMIT_BACKOFF_MS / 1000}s`,
+        );
+      }
 
       const cached = this.cache.get(port.code);
       if (cached) {
@@ -252,6 +326,19 @@ export class PortIntelService {
     const byVessel = new Map<string, PortCall>();
     let calls = 0;
     for (let page = 1; page <= this.maxPages; page++) {
+      // PER-CALL BUDGET CHECK — the ceiling is enforced here, not only once per
+      // reading. Without it `maxPages` calls go out back-to-back and the last
+      // ones are unpaid: the reading-level check sizes the FIRST page, and a
+      // provider that reports five pages would have walked all five. Stopping
+      // mid-walk is deliberate and honest: the sample is what we actually saw,
+      // and `sampleSize` reports it.
+      if (!this.canSpend(this.provider.creditsPerCall, now)) {
+        this.logger.warn(
+          `port ${port.code}/${kind}: budget reached after ${calls} call(s) — using a partial sample`,
+        );
+        break;
+      }
+
       // Spend is recorded BEFORE the call, not after it. After the await is too
       // late: a call that throws never reaches that line, so a provider that
       // fails every request would report zero credits and blow the ceiling
@@ -300,9 +387,11 @@ export class PortIntelService {
   }
 
   private canSpend(credits: number, now: Date): boolean {
-    this.rollDay(now);
-    if (this.dailyCallBudget === 0) return true;
-    return this.creditsSpent + credits <= this.dailyCallBudget * this.provider.creditsPerCall;
+    return credits <= this.creditsRemainingToday(now);
+  }
+
+  private inBackoff(now: Date): boolean {
+    return now.getTime() < this.backoffUntil;
   }
 
   private recordSpend(calls: number, now: Date): void {

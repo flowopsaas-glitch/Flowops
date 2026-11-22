@@ -113,6 +113,13 @@ describe('VesselTrackingService — congestion handoff', () => {
       const prisma: any = {
         shipmentFile: tx.shipmentFile,
         withTenant: (_companyId: string, fn: (t: any) => Promise<any>) => fn(tx),
+        // `scoped` exists on the double for the same reason it exists on
+        // PrismaService: the moment a service joins a transaction it was handed,
+        // every double that only stubbed `withTenant` starts throwing
+        // "scoped is not a function" — and inside a try/catch that failure is
+        // invisible. `scripts/prisma-double-parity.test.mjs` fails CI on a double
+        // that omits it, which is how this line got here.
+        scoped: <T>(_companyId: string, fn: (t: any) => Promise<T>): Promise<T> => fn(tx),
       };
       const cronLock: any = { run: async (_name: string, _ttl: number, fn: () => Promise<any>) => fn() };
       const ais: any = { isLive: () => false };

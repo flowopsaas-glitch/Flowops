@@ -46,6 +46,10 @@ export const EXPECTED = {
   "email-hub/email-hub.controller.ts": "emailHub",
   "epod/epod.controller.ts": "epod",
   "forwarding/forwarding.controller.ts": "freightForwarding",
+  // Port intelligence is a read-only sub-surface of the forwarding module: the
+  // same entitlement, or a non-Enterprise tenant reads port congestion through a
+  // second door. Gated in the controller with @RequireFeature + FeatureGuard.
+  "port-intel/port-intel.controller.ts": "freightForwarding",
   "general-average/general-average.controller.ts": "freightForwarding",
   "live-tracking/live-tracking.controller.ts": "liveTracking",
   "market-trends/market-trends.controller.ts": "marketTrends",

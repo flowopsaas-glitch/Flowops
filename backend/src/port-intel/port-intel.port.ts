@@ -159,7 +159,15 @@ export interface PortCallPage {
 /** Typed provider failure, so the caller can tell "no key" from "rate limited". */
 export class PortIntelError extends Error {
   constructor(
-    readonly kind: 'UNAUTHORIZED' | 'RATE_LIMITED' | 'NOT_FOUND' | 'BAD_RESPONSE' | 'NETWORK' | 'BUDGET',
+    readonly kind:
+      | 'UNAUTHORIZED'
+      | 'RATE_LIMITED'
+      | 'NOT_FOUND'
+      /** Permanent: the provider rejected the parameters. Never retried. */
+      | 'BAD_REQUEST'
+      | 'BAD_RESPONSE'
+      | 'NETWORK'
+      | 'BUDGET',
     message: string,
     readonly status?: number,
   ) {

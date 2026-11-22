@@ -209,20 +209,97 @@ describe('PortIntelService — the daily ceiling', () => {
     expect(fallback.unknownReason).toContain('budget');
   });
 
-  it('refuses a reading that would overspend the ceiling, instead of exceeding it', async () => {
-    // One reading here costs maxPages (2) × 50 = 100 credits, but the day allows
-    // only one call (50). A budget that checks "have we spent anything?" rather
-    // than "can we afford this reading?" overspends by exactly the difference —
-    // and the ceiling stops being a ceiling.
+  it('refuses a reading when even one call is unaffordable', async () => {
+    // The ceiling is enforced per CALL, before every call: a reading that needs
+    // a page it cannot pay for must not start. (It used to reserve maxPages
+    // worth up front, which refused 50-credit readings while 550 credits sat
+    // unused — stricter than the ceiling it advertised, and it starved ports.)
+    // NOTE: a budget of `0` means UNLIMITED, by design — so this uses a budget
+    // of one call and spends it first, then asks for a second reading.
     const provider = fakeProvider();
-    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '1', PORT_INTEL_MAX_PAGES: '2' }, provider);
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '1', PORT_INTEL_MAX_PAGES: '1' }, provider);
+
+    await svc.congestionForPort(TRACKED_PORTS[0], { refresh: true });
+    expect(provider.calls).toHaveLength(1);
 
     const reading = await svc.congestionForPort(durban, { refresh: true });
 
-    expect(provider.calls).toHaveLength(0);
-    expect(reading.source).toBe('static');
+    // No new call went out…
+    expect(provider.calls).toHaveLength(1);
+    expect(svc.creditsSpentToday()).toBe(50);
+    // …and because the first port HAS a reading, the last known one is served,
+    // flagged, rather than a blank or a fabricated zero. (The static fallback is
+    // for ports with no reading at all — tested separately below.)
+    expect(reading.source).toBe('datadocked');
     expect(reading.unknownReason).toContain('budget');
-    expect(svc.creditsSpentToday()).toBe(0);
+  });
+
+  it('a multi-page reading stops when the budget runs out, keeping an honest partial sample', async () => {
+    // 2 calls allowed (100 credits). The provider says there are 5 pages; we
+    // take two and report a sample of what we actually saw, not an error and
+    // not a silent zero.
+    const p = fakeProvider();
+    p.fetchPortCalls = jest.fn(async (q: { kind: string; page?: number }) => ({
+      list: [{ vesselKey: `IMO${q.page}000` }, { vesselKey: `IMO${q.page}001` }],
+      total: 10,
+      pages: 5,
+      page: q.page ?? 1,
+    }));
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '2' }, p);
+
+    const reading = await svc.congestionForPort(durban, { refresh: true });
+
+    expect(p.fetchPortCalls).toHaveBeenCalledTimes(2);
+    expect(svc.creditsSpentToday()).toBe(100);
+    // Partial but truthful: 4 vessels observed, source is still the provider.
+    expect(reading.sampleSize).toBe(4);
+    expect(reading.source).toBe('datadocked');
+  });
+
+  it('the readout and the gate agree at the boundary, not just on round numbers', async () => {
+    // Two expressions for "credits left" drifted once: the readout floored to
+    // whole calls, the gate compared a reading's cost. On round numbers they
+    // agree, which is why the earlier version of this test passed while a
+    // mutation to the readout survived. Assert the arithmetic in credits.
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '2' }, fakeProvider());
+    expect(svc.creditsRemainingToday()).toBe(100);
+    expect(svc.callsRemainingToday()).toBe(2);
+
+    await svc.congestionForPort(durban, { refresh: true });
+    const spent = svc.creditsSpentToday();
+    expect(spent).toBe(50);
+    // Credits, not calls: this is the quantity the gate actually compares.
+    expect(svc.creditsRemainingToday()).toBe(100 - spent);
+    expect(svc.callsRemainingToday()).toBe(Math.floor((100 - spent) / 50));
+
+    const budget = svc.describeBudget();
+    expect(budget.creditsSpentToday).toBe(spent);
+    expect(budget.callsRemainingToday).toBe(svc.callsRemainingToday());
+    expect(budget.providerConfigured).toBe(true);
+    expect(budget.rateLimitedUntil).toBeNull();
+  });
+
+  it('the credits figure is not derived by flooring to whole calls', async () => {
+    // A partial spend (a call that was counted but not completed, or a future
+    // per-endpoint price) leaves a remainder that the floored form silently
+    // rounds AWAY — reporting more credit available than there is, which is the
+    // direction that overspends. Reach in and set a spend that is not a whole
+    // number of calls, because the public path cannot produce one.
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '2' }, fakeProvider());
+    // rollDay() rewrites the counter on the first call of a new day, so the day
+    // has to be pinned too — otherwise the setup is silently discarded.
+    (svc as any).spendDay = new Date().toISOString().slice(0, 10);
+    (svc as any).creditsSpent = 30; // 1.6 calls' worth
+    expect(svc.creditsRemainingToday()).toBe(70); // not 100 (two whole calls rounded up)
+    expect(svc.callsRemainingToday()).toBe(1); // one whole call left, honestly
+  });
+
+  it('a budget of zero means unlimited, and says so', async () => {
+    // `0` disabling the ceiling is a deliberate escape hatch. It must not read
+    // as "no calls allowed" — the two meanings of zero are not interchangeable.
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '0' }, fakeProvider());
+    expect(svc.creditsRemainingToday()).toBe(Number.POSITIVE_INFINITY);
+    expect(svc.callsRemainingToday()).toBe(Number.POSITIVE_INFINITY);
   });
 
   it('counts a call that failed mid-pagination — it was still paid for', async () => {
@@ -265,6 +342,39 @@ describe('PortIntelService — the daily ceiling', () => {
     // 6 records, 5 distinct vessels.
     expect(reading.sampleSize).toBe(5);
     expect(reading.vesselsInPort).toBe(5);
+  });
+
+  it('stands down after a 429 instead of hammering the provider once per port', async () => {
+    // The vendor allows 15 req/min on these endpoints; a five-port sweep at
+    // three pages is 15, so hitting the limit is a real path. Without a backoff
+    // the remaining ports each produce their own 429 — four failures to learn
+    // one fact, and a provider that has already told us to stop.
+    const provider = fakeProvider();
+    provider.throwOn = new PortIntelError('RATE_LIMITED', 'provider rate limit hit (HTTP 429)', 429);
+    const svc = service({}, provider);
+    const t0 = new Date('2026-11-21T12:00:00Z');
+
+    await svc.congestionForPort(TRACKED_PORTS[0], { refresh: true, now: t0 });
+    const callsAfter429 = provider.calls.length;
+
+    // Every other port in the same sweep: no network at all.
+    for (const port of TRACKED_PORTS.slice(1)) {
+      await svc.congestionForPort(port, { refresh: true, now: new Date('2026-11-21T12:00:30Z') });
+    }
+    expect(provider.calls.length).toBe(callsAfter429);
+
+    const reading = await svc.congestionForPort(TRACKED_PORTS[1], {
+      refresh: true,
+      now: new Date('2026-11-21T12:00:30Z'),
+    });
+    expect(reading.unknownReason).toContain('backoff');
+    expect(svc.describeBudget(new Date('2026-11-21T12:00:30Z')).rateLimitedUntil).toBe(
+      '2026-11-21T12:01:00.000Z',
+    );
+
+    // After the window, it tries again.
+    await svc.congestionForPort(TRACKED_PORTS[1], { refresh: true, now: new Date('2026-11-21T12:02:00Z') });
+    expect(provider.calls.length).toBeGreaterThan(callsAfter429);
   });
 
   it('tracks credits spent and resets on a new UTC day', async () => {

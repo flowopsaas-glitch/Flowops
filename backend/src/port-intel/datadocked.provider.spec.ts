@@ -113,6 +113,37 @@ describe('DataDockedProvider — HTTP status becomes a typed error', () => {
     expect(err.status).toBe(status);
   });
 
+  it('HTTP 400 is a permanent BAD_REQUEST, and the message names the parameter', async () => {
+    // 400 is how the provider reports a bad port code or search_type. Mapping it
+    // to a generic failure invited a retry that spends a credit to fail again.
+    stubFetch(() => ({ status: 400, body: JSON.stringify({ error: 'Bad Request', message: 'invalid port_call' }) }));
+    const err = await provider({ DATADOCKED_API_KEY: 'k' })
+      .fetchPortCalls({ port: durban, kind: 'in_port' })
+      .catch((e) => e);
+
+    expect(err).toBeInstanceOf(PortIntelError);
+    expect(err.kind).toBe('BAD_REQUEST');
+    expect(err.message).toContain('ZADUR');
+    expect(err.message).toContain('invalid port_call');
+  });
+
+  it('reports a missing fetch implementation instead of blaming the provider', async () => {
+    // node:20-alpine (the API image) does not have a stable global fetch. If it
+    // is absent the failure must say so: "the provider is down" would send
+    // someone to the vendor's status page for a runtime problem of ours.
+    const saved = (global as any).fetch;
+    (global as any).fetch = undefined;
+    try {
+      const err = await provider({ DATADOCKED_API_KEY: 'k' })
+        .fetchPortCalls({ port: durban, kind: 'in_port' })
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(PortIntelError);
+      expect(err.message).toContain('no fetch implementation');
+    } finally {
+      (global as any).fetch = saved;
+    }
+  });
+
   it('a transport failure is NETWORK, not an empty port', async () => {
     (global as any).fetch = async () => {
       throw new TypeError('fetch failed');

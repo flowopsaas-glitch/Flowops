@@ -189,6 +189,30 @@ describe('congestionFromInPort — evidence, or an admission', () => {
     expect(reading.port.code).toBe('ZADUR');
   });
 
+  it('derives the figure from occupancy, not from a constant', () => {
+    // A mutation that replaced the pressure term with `0` survived every test,
+    // because the only assertion on `avgWaitDays` was "is a number". The value
+    // itself is the contract: 10 vessels against a medium threshold of 8 is two
+    // above it, at a tenth of a day each = 0.2.
+    const reading = congestionFromInPort(
+      durban,
+      Array.from({ length: 10 }, () => call()),
+      [],
+      { source: 'datadocked', fetchedAt: now },
+    );
+    expect(reading.avgWaitDays).toBe(0.2);
+
+    // And it moves with the input, so it cannot be a constant in disguise.
+    const busier = congestionFromInPort(
+      durban,
+      Array.from({ length: 20 }, () => call()),
+      [],
+      { source: 'datadocked', fetchedAt: now },
+    );
+    expect(busier.avgWaitDays).toBe(1.2);
+    expect(busier.avgWaitDays).toBeGreaterThan(reading.avgWaitDays as number);
+  });
+
   it('is deterministic — the same input twice is the same number', () => {
     const input = Array.from({ length: 12 }, () => call());
     const a = congestionFromInPort(durban, input, [], { source: 'dd', fetchedAt: now });

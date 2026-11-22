@@ -82,11 +82,24 @@ export class DataDockedProvider implements PortIntelProvider {
 
     let res: Response;
     try {
-      res = await fetch(url, {
+      // `fetch` is resolved at call time from the runtime, not captured at import
+      // time: the API image is node:20-alpine, where the global is not stable, and
+      // silently becoming `undefined` would throw a TypeError that this catch
+      // would report as NETWORK — "the provider is down" when the truth is "our
+      // runtime has no fetch". A deployment that needs undici can inject it.
+      const doFetch = (globalThis as { fetch?: typeof fetch }).fetch ?? this.config.get<typeof fetch>('DATADOCKED_FETCH');
+      if (typeof doFetch !== 'function') {
+        throw new PortIntelError(
+          'NETWORK',
+          'no fetch implementation available — set DATADOCKED_FETCH or upgrade the runtime',
+        );
+      }
+      res = await doFetch(url, {
         headers: { accept: 'application/json', 'x-api-key': this.apiKey },
         signal: ctrl.signal,
       });
     } catch (err) {
+      if (err instanceof PortIntelError) throw err;
       // A transport failure is NETWORK, not an empty port. The distinction is
       // the whole point of the typed error: the caller must be able to tell
       // "we could not ask" from "the answer was none".
@@ -103,6 +116,17 @@ export class DataDockedProvider implements PortIntelProvider {
     }
     if (res.status === 429) {
       throw new PortIntelError('RATE_LIMITED', 'provider rate limit hit (HTTP 429)', 429);
+    }
+    if (res.status === 400) {
+      // The provider uses 400 for a bad port code or search_type — a permanent
+      // error, not a transient one. It must not look like a flaky response:
+      // retrying it just spends credits to fail again. The body usually names
+      // the offending field, so it goes into the message.
+      throw new PortIntelError(
+        'BAD_REQUEST',
+        `provider rejected the request for ${query.port.code}/${query.kind}: ${bodyText.slice(0, 200)}`,
+        400,
+      );
     }
     if (res.status === 404) {
       throw new PortIntelError('NOT_FOUND', `port ${query.port.code} not recognised by the provider`, 404);

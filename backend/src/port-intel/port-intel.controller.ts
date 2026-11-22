@@ -1,6 +1,8 @@
-import { Controller, Get, Query } from '@nestjs/common';
+import { Controller, Get, Query, UseGuards } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { UserRole } from '@prisma/client';
+import { RequireFeature } from '../billing/require-feature.decorator';
+import { FeatureGuard } from '../billing/feature.guard';
 import { Roles } from '../common/decorators/roles.decorator';
 import { PortIntelService } from './port-intel.service';
 import { TRACKED_PORTS } from './port-intel.port';
@@ -13,11 +15,19 @@ import { TRACKED_PORTS } from './port-intel.port';
  * berth API behind it — inventing an endpoint we cannot honour is how an
  * integration becomes a support queue.
  *
- * No `@UseGuards` here: `JwtAuthGuard` and `RolesGuard` are registered as global
- * APP_GUARD providers in `app.module.ts`, and RBAC_STRICT requires an explicit
- * decision on every route — `@Roles(...)` is that decision.
+ * Authentication and RBAC are global (`JwtAuthGuard`, `RolesGuard` in
+ * `app.module.ts`) plus an explicit `@Roles(...)` on every route, because
+ * RBAC_STRICT rejects a route with no access decision. Entitlement is NOT
+ * global — it is opt-in per controller — so `FeatureGuard` is applied here
+ * explicitly, with the same feature the forwarding surface uses.
  */
 @ApiTags('port-intelligence')
+// Same entitlement as the forwarding surface this belongs to: a downgraded or
+// non-Enterprise tenant must not read port intelligence through a second door.
+// `entitlement-audit.mjs` fails CI on an unclassified controller, and it was
+// right to — this file was public to every plan that could authenticate.
+@UseGuards(FeatureGuard)
+@RequireFeature('freightForwarding')
 @Controller('port-intel')
 export class PortIntelController {
   constructor(private readonly svc: PortIntelService) {}
