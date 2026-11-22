@@ -53,8 +53,34 @@ describe('PortIntelController — access decisions and no writes', () => {
     expect(route(name).method).toBe(RequestMethod.GET);
   });
 
-  it('exposes exactly the two documented routes', () => {
-    expect(handlers().map((n) => route(n).path).sort()).toEqual(['congestion', 'ports']);
+  it('exposes exactly the documented routes', () => {
+    // Enumerated rather than counted: adding a route to a money-spending
+    // controller should require editing the test that says which routes exist.
+    expect(handlers().map((n) => route(n).path).sort()).toEqual(['budget', 'congestion', 'ports']);
+  });
+
+  it('serves the spend readout without spending anything', async () => {
+    // The endpoint exists because `budgetShared` is only useful if an operator
+    // during an incident can see it. The failure mode to prevent is ironic:
+    // asking "what is my budget?" costing 50 credits.
+    const describeBudget = jest.fn(async () => ({ dailyCallBudget: 20, budgetShared: true }));
+    const refreshAll = jest.fn();
+    const congestionForAll = jest.fn();
+    const svc = { describeBudget, refreshAll, congestionForAll } as any;
+
+    const out = await new PortIntelController(svc).budget();
+
+    expect(describeBudget).toHaveBeenCalledTimes(1);
+    expect(refreshAll).not.toHaveBeenCalled();
+    expect(congestionForAll).not.toHaveBeenCalled();
+    expect((out as any).budgetShared).toBe(true);
+  });
+
+  it('restricts the spend readout to roles that can act on it', () => {
+    // Same ratchet as every other route: no undecided access. ADMIN and
+    // COMPANY_ADMIN can change a plan; a MANAGER cannot.
+    const roles = Reflect.getMetadata(ROLES_KEY, PortIntelController.prototype.budget);
+    expect(roles).toEqual([UserRole.ADMIN, UserRole.COMPANY_ADMIN]);
   });
 
   it('requires the freightForwarding entitlement, like the forwarding surface it belongs to', () => {

@@ -66,4 +66,24 @@ export class PortIntelController {
   ports() {
     return TRACKED_PORTS;
   }
+
+  /**
+   * What this deployment believes about its own spend.
+   *
+   * Every field here answers a question an operator actually asks during an
+   * incident: are we configured, are we rate limited, how much is left, and —
+   * the one that used to be unanswerable — IS THE CEILING REAL? `budgetShared`
+   * is false when Redis is unreachable and the count has silently fallen back to
+   * per-process, which means the daily cap is actually N x budget for N
+   * replicas. That is the difference between a limit and a hope, so it is on the
+   * wire rather than only in a log line.
+   *
+   * No credits are spent serving this: it reads counters.
+   */
+  @Get('budget')
+  @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN)
+  @ApiOperation({ summary: 'Provider configuration, daily spend and remaining budget' })
+  async budget() {
+    return this.svc.describeBudget();
+  }
 }

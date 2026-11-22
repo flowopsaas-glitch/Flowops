@@ -202,6 +202,36 @@ export class PortIntelService {
   async refreshAll(opts: { refresh?: boolean; now?: Date } = {}): Promise<PortCongestion[]> {
     const now = opts.now ?? new Date();
 
+    // ONE SWEEP AT A TIME, PER PROCESS.
+    //
+    // Three things can ask for a refresh: the 6-hourly poller, an operator
+    // pressing refresh (`?refresh=true`), and another operator pressing it at the
+    // same time. The cron lock serialises the POLLER across replicas but says
+    // nothing about a user request racing it, and the reservation only stops the
+    // day's budget being EXCEEDED — it does not stop the same port being bought
+    // twice within a second, which is what a double-click does.
+    //
+    // The second caller gets the current cache instead of a queue: it is a read
+    // request, and the sweep in flight is about to write exactly that. No throw,
+    // no waiting on a lock for a page load.
+    if (this.sweepInFlight) {
+      this.logger.log('port intelligence refresh skipped — a sweep is already running in this process');
+      return this.congestionForAll({ now });
+    }
+
+    this.sweepInFlight = true;
+    try {
+      return await this.sweep(now, opts);
+    } finally {
+      this.sweepInFlight = false;
+    }
+  }
+
+  /** Guard for `refreshAll`; cleared in `finally` so a thrown sweep cannot wedge it. */
+  private sweepInFlight = false;
+
+  private async sweep(now: Date, opts: { refresh?: boolean }): Promise<PortCongestion[]> {
+
     if (!this.provider.isConfigured()) {
       return this.trackedPorts().map((port) =>
         this.staticFallback(port, now, 'no provider key configured'),

@@ -949,3 +949,73 @@ describe('PortIntelService — the reservation script itself', () => {
     expect(script).toMatch(/GET['"],\s*KEYS\[1\]\)\s*or\s*'0'/);
   });
 });
+
+describe('PortIntelService — one sweep at a time', () => {
+  /**
+   * The cron lock serialises the POLLER across replicas. It says nothing about
+   * the poller racing an operator's `?refresh=true`, or two operators racing each
+   * other — and the budget reservation only caps the day's total, so a
+   * double-click happily buys the same port twice within a second.
+   *
+   * The second caller gets the cache. It is a read request; the sweep in flight
+   * is about to write exactly that.
+   */
+  it('does not start a second sweep while one is running', async () => {
+    // A provider that hangs until released, so the first sweep is provably still
+    // in flight when the second is requested.
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const provider = fakeProvider({ inPort: 12 });
+    const slow = provider.fetchPortCalls;
+    provider.fetchPortCalls = jest.fn(async (q: never) => {
+      await gate;
+      return slow(q);
+    }) as never;
+
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '100', PORT_INTEL_MAX_PAGES: '1' }, provider);
+
+    const first = svc.refreshAll({ refresh: true });
+    // Let the first sweep reach the provider and park there.
+    await new Promise((r) => setTimeout(r, 10));
+
+    const second = await svc.refreshAll({ refresh: true }); // must NOT queue or spend
+    release();
+    await first;
+
+    // 5 ports x 1 page: the double-click bought five calls, not ten.
+    const callsAfterBoth = (provider.fetchPortCalls as jest.Mock).mock.calls.length;
+    expect(callsAfterBoth).toBe(5);
+    // And the second caller still got a complete, labelled answer.
+    expect(second).toHaveLength(5);
+    for (const reading of second) {
+      expect(reading.source).toBeDefined();
+      expect(reading.port.code).toMatch(/^[A-Z]{5}$/);
+    }
+  });
+
+  it('releases the guard when a sweep throws, so the next one still runs', async () => {
+    // A guard cleared only on the success path is worse than no guard: one throw
+    // stops refresh for the life of the process, and every later call returns the
+    // cache looking healthy, so nothing appears wrong.
+    const provider = fakeProvider({ inPort: 12 });
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '100', PORT_INTEL_MAX_PAGES: '1' }, provider);
+
+    // Make the sweep itself throw, bypassing the per-port degradation.
+    const sweepSpy = jest
+      .spyOn(svc as any, 'sweep')
+      .mockRejectedValueOnce(new Error('unexpected programming error'));
+
+    await expect(svc.refreshAll({ refresh: true })).rejects.toThrow('unexpected programming error');
+    sweepSpy.mockRestore();
+
+    // The guard must be clear, or this second call would return the cache and
+    // never reach the provider.
+    const callsBefore = (provider.fetchPortCalls as jest.Mock).mock.calls.length;
+    const second = await svc.refreshAll({ refresh: true });
+
+    expect((provider.fetchPortCalls as jest.Mock).mock.calls.length).toBeGreaterThan(callsBefore);
+    expect(second).toHaveLength(5);
+  });
+});
