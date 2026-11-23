@@ -185,8 +185,38 @@ done
 # to a clean checkout, lost on `git checkout`, and impossible to commit because
 # backend/scripts/compose-env-allowlist.mjs fails the build for exactly that.
 # Failing here — before the stack moves — is the whole point of a pre-flight.
+# THE ADVICE IN THIS MESSAGE HAS TO WORK FROM EVERY STARTING STATE, INCLUDING
+# THE ONE THAT JUST HAPPENED.
+#
+# It used to say: sed -i 's/^#*RBAC_STRICT=.*/RBAC_STRICT=true/' .env — which is
+# correct for a commented-out line and a NO-OP when the key is absent entirely.
+# On 2026-11-22 that is exactly what happened: an operator ran it on a .env with
+# no RBAC_STRICT line, sed matched nothing, exited 0, and the next run failed
+# identically with no clue why. An instruction that silently does nothing is
+# worse than no instruction.
+#
+# The replacement below works whether the line is absent, commented, or set to
+# false: drop every variant, then append exactly one. It is the same shape as
+# the INTEGRATIONS_ENC_KEY advice above, deliberately.
+#
+# Second trap, also live: a CRLF line ending. `grep '^RBAC_STRICT=true$'` does
+# not match "true\r", so a .env edited on Windows is rejected while the message
+# reports `found: RBAC_STRICT=true` — visibly true, rejected anyway, with nothing
+# explaining the difference. Detect it and say so instead.
+# Three different starting states produce the same failure and each has a
+# different fix, so the message must name which one it is:
+#   absent        -> "not set at all"
+#   commented out -> "only commented out"   (the sed advice used to cover this)
+#   set to false  -> shows the value
+RBAC_RAW="$(grep '^RBAC_STRICT' .env 2>/dev/null | tail -1 || true)"
+if [ -z "$RBAC_RAW" ] && grep -qE '^[[:space:]]*#[[:space:]]*RBAC_STRICT' .env 2>/dev/null; then
+  RBAC_RAW="only commented out ($(grep -E '^[[:space:]]*#[[:space:]]*RBAC_STRICT' .env | tail -1))"
+fi
+if [[ "$RBAC_RAW" == *$'\r'* ]]; then
+  die "RBAC_STRICT is set to 'true' but the line ends with a CRLF (\\r), which this check rejects.\n       The value IS right; the line ending is not. Nothing in .env should have Windows\n       line endings — Compose and the api container are both confused by them.\n       Fix all line endings, then set the key:\n         sed -i 's/\\r\$//' .env\n         grep -v '^#*RBAC_STRICT=' .env > .env.tmp && printf 'RBAC_STRICT=true\\n' >> .env.tmp && mv .env.tmp .env"
+fi
 grep -q '^RBAC_STRICT=true$' .env \
-  || die "RBAC_STRICT must be \"true\" in .env (found: $(grep '^RBAC_STRICT' .env || echo \"not set\")).\n       Non-strict production silently allows routes that carry no access decision.\n       Fix:  sed -i 's/^#*RBAC_STRICT=.*/RBAC_STRICT=true/' .env   (or append it)\n       Do NOT hardcode it in deploy/docker-compose.vps.yml — CI rejects that."
+  || die "RBAC_STRICT must be \"true\" in .env (found: ${RBAC_RAW:-not set at all}).\n       Non-strict production silently allows routes that carry no access decision.\n       Fix (works whether the line is absent, commented out, or set to false):\n         grep -v '^#*RBAC_STRICT=' .env > .env.tmp && printf 'RBAC_STRICT=true\\n' >> .env.tmp && mv .env.tmp .env\n       Do NOT hardcode it in deploy/docker-compose.vps.yml — CI rejects that."
 
 # INTEGRATIONS_ENC_KEY must be a REAL 32-byte base64 key. PRESENCE IS NOT THE
 # TEST — two traps here, and both leave the stack looking perfectly healthy:

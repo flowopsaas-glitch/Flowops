@@ -242,6 +242,85 @@ INTEGRATIONS_ENC_KEY=${VALID_ENC_KEY}
 ENV
 }
 
+section "1a. Pre-flight RBAC_STRICT advice works from every starting state"
+
+# The pre-flight refuses to deploy unless .env has `RBAC_STRICT=true` exactly.
+# Correct — non-strict production silently allows routes with no access
+# decision. But on 2026-11-22 the failure sent an operator in a circle:
+#
+#   * .env had NO RBAC_STRICT line at all;
+#   * the suggested `sed -i 's/^#*RBAC_STRICT=.*/RBAC_STRICT=true/'` matched
+#     nothing, exited 0, and changed nothing;
+#   * the next run failed identically, with no indication why.
+#
+# And a separate trap: a CRLF line ending makes `grep '^RBAC_STRICT=true$'`
+# fail while the message prints `found: RBAC_STRICT=true` — true, rejected,
+# unexplained. Both are covered below.
+
+run_rbac_case() { # $1 = env body, sets OUT and RC
+  local d; d="$(new_sandbox)"
+  # Start from the suite's complete env, then REPLACE the RBAC_STRICT line with
+  # the variant under test. Hand-rolling the file here dropped required keys and
+  # the run died on OWNER_SEED_EMAIL long before reaching the RBAC check — which
+  # is why the first version of these tests failed for the wrong reason.
+  write_base_env "$d/repo/.env"
+  sed -i '/^RBAC_STRICT=/d' "$d/repo/.env"
+  [ -n "$1" ] && printf '%s\n' "$1" >>"$d/repo/.env"
+  OUT="$(PATH="$d/bin:$PATH" STUB_LOG="$d/docker.log" STUB_REPO="$d/repo" \
+        STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$d/none" \
+        bash "$d/repo/deploy/vps-deploy.sh" 2>&1)"
+  RC=$?
+  CASE_DOCKER_LOG="$d/docker.log"
+}
+
+# absent entirely
+run_rbac_case ''
+if [[ $RC -ne 0 ]] && [[ "$OUT" == *"RBAC_STRICT must be"*"not set at all"* ]]; then
+  ok "an absent RBAC_STRICT is refused and reported as absent"
+else
+  no "absent RBAC_STRICT not reported clearly (rc=$RC)"
+fi
+if [[ "$OUT" == *"grep -v '^#*RBAC_STRICT='"* ]]; then
+  ok "the fix works when the line does not exist (the old sed advice did nothing)"
+else
+  no "advice still relies on a substitution that cannot match an absent line"
+fi
+if ! grep -q "compose.*up -d" "$CASE_DOCKER_LOG" 2>/dev/null; then
+  ok "and nothing was started"
+else
+  no "containers moved despite failing pre-flight"
+fi
+
+# commented out
+run_rbac_case '#RBAC_STRICT=false'
+if [[ $RC -ne 0 ]] && [[ "$OUT" == *"only commented out"* ]]; then
+  ok "a commented-out RBAC_STRICT is named as commented out, not 'missing'"
+else
+  no "commented-out RBAC_STRICT not distinguished (rc=$RC)"
+fi
+
+# set to false
+run_rbac_case 'RBAC_STRICT=false'
+if [[ $RC -ne 0 ]] && [[ "$OUT" == *"RBAC_STRICT=false"* ]]; then
+  ok "a false RBAC_STRICT shows the value it found"
+else
+  no "false RBAC_STRICT not quoted back (rc=$RC)"
+fi
+
+# CRLF: the value is right, the line ending is not
+d_crlf="$(new_sandbox)"
+write_base_env "$d_crlf/repo/.env"
+sed -i 's/^RBAC_STRICT=true.*/RBAC_STRICT=true\r/' "$d_crlf/repo/.env"
+OUT="$(PATH="$d_crlf/bin:$PATH" STUB_LOG="$d_crlf/docker.log" STUB_REPO="$d_crlf/repo" \
+      STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$d_crlf/none" \
+      bash "$d_crlf/repo/deploy/vps-deploy.sh" 2>&1)"
+RC=$?
+if [[ $RC -ne 0 ]] && [[ "$OUT" == *"CRLF"* ]]; then
+  ok "a CRLF line ending is named as the cause, not left as 'true but rejected'"
+else
+  no "CRLF .env not diagnosed (rc=$RC)"
+fi
+
 section "1. Pre-flight Phase-2 RLS split invariants (deploy/vps-deploy.sh)"
 
 c1="$(new_sandbox)"
