@@ -252,6 +252,7 @@ describe('weakCredentialReason', () => {
     // value. If the floor ever rises above 13, this test fails HERE rather than
     // in CI where it would look like an unrelated smoke-test breakage.
     expect(weakCredentialReason('SmokeTest123!')).toBeNull();
+    expect('SmokeTest123!'.length).toBeGreaterThanOrEqual(MIN_CREDENTIAL_LENGTH);
   });
 
   it('accepts real generated passwords', () => {
