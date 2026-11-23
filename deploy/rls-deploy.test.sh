@@ -109,6 +109,20 @@ case "$sub" in
     ;;
   run)
     # e.g. compose run --rm --no-deps -T ... api sh -c '...'
+    #
+    # ONLY the migrate invocation is logged as MIGRATE_INVOKED. The credential
+    # pre-flight also uses `compose run` (a throwaway postgres container to
+    # prove the password over TCP), and logging that too inserted a phantom
+    # "migrate" into the ordering this suite asserts — pg=7 rls1=10 mig=5.
+    # The ordering assertions are about migrate, so only migrate is recorded.
+    if [[ " ${args[*]} " == *" printenv "* || " ${args[*]} " == *" psql "* ]]; then
+      exit 0
+    fi
+    if [[ " ${args[*]} " == *" postgres "* && " ${args[*]} " != *" api "* ]]; then
+      # credential probe: report success unless the case asks for a stale password
+      [ "${STUB_PG_AUTH:-ok}" = "ok" ] && exit 0
+      echo "P1000" >&2; exit 1
+    fi
     printf 'MIGRATE_INVOKED:%s\n' "${args[*]}" >>"$STUB_LOG"
     exit 0
     ;;
@@ -241,6 +255,153 @@ RBAC_STRICT=true
 INTEGRATIONS_ENC_KEY=${VALID_ENC_KEY}
 ENV
 }
+
+section "1b. Stale Postgres credentials are caught BEFORE the image build"
+
+# Postgres sets the role password only at initdb. On a host whose postgres-data
+# predates a POSTGRES_PASSWORD change, `pg_isready` still reports healthy (it
+# asks "accepting connections?", not "are these credentials valid"), so the
+# deploy built three images for ~7 minutes and then failed at
+# `prisma migrate deploy` with P1000. The check below proves the password over
+# TCP before any building starts.
+
+# The stub docker answers `compose run ... psql` — steer it with STUB_PG_AUTH.
+d_cred="$(new_sandbox)"
+write_base_env "$d_cred/repo/.env"
+cat >>"$d_cred/repo/.env" <<'CRED'
+PLATFORM_DATABASE_URL=
+CRED
+sed -i 's/^DATABASE_URL=.*//' "$d_cred/repo/.env" 2>/dev/null || true
+
+# 1. credentials rejected -> die, and nothing gets built
+cat >"$d_cred/bin/docker" <<'DOC'
+#!/usr/bin/env bash
+ARGS="$*"
+case " $ARGS " in
+  *" ps "*)            echo "flowops-postgres-1   running"; exit 0 ;;
+  *" version "*)       echo "Docker Compose version v5.5.1"; exit 0 ;;
+  *" psql "*)          [ "${STUB_PG_AUTH:-ok}" = "ok" ] && { echo 1; exit 0; } ; echo "P1000 auth failed" >&2; exit 1 ;;
+  *" build "*)         echo BUILD >>"$STUB_LOG"; exit 0 ;;
+  *" config "*)        exit 0 ;;
+  *)                   exit 0 ;;
+esac
+DOC
+chmod +x "$d_cred/bin/docker"
+
+OUT="$(PATH="$d_cred/bin:$PATH" STUB_LOG="$d_cred/docker.log" STUB_REPO="$d_cred/repo" \
+      STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$d_cred/none" STUB_PG_AUTH=cached \
+      bash "$d_cred/repo/deploy/vps-deploy.sh" 2>&1)"
+RC=$?
+if [[ $RC -ne 0 ]] && [[ "$OUT" == *"REJECTS the credentials"* ]]; then
+  ok "a password the database does not hold is refused in pre-flight"
+else
+  no "stale credentials not caught in pre-flight (rc=$RC)"
+fi
+if [[ "$OUT" == *"down -v"* ]]; then
+  ok "and the destructive fix is explicitly ruled out"
+else
+  no "message does not warn against down -v"
+fi
+if ! grep -q BUILD "$d_cred/docker.log" 2>/dev/null; then
+  ok "nothing was built before the credential problem was reported"
+else
+  no "the build ran before the credentials were checked — the 7 minutes were spent again"
+fi
+if [[ "$OUT" == *"ALTER ROLE"* ]]; then
+  ok "the message carries the non-destructive repair"
+else
+  no "no repair given"
+fi
+
+# 2. credentials accepted -> no complaint
+d_ok="$(new_sandbox)"
+write_base_env "$d_ok/repo/.env"
+OUT="$(PATH="$d_ok/bin:$PATH" STUB_LOG="$d_ok/docker.log" STUB_REPO="$d_ok/repo" \
+      STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$d_ok/none" STUB_PG_AUTH=ok \
+      bash "$d_ok/repo/deploy/vps-deploy.sh" 2>&1)"
+RC=$?
+if [[ "$OUT" == *"accepts the credentials in .env"* ]]; then
+  ok "matching credentials are confirmed out loud, not assumed"
+else
+  no "the check does not confirm success when credentials are valid"
+fi
+
+section "1c. The credential guard can actually fire (it could not, twice)"
+
+# Both defects below were found by reading the diff, not by the suite, which is
+# why the regression tests come with the fix.
+#
+# BUG 1, fatal: the up-check was written `grep -c 'Up\\|running'`. grep receives
+# a literal backslash-pipe, matches neither word, returns 0 -- so PG_UP was
+# always 0 and the credential check NEVER RAN. A guard that cannot fire is
+# indistinguishable from a guard that passes, and this is the same failure mode
+# this pre-flight was written to fix.
+#
+# BUG 2, data-damaging: the printed repair used `tr -d '\\\\r\\\\n'`, which deletes
+# the literal characters backslash, r and n. On a password containing 'n' it
+# silently wrote back a CORRUPTED password -- so following the advice made the
+# situation worse and produced the same P1000 with a different cause.
+#
+# These tests therefore do not stub `ps` with a canned "running" line. They
+# feed the exact shape real `docker compose ps` emits and assert the guard runs.
+
+d_up="$(new_sandbox)"
+write_base_env "$d_up/repo/.env"
+cat >"$d_up/bin/docker" <<'DOC'
+#!/usr/bin/env bash
+ARGS="$*"
+case " $ARGS " in
+  *"config --format json"*|*" config "*) echo '{"services":{}}'; exit 0 ;;
+  *" ps "*)
+      # VERBATIM column layout from `docker compose ps`. The previous version of
+      # this stub lost a quote on the header printf and stayed at the shell's
+      # continuation prompt, so `ps` produced no usable output, PG_UP read 0 and
+      # the guard looked dead when it was not. A stub has to emit the real shape
+      # or it tests the stub.
+      printf 'NAME                IMAGE          COMMAND   SERVICE   CREATED      STATUS\n'
+      printf 'flowops-postgres-1  postgres:16    ""        postgres  2 hours ago  Up 2 hours (healthy)\n'
+      exit 0 ;;
+  *" version "*) echo "Docker Compose version v5.5.1"; exit 0 ;;
+  *" exec "*)    exit 1 ;;
+  *)             exit 0 ;;
+esac
+DOC
+chmod +x "$d_up/bin/docker"
+
+OUT="$(PATH="$d_up/bin:$PATH" STUB_LOG="$d_up/docker.log" STUB_REPO="$d_up/repo" \
+      STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$d_up/none" \
+      bash "$d_up/repo/deploy/vps-deploy.sh" 2>&1)"
+RC=$?
+if [[ $RC -ne 0 ]] && [[ "$OUT" == *"REJECTS the credentials"* ]]; then
+  ok "a running Postgres with rejected credentials is caught (guard is reachable)"
+else
+  no "the credential guard did not fire on real 'compose ps' output (rc=$RC) — it is dead code"
+fi
+
+# The printed repair must not carry the tr that corrupts passwords.
+if [[ "$OUT" == *"tr -d"* ]] && [[ "$OUT" != *"tr -d '\\r\\n'"* ]]; then
+  no "the repair still contains a backslash-escaping tr"
+elif [[ "$OUT" == *"tr -d '\\\\r\\\\n'"* ]]; then
+  no "the repair contains tr -d with doubled backslashes, which corrupts any password containing n or r"
+else
+  ok "the repair does not mangle passwords through tr escaping"
+fi
+
+# It must expand the password, not pass the literal string $PGPASS.
+if [[ "$OUT" == *'WITH PASSWORD'* ]]; then
+  if grep -q 'WITH PASSWORD' <<<"$OUT" && grep -q "\"ALTER ROLE" <<<"$OUT"; then
+    ok "the ALTER is quoted so the shell expands \$PGPASS"
+  else
+    no "the ALTER is single-quoted, so the password would become the literal \$PGPASS"
+  fi
+fi
+
+# And the "prove it" command must actually supply a password.
+if [[ "$OUT" == *"Prove it"* ]] && [[ "$OUT" == *"PGPASSWORD="* ]]; then
+  ok "the 'prove it' command supplies a password"
+else
+  no "the 'prove it' command omits PGPASSWORD and would always report an auth failure"
+fi
 
 section "1a. Pre-flight RBAC_STRICT advice works from every starting state"
 
