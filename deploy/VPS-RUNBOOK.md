@@ -100,6 +100,10 @@ cp .env.production.example .env
 #   It also refuses the published .env.local.example JWT values in production.
 #   MUST set: POSTGRES_PASSWORD, JWT_SECRET, JWT_REFRESH_SECRET,
 #             OWNER_SEED_EMAIL, OWNER_SEED_PASSWORD,
+#             (OWNER_SEED_EMAIL ships BLANK on purpose — this public repo used to
+#              publish a real personal address there. Leave it blank and no
+#              owner account is created, and you cannot sign in as platform
+#              owner. setup-vps.sh warns loudly if you skip it.)
 #             CORS_ORIGINS + APP_URL + API_PUBLIC_URL (your domain),
 #             GROQ_API_KEY (unlocks all AI features),
 #             RBAC_STRICT=true   <- deploy refuses to run without this; production

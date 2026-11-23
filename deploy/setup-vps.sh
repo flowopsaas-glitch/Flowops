@@ -186,9 +186,61 @@ if [ ! -f .env ]; then
   sed -i "s|CHANGE_ME_RUN_openssl_rand_base64_32|${INTEGRATIONS_KEY}|" .env
 
   log ".env created with auto-generated secrets ✓"
-  warn "You still need to set OWNER_SEED_EMAIL in .env"
 else
   log ".env already exists ✓"
+fi
+
+# ── Verify our own output before printing "setup complete" ─────────────────
+#
+# This script told operators "FlowOps VPS setup complete! 🚀" without ever
+# reading back the .env it had just written. Five `sed -i` calls rewrite five
+# placeholders, and a `sed` whose pattern stops matching exits 0 and changes
+# NOTHING — so a template edit could ship a .env whose JWT_SECRET is a value
+# published in this public repository, while the banner said the install worked.
+#
+# deploy/setup-vps.test.sh covers that in CI against the real template. This is
+# the same check against the operator's actual file, because CI cannot see what
+# is on their disk. Read-only: it never edits .env, it only refuses to lie.
+#
+# No `read -p` here, deliberately. The documented install is
+# `curl -fsSL ... | bash`, and under a pipe a `read` consumes the next line of
+# the script rather than the keyboard — verified, it silently ate the rest of
+# the file. An installer that prompts cannot be piped, so it must not prompt.
+ENV_PROBLEMS=""
+for k in JWT_SECRET JWT_REFRESH_SECRET POSTGRES_PASSWORD OWNER_SEED_PASSWORD; do
+  v="$(grep "^${k}=" .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
+  [ -n "$v" ] || ENV_PROBLEMS="${ENV_PROBLEMS}\n  - ${k} is empty"
+  lower="$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    *change_me*|*change-me*|*changeme*|*openssl*|*generate*)
+      ENV_PROBLEMS="${ENV_PROBLEMS}\n  - ${k} still holds the template placeholder '${v}'" ;;
+  esac
+done
+jwt="$(grep '^JWT_SECRET=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
+ref="$(grep '^JWT_REFRESH_SECRET=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
+[ -z "$jwt" ] || [ "$jwt" != "$ref" ] || \
+  ENV_PROBLEMS="${ENV_PROBLEMS}\n  - JWT_SECRET and JWT_REFRESH_SECRET are the same value"
+
+owner_email="$(grep '^OWNER_SEED_EMAIL=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' || true)"
+
+if [ -n "$ENV_PROBLEMS" ]; then
+  err ".env is NOT usable and the API will refuse to start:${ENV_PROBLEMS}"
+  echo ""
+  echo "  Fix it, then run this install again (an existing .env is never overwritten):"
+  echo "    cd /opt/flowops"
+  echo "    nano .env"
+  echo ""
+  exit 1
+fi
+log ".env verified: secrets are set, real, and distinct ✓"
+
+echo ""
+if [ -z "$owner_email" ]; then
+  warn "NO PLATFORM-OWNER ACCOUNT WILL BE CREATED."
+  warn "OWNER_SEED_EMAIL is blank in .env, so the API skips owner seeding."
+  warn "Set it before the first launch, or you cannot sign in as platform owner:"
+  warn "  cd /opt/flowops && nano .env    # OWNER_SEED_EMAIL=you@your-domain"
+  echo ""
 fi
 
 # ══════════════════════════════════════════════════════════════════════════
