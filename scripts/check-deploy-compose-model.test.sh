@@ -220,6 +220,32 @@ else
   fail "docker-compose.otel.yml no longer defaults OTEL_EXPORTER_OTLP_ENDPOINT — the overlay is meant to be the thing that sets it"
 fi
 
+# ── N. Every service must survive a host reboot ──────────────────────────────
+#
+# Docker's default restart policy is `no`. A service that omits `restart:` is
+# started by `compose up` and then NOT brought back when the host reboots.
+#
+# On 2026-11-23 jaeger, otel-collector and prometheus declared no policy at all,
+# while everything in docker-compose.yml and the vps overlay declared `always`
+# or `unless-stopped`. Docker is enabled at boot, so a reboot would have
+# restored the application and silently left the whole observability stack
+# dead — with no error possible, because a container that never started cannot
+# log a failure. The stack had been up for weeks, so those containers were old
+# rather than restarted, and nothing asserted this.
+#
+# The three files are merged the way Compose merges them: docker-compose.otel.yml
+# has an `api:` block that overrides one key and inherits `restart: always` from
+# docker-compose.yml, so judging that file alone reports a missing policy for a
+# container that has one.
+RESTART_MISSING="$(python3 scripts/check-restart-policies.py 2>/dev/null)" || RESTART_MISSING="__UNREADABLE__"
+if [ "$RESTART_MISSING" = "__UNREADABLE__" ]; then
+  fail "could not merge the compose files — restart policies unverified"
+elif [ -z "${RESTART_MISSING// /}" ]; then
+  ok "every service in the merged compose model declares a restart policy"
+else
+  fail "no restart policy for: ${RESTART_MISSING} — these will NOT come back after a host reboot"
+fi
+
 # ── summary ──────────────────────────────────────────────────────────────────
 printf '\n%s passed, %s failed\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ] || exit 1
