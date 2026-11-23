@@ -293,6 +293,53 @@ else
   warn "Phase-1 DB mode: API connects as superuser '${PG_USER}' (RLS bypassed). Run ./deploy/vps-deploy.sh --enforce-rls to enforce strict tenant isolation."
 fi
 
+# ── 0g. The credentials in .env must be the ones Postgres actually holds ─────
+#
+# P1000 IS NOT A RARE EVENT ON A LONG-LIVED HOST, AND IT USED TO BE FOUND LATE.
+#
+# Postgres sets the role password ONLY when it initialises the data directory.
+# If `postgres-data` already exists, changing POSTGRES_PASSWORD in .env does
+# nothing to the running database — and `pg_isready`, which is what the compose
+# healthcheck runs, asks "is the server accepting connections", NOT "are these
+# credentials valid". So the stack reports `✓ Postgres healthy` and the deploy
+# proceeds through a ~7 minute image build before `prisma migrate deploy` fails
+# with:
+#
+#     P1000: Authentication failed ... credentials for `flowops` are not valid
+#
+# On 2026-11-23 that is exactly what happened. The cost is not the error, it is
+# that the error arrives after the expensive work and reads like a database
+# fault rather than a stale .env.
+#
+# This proves the password over TCP from a throwaway container, which is the
+# same path Prisma takes. It is skipped when Postgres is not up yet: the normal
+# flow starts it later, and a check that fires on a cold host would block every
+# first deploy.
+PG_UP="$($COMPOSE ps postgres 2>/dev/null | grep -c 'Up\|running' || true)"
+if [ "${PG_UP:-0}" -gt 0 ] && [ -n "${PG_PASS:-}" ]; then
+  if ! $COMPOSE run --rm --no-deps -T \
+        -e PGPASSWORD="$PG_PASS" postgres \
+        psql -h postgres -U "$PG_USER" -d "${PG_DB:-flowops}" -tAc 'select 1' >/dev/null 2>&1; then
+    die "Postgres is running but REJECTS the credentials in .env — the database was
+       initialised with a different POSTGRES_PASSWORD and a data directory is
+       never re-initialised. Nothing else in this deploy can work until they agree.
+
+       Prove it (this is the same TCP path Prisma uses):
+         docker compose exec -T postgres psql -h postgres -U ${PG_USER} -d ${PG_DB:-flowops} -c 'select 1'
+
+       Fix WITHOUT losing data — set the role's password to what .env says:
+         PGPASS=\$(grep '^POSTGRES_PASSWORD=' .env | tail -1 | cut -d= -f2- | tr -d '\\r\\n')
+         docker compose exec -T postgres psql -U ${PG_USER} -d postgres \
+           -c \"ALTER ROLE ${PG_USER} WITH PASSWORD '\$PGPASS';\"
+         unset PGPASS
+
+       Do NOT run 'docker compose down -v'. That deletes postgres-data and takes
+       every tenant, shipment and invoice with it. This is a credential drift,
+       not a data problem."
+  fi
+  ok "Postgres accepts the credentials in .env (proven over TCP, not pg_isready)"
+fi
+
 ok "Pre-flight checks passed"
 
 # ── 1. Pull latest source ────────────────────────────────────────────────────
