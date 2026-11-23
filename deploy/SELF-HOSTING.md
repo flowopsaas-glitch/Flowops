@@ -42,7 +42,14 @@ openssl rand -base64 32   # -> SSO_SECRET_ENCRYPTION_KEY
 ```
 
 Set all four core values in `.env`; use a different generated value for every
-secret. `OTP_HMAC_SECRET` is optional; set it to a separate 32-byte random
+secret.
+
+The API **refuses to start** while `JWT_SECRET` or `JWT_REFRESH_SECRET` is still
+one of the template's `change-me...` placeholders, and it will **not create the
+owner account** while `OWNER_SEED_PASSWORD` is. This is deliberate: all three are
+published in this repository, so a deployment booted on them hands out tokens
+and an owner password that anyone who reads the repo already knows. If you see
+that error, the fix is the step above — generate the value, paste it, restart. `OTP_HMAC_SECRET` is optional; set it to a separate 32-byte random
 value (`openssl rand -hex 32`) for independent OTP key material. If left blank,
 the API derives an OTP-only key from `JWT_SECRET` using HMAC domain separation.
 

@@ -14,6 +14,7 @@ import { initSentry } from './common/sentry';
 import { startTracing, shutdownTracing, tracingConfig } from './observability/tracing';
 import { Logger as PinoLogger } from 'nestjs-pino';
 import { multipartAggregateLimitMiddleware } from './common/middleware/multipart-aggregate-limit.middleware';
+import { productionSecretRejection } from './common/security/placeholder-secret.util';
 
 async function bootstrap() {
   // Tracing FIRST, error tracking second. @sentry/node v10 is OpenTelemetry
@@ -74,6 +75,86 @@ async function bootstrap() {
       'Bootstrap',
     );
     process.exit(1);
+  }
+
+  // ── Security: the secrets above must be REAL, not merely present ──────
+  //
+  // The checks above ask whether a secret exists and whether the two differ.
+  // They pass happily on `JWT_SECRET=CHANGE_ME_RUN_COMMAND_ABOVE`, which is the
+  // literal value published in this repo's .env.production.example,
+  // .env.example, .env.selfhosted.example and deploy/.env.production. Booted on
+  // those, the API signs real access tokens with a string anyone can read in a
+  // public repository — and then verify tokens it never should have trusted.
+  //
+  // This runs BEFORE app.listen(). Nest runs onModuleInit inside init(), and
+  // listen() is the only caller of init(), so at this point nothing has touched
+  // the database — in particular AuthModule's owner seeding has not run.
+  // Refusing here means the account is never created, rather than being created
+  // and then argued about.
+  const nodeEnvForSecrets = config.get<string>('NODE_ENV', 'development');
+
+  const jwtRejection = productionSecretRejection(jwtSecret, nodeEnvForSecrets);
+  if (jwtRejection) {
+    Logger.error(
+      `JWT_SECRET ${jwtRejection}. That value is PUBLIC in this repository, so ` +
+        'access tokens signed with it can be forged by anyone who reads it. ' +
+        'Refusing to start. Generate a real secret with: openssl rand -hex 32',
+      'Bootstrap',
+    );
+    process.exit(1);
+  }
+
+  const refreshRejection = productionSecretRejection(jwtRefreshSecret, nodeEnvForSecrets);
+  if (refreshRejection) {
+    Logger.error(
+      `JWT_REFRESH_SECRET ${refreshRejection}. Refusing to start. ` +
+        'Generate a DIFFERENT real secret with: openssl rand -hex 32',
+      'Bootstrap',
+    );
+    process.exit(1);
+  }
+
+  // ── Security: never seed the owner account with a known password ──────
+  //
+  // deploy/.env.production is a TRACKED file, and AuthModule.onModuleInit()
+  // seeds the platform-owner account from it on first boot. If the installer's
+  // sed never ran, that account is created with a password documented in this
+  // repository — an authentication bypass into the highest-privilege role.
+  //
+  // This one does NOT exit. Taking a running system down because of a seed
+  // variable is worse than not creating the account: the operator is locked out
+  // of the platform they were trying to set up, and the fix is the same either
+  // way. So the seed is disabled, loudly, and boot continues.
+  const ownerSeedEmail = config.get<string>('OWNER_SEED_EMAIL', '');
+  const ownerSeedPassword = config.get<string>('OWNER_SEED_PASSWORD', '');
+  if (ownerSeedEmail && ownerSeedPassword) {
+    const seedRejection = productionSecretRejection(ownerSeedPassword, nodeEnvForSecrets);
+    if (seedRejection) {
+      config.set('OWNER_SEED_PASSWORD', '');
+      Logger.error(
+        `OWNER_SEED_PASSWORD ${seedRejection}, and that value is PUBLIC in this ` +
+          'repository. The owner account will NOT be seeded — otherwise anyone who ' +
+          'reads the repo could sign in as platform owner. Set OWNER_SEED_PASSWORD to ' +
+          'a real secret and restart to create the account.',
+        'Bootstrap',
+      );
+    }
+  }
+
+  // ── Security: warn about secrets that are weak but real ───────────────
+  //
+  // These are warnings, not refusals: neither shape is a published value, and
+  // failing closed on strength would break CI, which boots production with a
+  // legitimate throwaway. Silence would be the wrong call too, so say it once.
+  if (nodeEnvForSecrets.toLowerCase() === 'production') {
+    if (jwtSecret.trim().length < 32) {
+      Logger.warn(
+        `JWT_SECRET is ${jwtSecret.trim().length} characters. Starting, because it is ` +
+          'not a placeholder — but openssl rand -hex 32 is the strength a token-signing ' +
+          'key is expected to have.',
+        'Bootstrap',
+      );
+    }
   }
 
   const port = config.get<number>('PORT', 3000);

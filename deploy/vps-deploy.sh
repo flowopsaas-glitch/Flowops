@@ -64,7 +64,12 @@ OBS_SERVICES="prometheus,jaeger,otel-collector"
 log()  { printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
 ok()   { printf '\033[1;32m✓ %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m! %s\033[0m\n' "$*"; }
-die()  { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+# `%b` not `%s`: ten `die` call sites write multi-line messages using \n, and
+# with `%s` those rendered as a literal backslash-n on one unreadable line —
+# including the INTEGRATIONS_ENC_KEY block whose whole purpose is explaining a
+# silent failure. `%b` interprets those escapes. Messages with no escape are
+# unaffected, so the 28 single-line call sites behave exactly as before.
+die()  { printf '\033[1;31m✗ %b\033[0m\n' "$*" >&2; exit 1; }
 
 SEED=false
 ASSUME_YES=false
@@ -176,6 +181,44 @@ grep -q '^VITE_API_URL=/api/v1' .env \
   || die "VITE_API_URL must be /api/v1 in .env (NOT /api). The SPA 404s otherwise."
 for k in POSTGRES_PASSWORD JWT_SECRET OWNER_SEED_EMAIL OWNER_SEED_PASSWORD CORS_ORIGINS; do
   grep -q "^${k}=" .env || die "Missing ${k} in .env"
+done
+
+# ── Secret VALUES, not just presence ────────────────────────────────────────
+#
+# The loop above proves each key EXISTS. It passes on
+# JWT_SECRET=CHANGE_ME_RUN_COMMAND_ABOVE — the literal value published in this
+# repo's templates. Deploying that produces an API that signs real access tokens
+# with a string anyone can read on GitHub, and seeds the platform-owner account
+# with a published password.
+#
+# The API refuses to start on those values (backend/src/main.ts), so without
+# this check the failure mode is a crash-looping container on a green deploy.
+# Catching it here fails BEFORE the stack moves, which is the whole point of a
+# pre-flight, and the advice below works whether the line is absent, commented,
+# or holding a placeholder — the same shape as the INTEGRATIONS_ENC_KEY block.
+#
+# `|| true` IS NOT DECORATION: under `set -euo pipefail` a grep that finds
+# nothing exits 1 and takes the script down before `die` can print why. That
+# exact bug made the INTEGRATIONS_ENC_KEY message unreachable code.
+# NOTE ON JWT_REFRESH_SECRET: this loop VALIDATES its value but does not newly
+# REQUIRE its presence. The presence loop above requires JWT_SECRET, not
+# JWT_REFRESH_SECRET, and docker-compose.yml already makes the latter mandatory
+# via ${JWT_REFRESH_SECRET:?...}. Making it required here would change the
+# deploy contract as a side effect of a security fix — and it did: it failed 25
+# assertions in rls-deploy.test.sh, whose .env fixture has no refresh secret
+# because it never needed one. A value that is present is checked; a value that
+# is absent is somebody else's rule.
+for k in JWT_SECRET JWT_REFRESH_SECRET OWNER_SEED_PASSWORD; do
+  if grep -q "^${k}=" .env 2>/dev/null; then KEY_PRESENT=1; else KEY_PRESENT=0; fi
+  V="$(grep "^${k}=" .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' | sed -e 's/^["'"'"']//' -e 's/["'"'"']$//' || true)"
+  case "$(printf '%s' "$V" | tr '[:upper:]' '[:lower:]')" in
+    *change_me*|*change-me*|*changeme*|*replace_me*|*replace-this*|*replace_this*|*your_secret*|*your-secret*|*placeholder*|*openssl*|*generate*|*run_command*|*crypto_random*|*todo*|*set_real*|*real_value*)
+      die "${k} in .env is still a TEMPLATE PLACEHOLDER, not a secret.\n       Found: '${V}'.\n       That value is published in this public repository: anyone who reads it can\n       forge tokens or sign in as platform owner. The API refuses to start on it,\n       so deploying this would crash-loop the container.\n       Generate a real one (this works whether the line is absent, commented, or\n       holding a placeholder):\n         KEY=\$(openssl rand -hex 32)\n         grep -v '^${k}=' .env | grep -v '^#${k}=' > .env.tmp\n         printf '${k}=%s\\n' \"\$KEY\" >> .env.tmp\n         mv .env.tmp .env\n       Use a DIFFERENT generated value for JWT_SECRET and JWT_REFRESH_SECRET."
+      ;;
+  esac
+  if [ "$KEY_PRESENT" = "1" ] && [ -z "$V" ]; then
+    die "${k} in .env is present but EMPTY. Generate one with: openssl rand -hex 32"
+  fi
 done
 
 # RBAC_STRICT must be TRUE, not merely present — this one is a security posture,
