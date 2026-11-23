@@ -93,33 +93,58 @@ async function bootstrap() {
   // and then argued about.
   const nodeEnvForSecrets = config.get<string>('NODE_ENV', 'development');
 
+  const isProductionForSecrets = nodeEnvForSecrets.toLowerCase() === 'production';
+
+  // A placeholder is fatal in production and merely LOUD everywhere else.
+  //
+  // Exiting in development would break `cp .env.example .env && npm run
+  // start:dev`, which is the documented local path and does not ship anything.
+  // Staying silent there is worse: a developer running with JWT_SECRET=
+  // CHANGE_ME_... has an API whose tokens anyone can forge, and would find out
+  // from a customer rather than from boot. So: refuse in production, warn
+  // loudly everywhere else, and never quietly do either.
   const jwtRejection = productionSecretRejection(jwtSecret, nodeEnvForSecrets);
   if (jwtRejection) {
-    Logger.error(
-      `JWT_SECRET ${jwtRejection}. That value is PUBLIC in this repository, so ` +
-        'access tokens signed with it can be forged by anyone who reads it. ' +
-        'Refusing to start. Generate a real secret with: openssl rand -hex 32',
+    const detail =
+      `JWT_SECRET ${jwtRejection}. Access tokens signed with this value can be ` +
+      'forged by anyone who has it, and it is not a secret.';
+    if (isProductionForSecrets) {
+      Logger.error(
+        `${detail} Refusing to start. Generate a real secret with: openssl rand -hex 32`,
+        'Bootstrap',
+      );
+      process.exit(1);
+    }
+    Logger.warn(
+      `${detail} Continuing because NODE_ENV is not production — this must never ` +
+        'be exposed.',
       'Bootstrap',
     );
-    process.exit(1);
   }
 
   const refreshRejection = productionSecretRejection(jwtRefreshSecret, nodeEnvForSecrets);
   if (refreshRejection) {
-    Logger.error(
-      `JWT_REFRESH_SECRET ${refreshRejection}. Refusing to start. ` +
-        'Generate a DIFFERENT real secret with: openssl rand -hex 32',
-      'Bootstrap',
-    );
-    process.exit(1);
+    const detail =
+      `JWT_REFRESH_SECRET ${refreshRejection}. Refresh tokens signed with this ` +
+      'value can be forged.';
+    if (isProductionForSecrets) {
+      Logger.error(
+        `${detail} Refusing to start. Generate a DIFFERENT real secret with: ` +
+          'openssl rand -hex 32',
+        'Bootstrap',
+      );
+      process.exit(1);
+    }
+    Logger.warn(`${detail} Continuing because NODE_ENV is not production.`);
   }
 
   // ── Security: never seed the owner account with a known password ──────
   //
-  // deploy/.env.production is a TRACKED file, and AuthModule.onModuleInit()
-  // seeds the platform-owner account from it on first boot. If the installer's
-  // sed never ran, that account is created with a password documented in this
-  // repository — an authentication bypass into the highest-privilege role.
+  // The deploy template (now deploy/.env.production.example) ships
+  // OWNER_SEED_PASSWORD=CHANGE_ME_..., and AuthModule.onModuleInit() seeds the
+  // platform-owner account from .env on first boot. If the installer's sed never
+  // ran, that account is created with a password documented in this repository —
+  // an authentication bypass into the highest-privilege role.
   //
   // This one does NOT exit. Taking a running system down because of a seed
   // variable is worse than not creating the account: the operator is locked out

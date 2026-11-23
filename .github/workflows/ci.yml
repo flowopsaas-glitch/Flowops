@@ -130,7 +130,7 @@ jobs:
 
       # The deploy pre-flight refuses to ship a .env that still holds a template
       # placeholder. Every template in this repo publishes one, in a public
-      # repository, and deploy/.env.production additionally publishes the owner
+      # repository, and the deploy template additionally publishes the owner
       # seed password — so shipping one hands out forgeable tokens and a known
       # platform-owner login. The suite extracts the real loop and die() from
       # vps-deploy.sh, so it fails if either is edited into something weaker.
@@ -138,6 +138,17 @@ jobs:
         run: |
           chmod +x deploy/vps-deploy.sh deploy/secret-preflight.test.sh
           ./deploy/secret-preflight.test.sh
+
+      # setup-vps.sh Step 7 is the only thing between a public template and a
+      # working .env: it rewrites five placeholders with `sed`, and a `sed` whose
+      # pattern no longer matches exits 0 and changes nothing. The suite runs the
+      # extracted Step 7 against the real template and asserts no placeholder
+      # survives — the failure that previously printed "secrets generated ✓" and
+      # shipped a password from this repository.
+      - name: setup-vps .env provisioning (deploy/setup-vps.test.sh)
+        run: |
+          chmod +x deploy/setup-vps.sh deploy/setup-vps.test.sh
+          ./deploy/setup-vps.test.sh
 
       # deploy/staging-rehearsal.sh drives runbook §1.0–§1.10. Its behaviour
       # (fail-fast, skip ≠ pass, step ordering, dotted step ids) is what makes

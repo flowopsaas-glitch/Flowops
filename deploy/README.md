@@ -98,7 +98,7 @@ To assert the merged config publishes nothing (same check `vps-deploy.sh` runs):
 | File | Purpose |
 |------|---------|
 | `docker-compose.vps.yml` | Production override with memory limits, cloudflared, backups |
-| `.env.production` | Template — copy to project root as `.env` |
+| `.env.production.example` | Template — copy to project root as `.env` |
 | `cloudflared/config.yml` | Tunnel routing config — copy to `/etc/cloudflared/` |
 | `setup-vps.sh` | One-shot VPS provisioning script |
 | `host-patch.sh` | OS patching: audit, apply, verify, remember. See VPS-RUNBOOK §H |
