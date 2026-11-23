@@ -97,6 +97,15 @@ case "$sub" in
     exit 0
     ;;
   ps)
+    # `ps -q <svc>`: which containers exist, before inspecting their policy.
+    # THIS CASE IS WHY THE STUB MATTERS. Without it every `ps -q` returned
+    # empty, the deploy skipped every service at `[ -n "$cid" ] || continue`,
+    # and tests asserting "a restart policy is repaired" PASSED because
+    # nothing was ever checked. A stub that returns nothing makes dead code
+    # look green.
+    if [[ " ${args[*]} " == *" -q "* ]]; then
+      printf 'cid-%s\n' "${args[${#args[@]}-1]}"; exit 0
+    fi
     if [[ " ${args[*]} " == *" postgres "* ]]; then
       echo "flowops-postgres-1   Up 2 minutes (healthy)"
     elif [[ " ${args[*]} " == *" --services "* ]]; then
@@ -111,10 +120,24 @@ case "$sub" in
     printf 'UP:%s\n' "${args[*]}" >>"$STUB_LOG"
     exit 0
     ;;
-  ps)
-    # `ps -q <svc>`: the deploy asks which containers exist before inspecting
-    # their restart policy. STUB_RESTART_POLICY=no models the 2026-11-23 host.
-    [[ " ${args[*]} " == *" -q "* ]] && { printf 'cid-%s\n' "${args[${#args[@]}-1]}"; exit 0; }
+  config)
+    # The deploy asks compose for TWO different things and needs different
+    # answers for each:
+    #   config --services      -> the service list, so policies are checked for
+    #                             services nobody hardcoded
+    #   config --format json   -> the merged model; the ports check parses it
+    # Returning nothing for --services made the derived list fall back to the
+    # hardcoded one (the test passed for the wrong reason); returning early for
+    # ALL config calls starved the ports check and failed an unrelated step.
+    # Match precisely, fall through for everything else.
+    if [[ " ${args[*]} " == *" --services "* ]]; then
+      printf '%s\n' ${STUB_SERVICES:-api frontend driver-portal postgres redis cloudflared postgres-backup jaeger otel-collector prometheus}
+      exit 0
+    fi
+    if [[ " ${args[*]} " == *"--format"*"json"* ]]; then
+      echo '{"services":{}}'
+      exit 0
+    fi
     exit 0
     ;;
   inspect)
@@ -495,6 +518,24 @@ if [[ $RC -ne 0 ]] && [[ "$OUT" == *"CRLF"* ]]; then
   ok "a CRLF line ending is named as the cause, not left as 'true but rejected'"
 else
   no "CRLF .env not diagnosed (rc=$RC)"
+fi
+
+# 1d-bis. A service the deploy does not know about by name must still be
+# checked. The list used to be hardcoded, so an eleventh service added to a
+# compose file was silently unverified — the same shape of gap that let jaeger,
+# otel-collector and prometheus go unchecked for weeks. The list is derived from
+# `compose config --services` now; this proves a NEW service is included.
+d_new="$(new_sandbox)"
+write_base_env "$d_new/repo/.env"
+OUT="$(PATH="$d_new/bin:$PATH" STUB_LOG="$d_new/docker.log" STUB_REPO="$d_new/repo" \
+      STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$d_new/none" \
+      STUB_RESTART_POLICY=no \
+      STUB_SERVICES="api frontend brand-new-service" \
+      bash "$d_new/repo/deploy/vps-deploy.sh" 2>&1)"
+if [[ "$OUT" == *"brand-new-service"* ]]; then
+  ok "a service absent from any hardcoded list is still checked (list is derived)"
+else
+  no "the deploy only checks services it knows by name — a new one would go unverified"
 fi
 
 section "1d. A restart policy that was never applied is repaired, not assumed"
