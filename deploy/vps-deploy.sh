@@ -463,8 +463,19 @@ $COMPOSE up -d
 # policy at all. Asserting the files (scripts/check-restart-policies.py) proves
 # the intent; only this proves the running containers.
 log "Verifying restart policies on the running containers"
+# The service list is DERIVED, not written out. A hardcoded list is a guard
+# whose input is maintained by hand: add an eleventh service to a compose file
+# and it is silently unverified — which is exactly how jaeger, otel-collector and
+# prometheus went unchecked in the first place. Compose knows the answer, so ask
+# it.
+POLICY_SERVICES="$($COMPOSE config --services 2>/dev/null | sort -u || true)"
+if [ -z "$POLICY_SERVICES" ]; then
+  warn "could not enumerate services from the compose model — restart policies unverified"
+  POLICY_SERVICES="jaeger otel-collector prometheus api frontend driver-portal postgres redis cloudflared postgres-backup"
+fi
 POLICY_BAD=""
-for svc in jaeger otel-collector prometheus api frontend driver-portal postgres redis cloudflared postgres-backup; do
+# shellcheck disable=SC2086
+for svc in $POLICY_SERVICES; do
   cid="$($COMPOSE ps -q "$svc" 2>/dev/null | head -1 || true)"
   [ -n "$cid" ] || continue
   pol="$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$cid" 2>/dev/null || true)"
