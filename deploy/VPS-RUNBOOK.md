@@ -92,6 +92,12 @@ cd ~/FlowOps
 cp .env.production.example .env
 #   Generate strong secrets:
 #     openssl rand -hex 32   # for JWT_SECRET / JWT_REFRESH_SECRET / POSTGRES_PASSWORD
+#   IMPORTANT: the API REFUSES TO START while JWT_SECRET / JWT_REFRESH_SECRET still
+#   contain the template's CHANGE_ME... placeholders, and it refuses to create the
+#   owner account while OWNER_SEED_PASSWORD does. Those values are published in
+#   this repository, so a deployment booted on them can be forged into by anyone
+#   who reads it. That is deliberate, not a bug — fill the three in before 2.5.
+#   It also refuses the published .env.local.example JWT values in production.
 #   MUST set: POSTGRES_PASSWORD, JWT_SECRET, JWT_REFRESH_SECRET,
 #             OWNER_SEED_EMAIL, OWNER_SEED_PASSWORD,
 #             CORS_ORIGINS + APP_URL + API_PUBLIC_URL (your domain),
