@@ -538,9 +538,18 @@ export class RailService {
     return {
       consignmentId,
       consignmentNumber: consignment.consignmentNumber,
+      // `...readiness` FIRST, then the explicit fields. The old order put
+      // `legId` and then the spread over it, which TypeScript flagged as TS2783
+      // ("specified more than once, so this usage will be overwritten"). Here
+      // the two values are provably the same — `gatherHandoffEvidence` sets
+      // `legId: leg.id` on the same leg this method just resolved — so nothing
+      // was broken, but the intent was unreadable and a future change to the
+      // policy object would have silently retargeted `legId` in an API
+      // response. Explicit-after-spread states that the response names the leg
+      // that was asked for, not whatever the policy happened to carry.
+      ...readiness,
       legId,
       status: leg.status,
-      ...readiness,
       approval: approval
         ? {
             approvedAt: approval.createdAt,
