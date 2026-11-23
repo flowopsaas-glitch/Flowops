@@ -32,8 +32,11 @@ import {
  * COST: 50 credits per call. That is the most expensive endpoint they sell, and
  * it is why every caller goes through the cache in PortIntelService rather than
  * calling this directly. A 6,000-credit plan (€80/mo) is 120 port queries —
- * about three days of six-hourly polling across nine ports. Polling the same
- * port on a page load would burn a month of budget in an afternoon.
+ * about three days of six-hourly polling across five ports — which is exactly
+ * the size of TRACKED_PORTS, and why it is five and not thirty (see
+ * port-intel.port.ts). At thirty ports the same 6,000 credits would be spent in
+ * under two full sweeps. Polling the same port on a page load would burn a
+ * month of budget in an afternoon.
  */
 @Injectable()
 export class DataDockedProvider implements PortIntelProvider {

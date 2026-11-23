@@ -1,4 +1,5 @@
 import { errorMessageOf } from "@/components/patterns/errorMessage";
+import { labelCase, sourceLabel } from "../../utils/portCongestionLabel";
 import { useEffect, useState, useCallback } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import {
@@ -951,13 +952,22 @@ function VesselTrackingPanel({ fileId, file, onChange }: { fileId: string; file:
             <span className="font-bold text-white/70">{track.portCongestion.portName}</span>
             {track.portCongestion.avgWaitDays != null ? (
               <span className="text-white/55">
-                {track.portCongestion.avgWaitDays}d indicative wait · {track.portCongestion.congestionLevel.toLowerCase()} congestion
+                {/* Sentence case, not .toLowerCase(). The enum is SCREAMING_CASE
+                    for the wire, and lowercasing it leaked that formatting
+                    decision into the customer's sentence — "critical congestion"
+                    starts a clause, and "critical" is a word, not a token. */}
+                {track.portCongestion.avgWaitDays}d indicative wait · {labelCase(track.portCongestion.congestionLevel)} congestion
               </span>
             ) : (
               <span className="text-white/40">no live congestion figure</span>
             )}
             <span className="rounded-full border border-white/10 px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-white/40">
-              {track.portCongestion.source === "static" ? "reference only" : track.portCongestion.source}
+              {/* Never the raw provider id. `datadocked` is an implementation
+                  detail that means nothing to a forwarder reading a shipment
+                  file; the badge's job is to answer "is this measured?", and
+                  for a live reading the answer is simply "live". The raw value
+                  stays on the object for anything that needs to branch on it. */}
+              {sourceLabel(track.portCongestion.source)}
             </span>
           </div>
           <p className="mt-1 text-[10px] text-white/35">

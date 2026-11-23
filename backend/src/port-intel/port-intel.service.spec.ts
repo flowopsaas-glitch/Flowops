@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Logger } from '@nestjs/common';
 import { PortIntelService, RESERVE_CALL_SCRIPT } from './port-intel.service';
 import { PortIntelError, PortRef, TRACKED_PORTS } from './port-intel.port';
 import { DataDockedProvider } from './datadocked.provider';
@@ -296,12 +297,77 @@ describe('PortIntelService — the daily ceiling', () => {
     expect(await svc.callsRemainingToday()).toBe(1); // one whole call left, honestly
   });
 
-  it('a budget of zero means unlimited, and says so', async () => {
+  it('a budget of zero means no ceiling — and PROVES calls still happen', async () => {
     // `0` disabling the ceiling is a deliberate escape hatch. It must not read
     // as "no calls allowed" — the two meanings of zero are not interchangeable.
+    //
+    // THE PREVIOUS VERSION OF THIS TEST COULD NOT FAIL. It asserted only
+    // `creditsRemainingToday() === Infinity` and `callsRemainingToday() ===
+    // Infinity`, both of which are pure arithmetic on the configured number: no
+    // provider call, no gate, no reservation. `0` could have stopped every call
+    // dead and the test would still have been green, because it never asked
+    // whether anything had been fetched.
+    const provider = fakeProvider();
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '0' }, provider);
+    expect(await svc.creditsRemainingToday()).toBeNull();
+    expect(await svc.callsRemainingToday()).toBeNull();
+
+    await svc.congestionForPort(TRACKED_PORTS[0], { refresh: true });
+    await svc.congestionForPort(TRACKED_PORTS[1], { refresh: true });
+
+    // Unlimited means unlimited: both readings reached the provider.
+    expect(provider.calls.length).toBeGreaterThanOrEqual(2);
+    // The spend is still COUNTED, so the readout stays honest about usage.
+    expect(await svc.creditsSpentToday()).toBeGreaterThanOrEqual(100);
+  });
+
+  it('reports an unlimited budget as null, never as a number', async () => {
+    // Infinity is not a number JSON can carry: `JSON.stringify({v: Infinity})`
+    // is `{"v":null}`. The signature promised `number` while the wire delivered
+    // null, so a client typed against the contract handled a value it never saw.
+    // null is the contract now, and `budgetUnlimited` says why: "no ceiling
+    // configured" is a different fact from "0 calls left".
     const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '0' }, fakeProvider());
-    expect(await svc.creditsRemainingToday()).toBe(Number.POSITIVE_INFINITY);
-    expect(await svc.callsRemainingToday()).toBe(Number.POSITIVE_INFINITY);
+    const budget = await svc.describeBudget();
+    expect(budget.callsRemainingToday).toBeNull();
+    expect(budget.budgetUnlimited).toBe(true);
+    expect(budget.dailyCallBudget).toBe(0);
+    // The wire shape is what a client actually parses.
+    expect(JSON.parse(JSON.stringify(budget)).callsRemainingToday).toBeNull();
+  });
+
+  it('reports a bounded budget as a number, with budgetUnlimited false', async () => {
+    // The other half of the contract. Without it "null" could mean anything and
+    // the distinction above would carry no information.
+    const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '2' }, fakeProvider());
+    const budget = await svc.describeBudget();
+    expect(budget.callsRemainingToday).toBe(2);
+    expect(budget.budgetUnlimited).toBe(false);
+  });
+
+  it('warns at construction that an unlimited budget has no ceiling', async () => {
+    // A metered plan with no ceiling is an unannounced bill. This warning is the
+    // only thing between `PORT_INTEL_DAILY_CALL_BUDGET=0` and a silent habit of
+    // twenty calls a day, so it is asserted rather than assumed.
+    //
+    // Spy on the real Logger prototype: the service holds a genuine Nest Logger
+    // instance, so `logger.warn` is not a jest mock and `.mock.calls` is
+    // undefined. The first version of this test asserted exactly that and threw.
+    const spy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      service({ PORT_INTEL_DAILY_CALL_BUDGET: '0' }, fakeProvider());
+      const said = spy.mock.calls.map((c) => String(c[0])).join(' ');
+      expect(said).toContain('NO DAILY CALL CEILING');
+
+      // A bounded budget must NOT warn — a check that fires on the safe path
+      // teaches people to ignore it.
+      spy.mockClear();
+      service({ PORT_INTEL_DAILY_CALL_BUDGET: '20' }, fakeProvider());
+      const boundedSaid = spy.mock.calls.map((c) => String(c[0])).join(' ');
+      expect(boundedSaid).not.toContain('NO DAILY CALL CEILING');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('counts a call that failed mid-pagination — it was still paid for', async () => {
@@ -542,11 +608,13 @@ describe('PortIntelService — the budget is sized against a real plan', () => {
   it('accepts a budget of 0 as unlimited and still reports it as configured', async () => {
     // 0 is the documented escape hatch ("unlimited"), used by tests and by an
     // operator who sets the spend cap at the provider side instead. It must not
-    // be confused with "no budget" in the health readout.
+    // be confused with "no budget" in the health readout — which is why it is
+    // null (nothing measured) rather than Infinity (an unbounded measurement).
     const svc = service({ PORT_INTEL_DAILY_CALL_BUDGET: '0' });
     const budget = await svc.describeBudget();
     expect(budget.dailyCallBudget).toBe(0);
-    expect(budget.callsRemainingToday).toBe(Number.POSITIVE_INFINITY);
+    expect(budget.callsRemainingToday).toBeNull();
+    expect(budget.budgetUnlimited).toBe(true);
   });
 
   it('falls back to the default for a nonsense budget rather than to zero', async () => {

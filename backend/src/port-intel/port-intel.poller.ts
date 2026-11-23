@@ -58,7 +58,10 @@ export class PortIntelPoller {
         this.logger.log(
           `PORT INTELLIGENCE: refreshed ${measured}/${readings.length} ports from the provider; ` +
             `${readings.length - measured} on fallback. Credits today: ${budget.creditsSpentToday} ` +
-            `(${budget.callsRemainingToday} calls left, ${budget.budgetShared ? 'shared across replicas' : 'per-process only'}).`,
+            // "null calls left" was what an unlimited budget printed once the
+            // readout stopped returning Infinity. Say the actual thing.
+            `(${budget.budgetUnlimited ? 'no daily ceiling' : `${budget.callsRemainingToday} calls left`}, ` +
+            `${budget.budgetShared ? 'shared across replicas' : 'per-process only'}).`,
         );
         return readings.length;
       });
