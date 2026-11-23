@@ -34,6 +34,21 @@ export class RailHandoffService {
   }
 
   /**
+   * Load one readiness record, or throw NotFound.
+   *
+   * NOT NULL IS THE CONTRACT. `findFirst` returns `T | null`, and every caller
+   * of this method reads `.status` on the result immediately — so a missing id
+   * (or one belonging to another tenant, which RLS also hides) used to become a
+   * `TypeError: Cannot read properties of null` and surfaced as a 500. `get()`
+   * was worse: it returned `null` with a 200, so the UI rendered an empty
+   * record instead of saying the id was wrong.
+   *
+   * Throwing here rather than at each call site is deliberate: this is the one
+   * path all five endpoints (`get`, `addEvidence`, `verifyEvidence`, `evaluate`,
+   * `complete`) share, so the next caller cannot forget it. A cross-tenant id
+   * and a nonexistent id give the same answer on purpose — the 404 must not
+   * confirm that another tenant's record exists.
+   *
    * `db` lets a caller that already holds a client read through it, so the
    * record it then writes is the record it inspected. Falls back to opening a
    * context when called without one.
@@ -55,8 +70,9 @@ export class RailHandoffService {
           warehouse: true,
         },
       });
-    if (!db) return this.prisma.withTenant(companyId, run);
-    return run(db);
+    const readiness = db ? await run(db) : await this.prisma.withTenant(companyId, run);
+    if (!readiness) throw new NotFoundException('Handoff readiness record not found');
+    return readiness;
   }
 
   private requiredEvidence(readiness: Awaited<ReturnType<RailHandoffService['getReadiness']>>) {

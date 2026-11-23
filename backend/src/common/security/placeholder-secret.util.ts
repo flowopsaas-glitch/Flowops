@@ -196,3 +196,60 @@ export function productionSecretRejection(
 export function isPlaceholderSecret(value: string | undefined | null): boolean {
   return placeholderSecretReason(value) !== null;
 }
+
+/**
+ * Minimum length for a value that is about to BECOME a credential.
+ *
+ * 12 is chosen to make `SmokeTest123!` (13) pass, so CI keeps booting, while
+ * every shape a rushed operator actually types — `admin`, `flowops`, `letmein`,
+ * `Passw0rd` — fails. This is a floor, not a policy: it does not claim 12
+ * characters is strong, only that under 12 is certainly not.
+ */
+export const MIN_CREDENTIAL_LENGTH = 12;
+
+/**
+ * Is `value` too weak to be used as a credential?
+ *
+ * WHY THIS IS SEPARATE FROM `placeholderSecretReason`
+ * -------------------------------------------------
+ * That function answers "is this value published in this repository?" and it
+ * says so in its own comments: strength is "a separate question, answered with
+ * a warning in main.ts", and deliberately NOT refused, because CI legitimately
+ * boots production with a 13-character throwaway. That reasoning is sound — for
+ * `JWT_SECRET`, where a weak-but-secret value is a degraded control.
+ *
+ * It does not hold for the OWNER SEED. `AuthModule.onModuleInit()` hashes
+ * whatever `OWNER_SEED_PASSWORD` contains and creates the platform-owner
+ * account with it. The placeholder rule already refuses a *published* value
+ * there, which closed the backdoor. What remained was the weaker version of the
+ * same hole: `OWNER_SEED_PASSWORD=a`, or `123456`, or `flowops`, is not a
+ * placeholder, is not published — and was accepted, seeding the
+ * highest-privilege account in the platform with a password that falls in a
+ * second. Measured before this existed: `productionSecretRejection('a',
+ * 'production')` returned `null`.
+ *
+ * So this predicate is applied to the seed ONLY (see `main.ts`), where taking
+ * the action is the dangerous thing, rather than to token secrets, where not
+ * taking the action is. Different question, different blast radius, different
+ * answer — and therefore a different function. Folding a length floor into the
+ * placeholder rule would reintroduce exactly the false positive that file was
+ * written to avoid.
+ *
+ * Returns the reason so the caller can log it, or null when the value is
+ * acceptable. Null/empty is NOT handled here — "unset" is the caller's decision
+ * (no seed at all), not a weakness.
+ */
+export function weakCredentialReason(value: string | undefined | null): string | null {
+  if (value === undefined || value === null) return null;
+  const trimmed = String(value).trim();
+  if (trimmed === '') return 'is empty';
+
+  if (trimmed.length < MIN_CREDENTIAL_LENGTH) {
+    return `is ${trimmed.length} characters; at least ${MIN_CREDENTIAL_LENGTH} are required for a credential`;
+  }
+  // A single repeated character of ANY length is filler, however long.
+  if (/^(.)\1+$/.test(trimmed)) {
+    return 'is a single repeated character';
+  }
+  return null;
+}

@@ -292,3 +292,90 @@ describe('RailHandoffService tenant isolation', () => {
     expect(tenants.every((t) => t === 'tenant-1')).toBe(true);
   });
 });
+
+/**
+ * A missing or foreign readiness id must be a 404, not a 500.
+ *
+ * `getReadiness` reads with `findFirst`, which returns `T | null`. Before this
+ * guard existed every caller dereferenced the result immediately, so a bad id
+ * produced `TypeError: Cannot read properties of null (reading 'status')` — and
+ * Nest turned that into a 500 Internal Server Error. `get()` was the quiet
+ * version: it returned `null` with a 200, so a client rendering the response
+ * showed a blank record rather than reporting that the id did not exist.
+ *
+ * The fix is one guard at the choke point all five endpoints share, so these
+ * tests drive all five: if a future refactor inlines `findFirst` into any one of
+ * them, that endpoint loses its 404 and goes red here.
+ */
+describe('RailHandoffService — unknown readiness id', () => {
+  const missing = () => {
+    const ctx = setup();
+    (ctx.prisma.railHandoffReadiness.findFirst as jest.Mock).mockResolvedValue(null);
+    return ctx;
+  };
+
+  it('get() throws NotFound instead of returning null', async () => {
+    const { service } = missing();
+    await expect(service.get('tenant-1', 'nope')).rejects.toThrow(NotFoundException);
+  });
+
+  it('addEvidence() throws NotFound, and writes nothing', async () => {
+    const { service, prisma } = missing();
+    await expect(
+      service.addEvidence('tenant-1', 'nope', Object.assign(
+        new AddHandoffEvidenceDto(), { type: HandoffEvidenceType.RAIL_RELEASE },
+      )),
+    ).rejects.toThrow(NotFoundException);
+    expect(prisma.railHandoffEvidence.create).not.toHaveBeenCalled();
+  });
+
+  it('verifyEvidence() throws NotFound, and verifies nothing', async () => {
+    const { service, prisma } = missing();
+    await expect(
+      service.verifyEvidence('tenant-1', 'nope', 'evidence-1'),
+    ).rejects.toThrow(NotFoundException);
+    expect(prisma.railHandoffEvidence.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('evaluate() throws NotFound, and stores no verdict', async () => {
+    const { service, prisma } = missing();
+    await expect(service.evaluate('tenant-1', 'nope')).rejects.toThrow(NotFoundException);
+    expect(prisma.railHandoffReadiness.update).not.toHaveBeenCalled();
+  });
+
+  it('complete() throws NotFound, and hands nothing over', async () => {
+    const { service, prisma } = missing();
+    await expect(service.complete('tenant-1', 'nope')).rejects.toThrow(NotFoundException);
+    expect(prisma.railHandoffReadiness.update).not.toHaveBeenCalled();
+  });
+
+  /**
+   * The load-bearing security property: a record that exists but belongs to
+   * another tenant must be indistinguishable from one that does not exist.
+   *
+   * Under RLS the row is invisible, so `findFirst` returns null and the tenant
+   * gets the same 404. What this pins is that we do NOT "helpfully" distinguish
+   * the two cases with a 403 or a different message — that difference would let
+   * anyone enumerate ids across tenants.
+   */
+  it('gives a foreign record the same NotFound as a nonexistent one', async () => {
+    const foreign = missing();
+    const absent = missing();
+    const foreignErr = await foreign.service.get('tenant-2', 'readiness-1').catch((e) => e);
+    const absentErr = await absent.service.get('tenant-1', 'never-existed').catch((e) => e);
+
+    expect(foreignErr).toBeInstanceOf(NotFoundException);
+    expect(absentErr).toBeInstanceOf(NotFoundException);
+    expect(foreignErr.getStatus()).toBe(404);
+    expect(absentErr.getStatus()).toBe(404);
+    expect(foreignErr.message).toBe(absentErr.message);
+  });
+
+  it('scopes the lookup to the calling tenant', async () => {
+    const { service, prisma } = missing();
+    await service.get('tenant-9', 'readiness-1').catch(() => undefined);
+    expect(prisma.railHandoffReadiness.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'readiness-1', companyId: 'tenant-9' } }),
+    );
+  });
+});

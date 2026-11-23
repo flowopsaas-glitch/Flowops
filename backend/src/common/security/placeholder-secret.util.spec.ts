@@ -2,8 +2,10 @@ import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   isPlaceholderSecret,
+  MIN_CREDENTIAL_LENGTH,
   placeholderSecretReason,
   productionSecretRejection,
+  weakCredentialReason,
 } from './placeholder-secret.util';
 
 describe('placeholderSecretReason — the values six templates actually ship', () => {
@@ -223,5 +225,71 @@ describe('productionSecretRejection — a published-but-genuine key is still fat
   it('accepts a freshly generated secret in production', () => {
     const fresh = '9f2c4b8e1a7d6305fcbe2419d8a76904c3b1e5f7a9d2c4b6e8f01a3c5d7b9e2f';
     expect(productionSecretRejection(fresh, 'production')).toBeNull();
+  });
+});
+
+/**
+ * `weakCredentialReason` — the owner-seed strength floor.
+ *
+ * The placeholder rule above answers "is this value published?". This one
+ * answers "is this value guessable?" and exists because the first question
+ * returned null for `a`, `123456` and `flowops` — all of which
+ * `AuthModule.onModuleInit()` would happily hash into the platform-owner row.
+ *
+ * Every test here pairs a weak value with a strong one on purpose: a predicate
+ * that refused everything would pass the first half of these assertions and
+ * lock every operator out of their own platform.
+ */
+describe('weakCredentialReason', () => {
+  it('refuses passwords that fall in seconds', () => {
+    for (const weak of ['a', 'ab', 'admin', 'flowops', 'letmein', 'Passw0rd', '123456', 'qwerty123']) {
+      expect(weakCredentialReason(weak)).not.toBeNull();
+    }
+  });
+
+  it('accepts the CI smoke password — the floor must not break the build', () => {
+    // .github/workflows/ci.yml boots a production-mode image with exactly this
+    // value. If the floor ever rises above 13, this test fails HERE rather than
+    // in CI where it would look like an unrelated smoke-test breakage.
+    expect(weakCredentialReason('SmokeTest123!')).toBeNull();
+    expect('SmokeTest123!'.length).toBeGreaterThanOrEqual(MIN_CREDENTIAL_LENGTH);
+  });
+
+  it('accepts real generated passwords', () => {
+    for (const strong of [
+      'SmokeTest123!',
+      'Xk9$mQ2!vLp7#wRz',
+      'openssl-rand-base64-24-chars==',
+      'correct horse battery staple',
+    ]) {
+      expect(weakCredentialReason(strong)).toBeNull();
+    }
+  });
+
+  it('refuses a single repeated character however long', () => {
+    expect(weakCredentialReason('aaaaaaaaaaaaaaaa')).not.toBeNull();
+    expect(weakCredentialReason('00000000000000000000')).not.toBeNull();
+  });
+
+  it('reports WHY, so the operator can act on the log line', () => {
+    expect(weakCredentialReason('abc')).toContain('3 characters');
+    expect(weakCredentialReason('')).toBe('is empty');
+  });
+
+  it('treats null/undefined as the caller\'s problem, not a weakness', () => {
+    // "unset" means "do not seed at all" — a different branch in main.ts.
+    // Reporting it as weak would log a confusing error on every dev boot.
+    expect(weakCredentialReason(undefined)).toBeNull();
+    expect(weakCredentialReason(null)).toBeNull();
+  });
+
+  it('does not change the placeholder predicate it sits next to', () => {
+    // The two questions are independent: a published 40-char secret is still a
+    // placeholder (refused), and a short unpublished value is still weak
+    // (refused). Proving they did not get folded together.
+    expect(placeholderSecretReason('CHANGE_ME_RUN_openssl_rand_hex_32')).not.toBeNull();
+    expect(weakCredentialReason('CHANGE_ME_RUN_openssl_rand_hex_32')).toBeNull();
+    expect(placeholderSecretReason('short')).toBeNull();
+    expect(weakCredentialReason('short')).not.toBeNull();
   });
 });
