@@ -4,6 +4,7 @@ import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
 import { OwnerJwtPayload } from '../types/jwt-payload';
+import { requireJwtSecret } from './jwt-secret.util';
 
 /** Validates bearer tokens on owner-only routes. */
 @Injectable()
@@ -15,7 +16,7 @@ export class JwtOwnerStrategy extends PassportStrategy(Strategy, 'jwt-owner') {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: config.get<string>('JWT_SECRET'),
+      secretOrKey: requireJwtSecret(config),
     });
   }
 

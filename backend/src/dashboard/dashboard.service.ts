@@ -812,11 +812,30 @@ export class DashboardService {
       ),
     ]);
 
-    // Merge and sort by timestamp
+    // Merge and sort by timestamp.
+    //
+    // ORDER MATTERS, and it used to be wrong. These spreads put the row's own
+    // fields on top of the `type` literal, so a notification — the only one of
+    // the three sources that HAS a `type` column — overwrote the discriminator
+    // with its own category and left this endpoint labelling notifications
+    // `SLA_BREACH` while waybills correctly said `waybill`. TypeScript reported
+    // it as TS2783 ("'type' is specified more than once, so this usage will be
+    // overwritten") at any strictness setting; nothing failed, because no test
+    // looked at the field.
+    //
+    // Neither value is disposable: the feed needs the discriminator to choose
+    // an icon and a row shape, and it needs the category to render the badge.
+    // So the literal goes LAST (it wins) and the category is lifted into its
+    // own key rather than being silently dropped.
     const feed = [
-      ...waybills.map(w => ({ type: 'waybill', ...w, ts: w.updatedAt })),
-      ...collections.map(c => ({ type: 'collection', ...c, ts: c.updatedAt })),
-      ...notifications.map(n => ({ type: 'notification', ...n, ts: n.createdAt })),
+      ...waybills.map((w) => ({ ...w, type: 'waybill' as const, ts: w.updatedAt })),
+      ...collections.map((c) => ({ ...c, type: 'collection' as const, ts: c.updatedAt })),
+      ...notifications.map((n) => ({
+        ...n,
+        type: 'notification' as const,
+        notificationType: n.type,
+        ts: n.createdAt,
+      })),
     ]
       .sort((a, b) => b.ts.getTime() - a.ts.getTime())
       .slice(0, limit);
