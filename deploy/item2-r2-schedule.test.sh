@@ -161,6 +161,45 @@ if [ -n "$PROOF_SCHED" ]; then
     || no "VPS-RUNBOOK.md does not mention '$PROOF_SCHED' — drift between docs and cron"
 fi
 
+section "TEST 2b — the documented runner hash matches the committed runner"
+
+# On 2026-11-23 the runbook's recorded hash for the installed off-box runner was
+# 5115f668…, which is the file as of 5c7cce3. Commit 0bfe0fd then changed the
+# script (it taught preflight to tolerate the `_flowops-probe.txt` that
+# `backup-to-r2.sh --check` leaves at the bucket root on interruption) and the
+# recorded hash was never re-measured. The runbook was documenting a binary that
+# is not the one in the repo.
+#
+# That drift is not cosmetic. Running `backup-to-r2.sh --check` against a host
+# still carrying the older runner writes _flowops-probe.txt to the bucket root;
+# if the check is interrupted the file stays, and the OLD preflight rejects it as
+# an unexpected root entry and aborts the hourly upload. The diagnostic stops
+# the backup it was diagnosing -- which is exactly what 0bfe0fd fixed.
+#
+# A hash in prose cannot keep itself current, so this test pins it to the file.
+# The runbook's own words: "a stale hash is worse than none because it invites a
+# false all-clear."
+RUNNER="$REPO_ROOT/deploy/item2-r2-runner.sh"
+if [ -f "$RUNNER" ]; then
+  ACTUAL="$(sha256sum "$RUNNER" | cut -d' ' -f1)"
+  ACTUAL_BYTES="$(wc -c <"$RUNNER" | tr -d ' ')"
+  if grep -qF "$ACTUAL" "$RUNBOOK"; then
+    ok "VPS-RUNBOOK.md records the current runner hash (${ACTUAL:0:8}…, ${ACTUAL_BYTES} bytes)"
+  else
+    no "VPS-RUNBOOK.md hash does not match deploy/item2-r2-runner.sh"
+    printf '        recorded: %s\n' "$(grep -oE '[0-9a-f]{64}' "$RUNBOOK" | head -1)"
+    printf '        actual:   %s\n' "$ACTUAL"
+    printf '        a runbook hash that does not match invites a false all-clear\n'
+  fi
+  # The byte count drifted too, and a correct hash with the wrong size is the
+  # same lie in a quieter font.
+  if grep -qF "${ACTUAL_BYTES} bytes" "$RUNBOOK"; then
+    ok "and its recorded size (${ACTUAL_BYTES} bytes)"
+  else
+    no "VPS-RUNBOOK.md records a different byte count for the runner"
+  fi
+fi
+
 # A stale schedule left anywhere in deploy/ is how the next operator gets it
 # wrong. Flag the old daily entry specifically so it cannot quietly survive.
 #
