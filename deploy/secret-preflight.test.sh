@@ -38,7 +38,12 @@ HARNESS="$TMPROOT/harness.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n'
   # The real die(), extracted, so a change to its behaviour is caught too.
   sed -n 's/^\(die()  {.*\)$/\1/p' "$SCRIPT" | head -1
-  # The real pre-flight loop, extracted and de-indented.
+  # BOTH loops, extracted and de-indented: the presence check (which requires
+  # JWT_SECRET) and the value check (which validates a value only if present).
+  # Covering one without the other is how a harness passes while the script
+  # fails — exactly what happened when the value loop first landed.
+  sed -n '/^for k in POSTGRES_PASSWORD JWT_SECRET OWNER_SEED_EMAIL/,/^done$/p' \
+    "$SCRIPT" | sed 's/^  //'
   sed -n '/^for k in JWT_SECRET JWT_REFRESH_SECRET OWNER_SEED_PASSWORD; do$/,/^done$/p' \
     "$SCRIPT" | sed 's/^  //'
   printf 'echo PREFLIGHT_PASSED\n'
@@ -92,31 +97,46 @@ HEX32_B="$(openssl rand -hex 32)"
 
 echo "── placeholders shipped in this repository must be refused ──"
 expect_blocked "deploy/.env.production spelling" \
-  'JWT_SECRET=CHANGE_ME_RUN_openssl_rand_hex_32
+  'OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
+JWT_SECRET=CHANGE_ME_RUN_openssl_rand_hex_32
 JWT_REFRESH_SECRET=CHANGE_ME_DIFFERENT_FROM_JWT_SECRET
 OWNER_SEED_PASSWORD=CHANGE_ME_STRONG_OWNER_PASSWORD' \
   'PLACEHOLDER'
 
 expect_blocked ".env.production.example spelling" \
-  'JWT_SECRET=CHANGE_ME_RUN_COMMAND_ABOVE
+  'OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
+JWT_SECRET=CHANGE_ME_RUN_COMMAND_ABOVE
 JWT_REFRESH_SECRET=CHANGE_ME_DIFFERENT_FROM_JWT_SECRET
 OWNER_SEED_PASSWORD=CHANGE_ME_STRONG_OWNER_PASSWORD' \
   'PLACEHOLDER'
 
 expect_blocked ".env.selfhosted.example spelling (lowercase)" \
-  "JWT_SECRET=change-me-long-random-jwt-secret
+  "OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
+JWT_SECRET=change-me-long-random-jwt-secret
 JWT_REFRESH_SECRET=change-me-different-long-random-refresh-secret
 OWNER_SEED_PASSWORD=change-me-please" \
   'PLACEHOLDER'
 
 expect_blocked "placeholder wrapped in quotes" \
-  "JWT_SECRET=\"CHANGE_ME_X\"
+  "OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
+JWT_SECRET=\"CHANGE_ME_X\"
 JWT_REFRESH_SECRET=$HEX32_B
 OWNER_SEED_PASSWORD=$HEX32_B" \
   'PLACEHOLDER'
 
 expect_blocked "owner seed is the ONLY placeholder (the auth bypass)" \
-  "JWT_SECRET=$HEX32_A
+  "OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
+JWT_SECRET=$HEX32_A
 JWT_REFRESH_SECRET=$HEX32_B
 OWNER_SEED_PASSWORD=CHANGE_ME_STRONG_OWNER_PASSWORD" \
   'OWNER_SEED_PASSWORD'
@@ -124,35 +144,72 @@ OWNER_SEED_PASSWORD=CHANGE_ME_STRONG_OWNER_PASSWORD" \
 echo "── the failure mode that killed the script silently ──"
 expect_blocked "JWT_SECRET absent entirely" \
   "SOMETHING=else
+OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
 JWT_REFRESH_SECRET=$HEX32_B
 OWNER_SEED_PASSWORD=$HEX32_B" \
-  'is empty'
+  'Missing JWT_SECRET'
 expect_blocked "JWT_SECRET present but empty" \
   "JWT_SECRET=
+OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
 JWT_REFRESH_SECRET=$HEX32_B
 OWNER_SEED_PASSWORD=$HEX32_B" \
-  'is empty'
+  'present but EMPTY'
+
+# The value loop must not have quietly become a second presence requirement:
+# rls-deploy.test.sh's .env fixture has no JWT_REFRESH_SECRET, and an earlier
+# draft of this loop failed 25 of its assertions by demanding one.
+expect_allowed "JWT_REFRESH_SECRET absent is NOT this loop's business" \
+  "JWT_SECRET=$HEX32_A
+OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
+OWNER_SEED_PASSWORD=$HEX32_B"
+
+expect_blocked "JWT_REFRESH_SECRET present but a placeholder" \
+  "JWT_SECRET=$HEX32_A
+OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
+JWT_REFRESH_SECRET=CHANGE_ME_X
+OWNER_SEED_PASSWORD=$HEX32_B" \
+  'JWT_REFRESH_SECRET'
 
 echo "── a legitimate deploy must not be blocked ──"
 expect_allowed "freshly generated hex secrets" \
   "JWT_SECRET=$HEX32_A
+OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
 JWT_REFRESH_SECRET=$HEX32_B
 OWNER_SEED_PASSWORD=$HEX32_B"
 
 expect_allowed "CI smoke password is weak, not published" \
   "JWT_SECRET=$HEX32_A
+OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
 JWT_REFRESH_SECRET=$HEX32_B
 OWNER_SEED_PASSWORD=SmokeTest123!"
 
 expect_allowed "a secret that merely contains 'latest'" \
   "JWT_SECRET=latest-$HEX32_A
+OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
 JWT_REFRESH_SECRET=$HEX32_B
 OWNER_SEED_PASSWORD=$HEX32_B"
 
 echo "── die() must render multi-line messages as multiple lines ──"
-die_out="$(run_case 'JWT_SECRET=CHANGE_ME_X
-JWT_REFRESH_SECRET=x
-OWNER_SEED_PASSWORD=y' || true)"
+die_out="$(run_case 'OWNER_SEED_EMAIL=owner@flowops.local
+POSTGRES_PASSWORD=x
+CORS_ORIGINS=https://app.flowop.work
+JWT_SECRET=CHANGE_ME_X
+JWT_REFRESH_SECRET=ok
+OWNER_SEED_PASSWORD=ok' || true)"
 lines="$(grep -c . <<<"$die_out")"
 if [ "$lines" -gt 2 ]; then
   ok "die() prints a readable multi-line message ($lines lines)"

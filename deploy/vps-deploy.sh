@@ -200,14 +200,25 @@ done
 # `|| true` IS NOT DECORATION: under `set -euo pipefail` a grep that finds
 # nothing exits 1 and takes the script down before `die` can print why. That
 # exact bug made the INTEGRATIONS_ENC_KEY message unreachable code.
+# NOTE ON JWT_REFRESH_SECRET: this loop VALIDATES its value but does not newly
+# REQUIRE its presence. The presence loop above requires JWT_SECRET, not
+# JWT_REFRESH_SECRET, and docker-compose.yml already makes the latter mandatory
+# via ${JWT_REFRESH_SECRET:?...}. Making it required here would change the
+# deploy contract as a side effect of a security fix — and it did: it failed 25
+# assertions in rls-deploy.test.sh, whose .env fixture has no refresh secret
+# because it never needed one. A value that is present is checked; a value that
+# is absent is somebody else's rule.
 for k in JWT_SECRET JWT_REFRESH_SECRET OWNER_SEED_PASSWORD; do
+  if grep -q "^${k}=" .env 2>/dev/null; then KEY_PRESENT=1; else KEY_PRESENT=0; fi
   V="$(grep "^${k}=" .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r\n' | sed -e 's/^["'"'"']//' -e 's/["'"'"']$//' || true)"
   case "$(printf '%s' "$V" | tr '[:upper:]' '[:lower:]')" in
     *change_me*|*change-me*|*changeme*|*replace_me*|*replace-this*|*replace_this*|*your_secret*|*your-secret*|*placeholder*|*openssl*|*generate*|*run_command*|*crypto_random*|*todo*|*set_real*|*real_value*)
       die "${k} in .env is still a TEMPLATE PLACEHOLDER, not a secret.\n       Found: '${V}'.\n       That value is published in this public repository: anyone who reads it can\n       forge tokens or sign in as platform owner. The API refuses to start on it,\n       so deploying this would crash-loop the container.\n       Generate a real one (this works whether the line is absent, commented, or\n       holding a placeholder):\n         KEY=\$(openssl rand -hex 32)\n         grep -v '^${k}=' .env | grep -v '^#${k}=' > .env.tmp\n         printf '${k}=%s\\n' \"\$KEY\" >> .env.tmp\n         mv .env.tmp .env\n       Use a DIFFERENT generated value for JWT_SECRET and JWT_REFRESH_SECRET."
       ;;
   esac
-  [ -n "$V" ] || die "${k} in .env is empty. Generate one with: openssl rand -hex 32"
+  if [ "$KEY_PRESENT" = "1" ] && [ -z "$V" ]; then
+    die "${k} in .env is present but EMPTY. Generate one with: openssl rand -hex 32"
+  fi
 done
 
 # RBAC_STRICT must be TRUE, not merely present — this one is a security posture,

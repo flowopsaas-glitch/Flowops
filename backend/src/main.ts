@@ -96,7 +96,7 @@ async function bootstrap() {
   const jwtRejection = productionSecretRejection(jwtSecret, nodeEnvForSecrets);
   if (jwtRejection) {
     Logger.error(
-      `JWT_SECRET ${jwtRejection}. That value is published in this repository, so ` +
+      `JWT_SECRET ${jwtRejection}. That value is PUBLIC in this repository, so ` +
         'access tokens signed with it can be forged by anyone who reads it. ' +
         'Refusing to start. Generate a real secret with: openssl rand -hex 32',
       'Bootstrap',
@@ -132,7 +132,7 @@ async function bootstrap() {
     if (seedRejection) {
       config.set('OWNER_SEED_PASSWORD', '');
       Logger.error(
-        `OWNER_SEED_PASSWORD ${seedRejection}, and that value is published in this ` +
+        `OWNER_SEED_PASSWORD ${seedRejection}, and that value is PUBLIC in this ` +
           'repository. The owner account will NOT be seeded — otherwise anyone who ' +
           'reads the repo could sign in as platform owner. Set OWNER_SEED_PASSWORD to ' +
           'a real secret and restart to create the account.',
