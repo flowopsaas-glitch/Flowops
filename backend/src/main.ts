@@ -14,7 +14,11 @@ import { initSentry } from './common/sentry';
 import { startTracing, shutdownTracing, tracingConfig } from './observability/tracing';
 import { Logger as PinoLogger } from 'nestjs-pino';
 import { multipartAggregateLimitMiddleware } from './common/middleware/multipart-aggregate-limit.middleware';
-import { productionSecretRejection } from './common/security/placeholder-secret.util';
+import {
+  MIN_CREDENTIAL_LENGTH,
+  productionSecretRejection,
+  weakCredentialReason,
+} from './common/security/placeholder-secret.util';
 
 async function bootstrap() {
   // Tracing FIRST, error tracking second. @sentry/node v10 is OpenTelemetry
@@ -163,6 +167,32 @@ async function bootstrap() {
           'a real secret and restart to create the account.',
         'Bootstrap',
       );
+    } else {
+      // Published/placeholder is a backdoor and is refused outright above.
+      // This is the remaining case: a value that is secret but trivially
+      // guessable. `OWNER_SEED_PASSWORD=a` seeded the platform owner with a
+      // 1-character password, and nothing objected.
+      //
+      // Refused rather than warned, and refused in EVERY environment, because
+      // the action here is irreversible in the way that matters: once that row
+      // exists, a later `OWNER_SEED_PASSWORD` correction does not change it —
+      // `seedOwnerIfNeeded()` returns early on the existing row. An operator
+      // who fixes the variable and restarts gets no new account and no error,
+      // which is the silent failure this whole seed path keeps producing.
+      //
+      // CI is safe: the smoke image boots with `SmokeTest123!` (13 chars).
+      const weak = weakCredentialReason(ownerSeedPassword);
+      if (weak) {
+        config.set('OWNER_SEED_PASSWORD', '');
+        Logger.error(
+          `OWNER_SEED_PASSWORD ${weak}. The platform-owner account will NOT be ` +
+            'seeded, because a guessable owner password is an authentication bypass ' +
+            'into the highest-privilege role. Set a password of at least ' +
+            `${MIN_CREDENTIAL_LENGTH} characters (generate one with ` +
+            '`openssl rand -base64 24`) and restart to create the account.',
+          'Bootstrap',
+        );
+      }
     }
   }
 
