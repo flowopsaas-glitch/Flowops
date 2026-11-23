@@ -143,6 +143,23 @@ export class PortIntelService {
         'Port intelligence running on the STATIC fallback — no provider key. Every reading is labelled source=static.',
       );
     }
+
+    // AN UNMETERED DEPLOYMENT MUST BE ANNOUNCED.
+    //
+    // `PORT_INTEL_DAILY_CALL_BUDGET=0` means no ceiling at all. That is a
+    // legitimate escape hatch, and it is also how a metered plan becomes an
+    // unannounced bill: a full sweep of TRACKED_PORTS every cron slot with
+    // nothing counting. There was no warning anywhere, and the readout reported
+    // the ceiling as Infinity — which JSON turns into null, i.e. invisible.
+    // Warn once at construction, next to the readout that now says null.
+    if (this.dailyCallBudget === 0) {
+      this.logger.warn(
+        `Port intelligence has NO DAILY CALL CEILING (PORT_INTEL_DAILY_CALL_BUDGET=0). ` +
+          `${this.trackedPorts().length} ports × every cron slot, billed at ` +
+          `${this.provider.creditsPerCall} credits per call, with no limit. ` +
+          `Set a positive budget on any metered plan; /port-intel/budget reports callsRemainingToday=null.`,
+      );
+    }
   }
 
   /** Ports polled live. */
@@ -299,18 +316,22 @@ export class PortIntelService {
    * claim a call was available while the gate refused the reading that needed
    * it — the same class of bug as two freshness predicates deciding staleness.
    */
-  async creditsRemainingToday(now: Date = new Date()): Promise<number> {
-    if (this.dailyCallBudget === 0) return Number.POSITIVE_INFINITY;
+  async creditsRemainingToday(now: Date = new Date()): Promise<number | null> {
+    // `null`, NOT Infinity. A budget of 0 means "no ceiling configured", which
+    // is a DIFFERENT fact from "1,000 credits left" — and Infinity is not a
+    // number JSON can carry: `JSON.stringify({v: Infinity})` is `{"v":null}`, so
+    // the wire already sent null while this signature claimed `number`. The type
+    // now matches what clients actually receive, and the health readout cannot
+    // present an unbounded budget as a measured quantity.
+    if (this.dailyCallBudget === 0) return null;
     const spent = await this.creditsSpentToday(now);
     return Math.max(0, this.dailyCallBudget * this.provider.creditsPerCall - spent);
   }
 
   /** Provider calls still affordable today (whole calls). */
-  async callsRemainingToday(now: Date = new Date()): Promise<number> {
+  async callsRemainingToday(now: Date = new Date()): Promise<number | null> {
     const credits = await this.creditsRemainingToday(now);
-    return credits === Number.POSITIVE_INFINITY
-      ? Number.POSITIVE_INFINITY
-      : Math.floor(credits / this.provider.creditsPerCall);
+    return credits === null ? null : Math.floor(credits / this.provider.creditsPerCall);
   }
 
   /**
@@ -320,15 +341,19 @@ export class PortIntelService {
    * health endpoint on replica A sees what replica B spent.
    */
   private async canAffordReading(now: Date): Promise<boolean> {
-    if (this.dailyCallBudget === 0) return true;
-    return this.costPerReading() <= (await this.creditsRemainingToday(now));
+    const remaining = await this.creditsRemainingToday(now);
+    // null = no ceiling configured: afford anything.
+    return remaining === null || this.costPerReading() <= remaining;
   }
 
   /** Read-only view of what the service is configured to do (health/debug). */
   async describeBudget(now: Date = new Date()): Promise<{
     dailyCallBudget: number;
+    /** true when dailyCallBudget is 0 — no ceiling, not a measured allowance. */
+    budgetUnlimited: boolean;
     creditsSpentToday: number;
-    callsRemainingToday: number;
+    /** null when the budget is unlimited; a number is a real allowance. */
+    callsRemainingToday: number | null;
     cacheMinutes: number;
     fetchExpected: boolean;
     maxPages: number;
@@ -346,6 +371,7 @@ export class PortIntelService {
   }> {
     return {
       dailyCallBudget: this.dailyCallBudget,
+      budgetUnlimited: this.dailyCallBudget === 0,
       creditsSpentToday: await this.creditsSpentToday(now),
       callsRemainingToday: await this.callsRemainingToday(now),
       cacheMinutes: Math.round(this.ttlMs / 60_000),

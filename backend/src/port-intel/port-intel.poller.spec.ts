@@ -17,6 +17,7 @@ const fakeIntel = (): any => {
     refreshed: 0,
     describeBudget: () => ({
       dailyCallBudget: 12,
+      budgetUnlimited: false,
       creditsSpentToday: 0,
       callsRemainingToday: 12,
       cacheMinutes: 360,
