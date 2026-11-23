@@ -370,6 +370,16 @@ case "\$*" in
     if [ -f "$d/prom-not-up" ]; then printf '{"data":{"result":[{"value":[1,"0"]}]}}'
     else printf '{"data":{"result":[{"value":[1,"1"]}]}}'; fi
     exit 0 ;;
+  # otel-collector health endpoint (13133), newly probed by §1.10. Steerable
+  # so the three states are distinguishable: answering, wedged (port open, no
+  # response) and absent. Without these the new check would be untested — the
+  # stub would take the catch-all and the branch could be dead code forever.
+  *:13133*)
+    if [ -f "$d/otel-wedged" ]; then
+      echo "curl: (52) Empty reply from server" >&2; exit 52
+    fi
+    printf 'Server available\n'; exit 0 ;;
+
   *api/v1/rules*)
     if [ -f "$d/no-rules" ]; then printf '{"data":{"groups":[]}}'
     else printf '{"data":{"groups":[{"rules":[{"name":"FlowOpsApiNotScraped"}]}]}}'; fi
@@ -977,6 +987,26 @@ assert_contains "$OUT" "limit 300s" "the fallback is the bound actually applied"
 D="$(new_sandbox)"; touch "$D/prom-stale"
 PROM_UP_MAX_AGE_SECONDS=0 run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
 assert_contains "$OUT" "is not a positive whole number of seconds" "zero is rejected rather than enforced"
+
+# The collector probe. docker-compose.otel.yml defines no healthcheck for
+# otel-collector (the image has no shell), and says §1.10 asks the host instead
+# — it did not, so a wedged collector was indistinguishable from a healthy one
+# and surfaced only as "no trace in Jaeger", blamed on the API's exporter.
+D="$(new_sandbox)"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_contains "$OUT" "otel-collector health endpoint answers on 127.0.0.1:13133" \
+  "the collector is asked directly, from the host"
+
+# Wedged: port open, endpoint silent. Must NOT be reported as a missing
+# container, because the fix is different (restart the collector vs start it).
+D="$(new_sandbox)"; touch "$D/otel-wedged"
+run_driver "$D" --yes --from 1.10 --to 1.10 --observability --prom-url http://prom.test
+assert_contains "$OUT" "listens on 13133 but its health endpoint did not answer" \
+  "a wedged collector is named as wedged, not as absent"
+assert_contains "$OUT" "open port + no response is a wedged collector" \
+  "and the distinction is spelled out for the operator"
+assert_contains "$OUT" "curl exit 52" \
+  "curl's exit code is quoted so the operator can tell a wedge from a refusal"
 
 # A non-numeric age must be refused, not coerced. Prometheus can answer NaN for
 # a computed expression, and `awk -v age=NaN 'BEGIN{exit !(age > max)}'` compares

@@ -894,6 +894,54 @@ step_observability() {
   fi
   local failed=0
 
+  # 0. THE COLLECTOR IS ALIVE, ASKED FROM THE HOST.
+  #
+  # docker-compose.otel.yml deliberately defines NO healthcheck for
+  # otel-collector: the image has no shell, no curl and no wget, so any `test:`
+  # reports "unhealthy" forever while the collector is perfectly alive. The
+  # comment there says the 13133 health endpoint "is checked by
+  # deploy/staging-rehearsal.sh §1.10, which asks the host, not the container".
+  #
+  # It was not. §1.10's only mention of the collector was `obs_state`, which
+  # prints a `docker compose ps` row — and that row says "Up 48 minutes" whether
+  # the process inside is serving or wedged. On the production host the summary
+  # line was simply "Up 48 minutes" with no health status at all, which reads
+  # like a pass and is not one.
+  #
+  # If the collector is wedged, traces silently stop and the only symptom is
+  # the Jaeger check below reporting "no trace in Jaeger" — blamed on the API's
+  # exporter. Ask the collector directly, first, so a dead collector is named as
+  # a dead collector instead of as an API tracing fault.
+  # The distinction that matters is NOT open-vs-closed, it is "refused" vs
+  # "connected and silent" — and curl's exit code gives exactly that, where a
+  # /dev/tcp probe only says whether something accepted the socket. An earlier
+  # draft used /dev/tcp and could not tell a wedged collector from an absent
+  # one when nothing was listening, which is the common case in a sandbox and
+  # would have been a check that reported the same thing for two different
+  # faults and therefore told the operator nothing.
+  #
+  #   7  (COULDNT_CONNECT) refused — nothing is listening
+  #   *  anything else non-zero — something accepted, then failed to answer
+  local curl_rc=0
+  curl -fsS --max-time 5 "http://localhost:13133/" >/dev/null 2>&1 || curl_rc=$?
+  if [ "$curl_rc" -eq 0 ]; then
+    ok "otel-collector health endpoint answers on 127.0.0.1:13133 (asked from the host)"
+  elif [ "$curl_rc" -eq 7 ]; then
+    bad "otel-collector is not listening on 127.0.0.1:13133 (connection refused)"
+    bad "  the container can still show 'Up' — it has no healthcheck by design, so"
+    bad "  'Up' here means the process exists, not that the collector is serving."
+    bad "  Traces will silently stop and the Jaeger check below will blame the API."
+    obs_state otel-collector
+    failed=1
+  else
+    # Connected, then no usable answer: a wedge, not an absence.
+    bad "otel-collector listens on 13133 but its health endpoint did not answer (curl exit ${curl_rc})"
+    bad "  open port + no response is a wedged collector, not a missing one"
+    bad "  restart it before blaming the API's trace exporter"
+    obs_state otel-collector
+    failed=1
+  fi
+
   # 1. /metrics answers, un-prefixed, from inside the api container.
   if $COMPOSE exec -T api sh -c 'wget -qO- http://localhost:3000/metrics' 2>>"$LOG" | head -1 | grep -qE '^[#a-zA-Z]'; then
     ok "/metrics answers from inside the api container"

@@ -39,6 +39,20 @@ services:
   # ✨ OpenTelemetry Collector - Receives traces from both backend and frontend
   otel-collector:
     image: otel/opentelemetry-collector:latest
+    # 🔁 restart: always — WITHOUT THIS THE OBSERVABILITY STACK DOES NOT SURVIVE A REBOOT.
+    #
+    # Docker's default restart policy is `no`. These three services declared
+    # none, while every service in docker-compose.yml and the vps overlay says
+    # `always` or `unless-stopped`. Docker IS enabled at boot (deploy/setup-vps.sh
+    # runs `systemctl enable docker`), so on reboot the app came back and
+    # jaeger, otel-collector and prometheus did not — leaving the API exporting
+    # traces to nothing, Prometheus unable to scrape anything, and no error
+    # anywhere because a container that never started cannot log a failure.
+    #
+    # Found on 2026-11-23 while checking reboot readiness, NOT by any check:
+    # nothing asserted restart policies, and the stack had been up for weeks so
+    # the containers were merely old, never restarted.
+    restart: always
     container_name: flowops-otel-collector
     ports:
       # OTLP HTTP (gRPC and HTTP)
@@ -71,6 +85,20 @@ services:
   # 🔍 Jaeger - UI for viewing traces
   jaeger:
     image: jaegertracing/all-in-one:latest
+    # 🔁 restart: always — WITHOUT THIS THE OBSERVABILITY STACK DOES NOT SURVIVE A REBOOT.
+    #
+    # Docker's default restart policy is `no`. These three services declared
+    # none, while every service in docker-compose.yml and the vps overlay says
+    # `always` or `unless-stopped`. Docker IS enabled at boot (deploy/setup-vps.sh
+    # runs `systemctl enable docker`), so on reboot the app came back and
+    # jaeger, otel-collector and prometheus did not — leaving the API exporting
+    # traces to nothing, Prometheus unable to scrape anything, and no error
+    # anywhere because a container that never started cannot log a failure.
+    #
+    # Found on 2026-11-23 while checking reboot readiness, NOT by any check:
+    # nothing asserted restart policies, and the stack had been up for weeks so
+    # the containers were merely old, never restarted.
+    restart: always
     container_name: flowops-jaeger
     ports:
       - "127.0.0.1:16686:16686"     # Jaeger UI (http://localhost:16686)
@@ -91,6 +119,20 @@ services:
   # 📊 Prometheus - Metrics scraping
   prometheus:
     image: prom/prometheus:latest
+    # 🔁 restart: always — WITHOUT THIS THE OBSERVABILITY STACK DOES NOT SURVIVE A REBOOT.
+    #
+    # Docker's default restart policy is `no`. These three services declared
+    # none, while every service in docker-compose.yml and the vps overlay says
+    # `always` or `unless-stopped`. Docker IS enabled at boot (deploy/setup-vps.sh
+    # runs `systemctl enable docker`), so on reboot the app came back and
+    # jaeger, otel-collector and prometheus did not — leaving the API exporting
+    # traces to nothing, Prometheus unable to scrape anything, and no error
+    # anywhere because a container that never started cannot log a failure.
+    #
+    # Found on 2026-11-23 while checking reboot readiness, NOT by any check:
+    # nothing asserted restart policies, and the stack had been up for weeks so
+    # the containers were merely old, never restarted.
+    restart: always
     container_name: flowops-prometheus
     ports:
       - "127.0.0.1:9090:9090"       # Prometheus UI (http://localhost:9090)

@@ -451,6 +451,41 @@ fi
 log "Starting stack"
 $COMPOSE up -d
 
+# ── 4a-bis. A restart policy is only applied when the container is CREATED ────
+#
+# `compose up -d` recreates a container when its config changes, and it did not
+# consider `restart:` a reason to recreate on every Compose version in use. So
+# fixing docker-compose.otel.yml does NOT fix a container that is already
+# running without a policy: the file says `always`, `docker inspect` still says
+# `no`, and the next reboot kills the observability stack exactly as before.
+#
+# On 2026-11-23 jaeger, otel-collector and prometheus were running with no
+# policy at all. Asserting the files (scripts/check-restart-policies.py) proves
+# the intent; only this proves the running containers.
+log "Verifying restart policies on the running containers"
+POLICY_BAD=""
+for svc in jaeger otel-collector prometheus api frontend driver-portal postgres redis cloudflared postgres-backup; do
+  cid="$($COMPOSE ps -q "$svc" 2>/dev/null | head -1 || true)"
+  [ -n "$cid" ] || continue
+  pol="$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$cid" 2>/dev/null || true)"
+  # Docker reports an unset policy as "no", which is exactly the dangerous case.
+  if [ -z "$pol" ] || [ "$pol" = "no" ]; then
+    POLICY_BAD="$POLICY_BAD $svc"
+  fi
+done
+if [ -n "$POLICY_BAD" ]; then
+  warn "these containers have no restart policy and will NOT survive a reboot:${POLICY_BAD}"
+  warn "  recreating them so the compose file's policy takes effect (brief outage)"
+  # shellcheck disable=SC2086
+  if $COMPOSE up -d --force-recreate $POLICY_BAD; then
+    ok "recreated${POLICY_BAD} with their restart policy applied"
+  else
+    warn "could not recreate${POLICY_BAD} — check 'docker inspect' restart policies before rebooting"
+  fi
+else
+  ok "every running container has a restart policy"
+fi
+
 log "Waiting for API to answer /health"
 for i in $(seq 1 30); do
   if $COMPOSE exec -T api sh -c 'wget -qO- http://localhost:3000/health >/dev/null 2>&1'; then

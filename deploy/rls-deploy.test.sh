@@ -105,6 +105,21 @@ case "$sub" in
     exit 0
     ;;
   build|up|cp)
+    # up --force-recreate <svc>... is how vps-deploy repairs a container whose
+    # restart policy was never applied. Record it so the test can assert the
+    # repair happened rather than merely printed advice.
+    printf 'UP:%s\n' "${args[*]}" >>"$STUB_LOG"
+    exit 0
+    ;;
+  ps)
+    # `ps -q <svc>`: the deploy asks which containers exist before inspecting
+    # their restart policy. STUB_RESTART_POLICY=no models the 2026-11-23 host.
+    [[ " ${args[*]} " == *" -q "* ]] && { printf 'cid-%s\n' "${args[${#args[@]}-1]}"; exit 0; }
+    exit 0
+    ;;
+  inspect)
+    # `docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' <cid>`
+    printf '%s\n' "${STUB_RESTART_POLICY:-always}"
     exit 0
     ;;
   run)
@@ -480,6 +495,50 @@ if [[ $RC -ne 0 ]] && [[ "$OUT" == *"CRLF"* ]]; then
   ok "a CRLF line ending is named as the cause, not left as 'true but rejected'"
 else
   no "CRLF .env not diagnosed (rc=$RC)"
+fi
+
+section "1d. A restart policy that was never applied is repaired, not assumed"
+
+# `restart:` is applied when a container is CREATED. Fixing the compose file
+# therefore does not fix a container that is already running without a policy:
+# the file says `always`, `docker inspect` still says `no`, and the next reboot
+# kills the service. On 2026-11-23 jaeger, otel-collector and prometheus were
+# running with no policy at all while every other service had one.
+d_pol="$(new_sandbox)"
+write_base_env "$d_pol/repo/.env"
+OUT="$(PATH="$d_pol/bin:$PATH" STUB_LOG="$d_pol/docker.log" STUB_REPO="$d_pol/repo" \
+      STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$d_pol/none" \
+      STUB_RESTART_POLICY=no \
+      bash "$d_pol/repo/deploy/vps-deploy.sh" 2>&1)"
+RC=$?
+if [[ "$OUT" == *"will NOT survive a reboot"* ]]; then
+  ok "an unapplied restart policy is reported rather than assumed fixed"
+else
+  no "no warning about containers that would not survive a reboot (rc=$RC)"
+fi
+if grep -q 'UP:.*force-recreate' "$d_pol/docker.log" 2>/dev/null; then
+  ok "and the containers are actually recreated so the policy takes effect"
+else
+  no "the deploy warns about the policy but never applies it — the reboot would still kill them"
+fi
+
+# The healthy case must be quiet: a check that fires when nothing is wrong is a
+# check people learn to ignore.
+d_ok="$(new_sandbox)"
+write_base_env "$d_ok/repo/.env"
+OUT="$(PATH="$d_ok/bin:$PATH" STUB_LOG="$d_ok/docker.log" STUB_REPO="$d_ok/repo" \
+      STUB_DEFAULT_ENC_KEY="$VALID_ENC_KEY" CLOUDFLARED_CONFIG="$d_ok/none" \
+      STUB_RESTART_POLICY=always \
+      bash "$d_ok/repo/deploy/vps-deploy.sh" 2>&1)"
+if [[ "$OUT" == *"every running container has a restart policy"* ]]; then
+  ok "a healthy stack says so, and recreates nothing"
+else
+  no "the healthy path does not confirm the policies it checked"
+fi
+if ! grep -q 'UP:.*force-recreate' "$d_ok/docker.log" 2>/dev/null; then
+  ok "and no containers were recreated for nothing"
+else
+  no "containers were force-recreated on a healthy stack — that is a needless outage"
 fi
 
 section "1. Pre-flight Phase-2 RLS split invariants (deploy/vps-deploy.sh)"
