@@ -161,6 +161,63 @@ if [ -n "$PROOF_SCHED" ]; then
     || no "VPS-RUNBOOK.md does not mention '$PROOF_SCHED' — drift between docs and cron"
 fi
 
+section "TEST 2b — the documented runner hash matches the committed runner"
+
+# On 2026-11-23 the runbook's recorded hash for the installed off-box runner was
+# 5115f668…, which is the file as of 5c7cce3. Commit 0bfe0fd then changed the
+# script (it taught preflight to tolerate the `_flowops-probe.txt` that
+# `backup-to-r2.sh --check` leaves at the bucket root on interruption) and the
+# recorded hash was never re-measured. The runbook was documenting a binary that
+# is not the one in the repo.
+#
+# That drift is not cosmetic. Running `backup-to-r2.sh --check` against a host
+# still carrying the older runner writes _flowops-probe.txt to the bucket root;
+# if the check is interrupted the file stays, and the OLD preflight rejects it as
+# an unexpected root entry and aborts the hourly upload. The diagnostic stops
+# the backup it was diagnosing -- which is exactly what 0bfe0fd fixed.
+#
+# A hash in prose cannot keep itself current, so this test pins it to the file.
+# The runbook's own words: "a stale hash is worse than none because it invites a
+# false all-clear."
+RUNNER="$REPO_ROOT/deploy/item2-r2-runner.sh"
+if [ -f "$RUNNER" ]; then
+  ACTUAL="$(sha256sum "$RUNNER" | cut -d' ' -f1)"
+  ACTUAL_BYTES="$(wc -c <"$RUNNER" | tr -d ' ')"
+
+  # Read the claim off the row that MAKES it, not from "the runbook contains
+  # this hash somewhere". `grep -qF "$ACTUAL" "$RUNBOOK"` goes green if the hash
+  # appears in a changelog, an example, or a different row about something else,
+  # while the row that states the expectation is still wrong. One row, one claim.
+  RUNNER_ROW="$(grep -m1 '^| Installed runner ' "$RUNBOOK" || true)"
+  if [ -z "$RUNNER_ROW" ]; then
+    no "VPS-RUNBOOK.md has no '| Installed runner |' row — nothing states the expected hash"
+  else
+    ROW_HASH="$(printf '%s' "$RUNNER_ROW" | grep -oE '[0-9a-f]{64}' | head -1)"
+    ROW_BYTES="$(printf '%s' "$RUNNER_ROW" | grep -oE '[0-9]+ bytes on disk' | head -1 | cut -d' ' -f1)"
+    if [ "$ROW_HASH" = "$ACTUAL" ]; then
+      ok "the runbook's runner row records the current hash (${ACTUAL:0:8}…, ${ACTUAL_BYTES} bytes)"
+    else
+      no "the runbook's runner row does not match deploy/item2-r2-runner.sh"
+      printf '        row records: %s\n' "${ROW_HASH:-<none>}"
+      printf '        actual:      %s\n' "$ACTUAL"
+      printf '        a hash in prose cannot keep itself current; this row is now checked\n'
+    fi
+    if [ "$ROW_BYTES" = "$ACTUAL_BYTES" ]; then
+      ok "and the same row records the current size (${ACTUAL_BYTES} bytes)"
+    else
+      no "the runbook's runner row records ${ROW_BYTES:-<no size>} bytes; the file is ${ACTUAL_BYTES}"
+    fi
+  fi
+
+  # The installed binary is a different artefact from the committed one, and the
+  # runbook is the only place that says how to make them agree.
+  if grep -q 'install .*deploy/item2-r2-runner\.sh /usr/local/bin/flowops-backup-r2' "$RUNBOOK"; then
+    ok "the runbook installs the committed runner to /usr/local/bin/flowops-backup-r2"
+  else
+    no "the runbook no longer shows how to install the committed runner"
+  fi
+fi
+
 # A stale schedule left anywhere in deploy/ is how the next operator gets it
 # wrong. Flag the old daily entry specifically so it cannot quietly survive.
 #
