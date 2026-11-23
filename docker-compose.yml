@@ -207,7 +207,19 @@ services:
       CUSTOMS_EDI_KEY: ${CUSTOMS_EDI_KEY:-}
 
       # ── Owner seed account ────────────────────────────────────────────
-      OWNER_SEED_EMAIL: ${OWNER_SEED_EMAIL:-owner@flowops.local}
+      #
+      # `-` not `:-`. In Compose, `:-` treats an EMPTY value as unset and
+      # substitutes the default, so a deliberately blank OWNER_SEED_EMAIL
+      # arrived in the container as `owner@flowops.local` and the API seeded a
+      # platform-owner account at an address nobody chose and nobody monitors.
+      # `-` substitutes only when the variable is absent entirely, so an
+      # operator who leaves the key blank gets exactly what they asked for: no
+      # owner account until they set a real address.
+      #
+      # Blank is now the shipped state of deploy/.env.production.example, and
+      # setup-vps.sh warns loudly when it is unset — which only works if blank
+      # actually reaches the process.
+      OWNER_SEED_EMAIL: ${OWNER_SEED_EMAIL-}
       OWNER_SEED_PASSWORD: ${OWNER_SEED_PASSWORD:?set OWNER_SEED_PASSWORD in .env}
 
       # ── Cloudflare R2 ─────────────────────────────────────────────────
