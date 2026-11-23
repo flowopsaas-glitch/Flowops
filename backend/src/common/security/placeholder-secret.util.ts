@@ -12,16 +12,14 @@
  *   .env.production.example   JWT_SECRET=CHANGE_ME_RUN_COMMAND_ABOVE
  *   .env.example              JWT_SECRET=CHANGE_ME_USE_CRYPTO_RANDOM_64_BYTES
  *   .env.selfhosted.example   JWT_SECRET=change-me-long-random-jwt-secret
- *   deploy/.env.production    JWT_SECRET=CHANGE_ME_RUN_openssl_rand_hex_32
+ *   deploy/.env.production.example  JWT_SECRET=CHANGE_ME_RUN_openssl_rand_hex_32
  *
  * So `JWT_SECRET` and `JWT_REFRESH_SECRET` are both non-empty and both
  * different: every existing guard passes. An API booted on those values signs
  * real access tokens with a string that is sitting in a public git repository,
  * which anyone can read and then mint their own.
  *
- * There is a second, sharper consequence. `deploy/.env.production` is a
- * TRACKED, PUBLIC file — not an example — and `deploy/README.md` tells the
- * operator to copy it into place. It ships:
+ * There is a second, sharper consequence. The deploy template ships:
  *
  *   OWNER_SEED_EMAIL=flowopsaas@gmail.com
  *   OWNER_SEED_PASSWORD=CHANGE_ME_STRONG_OWNER_PASSWORD

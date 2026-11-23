@@ -135,7 +135,7 @@ describe('the templates on disk — this test cannot drift from what ships', () 
     '.env.production.example',
     '.env.example',
     '.env.selfhosted.example',
-    'deploy/.env.production',
+    'deploy/.env.production.example',
     'backend/.env.example',
   ];
   const secretKeys = ['JWT_SECRET', 'JWT_REFRESH_SECRET', 'OWNER_SEED_PASSWORD', 'INTEGRATIONS_ENC_KEY'];
@@ -174,7 +174,7 @@ describe('the templates on disk — this test cannot drift from what ships', () 
     // green no-op, which is exactly the defect this suite exists to prevent.
     // So it has to prove it looked at something real.
     expect(inspected.length).toBeGreaterThan(0);
-    if (file === 'deploy/.env.production') {
+    if (file === 'deploy/.env.production.example') {
       // This is the tracked file operators are told to copy into place; it is
       // where the owner-seed bypass lives. It must be inspected, not skipped.
       expect(inspected).toContain('OWNER_SEED_PASSWORD');
@@ -192,10 +192,11 @@ describe('the templates on disk — this test cannot drift from what ships', () 
     expect(secretKeys.length).toBeGreaterThanOrEqual(4);
   });
 
-  it('the tracked deploy/.env.production is a template, and the owner password in it is not usable', () => {
+  it('the shipped deploy template carries no usable owner password', () => {
     // This is the file deploy/README.md tells operators to copy into place, and
-    // AuthModule.onModuleInit() seeds the owner account from it.
-    const pw = envValue('deploy/.env.production', 'OWNER_SEED_PASSWORD');
+    // AuthModule.onModuleInit() seeds the owner account from it. It is named
+    // `.example` now — a tracked `.env` in a public repo is a published file.
+    const pw = envValue('deploy/.env.production.example', 'OWNER_SEED_PASSWORD');
     expect(pw).toBeDefined();
     expect(isPlaceholderSecret(pw)).toBe(true);
   });

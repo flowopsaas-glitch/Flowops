@@ -167,7 +167,9 @@ log "Step 7/7: Preparing environment..."
 cd "$FLOWOPS_DIR"
 
 if [ ! -f .env ]; then
-  cp deploy/.env.production .env
+  # .example, because a tracked .env in a public repo is a published file. See
+  # deploy/.env.production.example's header and deploy/setup-vps.test.sh.
+  cp deploy/.env.production.example .env
 
   # Auto-generate secrets
   JWT_SECRET=$(openssl rand -hex 32)
