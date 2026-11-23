@@ -49,6 +49,30 @@ else
   ok "no tracked deploy/.env.production"
 fi
 
+echo "── the template must not publish a real person's address ──"
+# deploy/.env.production.example shipped OWNER_SEED_EMAIL=flowopsaas@gmail.com —
+# a real personal mailbox, in a public repo, named as the platform owner. That
+# tells every reader which account holds highest privilege AND which domain to
+# try, on a domain the operator does not control.
+TEMPLATE_FILE="$REPO_ROOT/deploy/.env.production.example"
+if grep -qE '^OWNER_SEED_EMAIL=flowopsaas@gmail\.com' "$TEMPLATE_FILE"; then
+  bad "the template still ships a real personal owner address"
+else
+  ok "no real personal owner address in the template"
+fi
+if grep -qE '^OWNER_SEED_EMAIL=\s*$' "$TEMPLATE_FILE"; then
+  ok "the template ships OWNER_SEED_EMAIL blank (nothing to leak)"
+else
+  bad "the template sets an owner address — it must ship blank so nothing is published"
+fi
+# And the value must never be a gmail address: this repo's operators use their
+# own domain, and a gmail one is a person, not a role.
+if grep -qE '^OWNER_SEED_EMAIL=.*@gmail\.com' "$TEMPLATE_FILE"; then
+  bad "a gmail address appears as the owner seed — that is a person, not a role"
+else
+  ok "no gmail address as the owner seed"
+fi
+
 echo "── setup-vps.sh must not copy a non-.example file ──"
 COPIED="$(grep -oE 'cp +[^ ]*\.env[^ ]* +\.env' "$SCRIPT" | head -1 || true)"
 case "$COPIED" in
@@ -93,6 +117,32 @@ if ! grep -q "openssl rand" "$STEP7"; then
   exit 1
 fi
 
+# The verification gate that follows the if/fi is extracted too: it is what
+# decides between "setup complete" and refusing to lie.
+GATE="$TMPROOT/work/gate.sh"
+{
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+  # A stub err() with a stable prefix. Built with awk, not `sed s///`, because
+  # the replacement text itself contains the pattern and sed re-substituted it
+  # into nonsense (it produced `>err() { ... }2;`).
+  awk '/^err\(\)/ { print "err() { printf \"ERR:%s\\n\" \"$*\" >&2; exit 1; }"; exit }' "$SCRIPT"
+  # %% escapes the format specifier: an unescaped %s here is consumed by THIS
+  # printf, so the generated stubs printed "LOG:" and "WARN:" with the message
+  # dropped — and every assertion looking for a warning failed for a reason that
+  # had nothing to do with the warning.
+  printf 'log()  { printf "LOG:%%s\\n" "$*"; }\n'
+  printf 'warn() { printf "WARN:%%s\\n" "$*"; }\n'
+  # Two `fi`s: the error gate's, then the owner-email warning's. Stopping at the
+  # first one silently dropped the warning and made its test look like a
+  # feature gap rather than an extraction bug. Run until the second.
+  awk '/^ENV_PROBLEMS=""/{f=1} f{print} f && /^fi$/{c++; if(c==2) exit}' "$SCRIPT"
+} > "$GATE"
+chmod +x "$GATE"
+if ! grep -q "ENV_PROBLEMS" "$GATE"; then
+  echo "FATAL: could not extract the .env verification gate from $SCRIPT" >&2
+  exit 1
+fi
+
 TEMPLATE="$(ls "$REPO_ROOT"/deploy/.env.production.example "$REPO_ROOT"/deploy/.env.production 2>/dev/null | head -1)"
 if [ -z "$TEMPLATE" ]; then
   echo "FATAL: no deploy env template found" >&2
@@ -131,6 +181,88 @@ if [ -n "$JWT" ] && [ "$JWT" = "$REF" ]; then
   bad "JWT_SECRET and JWT_REFRESH_SECRET are identical — a stolen access token would forge refresh tokens"
 else
   ok "JWT_SECRET and JWT_REFRESH_SECRET differ"
+fi
+
+echo "── the verification gate must refuse a bad .env and accept a good one ──"
+# The gate runs against whatever .env the operator ends up with, so test it
+# directly: a passing Step 7 is not the same as a usable install.
+run_gate() {
+  ( cd "$WORK" && ./gate.sh 2>&1 | sed 's/\x1b\[[0-9;]*m//g' )
+}
+# 1. The real Step 7 output must PASS the gate.
+out="$(run_gate || true)"
+if grep -q "ERR:" <<<"$out"; then
+  bad "the gate rejected the installer's own output: $(head -2 <<<"$out" | tr '\n' ' ')"
+else
+  ok "the gate accepts the .env the installer just produced"
+fi
+
+# 2. A surviving placeholder must be REFUSED (the sed-drift failure).
+cp "$WORK/.env" "$WORK/.env.good"
+sed -i 's|^JWT_SECRET=.*|JWT_SECRET=CHANGE_ME_RUN_openssl_rand_hex_32|' "$WORK/.env"
+out="$(run_gate || true)"
+if grep -q "ERR:" <<<"$out" && grep -q "JWT_SECRET" <<<"$out"; then
+  ok "the gate refuses a placeholder JWT_SECRET"
+else
+  bad "the gate accepted a placeholder JWT_SECRET — it would print 'setup complete' anyway"
+fi
+
+# 3. Identical JWT secrets must be REFUSED.
+cp "$WORK/.env.good" "$WORK/.env"
+same="$(grep '^JWT_SECRET=' "$WORK/.env" | cut -d= -f2-)"
+sed -i "s|^JWT_REFRESH_SECRET=.*|JWT_REFRESH_SECRET=${same}|" "$WORK/.env"
+out="$(run_gate || true)"
+if grep -q "same value" <<<"$out"; then
+  ok "the gate refuses identical JWT secrets"
+else
+  bad "the gate accepted identical JWT secrets"
+fi
+
+# 4. An empty secret must be REFUSED.
+cp "$WORK/.env.good" "$WORK/.env"
+sed -i 's|^OWNER_SEED_PASSWORD=.*|OWNER_SEED_PASSWORD=|' "$WORK/.env"
+out="$(run_gate || true)"
+if grep -q "OWNER_SEED_PASSWORD is empty" <<<"$out"; then
+  ok "the gate refuses an empty OWNER_SEED_PASSWORD"
+else
+  bad "the gate accepted an empty OWNER_SEED_PASSWORD"
+fi
+
+echo "── a blank owner email must WARN, not silently do nothing ──"
+cp "$WORK/.env.good" "$WORK/.env"
+sed -i 's|^OWNER_SEED_EMAIL=.*|OWNER_SEED_EMAIL=|' "$WORK/.env"
+out="$(run_gate || true)"
+if grep -q "WARN:.*NO PLATFORM-OWNER" <<<"$out"; then
+  ok "a blank OWNER_SEED_EMAIL is announced"
+else
+  bad "a blank OWNER_SEED_EMAIL installs silently — nobody learns the owner account was skipped"
+fi
+
+# And with an address set, the warning must be absent (or it becomes noise).
+cp "$WORK/.env.good" "$WORK/.env"
+sed -i 's|^OWNER_SEED_EMAIL=.*|OWNER_SEED_EMAIL=ops@example.test|' "$WORK/.env"
+out="$(run_gate || true)"
+if grep -q "NO PLATFORM-OWNER" <<<"$out"; then
+  bad "the owner warning fires even when OWNER_SEED_EMAIL is set"
+else
+  ok "no owner warning when OWNER_SEED_EMAIL is set"
+fi
+
+echo "── the installer must be pipeable: the documented install is curl | bash ──"
+# Under a pipe, `read` consumes the SCRIPT, not the keyboard. If Step 7 ever
+# grows an interactive prompt, `curl | bash` silently stops installing.
+if grep -qE '^[[:space:]]*read (-[a-z]+ )?[A-Za-z_]' "$SCRIPT"; then
+  bad "setup-vps.sh reads from stdin — under 'curl | bash' that eats the script"
+else
+  ok "no interactive prompt (safe under curl | bash)"
+fi
+# Prove it end-to-end: piping the extracted Step 7 must still produce a .env.
+rm -f "$WORK/.env"
+( cd "$WORK" && cat step7.sh | bash >/dev/null 2>&1 ) || true
+if [ -f "$WORK/.env" ]; then
+  ok "Step 7 works when PIPED (curl | bash path)"
+else
+  bad "Step 7 produced no .env when piped — the documented install path is broken"
 fi
 
 echo "── the generated values must not be template placeholders ──"

@@ -74,7 +74,28 @@ Why this shape:
 | Observability backend | AWS X-Ray + CloudWatch Logs (cheapest, AWS-native) vs. Datadog vs. self-hosted Jaeger | Update `otel-collector-config.yaml` exporter. |
 | Backend repo location | (unknown) | Update `BACKEND_IMAGE` in `.env.example` and `docs/PLATFORM.md` (TBD). |
 | Marketing site hosting | (unknown) | If on Cloudflare Pages, OK to leave separate from AWS. |
-| `2026FlowOps!` rotation | If it was a real password, it leaked in git history pre-PR #3. | Note status here once rotated. |
+| `2026FlowOps!` rotation | If it was a real password, it leaked in git history pre-PR #3. **STILL UNVERIFIED** — see below. | Note status here once rotated. |
+
+### Credential status — what is known and what is not (2026-11-23)
+
+`2026FlowOps!` was documented in `docs/AUDIT.md` as the password paired with
+`flowopsaas@gmail.com` on a login screen that hardcoded both. The hardcoding is
+gone from the source (`grep -r 2026FlowOps frontend/ backend/` returns nothing),
+but two things are **not** resolved and no commit can resolve them:
+
+1. **The password is still printed in `docs/AUDIT.md` and in this file.** If it
+   is the real owner password on any deployed environment, it is public.
+2. **Rotation is unverified.** Git history was not inspected — this clone is
+   shallow (`git rev-list --count HEAD` is 1).
+
+Neither of those is fixed by editing documentation. Rotating the owner password
+on every environment where it was ever used is an operator action; the audit
+trail here should record who did it and when.
+
+`deploy/.env.production.example` no longer ships a real address for this reason:
+the template previously published `OWNER_SEED_EMAIL=flowopsaas@gmail.com`, which
+told every reader of this public repository exactly which account holds platform-
+owner privilege. It now ships blank, and `setup-vps.sh` warns when it is unset.
 
 ## Phase sequencing
 
