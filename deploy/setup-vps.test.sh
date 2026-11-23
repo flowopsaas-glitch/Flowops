@@ -73,6 +73,22 @@ else
   ok "no gmail address as the owner seed"
 fi
 
+echo "── compose must not silently re-default the owner email ──"
+# `:-` treats EMPTY as unset, so a deliberately blank OWNER_SEED_EMAIL would
+# reach the container as the default and seed a platform-owner account at an
+# address nobody chose. `-` substitutes only when the key is absent entirely.
+COMPOSE="$REPO_ROOT/docker-compose.yml"
+if grep -qE '^\s*OWNER_SEED_EMAIL: \$\{OWNER_SEED_EMAIL:-' "$COMPOSE"; then
+  bad "docker-compose.yml uses :- for OWNER_SEED_EMAIL — a blank value becomes the default and seeds a phantom owner"
+else
+  ok "compose does not re-default a blank OWNER_SEED_EMAIL"
+fi
+if grep -qE '^\s*OWNER_SEED_EMAIL: \$\{OWNER_SEED_EMAIL-' "$COMPOSE"; then
+  ok "compose passes a blank OWNER_SEED_EMAIL through as blank"
+else
+  bad "compose has no \${OWNER_SEED_EMAIL-} interpolation — a blank value would not reach the process"
+fi
+
 echo "── setup-vps.sh must not copy a non-.example file ──"
 COPIED="$(grep -oE 'cp +[^ ]*\.env[^ ]* +\.env' "$SCRIPT" | head -1 || true)"
 case "$COPIED" in
