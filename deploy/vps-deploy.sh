@@ -315,26 +315,47 @@ fi
 # same path Prisma takes. It is skipped when Postgres is not up yet: the normal
 # flow starts it later, and a check that fires on a cold host would block every
 # first deploy.
-PG_UP="$($COMPOSE ps postgres 2>/dev/null | grep -c 'Up\|running' || true)"
+# Use `exec` on the already-running container rather than `run --rm`, which
+# would stand up a second Postgres image just to ask one question. The repo
+# already forbids `compose run` anywhere that could meet the database.
+# NOTE: single-backslash alternation, expressed as grep -E. Written as
+# grep 'Up\\|running' this matched NEITHER word, so PG_UP was always 0 and the
+# check below never ran -- a guard that cannot fire, which is the same failure
+# this whole pre-flight exists to fix.
+PG_UP="$($COMPOSE ps postgres 2>/dev/null | grep -cE 'Up|running' || true)"
 if [ "${PG_UP:-0}" -gt 0 ] && [ -n "${PG_PASS:-}" ]; then
-  if ! $COMPOSE run --rm --no-deps -T \
-        -e PGPASSWORD="$PG_PASS" postgres \
+  if ! $COMPOSE exec -T -e PGPASSWORD="$PG_PASS" postgres \
         psql -h postgres -U "$PG_USER" -d "${PG_DB:-flowops}" -tAc 'select 1' >/dev/null 2>&1; then
-    die "Postgres is running but REJECTS the credentials in .env — the database was
-       initialised with a different POSTGRES_PASSWORD and a data directory is
+    # Every command printed below must be copy-pasteable. An earlier draft of
+    # this message was not, in three separate ways, and each one would have
+    # cost another failed deploy:
+    #   * `tr -d '\\\\r\\\\n'` (double backslashes) deletes the literal
+    #     characters backslash, r and n -- so the password silently lost every
+    #     'n' and 'r' in it and was then written back corrupted;
+    #   * the "prove it" command omitted PGPASSWORD, so it failed with
+    #     "no password supplied" whatever the real answer was;
+    #   * the ALTER ran inside a single-quoted shell string, so '$PGPASS' was
+    #     literal and the role's password became the seven characters $PGPASS.
+    # Prefer the shell form: read the value into a variable that the shell
+    # expands, and let psql read the statement from its own argument.
+    die "Postgres is running but REJECTS the credentials in .env -- the database was
+       initialised with a different POSTGRES_PASSWORD, and a data directory is
        never re-initialised. Nothing else in this deploy can work until they agree.
 
-       Prove it (this is the same TCP path Prisma uses):
-         docker compose exec -T postgres psql -h postgres -U ${PG_USER} -d ${PG_DB:-flowops} -c 'select 1'
+       Prove it (the same TCP path Prisma uses):
+         docker compose exec -T -e PGPASSWORD=\"\$(grep '^POSTGRES_PASSWORD=' .env | tail -1 | cut -d= -f2-)\" postgres \
+           psql -h postgres -U ${PG_USER} -d ${PG_DB:-flowops} -c 'select 1'
 
-       Fix WITHOUT losing data — set the role's password to what .env says:
-         PGPASS=\$(grep '^POSTGRES_PASSWORD=' .env | tail -1 | cut -d= -f2- | tr -d '\\r\\n')
-         docker compose exec -T postgres psql -U ${PG_USER} -d postgres \
+       Fix WITHOUT losing data -- set the role's password to what .env says.
+       Note the double quotes: single quotes would make \$PGPASS literal and
+       set the password to the string \$PGPASS.
+         PGPASS=\"\$(grep '^POSTGRES_PASSWORD=' .env | tail -1 | cut -d= -f2-)\"
+         docker compose exec -T postgres psql -U ${PG_USER} -d postgres \\
            -c \"ALTER ROLE ${PG_USER} WITH PASSWORD '\$PGPASS';\"
          unset PGPASS
 
        Do NOT run 'docker compose down -v'. That deletes postgres-data and takes
-       every tenant, shipment and invoice with it. This is a credential drift,
+       every tenant, shipment and invoice with it. This is credential drift,
        not a data problem."
   fi
   ok "Postgres accepts the credentials in .env (proven over TCP, not pg_isready)"
