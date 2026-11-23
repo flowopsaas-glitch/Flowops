@@ -183,20 +183,38 @@ RUNNER="$REPO_ROOT/deploy/item2-r2-runner.sh"
 if [ -f "$RUNNER" ]; then
   ACTUAL="$(sha256sum "$RUNNER" | cut -d' ' -f1)"
   ACTUAL_BYTES="$(wc -c <"$RUNNER" | tr -d ' ')"
-  if grep -qF "$ACTUAL" "$RUNBOOK"; then
-    ok "VPS-RUNBOOK.md records the current runner hash (${ACTUAL:0:8}…, ${ACTUAL_BYTES} bytes)"
+
+  # Read the claim off the row that MAKES it, not from "the runbook contains
+  # this hash somewhere". `grep -qF "$ACTUAL" "$RUNBOOK"` goes green if the hash
+  # appears in a changelog, an example, or a different row about something else,
+  # while the row that states the expectation is still wrong. One row, one claim.
+  RUNNER_ROW="$(grep -m1 '^| Installed runner ' "$RUNBOOK" || true)"
+  if [ -z "$RUNNER_ROW" ]; then
+    no "VPS-RUNBOOK.md has no '| Installed runner |' row — nothing states the expected hash"
   else
-    no "VPS-RUNBOOK.md hash does not match deploy/item2-r2-runner.sh"
-    printf '        recorded: %s\n' "$(grep -oE '[0-9a-f]{64}' "$RUNBOOK" | head -1)"
-    printf '        actual:   %s\n' "$ACTUAL"
-    printf '        a runbook hash that does not match invites a false all-clear\n'
+    ROW_HASH="$(printf '%s' "$RUNNER_ROW" | grep -oE '[0-9a-f]{64}' | head -1)"
+    ROW_BYTES="$(printf '%s' "$RUNNER_ROW" | grep -oE '[0-9]+ bytes on disk' | head -1 | cut -d' ' -f1)"
+    if [ "$ROW_HASH" = "$ACTUAL" ]; then
+      ok "the runbook's runner row records the current hash (${ACTUAL:0:8}…, ${ACTUAL_BYTES} bytes)"
+    else
+      no "the runbook's runner row does not match deploy/item2-r2-runner.sh"
+      printf '        row records: %s\n' "${ROW_HASH:-<none>}"
+      printf '        actual:      %s\n' "$ACTUAL"
+      printf '        a hash in prose cannot keep itself current; this row is now checked\n'
+    fi
+    if [ "$ROW_BYTES" = "$ACTUAL_BYTES" ]; then
+      ok "and the same row records the current size (${ACTUAL_BYTES} bytes)"
+    else
+      no "the runbook's runner row records ${ROW_BYTES:-<no size>} bytes; the file is ${ACTUAL_BYTES}"
+    fi
   fi
-  # The byte count drifted too, and a correct hash with the wrong size is the
-  # same lie in a quieter font.
-  if grep -qF "${ACTUAL_BYTES} bytes" "$RUNBOOK"; then
-    ok "and its recorded size (${ACTUAL_BYTES} bytes)"
+
+  # The installed binary is a different artefact from the committed one, and the
+  # runbook is the only place that says how to make them agree.
+  if grep -q 'install .*deploy/item2-r2-runner\.sh /usr/local/bin/flowops-backup-r2' "$RUNBOOK"; then
+    ok "the runbook installs the committed runner to /usr/local/bin/flowops-backup-r2"
   else
-    no "VPS-RUNBOOK.md records a different byte count for the runner"
+    no "the runbook no longer shows how to install the committed runner"
   fi
 fi
 
