@@ -496,6 +496,59 @@ d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
 run_as "$d" 404 0; OUT="$(cat "$d/out.log")"
 assert_not_contains "$OUT" "flowops-waybills" "a configured bucket never warns about the default"
 
+# ── 17e. guidance must be runnable, and must name the real service ──────────
+section "the next steps printed are runnable"
+#
+# On a real box the operator was handed `CLOUDFLARE_R2_PUBLIC_URL=https://<that
+# host>`, pasted it at a shell prompt, and bash read `<` as redirection:
+#     -bash: syntax error near unexpected token `newline'
+# A placeholder in angle brackets is not advice. If the script prints a command,
+# every character of it must be runnable as-is.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT"
+) >"$d/verbose.log" 2>&1
+GUIDE="$(cat "$d/verbose.log")"
+assert_contains "$GUIDE" "up -d api" "restarts with up -d, which reloads the environment"
+
+# The service is `api` in docker-compose.yml, not `backend`. `restart backend`
+# would have failed with "no such service", which is how this was found.
+assert_not_contains "$GUIDE" "restart backend" "does not name a service that does not exist"
+assert_not_contains "$GUIDE" "up -d backend" "does not name a service that does not exist"
+
+# `docker compose restart` reuses the container's existing environment, so it
+# cannot apply a new .env value. If the advice ever says otherwise, an operator
+# will "restart", see no change, and conclude the fix is broken.
+if printf '%s\n' "$GUIDE" | grep -qE '^\s*docker compose .*restart api\s*$'; then
+  no "advises 'restart api' to apply a .env change — that reuses the old environment"
+else
+  ok "does not advise a plain restart to apply .env changes"
+fi
+
+# Every printed placeholder is labelled as such. `<` at a prompt is a redirect.
+assert_contains "$GUIDE" "not commands" "labels the placeholders as placeholders"
+
+# And the service name in the advice must match the compose file. If the service
+# is ever renamed, this fails rather than printing a command that cannot run.
+COMPOSE="$SCRIPT_DIR/../docker-compose.yml"
+if [ -f "$COMPOSE" ]; then
+  if grep -qE '^  api:$' "$COMPOSE"; then
+    ok "docker-compose.yml still defines the 'api' service named in the advice"
+  else
+    no "the compose service is no longer named 'api' — the advice would not run"
+  fi
+else
+  no "docker-compose.yml not found — the advice cannot be verified"
+fi
+
 # ── 17d. the unset-backup-bucket warning must not misdescribe the real backup ─
 section "the backup advice matches which script actually runs"
 #

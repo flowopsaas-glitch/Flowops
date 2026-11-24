@@ -104,6 +104,8 @@ head_() {
 FAILED=0
 CHECKS=0
 WARNED=0
+NEEDS_PUBLIC_URL=0
+NEEDS_BUCKET=0
 
 # ── read .env without executing it ──────────────────────────────────────────
 #
@@ -150,6 +152,7 @@ BACKUP_BUCKET="$(env_val R2_BACKUP_BUCKET)"
 head_ "A. CLOUDFLARE_R2_PUBLIC_URL"
 
 if [ -z "$PUBLIC_URL" ]; then
+  NEEDS_PUBLIC_URL=1
   bad "CLOUDFLARE_R2_PUBLIC_URL is blank."
   bad "  POD capture, logo upload and inbox scans will return 503, and no file will be stored."
   bad "  Set it to the bucket's public origin, e.g. https://assets.example.com"
@@ -167,7 +170,8 @@ else
     http://*|https://*) ok "has a scheme" ;;
     *) bad "no http(s) scheme — browsers treat '${PUBLIC_URL}/pod/...' as a RELATIVE path.
   Prefix it: https://${PUBLIC_URL}"
-       URL_SHAPE_OK=0 ;;
+       URL_SHAPE_OK=0
+       NEEDS_PUBLIC_URL=1 ;;
   esac
 
   case "$PUBLIC_URL" in
@@ -333,11 +337,35 @@ head_ "E. bucket the application will read from"
 # operator who created 'flowops-pods' and left the variable unset gets a green
 # run and discovers the truth at the first POD capture.
 if [ -z "$BUCKET" ]; then
+  NEEDS_BUCKET=1
   bad "CLOUDFLARE_R2_BUCKET_NAME is blank, so the application will use its built-in
   default 'flowops-waybills' — NOT necessarily the bucket you created. Files would
   be written to one bucket while you were verifying another, and every section
   above would still pass. Set it explicitly:
     CLOUDFLARE_R2_BUCKET_NAME=<the bucket you created>"
+fi
+
+# ── what to do about it ─────────────────────────────────────────────────────
+#
+# Printed only when a failure has a concrete next step, because the alternative
+# is what happened on a real box: the operator was handed a URL containing the
+# literal text `<that host>`, pasted it at a shell prompt, and bash treated `<` as
+# redirection. Advice that is not a runnable command is not advice.
+if [ "$NEEDS_PUBLIC_URL" -eq 1 ] || [ "$NEEDS_BUCKET" -eq 1 ]; then
+  printf '\n%sGetting these two values%s\n' "$C_WARN" "$C_OFF"
+  printf '  Cloudflare dashboard -> R2 -> your bucket -> Settings -> Public access.\n'
+  printf '  Enable the r2.dev subdomain (fast, rate-limited) or connect a custom domain\n'
+  printf '  (production). The host it gives you is the ONLY thing that goes in the URL.\n\n'
+  printf '  Add to %s (values shown are placeholders, not commands):\n' "$ENV_FILE"
+  printf '    CLOUDFLARE_R2_PUBLIC_URL=https://pub-EXAMPLE.r2.dev\n'
+  printf '    CLOUDFLARE_R2_BUCKET_NAME=%s\n\n' "${BUCKET:-<the bucket you created>}"
+  printf '  Then restart the service so the new values reach the container\n'
+  printf '  (a plain restart REUSES the old environment and changes nothing):\n'
+  printf '    docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d api\n\n'
+  printf '  Confirm they arrived, then re-run this script:\n'
+  printf '    docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T api \\\n'
+  printf '      printenv CLOUDFLARE_R2_PUBLIC_URL CLOUDFLARE_R2_BUCKET_NAME\n'
+  printf '    ./deploy/verify-r2.sh\n'
 fi
 
 # ── verdict ─────────────────────────────────────────────────────────────────
