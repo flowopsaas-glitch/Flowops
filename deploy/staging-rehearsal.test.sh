@@ -1156,9 +1156,25 @@ assert_not_contains "$CALLS" "up -d postgres" "nothing ran"
 section "backup destination names"
 D="$(new_sandbox r2-example)"
 run_driver "$D" --yes --to 1.1
-assert_eq "$RC" "0" "R2 configured the way .env.production.example ships it passes preflight"
+assert_eq "$RC" "3" "backups pointed at the uploads bucket FAIL preflight, it is not a note"
 assert_not_contains "$OUT" "no off-box backup destination" "CLOUDFLARE_R2_BUCKET_NAME is recognised as the bucket"
-assert_contains "$OUT" "set R2_BACKUP_BUCKET" "sharing the uploads bucket for backups is called out"
+assert_contains "$OUT" "Set R2_BACKUP_BUCKET" "the fix is named"
+assert_contains "$OUT" "same bucket" "the reason is given, not just the rule"
+assert_not_contains "$CALLS" "up -d postgres" "nothing ran"
+
+# The colocation is a blast-radius problem, not a naming one: one leaked upload
+# token reaching both the POD signatures and the dumps of their index. So the
+# check must compare the RESOLVED bucket against whatever this deployment
+# actually uses for assets — NOT against a hardcoded 'flowops-waybills'. A tenant
+# who renamed their bucket to `acme-assets` has exactly the same problem, and a
+# name-matching check would wave it through.
+D="$(new_sandbox r2-same-bucket-renamed)"
+sed -i 's/^CLOUDFLARE_R2_BUCKET_NAME=.*/CLOUDFLARE_R2_BUCKET_NAME=acme-assets/' "$D/repo/.env"
+sed -i '/^R2_BACKUP_BUCKET=/d' "$D/repo/.env"
+run_driver "$D" --yes --to 1.1
+assert_eq "$RC" "3" "an unset R2_BACKUP_BUCKET no longer inherits the assets bucket, whatever it is called"
+assert_contains "$OUT" "acme-assets" "the offending bucket is named, so the operator can see which one"
+assert_contains "$OUT" "Set R2_BACKUP_BUCKET" "the operator is told what to set"
 
 D="$(new_sandbox rclone-only)"
 run_driver "$D" --yes --to 1.1

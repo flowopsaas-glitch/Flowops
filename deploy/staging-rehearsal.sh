@@ -533,10 +533,27 @@ preflight() {
       if [ -z "$r2acct" ]; then
         problems+=("CLOUDFLARE_ACCOUNT_ID is blank — the aws transport cannot address R2 without it (backup-to-r2.sh step 1.7)")
       fi
-      case "$(env_val CLOUDFLARE_R2_BUCKET_NAME)" in
-        flowops-waybills|*waybill*)
-          info "backups will use bucket '${r2b}' — set R2_BACKUP_BUCKET to separate backups from waybill uploads" ;;
-      esac
+      # Colocating backups with the assets is a FAILURE, not a note.
+      #
+      # It was an `info` until now, so a host configured exactly the way
+      # .env.production.example documented shipped with its database dumps in the
+      # same bucket as its POD signatures, reachable with the same token. One
+      # leaked upload credential then deletes the customer documents and the
+      # backups of their index. An off-box backup sharing a blast radius with the
+      # thing it protects is not an off-box backup — and a warning printed above
+      # a passing verdict is a warning nobody acts on.
+      #
+      # `backup-to-r2.sh` now refuses this too, but the failure belongs in
+      # preflight: it costs 45 minutes to discover at step 1.7.
+      local app_bucket
+      app_bucket="$(env_val CLOUDFLARE_R2_BUCKET_NAME)"
+      if [ -n "$app_bucket" ] && [ "$r2b" = "$app_bucket" ]; then
+        problems+=(
+          "backups would be written into '${r2b}', the same bucket as the application's file " +
+          "storage, so one compromised upload token reaches the POD signatures AND the backups " +
+          "of their index. Set R2_BACKUP_BUCKET to a separate bucket."
+        )
+      fi
     elif command -v rclone >/dev/null 2>&1 && rclone listremotes 2>/dev/null | grep -q .; then
       dest_declared=true
       info "no R2 credentials in .env; using the rclone remote already configured on this host"

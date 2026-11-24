@@ -407,4 +407,25 @@ The current implementation maps all inbound WhatsApp messages to the first activ
 Amounts are stored in ZAR (Rand). Paystack expects amounts in **kobo/cents** (multiply by 100 before sending to Paystack). The service handles this automatically.
 
 ### File storage
-All files (waybill scans, POD signatures/photos, company logos) are stored in Cloudflare R2. The backend uploads via the S3-compatible API and returns either a public URL (for public-access buckets) or a time-limited pre-signed URL.
+All files (waybill scans, POD signatures/photos, company logos, email attachments) are stored in Cloudflare R2, uploaded via the S3-compatible API, and served from a **public bucket base URL**.
+
+> **There is no pre-signed-URL path in the backend today.** `StorageService.getSignedDownloadUrl` exists but nothing calls it, so a private bucket is not a supported configuration: POD, logo and inbox uploads all need a permanent address. An earlier version of this page described a choice between public and pre-signed URLs; that choice was never implemented. If private buckets are wanted, the signed URL must be generated **at read time** — a stored signed URL expires, which is the same class of broken-link bug as storing a bare object key.
+
+`CLOUDFLARE_R2_PUBLIC_URL` is therefore **required** for POD capture, logo upload and inbox scans — but not for booting. Without it those three paths return `503` naming the variable, rather than writing a row whose `*Url` column holds a bucket-relative key that nothing can resolve.
+
+Object keys are namespaced by tenant:
+
+| prefix | contents |
+|---|---|
+| `pod/signatures/{companyId}/{waybillId}.png` | proof-of-delivery signature |
+| `pod/photos/{companyId}/{waybillId}-{uuid}.{ext}` | delivery photo |
+| `waybills/inbox/{companyId}/{uuid}.{ext}` | scanned waybill |
+| `logos/{companyId}/{uuid}.{ext}` | company logo |
+| `email-attachments/{companyId}/{itemId}/{timestamp}-{name}` | email attachment |
+
+These are key prefixes, not R2 directories — R2 has no directories, and creating folders in the dashboard does nothing.
+
+The value of `CLOUDFLARE_R2_PUBLIC_URL` must **not** include the bucket name. A custom domain maps to one bucket at its root, so `https://assets.example.com` is correct and `https://assets.example.com/flowops-waybills` produces a 404 on every file.
+
+#### Backups go in a different bucket
+`./deploy/backup-to-r2.sh` refuses to run if `R2_BACKUP_BUCKET` resolves to the application's bucket. Sharing it means one compromised upload token can reach both the customer documents and the backups of their index, which defeats the point of an off-box backup. Both the script and the staging rehearsal's preflight treat this as an error, not a warning.
