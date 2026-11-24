@@ -172,7 +172,7 @@ export default function OwnerOkrs() {
   // Stable identity (memoised on the OKR snapshot) so the status-count memo
   // keyed on objectives does not recompute on every render.
   const objectives = useMemo(() => data?.objectives ?? [], [data]);
-  const overall = data?.summary.overallProgress ?? 0;
+  const overall = data?.summary?.overallProgress ?? 0;
 
   const draftFor = (id: string) => krDraft[id] ?? { title: "", unit: "NUMBER" as Unit, targetValue: "", startValue: "" };
 

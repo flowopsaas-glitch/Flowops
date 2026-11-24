@@ -308,7 +308,7 @@ export default function TenantCommercialPanel({ tenantId }: { tenantId: string }
         <div className="flex items-center gap-2 text-sm font-black text-cyan-100">
           <MessageSquare className="h-4 w-4" /> Commercial notes
           <span className="text-[11px] font-bold text-white/40">
-            {summary?.counts.notes ?? 0} on file
+            {summary?.counts?.notes ?? 0} on file
           </span>
         </div>
 
@@ -420,7 +420,7 @@ export default function TenantCommercialPanel({ tenantId }: { tenantId: string }
             {payloadSummary(summary?.latestQuote, ['fromAddress', 'toAddress'])}
           </div>
           <div className="mt-1 text-[11px] text-white/35">
-            {summary?.counts.quotes ?? 0} raised
+            {summary?.counts?.quotes ?? 0} raised
             {summary?.latestQuote &&
             typeof summary.latestQuote === 'object' &&
             'price' in (summary.latestQuote as object)
@@ -437,7 +437,7 @@ export default function TenantCommercialPanel({ tenantId }: { tenantId: string }
             {payloadSummary(summary?.latestInvoice, ['invoiceNumber', 'clientName'])}
           </div>
           <div className="mt-1 text-[11px] text-white/35">
-            {summary?.counts.invoices ?? 0} raised
+            {summary?.counts?.invoices ?? 0} raised
             {summary?.latestInvoice &&
             typeof summary.latestInvoice === 'object' &&
             'total' in (summary.latestInvoice as object)

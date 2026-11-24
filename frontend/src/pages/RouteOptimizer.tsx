@@ -292,7 +292,7 @@ export default function RouteOptimizer() {
               {collections.map((c) => {
                 const coordinates = getMapCoordinates(c.pickupLat, c.pickupLng);
                 const on = selected.has(c.id);
-                const seq = route?.stops.find((stop) => stop.id === c.id)?.seq;
+                const seq = route?.stops?.find((stop) => stop.id === c.id)?.seq;
                 return (
                   <button
                     key={c.id}

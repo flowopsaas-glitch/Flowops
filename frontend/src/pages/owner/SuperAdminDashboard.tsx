@@ -296,7 +296,7 @@ export default function SuperAdminDashboard() {
   // Net Revenue Retention — computed from MRR movement snapshot diff.
   // NRR = (beginning MRR + expansion - contraction - churn) / beginning MRR * 100
   const nrr = useMemo(() => {
-    if (!mrr?.movement.hasComparison || !mrr.movement.previous) return null;
+    if (!mrr?.movement?.hasComparison || !mrr.movement.previous) return null;
     const { previous, expansion, contraction, churn } = mrr.movement;
     return Math.round(((previous + expansion - contraction - churn) / previous) * 100);
   }, [mrr]);

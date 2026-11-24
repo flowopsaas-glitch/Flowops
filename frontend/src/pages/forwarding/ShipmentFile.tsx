@@ -396,7 +396,7 @@ function CustomsDocs({ fileId, cargo, onChange }: { fileId: string; cargo: fwd.C
           <div className="space-y-1.5">
             {cargo.map((c) => {
                   const e = edits[c.id] || {};
-                  const line = est?.lines.find((l) => l.cargoId === c.id);
+                  const line = est?.lines?.find((l) => l.cargoId === c.id);
               return (
                 <div key={c.id} className="flex items-center gap-2 rounded-xl border border-white/6 bg-black/20 px-3 py-2 flex-wrap text-sm">
                   <span className="text-white/75 flex-1 min-w-[120px] truncate">{c.description}{c.hsCode ? ` · HS ${c.hsCode}` : ""}</span>
@@ -571,7 +571,7 @@ function DemurragePanel({ fileId, containers }: { fileId: string; containers: fw
     finally { setBusy(null); }
   };
 
-  const lineFor = (cid: string) => dem?.lines.find((l) => l.containerId === cid);
+  const lineFor = (cid: string) => dem?.lines?.find((l) => l.containerId === cid);
 
   return (
     <Section title="Demurrage & detention" icon={Timer}>

@@ -152,7 +152,7 @@ export default function SlotApplicationDrawer({ id, canWrite, canSign, corridors
           <div className="mt-5 flex flex-wrap gap-2" aria-label="Actions">
             {actions.includes("submit") && (
               <button className={btnPrimary} disabled={!!busy || (readiness != null && readiness.blockers.length > 0)}
-                title={readiness?.blockers.length ? "Resolve the blockers below first" : undefined}
+                title={readiness?.blockers?.length ? "Resolve the blockers below first" : undefined}
                 onClick={() => act("submit", () => submitSlotApplication(app.id), "Application submitted")}>Submit application</button>
             )}
             {actions.includes("assess") && <button className={btnNeutral} disabled={!!busy} onClick={() => act("assess", () => assessSlotApplication(app.id), "Assessment started")}>Start assessment</button>}

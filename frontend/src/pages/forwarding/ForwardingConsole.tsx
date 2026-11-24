@@ -99,13 +99,13 @@ export default function ForwardingConsole() {
   // Prefer the server roll-up (covers all files + customs/demurrage/disbursement
   // exposure); fall back to what we can derive from the loaded list.
   const ovKpis = useMemo(() => ({
-    openFiles: overview?.kpis.openFiles ?? kpis.open,
-    arriving7d: overview?.kpis.arriving7d ?? kpis.arriving,
-    atRisk: overview?.kpis.atRisk ?? kpis.atRisk,
-    customsPending: overview?.kpis.customsPending ?? 0,
-    demurrageExposure: overview?.kpis.demurrageExposure ?? 0,
-    demurrageAccruingCount: overview?.kpis.demurrageAccruingCount ?? 0,
-    disbursementOutstanding: overview?.kpis.disbursementOutstanding ?? 0,
+    openFiles: overview?.kpis?.openFiles ?? kpis.open,
+    arriving7d: overview?.kpis?.arriving7d ?? kpis.arriving,
+    atRisk: overview?.kpis?.atRisk ?? kpis.atRisk,
+    customsPending: overview?.kpis?.customsPending ?? 0,
+    demurrageExposure: overview?.kpis?.demurrageExposure ?? 0,
+    demurrageAccruingCount: overview?.kpis?.demurrageAccruingCount ?? 0,
+    disbursementOutstanding: overview?.kpis?.disbursementOutstanding ?? 0,
   }), [overview, kpis]);
 
   const submitNew = async () => {

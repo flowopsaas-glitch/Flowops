@@ -100,7 +100,7 @@ export default function ChangeRequestModal({
   }
 
   const canSubmit = ready && !!preview && !previewing && !previewError && !submitting;
-  const hours = preview?.notice.hoursBeforeDeparture;
+  const hours = preview?.notice?.hoursBeforeDeparture;
 
   return (
     <Modal title="Cancel / reschedule a train (Annexure 20a · 20b)" onClose={onClose} wide>
