@@ -160,14 +160,100 @@ else
   CHECKS=$((CHECKS + 1))
   ok "set to ${PUBLIC_URL}"
 
-  # Track whether the value is usable as a URL at all. A scheme-less value is
+  # ── an instruction was saved as the value ─────────────────────────────────
+  #
+  # This happened for real, twice. A placeholder was written into .env verbatim:
+  #
+  #     CLOUDFLARE_R2_PUBLIC_URL=https://<that host>
+  #     CLOUDFLARE_R2_PUBLIC_URL=https://<paste the host you just copied>
+  #
+  # Both times the run continued past it: the first `<` is a shell redirect if
+  # pasted at a prompt, and for the second curl reported `exit 3` — "URL
+  # malformed" — which reads like a network problem and sends the operator
+  # looking at DNS, firewalls and Cloudflare settings for a value that was never
+  # a hostname. It is its own failure, with its own explanation, so it gets its
+  # own test.
+  #
+  # Anything that cannot appear in a DNS name means the same thing: a note was
+  # saved instead of a value. Space, angle bracket, or the words that only ever
+  # appear in instructions.
+  URL_SHAPE_OK=1
+  PLACEHOLDER=0
+  PUBLIC_URL_LC="$(printf '%s' "$PUBLIC_URL" | tr '[:upper:]' '[:lower:]')"
+  case "$PUBLIC_URL" in
+    *"<"*|*">"*)  PLACEHOLDER=1 ;;
+    *" "*|*"\t"*) PLACEHOLDER=1 ;;
+    *paste*|*PASTE*|*your*host*|*YOUR*HOST*) PLACEHOLDER=1 ;;
+    # example.com / .test / .invalid are RESERVED (RFC 2606, RFC 6761): they can
+    # never be a real bucket host, so a value using one is a template that was
+    # copied. Enumerating cases does not work — `pub-EXAMPLE.r2.dev` slipped a
+    # lowercase-only pattern — so the value is lowercased once, above, and these
+    # patterns are lowercase.
+    # `example` anywhere, plus the reserved TLDs. This is a deliberate
+    # heuristic, not a rule: R2's own hosts are `pub-<hex>.r2.dev`, so a real
+    # bucket host containing the word "example" is close to impossible, and the
+    # cost of being wrong is one confusing message against a silent `curl exit 3`
+    # that sends the operator hunting DNS for an hour. The message says so, and
+    # invites them to tell me if it fires on a real host.
+    *) case "$PUBLIC_URL_LC" in
+         *example*|*.test|*.invalid) PLACEHOLDER=1 ;;
+       esac ;;
+    *"..."*|*"…"*) PLACEHOLDER=1 ;;
+  esac
+  # ── the S3 API endpoint, pasted as the public URL ────────────────────────
+  #
+  # `https://<account>.r2.cloudflarestorage.com/<bucket>` is the endpoint the
+  # application uses to WRITE, built by storage.service.ts:88 from
+  # CLOUDFLARE_ACCOUNT_ID. It is not a web host: it answers every request
+  # without a SigV4 signature with 401 Unauthorized. Putting it here was the
+  # original 401 in this deployment, and it is the single most likely wrong value
+  # because it is the one the dashboard shows you when you create a bucket.
+  #
+  # Named as its own defect: the generic 401 text in section B explains what a
+  # 401 means, but not that this particular host is structurally the wrong one.
+  case "$PUBLIC_URL_LC" in
+    *cloudflarestorage.com*)
+      bad "this is the S3 API endpoint, not a public bucket host.
+  '${PUBLIC_URL}' is the address the application uses to WRITE objects, and it
+  demands an AWS SigV4 signature on every request — so it answers 401 to a
+  browser, to curl, and to a customer clicking a POD link. It can never serve a
+  signature image.
+  It is built automatically from CLOUDFLARE_ACCOUNT_ID; you do not set it by hand.
+  Your browser-facing URL needs Public access turned on for the bucket:
+    Cloudflare -> R2 -> ${BUCKET:-<your bucket>} -> Settings -> Public access
+    -> enable the r2.dev subdomain, or connect a custom domain.
+  That gives you a host like https://pub-1a2b3c4d5e6f.r2.dev — no bucket name,
+  no account id in it. Use THAT."
+      URL_SHAPE_OK=0
+      NEEDS_PUBLIC_URL=1
+      PLACEHOLDER=1
+      S3_ENDPOINT=1
+      ;;
+  esac
+
+  if [ "$PLACEHOLDER" -eq 1 ] && [ "${S3_ENDPOINT:-0}" -eq 0 ]; then
+    bad "this is an INSTRUCTION, not a URL: '${PUBLIC_URL}'
+  It still contains placeholder text, so it was copied as-is instead of being
+  replaced with your bucket's actual host. Nothing will ever resolve it.
+  curl calls this 'exit 3 — URL malformed', which looks like a network fault but
+  is not: there is no host here to look up.
+  Replace the WHOLE value with the host from
+  Cloudflare -> R2 -> your bucket -> Settings -> Public access.
+  It looks like: https://pub-1a2b3c4d5e6f.r2.dev   (or your custom domain).
+  (If that IS your real host, this check is firing on the word 'example' and is
+  a false positive — say so and it gets fixed; it is a heuristic, not a rule.)"
+    URL_SHAPE_OK=0
+    NEEDS_PUBLIC_URL=1
+  fi
+
+  # Track whether the value is usable as a URL at all (initialised above, before
+  # the placeholder test, so that test can clear it). A scheme-less value is
   # reported ONCE, here. Reachability below is skipped rather than run against a
   # value that is not a URL, because curl would then fail for its own reason and
   # report a second, unrelated failure — two failures for one defect, and the
   # second one is noise that hides the first.
-  URL_SHAPE_OK=1
   case "$PUBLIC_URL" in
-    http://*|https://*) ok "has a scheme" ;;
+    http://*|https://*) [ "$PLACEHOLDER" -eq 1 ] || ok "has a scheme" ;;
     *) bad "no http(s) scheme — browsers treat '${PUBLIC_URL}/pod/...' as a RELATIVE path.
   Prefix it: https://${PUBLIC_URL}"
        URL_SHAPE_OK=0
@@ -189,7 +275,10 @@ else
   # names, so a real bucket is already lowercase and the risk is a hand-typed URL
   # segment — but a check that depends on an unstated rule is a check that lies
   # the first time the rule is broken.
-  if [ -n "$BUCKET" ]; then
+  # Skipped for the S3 endpoint: `/<bucket>` is part of how that host addresses a
+  # bucket, so reporting it as "bucket name in the URL" is a consequence of the
+  # one real defect, not a second one. One cause, one message.
+  if [ -n "$BUCKET" ] && [ "${S3_ENDPOINT:-0}" -eq 0 ]; then
     PUBLIC_LC="$(printf '%s' "$PUBLIC_URL" | tr '[:upper:]' '[:lower:]')"
     BUCKET_LC="$(printf '%s' "$BUCKET" | tr '[:upper:]' '[:lower:]')"
     case "$PUBLIC_LC" in
