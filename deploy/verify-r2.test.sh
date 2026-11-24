@@ -39,6 +39,11 @@ new_case() {
   mkdir -p "$d/bin"
   cat >"$d/bin/curl" <<'STUB'
 #!/usr/bin/env bash
+# Record the arguments so a test can assert on the URL actually probed. Without
+# this the stub ignores its input entirely, which makes a mangled URL — a value
+# carrying a stray carriage return, say — completely unobservable: the status it
+# emits is scripted, so nothing downstream can notice.
+printf '%s\n' "$*" >>"${STUB_ARGS_LOG:-/dev/null}"
 # Emit the scripted status code, or fail transport the way curl does.
 if [ -n "${STUB_RC:-}" ] && [ "${STUB_RC}" != "0" ]; then
   exit "${STUB_RC}"
@@ -75,6 +80,19 @@ run() { # dir, extra env as KEY=VAL ...
   return $?
 }
 
+# Per-case stub control.
+#
+# `run_as "$d" 404 3` assigns a PLAIN shell variable, and that assignment
+# persists for the rest of the file. A later case expecting a clean run then
+# inherits rc 3 and reports "could not reach" — which is exactly how three
+# assertions failed while looking like a defect in the script under test. Going
+# through a subshell means the override cannot leak: each call starts clean.
+run_as() { # dir, stub_code, stub_rc, extra env as KEY=VAL ...
+  local d="$1" code="$2" rc="$3"; shift 3
+  ( export STUB_CODE="$code" STUB_RC="$rc"; run "$d" "$@" )
+  return $?
+}
+
 GOOD_ENV=(
   "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com"
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills"
@@ -88,7 +106,7 @@ GOOD_ENV=(
 section "A correctly configured host passes"
 
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
-STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 0 ] && ok "exits 0" || no "expected 0, got $RC: $OUT"
 assert_not_contains "$OUT" "FAIL" "no failures reported"
 
@@ -96,14 +114,14 @@ assert_not_contains "$OUT" "FAIL" "no failures reported"
 section "404 for a missing key is success, not failure"
 
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
-STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 0 ] && ok "a 404 passes" || no "404 was treated as failure: $OUT"
 
 # ── 3. 403 means public access is off ───────────────────────────────────────
 section "403 means the bucket is not public"
 
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
-STUB_CODE=403; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 403 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "not public" "names public access as the cause"
 assert_contains "$OUT" "Public access" "points at the dashboard toggle"
@@ -112,7 +130,7 @@ assert_contains "$OUT" "Public access" "points at the dashboard toggle"
 section "401 means you are not talking to the public bucket host"
 
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
-STUB_CODE=401; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 401 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "CREDENTIALS" "says something is demanding credentials"
 assert_contains "$OUT" "cloudflarestorage" "names the S3 endpoint as the likely mistake"
@@ -123,7 +141,7 @@ assert_not_contains "$OUT" "not public" "does NOT misdiagnose 401 as a public-ac
 section "200 for a nonexistent key means something else is answering"
 
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
-STUB_CODE=200; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 200 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "must not exist" "explains why 200 is wrong here"
 
@@ -131,7 +149,7 @@ assert_contains "$OUT" "must not exist" "explains why 200 is wrong here"
 section "a host that does not resolve is named as a DNS fault"
 
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
-STUB_RC=6; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 6; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "DNS" "identifies DNS"
 assert_contains "$OUT" "does not resolve" "says it plainly"
@@ -140,7 +158,7 @@ assert_contains "$OUT" "does not resolve" "says it plainly"
 section "a TLS failure is named, not reported as a bad status"
 
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
-STUB_RC=35; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 35; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "TLS" "identifies TLS"
 
@@ -155,7 +173,7 @@ write_env "$d" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-backups"
-STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "includes the bucket name" "names the mistake"
 assert_contains "$OUT" "404 on every file" "says what it costs"
@@ -169,7 +187,7 @@ write_env "$d" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-backups"
-STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "the trailing-slash variant is caught too" || no "expected 1, got $RC"
 
 # The same mistake typed in a different case. R2 requires lowercase bucket names,
@@ -184,7 +202,7 @@ write_env "$d" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-backups"
-STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "the differently-cased variant is caught too" || no "expected 1, got $RC — a case-sensitive check passes the defect"
 assert_contains "$OUT" "includes the bucket name" "does not claim 'correct' for a case variant"
 
@@ -199,7 +217,7 @@ write_env "$d" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-backups"
-STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "no http(s) scheme" "names the missing scheme"
 
@@ -213,7 +231,7 @@ d="$(new_case)"; write_env "$d" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-waybills"
-STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "both 'flowops-waybills'" "names both variables"
 
@@ -225,7 +243,7 @@ d="$(new_case)"; write_env "$d" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
   "R2_BACKUP_BUCKET=flowops-backups"
-STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1 — reads would pass, uploads would not" || no "expected 1, got $RC"
 assert_contains "$OUT" "CLOUDFLARE_R2_ACCESS_KEY_ID" "names the missing credential"
 
@@ -239,7 +257,7 @@ d="$(new_case)"; write_env "$d" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-backups"
-STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "is blank" "says the variable is blank"
 assert_contains "$OUT" "503" "predicts the runtime behaviour"
@@ -254,7 +272,6 @@ d="$(new_case)"; write_env "$d" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-backups"
-STUB_CODE=404
 out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
 RC=$?
 [ "$RC" -eq 0 ] && ok "still passes (r2.dev is usable for proving wiring)" || no "expected 0, got $RC"
@@ -297,7 +314,6 @@ RC=$?
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
 mkdir -p "$d/alt"; cp "$d/.env" "$d/alt/custom.env"
 printf 'CLOUDFLARE_R2_PUBLIC_URL=https://this-file-was-not-read.example\n' >"$d/.env"
-STUB_CODE=404
 (
   cd "$d" || exit 1
   export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
@@ -334,7 +350,7 @@ write_env "$d" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-backups"
-STUB_RC=3; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+run_as "$d" 404 3; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
 assert_contains "$OUT" "no http(s) scheme" "names the real defect"
 assert_not_contains "$OUT" "curl exit" "does not add a second, derived failure"
@@ -346,6 +362,70 @@ assert_not_contains "$OUT" "curl exit" "does not add a second, derived failure"
   bash "$SCRIPT"
 ) >"$d/verbose.log" 2>&1
 assert_contains "$(cat "$d/verbose.log")" "SKIP" "skips the probe instead of probing a non-URL"
+
+# ── 17a. read .env the way the application reads it ─────────────────────────
+section "reads the same .env shapes the application accepts"
+#
+# The verifier must not report failures the application does not have. `dotenv`
+# strips a leading `export ` and tolerates CRLF; a reader that does not would
+# call a correctly-set variable BLANK. Confirmed against the real dotenv:
+#   dotenv.parse('export FOO=bar') -> { FOO: 'bar' }
+d="$(new_case)"
+printf 'export CLOUDFLARE_R2_PUBLIC_URL="https://assets.example.com"\n' >"$d/.env"
+printf '%s\n' \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups" >>"$d/.env"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 0 ] && ok "'export KEY=value' is read, not reported blank" \
+  || no "'export KEY=value' was misread (exit $RC): $OUT"
+
+# A CRLF .env is what a Windows-edited file looks like.
+d="$(new_case)"
+printf 'CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com\r\nCLOUDFLARE_R2_BUCKET_NAME=flowops-waybills\r\nCLOUDFLARE_ACCOUNT_ID=acct123\r\nCLOUDFLARE_R2_ACCESS_KEY_ID=ak\r\nCLOUDFLARE_R2_SECRET_ACCESS_KEY=sk\r\nR2_BACKUP_BUCKET=flowops-backups\r\n' >"$d/.env"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 0 ] && ok "a CRLF .env reads cleanly" || no "CRLF .env broke (exit $RC): $OUT"
+# ... and the \r must not reach the URL. Assert on the arguments the stub
+# received: without that a trailing carriage return is invisible, because the
+# stub emits its scripted status regardless of what the URL looks like. Real curl
+# would fail on it; the stub would not, so the stub has to be asked.
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 STUB_ARGS_LOG="$d/args.log"
+  : >"$d/args.log"
+  bash "$SCRIPT" --quiet
+) >/dev/null 2>&1
+if grep -q $'\r' "$d/args.log" 2>/dev/null; then
+  no "a carriage return leaked into the probe URL"
+else
+  ok "no carriage return in the probe URL"
+fi
+
+# A secret may contain '=' of its own (base64 padding). `cut -d= -f2-` kept these,
+# but a naive regex that split on '=' would silently truncate the secret — and a
+# truncated secret still looks "set" to every presence check.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=c2VjcmV0==\r" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 0 ] && ok "a secret containing '=' is not truncated" \
+  || no "secret with '=' was mishandled (exit $RC): $OUT"
+# A presence check only proves "non-empty". What it must NOT do is echo the
+# secret: this output goes into terminals, CI logs and bug reports.
+assert_not_contains "$OUT" "c2VjcmV0==" "the secret value is never printed"
+#
+# Note deliberately NOT tested: that the reader keeps the full secret. The script
+# never displays it, so there is no observable behaviour to assert on from
+# outside — and inventing one (a helper that sources the script) would test the
+# helper, not the script. The read uses the key-prefix strip in `env_val`, which
+# is commented where it matters. A test that cannot fail is worse than none.
 
 # ── 17b. no dependency on `seq` ─────────────────────────────────────────────
 section "renders headings without a GNU seq on the host"
@@ -395,7 +475,6 @@ write_env "$d" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-backups"
-STUB_CODE=404
 (
   cd "$d" || exit 1
   export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0

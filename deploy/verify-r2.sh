@@ -110,10 +110,26 @@ WARNED=0
 # `source .env` would run whatever is in the file and would let a value with a
 # space or a backtick alter this script's behaviour. Values are read literally,
 # same helper the staging rehearsal uses.
+#
+# It must agree with how the APPLICATION reads the same file, or the verifier
+# reports failures the app does not have. Two differences were found by testing
+# against real .env shapes:
+#
+#   `export KEY=value` — dotenv strips the `export ` prefix and reads the value;
+#   a reader that does not would call a correctly-set variable BLANK. Nothing
+#   stops an operator from writing it, and it is a common habit.
+#
+#   CRLF line endings — a .env edited on Windows; the `tr` below removes the CR
+#   so the value does not end in a stray \r that breaks URL comparison.
+#
+# The key prefix is stripped with `sed` rather than `cut -d= -f2-` so a value
+# containing `=` of its own (base64, a signed token) survives intact.
 env_val() {
   [ -f "$ENV_FILE" ] || return 0
-  grep -F "$1=" "$ENV_FILE" 2>/dev/null | grep -E "^$1=" | tail -1 | cut -d= -f2- \
-    | tr -d '\r\n' | sed "s/^['\"]//; s/['\"]$//" || true
+  grep -E "^[[:space:]]*(export[[:space:]]+)?$1=" "$ENV_FILE" 2>/dev/null | tail -1 \
+    | sed -E "s/^[[:space:]]*(export[[:space:]]+)?$1=//" \
+    | tr -d '\r' \
+    | sed "s/^['\"]//; s/['\"]$//" || true
 }
 
 if [ ! -f "$ENV_FILE" ]; then
