@@ -1568,3 +1568,67 @@ describe('the hourly escalation sweep', () => {
     await expect(sweep(svc, prisma, bypass)).resolves.toBeUndefined();
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// disputeReason guard
+// ═══════════════════════════════════════════════════════════════════════════════
+/**
+ * A strictNullChecks pass reports `dto.disputeReason` as possibly undefined at
+ * all three places `reviewDeviation` calls `.trim()` on it — the updateMany
+ * payload, the outbox event and the audit record.
+ *
+ * That is a FALSE POSITIVE. `disputeReason` is `@IsOptional()` on the DTO, so
+ * the compiler is right that it may be absent; it is wrong that it reaches those
+ * lines, because the branch rejects a missing or whitespace-only value with a
+ * 400 first. The narrowing is lost only because the value is read inside an
+ * awaited callback that TypeScript cannot prove runs after the check.
+ *
+ * Pinned here rather than "fixed" in the service, because the fix people reach
+ * for is worse than the symptom: `dto.disputeReason?.trim()` would write
+ * `undefined` into a nullable column, and a `!` assertion would silence the
+ * compiler without adding one runtime guarantee. A test is the honest form of
+ * that assertion — it holds the guard where it is, so a refactor cannot move the
+ * check below the first `.trim()` without going red here.
+ */
+describe('reviewDeviation — the disputeReason guard', () => {
+  /** An issued report with one LOGGED deviation, the only state reviewDeviation accepts. */
+  const seed = async () => {
+    const h = makeService();
+    const rep = h.seedReport({ status: 'DRAFT' });
+    const dev = await h.svc.logDeviation('A', rep.id, { trainSlotRef: 'NS-1', reason: 'late' }, MANAGER);
+    await h.svc.issueReport('A', rep.id, MANAGER);
+    return { h, rep, dev };
+  };
+
+  it('refuses a MISSING reason with a 400, not a TypeError', async () => {
+    const { h, rep, dev } = await seed();
+    await expect(
+      h.svc.reviewDeviation('A', rep.id, dev.id, { agree: false }, MANAGER),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('refuses a WHITESPACE-ONLY reason — spaces are not a justification', async () => {
+    const { h, rep, dev } = await seed();
+    await expect(
+      h.svc.reviewDeviation('A', rep.id, dev.id, { agree: false, disputeReason: '   ' }, MANAGER),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('leaves the item LOGGED — the rejection happens before any write', async () => {
+    const { h, rep, dev } = await seed();
+    await h.svc.reviewDeviation('A', rep.id, dev.id, { agree: false }, MANAGER).catch(() => undefined);
+
+    const after = await h.svc.getReport('A', rep.id);
+    const item = (after.deviations ?? []).find((d: any) => d.id === dev.id);
+    expect(item?.status).toBe(DeviationStatus.LOGGED);
+  });
+
+  it('still flags the item OPEN when a real reason IS supplied', async () => {
+    const { h, rep, dev } = await seed();
+    const row = await h.svc.reviewDeviation(
+      'A', rep.id, dev.id, { agree: false, disputeReason: 'IM fault at City Deep' }, MANAGER,
+    );
+    expect(row.disputeReason).toBe('IM fault at City Deep');
+    expect(row.status).toBe(DeviationStatus.OPEN);
+  });
+});
