@@ -51,7 +51,10 @@ class FakeTable {
     return { ...row };
   });
   update = jest.fn(async ({ where, data }: any) => {
+    // A miss means the test updated a row it never created. `Object.assign(
+    // undefined, data)` says nothing; this names the row.
     const r = this.rows.find((x) => matches(x, where));
+    if (!r) throw new Error(`update: no row matched ${JSON.stringify(where)}`);
     Object.assign(r, data);
     return { ...r };
   });

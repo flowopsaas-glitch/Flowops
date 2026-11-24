@@ -63,7 +63,8 @@ function makeHarness(opts: { groq?: (body: any) => any; waybills?: any[]; driver
       }),
     },
     $transaction: jest.fn(async (ops: any[]) => {
-      const out = [];
+      // `[]` infers `never[]`; the transaction returns each op's result.
+      const out: unknown[] = [];
       for (const op of ops) out.push(await op);
       return out;
     }),

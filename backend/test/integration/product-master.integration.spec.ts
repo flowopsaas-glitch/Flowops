@@ -25,6 +25,23 @@ import type { PrismaService } from '../../src/prisma/prisma.service';
 import { seedTenant, truncateAll } from './support/db';
 import { createIntegrationDatabase, type IntegrationDatabase } from './support/prisma-client';
 
+/**
+ * Narrow a nullable service result, naming the failure.
+ *
+ * Same reason as the unit specs: an absent row read as
+ * `Cannot read properties of null (reading 'sku')` says nothing about WHICH
+ * tenant's approval was missing. This integration suite runs against a real
+ * database in CI, so a null here usually means a genuine cross-tenant bug —
+ * worth naming precisely.
+ */
+function present<T>(value: T | null | undefined, what: string): T {
+  if (value === null || value === undefined) {
+    throw new Error(`${what} was absent.`);
+  }
+  return value;
+}
+
+
 const admin: ActorContext = { userId: 'user-admin', name: 'Tenant Admin', role: 'ADMIN' };
 const clerk: ActorContext = { userId: 'user-clerk', name: 'Onboarding Clerk', role: 'AGENT' };
 
@@ -77,7 +94,8 @@ describe('Product Master (PostgreSQL)', () => {
     it('allocates a distinct, monotonic SKU for every variant approved concurrently', async () => {
       const product = await approvedProduct('PROD-CONCURRENT');
 
-      const variants = [];
+      // `[]` infers `never[]`; the loop pushes created variants.
+      const variants: Array<{ id: string }> = [];
       for (let i = 1; i <= 5; i++) {
         variants.push(
           await service.createVariant(companyId, clerk, product.id, {
@@ -126,7 +144,8 @@ describe('Product Master (PostgreSQL)', () => {
      */
     it('bootstraps the tenant sequence once however many first allocations race', async () => {
       const product = await approvedProduct('PROD-BOOTSTRAP');
-      const variants = [];
+      // `[]` infers `never[]`; this accumulator holds created variants.
+      const variants: Array<{ id: string }> = [];
       for (let i = 1; i <= 5; i++) {
         variants.push(
           await service.createVariant(companyId, clerk, product.id, {
@@ -196,8 +215,12 @@ describe('Product Master (PostgreSQL)', () => {
       );
 
       // Each tenant starts at 1 — numbering is per tenant, not global.
-      expect(mineApproved.sku).toBe('SKU-00001');
-      expect(theirApproved.sku).toBe('SKU-00001');
+      // `approveVariant` returns a nullable result under the generated client;
+      // say by name when either tenant's approval did not come back.
+      const mineVariantApproved = present(mineApproved, "tenant A's approved variant");
+      const theirVariantApproved = present(theirApproved, "tenant B's approved variant");
+      expect(mineVariantApproved.sku).toBe('SKU-00001');
+      expect(theirVariantApproved.sku).toBe('SKU-00001');
 
       const mineSequence = await prisma.skuSequence.findUniqueOrThrow({ where: { companyId } });
       const theirSequence = await prisma.skuSequence.findUniqueOrThrow({

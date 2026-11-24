@@ -367,6 +367,20 @@ function job(overrides: Record<string, any> = {}) {
   };
 }
 
+/**
+ * Narrow a `createJob` result, naming the failure.
+ *
+ * `createJob` throws for a missing or retired asset, but the mock Prisma used
+ * here can also return nothing — and the tests then read `.id` on it. A miss
+ * would surface as `Cannot read properties of null (reading 'id')`, which reads
+ * like a broken test rather than "the job was never created". Stating the
+ * expectation explicitly is the whole fix.
+ */
+function createdJob<T>(job: T | null, what = 'createJob'): T {
+  if (!job) throw new Error(`${what} returned no job; the card was not created.`);
+  return job;
+}
+
 describe('asset register', () => {
   it('stores the unit number in one canonical form so RS-014 and rs-014 cannot both exist', async () => {
     const { prisma, state } = makePrisma();
@@ -462,7 +476,7 @@ describe('raising a job card', () => {
       idempotencyKey: 'capture-77',
     });
 
-    expect(second.id).toBe(first.id);
+    expect(createdJob(second, 'second createJob').id).toBe(createdJob(first, 'first createJob').id);
     expect(state.jobs).toHaveLength(1);
   });
 
@@ -501,7 +515,7 @@ describe('raising a job card', () => {
       reportedAt: '2026-10-20T08:00:00.000Z',
     });
 
-    expect(created.priorJobId).toBe('job-0');
+    expect(createdJob(created).priorJobId).toBe('job-0');
     const linkEvent = state.events.find((e) => e.type === 'COMEBACK_LINKED');
     expect(linkEvent?.description).toMatch(/still inside the warranty/i);
   });
@@ -531,7 +545,7 @@ describe('raising a job card', () => {
       faultCodeId: 'fault-elec',
     });
 
-    expect(created.priorJobId).toBeNull();
+    expect(createdJob(created).priorJobId).toBeNull();
   });
 
   it('refuses to raise a card against a retired unit, and says what to do instead', async () => {
@@ -568,7 +582,7 @@ describe('raising a job card', () => {
       meterAtJob: 1150,
     });
 
-    expect(created.meterAtJob).toBe(1150);
+    expect(createdJob(created).meterAtJob).toBe(1150);
     expect(state.assets[0].meterReading).toBe(1200);
   });
 

@@ -342,8 +342,11 @@ describe('LogisticsOpsService — claims, not checks', () => {
     // Someone assigns it to another driver after we read it as unassigned.
     const original = (tx.shipment as any).updateMany.getMockImplementation();
     (tx.shipment as any).updateMany.mockImplementation(async (args: any) => {
-      if (shipment.driverId === null) {
-        shipment.driverId = 'drv-other';
+      // `shipment` was seeded with `driverId: null`, so the literal type was
+      // `null` and assigning a driver ID did not compile. The fixture models a
+      // row whose column changes, so it needs the column's real type.
+      if ((shipment as { driverId: string | null }).driverId === null) {
+        (shipment as { driverId: string | null }).driverId = 'drv-other';
         shipment.status = 'IN_TRANSIT';
       }
       return original(args);

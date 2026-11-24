@@ -112,7 +112,12 @@ describe('OtpService shared, one-time OTP state', () => {
   it('derives an OTP-specific key from the JWT secret when no OTP key is configured', async () => {
     const { service, email, redis, config } = makeHarness();
     const jwtSecret = 'jwt-fallback-secret-0123456789abcdef0123456789';
-    config.get.mockImplementation((key: string) => key === 'JWT_SECRET' ? jwtSecret : undefined);
+    // The real ConfigService returns `string | undefined`; the mock must be
+    // allowed to say so, otherwise it does not model the interface it replaces.
+    // The mock is deliberately typed `string | undefined` because that is what
+    // the real ConfigService returns and what the service must cope with. The
+    // widest-correct cast belongs HERE, on the fake, not a `!` at the call site.
+    config.get.mockImplementation(((key: string) => (key === 'JWT_SECRET' ? jwtSecret : undefined)) as any);
 
     await service.sendEmailOtp('user@example.com');
     const code = sentCode(email);
