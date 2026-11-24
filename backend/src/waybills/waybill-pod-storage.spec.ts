@@ -202,6 +202,26 @@ describe('recordDelivery — proof of delivery requires a servable proof', () =>
     expect(h.waybill.status).toBe('DELIVERED');
   });
 
+  it('refuses an inbox upload before uploading, so no scan is orphaned', async () => {
+    // Same class as the POD path, and the one this fix initially missed: the
+    // original code uploaded first and called `publicFileUrl` afterwards, so
+    // adding the throw without moving the guard turned a stored-key bug into an
+    // orphaned-object bug.
+    const h = makeHarness({ hasPublicBase: false });
+    // `FileUploadValidator` compares buffer length against `file.size` and
+    // sniffs the `%PDF-` magic, so both have to be real.
+    const buffer = Buffer.from('%PDF-1.4\n%fake body\n');
+    const file = {
+      buffer,
+      mimetype: 'application/pdf',
+      originalname: 'scan.pdf',
+      size: buffer.length,
+    } as any;
+
+    await expect(h.svc.uploadInbox(CO, file)).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(h.storage.upload).not.toHaveBeenCalled();
+  });
+
   it('uploads and stores an absolute URL when storage IS configured', async () => {
     // Proves the guard above is not simply refusing everything.
     const h = makeHarness({ hasPublicBase: true });

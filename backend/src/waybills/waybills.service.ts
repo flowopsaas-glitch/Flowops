@@ -872,6 +872,20 @@ export class WaybillsService {
       'image/png': 'png',
       'image/tiff': 'tiff',
     };
+    // Same ordering rule as `recordDelivery`: refuse before uploading.
+    //
+    // The inbox scan is what a waybill is later extracted from, and `fileUrl` is
+    // handed to `aiExtract` and stored on the row. Uploading first and then
+    // failing on the URL would leave the scan in the bucket with no row pointing
+    // at it — an orphan nobody can find and nobody can delete — while the
+    // operator sees only a 500.
+    if (!this.storage.hasPublicBase()) {
+      throw new ServiceUnavailableException(
+        'Waybill inbox upload is unavailable on this deployment: ' +
+          'CLOUDFLARE_R2_PUBLIC_URL is not configured, so the scan could not be ' +
+          'read back for extraction. No item was created.',
+      );
+    }
     const key = `waybills/inbox/${companyId}/${uuid()}.${extensionByMime[safeMime]}`;
 
     await this.storage.upload(key, file.buffer, safeMime);
