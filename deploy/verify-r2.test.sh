@@ -94,7 +94,7 @@ run_as() { # dir, stub_code, stub_rc, extra env as KEY=VAL ...
 }
 
 GOOD_ENV=(
-  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com"
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work"
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills"
   "CLOUDFLARE_ACCOUNT_ID=acct123"
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak"
@@ -167,7 +167,7 @@ section "the public URL must not repeat the bucket name"
 
 d="$(new_case)"
 write_env "$d" \
-  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com/flowops-waybills" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work/flowops-waybills" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
@@ -181,7 +181,7 @@ assert_contains "$OUT" "404 on every file" "says what it costs"
 # A trailing slash after the bucket is the same mistake, differently typed.
 d="$(new_case)"
 write_env "$d" \
-  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com/flowops-waybills/" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work/flowops-waybills/" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
@@ -196,7 +196,7 @@ run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 # correct" and exiting 0. A hand-typed URL segment is exactly where case drifts.
 d="$(new_case)"
 write_env "$d" \
-  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com/Flowops-Waybills" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work/Flowops-Waybills" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
@@ -225,7 +225,7 @@ assert_contains "$OUT" "no http(s) scheme" "names the missing scheme"
 section "backups must not share the assets bucket"
 
 d="$(new_case)"; write_env "$d" \
-  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
@@ -239,7 +239,7 @@ assert_contains "$OUT" "both 'flowops-waybills'" "names both variables"
 section "a public read URL does not excuse missing credentials"
 
 d="$(new_case)"; write_env "$d" \
-  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
   "R2_BACKUP_BUCKET=flowops-backups"
@@ -371,7 +371,7 @@ section "reads the same .env shapes the application accepts"
 # call a correctly-set variable BLANK. Confirmed against the real dotenv:
 #   dotenv.parse('export FOO=bar') -> { FOO: 'bar' }
 d="$(new_case)"
-printf 'export CLOUDFLARE_R2_PUBLIC_URL="https://assets.example.com"\n' >"$d/.env"
+printf 'export CLOUDFLARE_R2_PUBLIC_URL="https://assets.flowop.work"\n' >"$d/.env"
 printf '%s\n' \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
@@ -384,7 +384,7 @@ run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 
 # A CRLF .env is what a Windows-edited file looks like.
 d="$(new_case)"
-printf 'CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com\r\nCLOUDFLARE_R2_BUCKET_NAME=flowops-waybills\r\nCLOUDFLARE_ACCOUNT_ID=acct123\r\nCLOUDFLARE_R2_ACCESS_KEY_ID=ak\r\nCLOUDFLARE_R2_SECRET_ACCESS_KEY=sk\r\nR2_BACKUP_BUCKET=flowops-backups\r\n' >"$d/.env"
+printf 'CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work\r\nCLOUDFLARE_R2_BUCKET_NAME=flowops-waybills\r\nCLOUDFLARE_ACCOUNT_ID=acct123\r\nCLOUDFLARE_R2_ACCESS_KEY_ID=ak\r\nCLOUDFLARE_R2_SECRET_ACCESS_KEY=sk\r\nR2_BACKUP_BUCKET=flowops-backups\r\n' >"$d/.env"
 run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 0 ] && ok "a CRLF .env reads cleanly" || no "CRLF .env broke (exit $RC): $OUT"
 # ... and the \r must not reach the URL. Assert on the arguments the stub
@@ -408,7 +408,7 @@ fi
 # truncated secret still looks "set" to every presence check.
 d="$(new_case)"
 write_env "$d" \
-  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
@@ -473,7 +473,7 @@ section "the application's bucket is named, not assumed"
 # because a 404 is a 404 in every bucket.
 d="$(new_case)"
 write_env "$d" \
-  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
@@ -495,6 +495,143 @@ dup="$(printf '%s\n' "$OUT" | grep -c 'CLOUDFLARE_R2_BUCKET_NAME is blank')"
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
 run_as "$d" 404 0; OUT="$(cat "$d/out.log")"
 assert_not_contains "$OUT" "flowops-waybills" "a configured bucket never warns about the default"
+
+# ── 17f. an instruction saved as a value ────────────────────────────────────
+section "a placeholder saved into .env is named as such"
+#
+# This happened twice on a real box, because a placeholder was written into .env
+# verbatim:
+#     CLOUDFLARE_R2_PUBLIC_URL=https://<that host>
+#     CLOUDFLARE_R2_PUBLIC_URL=https://<paste the host you just copied>
+# The second surfaced as `curl exit 3` — "URL malformed" — which reads like a
+# network fault and sends the operator to DNS, firewalls and Cloudflare settings
+# for a value that was never a hostname.
+for bad_url in \
+  'https://<paste the host you just copied>' \
+  'https://<that host>' \
+  'https://pub-EXAMPLE.r2.dev' \
+  'https://assets.example.com' \
+  'https://YOUR-HOST-HERE' \
+  'https:// ...' ; do
+  d="$(new_case)"
+  write_env "$d" \
+    "CLOUDFLARE_R2_PUBLIC_URL=$bad_url" \
+    "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
+    "CLOUDFLARE_ACCOUNT_ID=acct123" \
+    "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+    "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+    "R2_BACKUP_BUCKET=flowops-backups"
+  run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
+  [ "$RC" -eq 1 ] && ok "refused: $bad_url" || no "accepted a placeholder: $bad_url (exit $RC)"
+  assert_contains "$OUT" "INSTRUCTION, not a URL" "explains it for: $bad_url"
+done
+
+# Reported once. A placeholder used to fail the shape check AND the probe, and
+# the probe's `curl exit 3` is the misleading half.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://<paste the host you just copied>" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT"
+) >"$d/verbose.log" 2>&1
+V="$(cat "$d/verbose.log")"
+assert_contains "$V" "SKIP" "the probe is skipped, not run against a placeholder"
+assert_not_contains "$V" "curl exit" "the misleading 'URL malformed' never appears"
+n="$(printf '%s\n' "$V" | grep -c 'INSTRUCTION, not a URL')"
+[ "$n" -eq 1 ] && ok "reported exactly once" || no "reported $n times"
+# ... and a placeholder must not ALSO be reported as a missing scheme. It has
+# one; the defect is that the host is not real. Because a placeholder trivially
+# passes the scheme check, nothing else in the output can detect a second report,
+# so this counts the scheme line explicitly.
+m="$(printf '%s\n' "$V" | grep -c 'has a scheme')"
+[ "$m" -eq 0 ] && ok "not double-reported as a scheme problem" \
+  || no "reported $m time(s) as a scheme problem on top of the placeholder error"
+
+# A genuine host must not be mistaken for a placeholder.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+run_as "$d" 404 0; RC=$?
+[ "$RC" -eq 0 ] && ok "a real host is not flagged as a placeholder" \
+  || no "a real host was flagged (exit $RC)"
+
+# ── 17g. the S3 API endpoint pasted as the public URL ───────────────────────
+section "the S3 API endpoint is named, not left as a bare 401"
+#
+# The value that actually caused the original 401 on this deployment:
+#   https://79cf165f569466bf78903d688adf5f61.r2.cloudflarestorage.com/flowops-pods
+# It is the endpoint the app uses to WRITE (storage.service.ts:88, built from
+# CLOUDFLARE_ACCOUNT_ID), it demands SigV4 on every request, and the R2 dashboard
+# shows it when you create a bucket — which is why it is the most likely wrong
+# value a human will paste.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://79cf165f569466bf78903d688adf5f61.r2.cloudflarestorage.com/flowops-pods" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=79cf165f569466bf78903d688adf5f61" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+run_as "$d" 401 0; RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "refused" || no "accepted the S3 endpoint (exit $RC)"
+assert_contains "$OUT" "S3 API endpoint" "names it as the S3 endpoint"
+assert_contains "$OUT" "SigV4" "explains why it can never serve a file"
+assert_contains "$OUT" "Public access" "points at the toggle that produces the right host"
+
+# It must be reported ONCE. The generic placeholder text also fires on this value
+# and contradicts the specific message ("contains placeholder text" is not what is
+# wrong with a real, resolving S3 host), so the generic branch is suppressed.
+n="$(printf '%s\n' "$OUT" | grep -c 'INSTRUCTION, not a URL')"
+[ "$n" -eq 0 ] && ok "the generic placeholder text does not also fire" \
+  || no "generic placeholder text fired $n time(s) on top of the S3 message"
+
+# And the bucket-name complaint must stay quiet: '/<bucket>' is how that host
+# addresses a bucket, so it is a consequence of the one real defect.
+m="$(printf '%s\n' "$OUT" | grep -c 'includes the bucket name')"
+[ "$m" -eq 0 ] && ok "does not also report the bucket name in the path" \
+  || no "reported the bucket name too — one cause, two failures"
+
+# The probe must never RUN against it. Removing the skip leaves the verdict at
+# one failure and only hides a SKIP notice, so the exit status cannot detect it —
+# assert on the stub's recorded arguments instead.
+d2="$(mktemp -d)"; mkdir -p "$d2/bin"
+cat >"$d2/bin/curl" <<'STUB2'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${STUB_ARGS_LOG:-/dev/null}"
+printf 401
+STUB2
+chmod +x "$d2/bin/curl"
+write_env "$d2" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://79cf165f569466bf78903d688adf5f61.r2.cloudflarestorage.com/flowops-pods" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=79cf165f569466bf78903d688adf5f61" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+: >"$d2/args.log"
+( cd "$d2" || exit 1; export PATH="$d2/bin:$PATH" STUB_ARGS_LOG="$d2/args.log"; bash "$SCRIPT" --quiet ) >/dev/null 2>&1
+if [ -s "$d2/args.log" ]; then
+  no "the probe still ran against the S3 endpoint: $(head -1 "$d2/args.log")"
+else
+  ok "the probe never runs against the S3 endpoint"
+fi
+
+# A real r2.dev host must be untouched by this branch.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://pub-1a2b3c4d5e6f.r2.dev" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 0 ] && ok "a genuine r2.dev host still passes" || no "r2.dev host failed (exit $RC)"
 
 # ── 17e. guidance must be runnable, and must name the real service ──────────
 section "the next steps printed are runnable"
@@ -561,7 +698,7 @@ section "the backup advice matches which script actually runs"
 # needed the backup most.
 d="$(new_case)"
 write_env "$d" \
-  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
   "CLOUDFLARE_ACCOUNT_ID=acct123" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
