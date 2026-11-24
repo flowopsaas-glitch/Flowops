@@ -18,6 +18,38 @@ import {
 } from '../waybills/waybill-status.machine';
 
 /**
+ * Is this a URL a customer can safely be shown?
+ *
+ * Only absolute http(s) is accepted. Refused deliberately:
+ *   `javascript:` — executes in the tracking page's origin
+ *   `data:`       — bypasses the size/type checks the upload path enforces, and
+ *                   can carry SVG with script in it
+ *   `//host/path` — protocol-relative, resolves against whatever origin renders
+ *                   it, which is not the one the operator thinks
+ *
+ * Exported so the rule can be asserted directly, and so a future caller writes
+ * the check rather than re-deriving it.
+ */
+export function validatePodUrl(value: unknown, field: string): void {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new BadRequestException(`${field} must be a non-empty URL string`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new BadRequestException(`${field} must be an absolute URL`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new BadRequestException(`${field} must be an http(s) URL`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new BadRequestException(`${field} must not embed credentials`);
+  }
+}
+
+
+/**
  * Actor context for an ePOD capture. Carries who is capturing so we can enforce
  * proper chain of custody: the parcel is delivered by the DRIVER it was assigned
  * to, and ops staff (admins/managers/dispatch) may capture on a driver's behalf.
@@ -72,6 +104,16 @@ export class EpodService {
 
   async capture(companyId: string, dto: CaptureEpodDto, actor: EpodActor = {}) {
     if (!dto?.waybillId) throw new BadRequestException('waybillId is required');
+
+    // The POD mirror fields are written from the request and read back by the
+    // PUBLIC tracking endpoint, which needs no authentication to reach. A
+    // `javascript:` or `data:` value here is stored-XSS material on a customer's
+    // own receipt, so the shape is checked before it reaches the row.
+    if (dto.signatureUrl != null) validatePodUrl(dto.signatureUrl, 'signatureUrl');
+    if (dto.photoUrls != null) {
+      if (!Array.isArray(dto.photoUrls)) throw new BadRequestException('photoUrls must be an array');
+      dto.photoUrls.forEach((url, i) => validatePodUrl(url, `photoUrls[${i}]`));
+    }
 
     // Load the waybill WITH its assigned shipment/driver so we can enforce the
     // real logistics procedure (correct lifecycle + assigned-driver custody).
@@ -226,6 +268,11 @@ export class EpodService {
       const updated = await tx.waybill.update({
         where: { id: dto.waybillId },
         data: {
+          // `signatureUrl` and `photoUrls` arrive from the client and are read
+          // back by the PUBLIC tracking endpoint, which needs no authentication.
+          // An unvalidated value there is stored-XSS material at best and a
+          // phishing link on a customer's receipt at worst, so it is checked
+          // before it touches the row rather than when it is rendered.
           podSignatureUrl: dto.signatureUrl ?? undefined,
           podImageUrl: dto.photoUrls?.[0] ?? undefined,
           podRecipient: dto.recipientName ?? undefined,

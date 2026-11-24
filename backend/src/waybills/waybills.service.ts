@@ -1,5 +1,6 @@
 import {
-  Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, Logger,
+  Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException,
+  ServiceUnavailableException, Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
@@ -655,6 +656,22 @@ export class WaybillsService {
 
     let podSignatureUrl: string | undefined;
     let podImageUrl: string | undefined;
+
+    // Proof of delivery is the record a dispute is settled with. Refuse the
+    // capture BEFORE uploading anything rather than after: a thrown 500 once the
+    // signature is in the bucket leaves an orphaned object and tells the driver
+    // nothing, and silently storing the bare object key in a column named
+    // `podSignatureUrl` produces a link that 404s weeks later, when the customer
+    // says the load arrived damaged. Neither is acceptable here, so the
+    // deployment is checked while the request can still be rejected cleanly.
+    const needsPublicProof = dto.signatureBase64 != null || file != null;
+    if (needsPublicProof && !this.storage.hasPublicBase()) {
+      throw new ServiceUnavailableException(
+        'Proof of delivery capture is unavailable on this deployment: ' +
+          'CLOUDFLARE_R2_PUBLIC_URL is not configured, so the signature and photo ' +
+          'could not be served back. Contact the operator — no delivery was recorded.',
+      );
+    }
 
     if (dto.signatureBase64 !== undefined && dto.signatureBase64 !== null && typeof dto.signatureBase64 !== 'string') {
       throw new BadRequestException('Signature must be a PNG base64 string');

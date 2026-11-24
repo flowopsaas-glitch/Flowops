@@ -511,13 +511,18 @@ export class EmailHubService {
 
       let fileKey: string | null = null;
       let fileUrl: string | null = null;
+      // `fileUrl` is only set when a real URL can be produced. Previously this
+      // stored the bare object key whenever CLOUDFLARE_R2_PUBLIC_URL was unset,
+      // so the attachment row carried a link that resolved to nothing. The key
+      // alone is still useful — `delete()` and any future signed-URL read path
+      // need it — but a row must not claim a URL it cannot honour.
       try {
         const key = `email-attachments/${companyId}/${itemId}/${Date.now()}-${this.safeName(
           file.originalname,
         )}`;
         await this.storage.upload(key, file.buffer, file.mimetype || 'application/octet-stream');
         fileKey = key;
-        fileUrl = this.storage.publicFileUrl(key);
+        fileUrl = this.storage.publicFileUrlOrNull(key);
       } catch (err: any) {
         this.logger.warn(`Attachment upload failed (${file.originalname}): ${err?.message}`);
       }
