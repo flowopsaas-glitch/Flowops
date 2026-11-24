@@ -176,17 +176,42 @@ function makeService(prisma: any) {
 
 /** Seed one request belonging to COMPANY unless told otherwise. */
 function seedRequest(prisma: any, over: Record<string, unknown> = {}) {
+  // `SUBMIT` already carries `notes`, so the earlier `notes: null` was dead —
+  // TypeScript flagged it as TS2783 ("specified more than once, so this usage
+  // will be overwritten"). Dropping it says the same thing without pretending a
+  // default exists; `over` is still the last word, so a test can override notes.
   const row = {
     id: 'req-1',
     companyId: COMPANY,
     linkId: LINK.id,
     status: 'pending',
-    notes: null as string | null,
     ...SUBMIT,
     ...over,
   };
   prisma._state.requests.push(row);
   return row;
+}
+
+/**
+ * Assert that a transition returned a request, then narrow it.
+ *
+ * `transitionRequest` can decline (no active link, unknown id), so its result is
+ * nullable. These tests dereferenced it immediately — `result.status`,
+ * `result.notes` — and a regression would surface as
+ * `Cannot read properties of null (reading 'status')`, which reads as a broken
+ * test rather than "the transition was refused".
+ *
+ * An assertion, not a cast: it throws when the row is absent.
+ */
+function decided<T>(result: T | null, what: string): T {
+  if (!result) {
+    throw new Error(
+      `${what} returned no request. The suite expects a decision to have been ` +
+        'recorded; a null here means the transition was refused (or the seed was ' +
+        'not in a state the service accepts), not that the assertion is wrong.',
+    );
+  }
+  return result;
 }
 
 describe('BookingPortalService — tenant surface', () => {
@@ -256,7 +281,7 @@ describe('BookingPortalService — request lifecycle', () => {
 
     const result = await svc.transitionRequest(COMPANY, 'req-1', { status: 'accepted' });
 
-    expect(result.status).toBe('accepted');
+    expect(decided(result, 'transitionRequest(accepted)').status).toBe('accepted');
   });
 
   it('refuses to decide a request twice', async () => {
@@ -328,8 +353,9 @@ describe('BookingPortalService — request lifecycle', () => {
       note: 'outside service area',
     });
 
-    expect(result.notes).toContain('Fragile');
-    expect(result.notes).toContain('[rejected] outside service area');
+    const decidedRow = decided(result, 'transitionRequest(rejected)');
+    expect(decidedRow.notes).toContain('Fragile');
+    expect(decidedRow.notes).toContain('[rejected] outside service area');
   });
 });
 

@@ -100,8 +100,17 @@ function rlsMigrationSql(): string {
   return all.join('\n');
 }
 
-/** TS mirror of SQL `app_tenant_guard("companyId")` — the policy's meaning, executable. */
-function appTenantGuard(companyId: string, sessionCompanyId: string | null, rlsStrict: string | null): boolean {
+/**
+ * TS mirror of SQL `app_tenant_guard("companyId")` — the policy's meaning, executable.
+ *
+ * `companyId` is `string | null` because the tests below pass `null` on purpose:
+ * that is what a row with no tenant looks like, and the whole point of these
+ * cases is to pin that the guard REFUSES it in every combination. Typing the
+ * parameter `string` made the three `appTenantGuard(null, ...)` expectations
+ * unrunnable under a strict pass, which is the opposite of what a security
+ * mirror should do — the adversarial inputs must be expressible.
+ */
+function appTenantGuard(companyId: string | null, sessionCompanyId: string | null, rlsStrict: string | null): boolean {
   const tenant = sessionCompanyId && sessionCompanyId !== '' ? sessionCompanyId : null;
   if (tenant !== null) return companyId === tenant;
   const strict = rlsStrict ?? 'off';

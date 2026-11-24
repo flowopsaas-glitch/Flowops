@@ -12,6 +12,31 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { TripLegService } from './trip-leg.service';
 
+/**
+ * Read `summary.estimated`/`summary.actual`, which `getDutySummary` returns as
+ * `{...} | null`.
+ *
+ * The suite's happy-path tests dereferenced both without checking, so a
+ * regression that stopped emitting an estimate would surface as
+ * `Cannot read properties of null (reading 'value')` — indistinguishable from a
+ * broken test. Worse, in THIS domain a silently absent estimate is a customs
+ * duty figure that was never computed, so the failure deserves to say so.
+ *
+ * An assertion, not a cast: it throws when the value is absent, and names which
+ * one. The null-expecting tests (`toBeNull()`) are untouched and still prove the
+ * absent case separately.
+ */
+function duty<T extends { value: number }>(part: T | null, which: 'estimated' | 'actual'): T {
+  if (!part) {
+    throw new Error(
+      `getDutySummary returned a null \`${which}\` duty where this test expects a ` +
+        'computed figure. A null here usually means the trip row lost its duty ' +
+        'column, not that the assertion needs loosening.',
+    );
+  }
+  return part;
+}
+
 describe('TripLegService', () => {
   let service: TripLegService;
   let prisma: any;
@@ -534,9 +559,9 @@ describe('TripLegService', () => {
 
       const summary = service.getDutySummary(trip);
 
-      expect(summary.estimated.value).toBe(450);
+      expect(duty(summary.estimated, 'estimated').value).toBe(450);
       expect(summary.estimatedLabel).toContain('ESTIMATED');
-      expect(summary.actual.value).toBe(480);
+      expect(duty(summary.actual, 'actual').value).toBe(480);
       expect(summary.actualLabel).toBe('ACTUAL (declaration)');
       expect(summary.variance).toBe(30);
       expect(summary.varianceLabel).toBe('+30');
@@ -554,7 +579,7 @@ describe('TripLegService', () => {
 
       const summary = service.getDutySummary(trip);
 
-      expect(summary.estimated.value).toBe(450);
+      expect(duty(summary.estimated, 'estimated').value).toBe(450);
       expect(summary.actual).toBeNull();
       expect(summary.actualLabel).toBe('NOT CAPTURED');
       expect(summary.variance).toBeNull();

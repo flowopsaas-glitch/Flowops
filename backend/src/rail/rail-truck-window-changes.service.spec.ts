@@ -1659,7 +1659,11 @@ describe('measured KPIs', () => {
   it('computes latency from SERVER-OBSERVED times, nearest-rank, and excludes device-reported ones', async () => {
     const h = makeHarness();
     const lats = [4, 8, 12, 40];
-    const changes = [];
+    // Annotated deliberately: `[]` infers `never[]`, so every push below was an
+    // error and every `changes[i].changedAt` read was a property access on
+    // `never`. A strict pass reports 7 diagnostics across the two blocks that use
+    // this accumulator. Typing it states what it holds.
+    const changes: Array<{ id: string; changedAt: Date | string }> = [];
     for (let i = 0; i < lats.length; i += 1) {
       const id = `a${i + 1}`;
       h.db.appointments.push(appointment({ id, vehicleReg: `V${i}` }));
@@ -1696,7 +1700,11 @@ describe('measured KPIs', () => {
     const h = makeHarness();
     const ids = ['a1', 'a2', 'a3', 'a4'];
     for (const id of ids) h.db.appointments.push(appointment({ id }));
-    const changes = [];
+    // Annotated deliberately: `[]` infers `never[]`, so every push below was an
+    // error and every `changes[i].changedAt` read was a property access on
+    // `never`. A strict pass reports 7 diagnostics across the two blocks that use
+    // this accumulator. Typing it states what it holds.
+    const changes: Array<{ id: string; changedAt: Date | string }> = [];
     for (let i = 0; i < ids.length; i += 1) {
       changes.push(await publish(h, {
         appointmentId: ids[i], newWindowStart: hours(5 + i), newWindowEnd: hours(6 + i),

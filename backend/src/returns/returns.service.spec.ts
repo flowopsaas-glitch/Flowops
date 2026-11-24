@@ -22,7 +22,10 @@ function makePrisma() {
       if (v && typeof v === 'object' && !Array.isArray(v)) {
         if ('not' in v) return (row as any)[k] !== v.not;
         if ('in' in v) return (v.in as any[]).includes((row as any)[k]);
-        if ('gte' in v) return (row as any)[k] >= v.gte;
+        // `Object.entries` widens the value to `unknown`; the `in` check proves
+        // it is an object, but not the member's type. The fake only ever sees
+        // numbers here, so state that rather than leaving it `unknown`.
+        if ('gte' in v) return (row as any)[k] >= (v as { gte: number }).gte;
       }
       return (row as any)[k] === v;
     });
@@ -190,6 +193,10 @@ describe('ReturnsService — transitions are compare-and-set', () => {
     seed(prisma, { status: 'REQUESTED' });
 
     const out = await build(prisma).transition('ret-1', COMPANY, 'approve', {});
+    // `transition` can return null when the claim is lost; the assertion below
+    // is about the status it recorded, so say so by name when it is absent
+    // rather than crashing with "Cannot read properties of null".
+    if (!out) throw new Error('transition(approve) returned no row; the claim was not taken.');
     expect(out.status).toBe('APPROVED');
   });
 
