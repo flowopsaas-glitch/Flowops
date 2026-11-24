@@ -1,0 +1,336 @@
+#!/usr/bin/env bash
+# verify-r2.sh — prove the object-storage configuration before a delivery fails.
+#
+# WHY THIS EXISTS
+# ---------------
+# Two defects in this area each produced a link to nowhere, and neither threw:
+#
+#   1. `publicFileUrl` returned the bare object key when CLOUDFLARE_R2_PUBLIC_URL
+#      was blank, so `Waybill.podSignatureUrl` held `pod/signatures/...png`.
+#   2. Backups defaulted into the assets bucket, one token away from the POD
+#      signatures.
+#
+# Both were configuration-shaped, which means neither could be caught by a unit
+# test: the code was right and the host was wrong. This script checks the HOST.
+#
+# It answers four questions and never guesses:
+#
+#   A. Is CLOUDFLARE_R2_PUBLIC_URL set, and is it shaped correctly?
+#      The single most common error is including the bucket name in it, which
+#      makes every file a 404 because a custom domain maps to one bucket at its
+#      ROOT while the object key already begins at `pod/`.
+#
+#   B. Does that origin actually resolve and serve this bucket?
+#      Distinguishes the four outcomes that matter and says which is which:
+#        404 -> host is right, bucket is public, no such key        GOOD
+#        403 -> bucket exists but public access is OFF              FIX IN DASHBOARD
+#        401 -> something is asking for credentials; NOT R2 public  WRONG HOST
+#        none-> DNS/TLS never happened                              WRONG URL
+#
+#   C. Are the credentials present, and is the bucket name the one being served?
+#
+#   D. Is R2_BACKUP_BUCKET a DIFFERENT bucket from the assets one?
+#      If it matches, one leaked upload token reaches the customer documents and
+#      the backups of their index together.
+#
+# WHAT IT WILL NOT DO
+# -------------------
+# No writes, no uploads, no deletes. It cannot prove the token has write access
+# — `backup-to-r2.sh --check` already does a write/read/delete probe and is the
+# right tool for that. This script only reads, so it is safe to run against
+# production at any time, including while a delivery is in progress.
+#
+# USAGE
+#   ./deploy/verify-r2.sh            # uses ./.env
+#   ./deploy/verify-r2.sh --env /path/to/.env
+#   ./deploy/verify-r2.sh --quiet    # failures only
+#   ./deploy/verify-r2.sh --strict   # treat warnings as failures (use in CI)
+#
+# EXIT
+#   0  every check passed
+#   1  a check failed (the reason is printed and named)
+#   2  could not run (no .env, no curl, bad argument)
+#
+# ─────────────────────────────────────────────────────────────────────────────
+
+set -uo pipefail
+
+C_OK=$'\033[32m'; C_ERR=$'\033[31m'; C_WARN=$'\033[33m'; C_OFF=$'\033[0m'
+if [ ! -t 1 ]; then C_OK=''; C_ERR=''; C_WARN=''; C_OFF=''; fi
+
+ENV_FILE=".env"
+QUIET=0
+STRICT=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --env)
+      # A missing value used to leave `shift 2` with nothing left to shift,
+      # which does not terminate the loop: the script hung forever. Refuse it.
+      [ $# -ge 2 ] || { echo "--env needs a path, e.g. --env .env.production" >&2; exit 2; }
+      ENV_FILE="$2"; shift 2 ;;
+    --env=*) ENV_FILE="${1#--env=}"; shift ;;
+    --quiet) QUIET=1; shift ;;
+    --strict) STRICT=1; shift ;;
+    -h|--help)
+      # Print the header block literally: everything from line 2 up to the first
+      # line that is not a comment. A hardcoded line range silently rots every
+      # time the header above it is edited — it had already run past the block.
+      # Stop at the closing rule (line 2 onwards begins with '# ─'), which is the
+      # end of the header block, so the code below is not mistaken for help.
+      awk 'NR == 1 { next }
+           /^# ─/ { if (seen) exit; seen = 1; next }
+           /^#/   { sub(/^# ?/, ""); print; next }
+                  { exit }' "$0"
+      exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$ENV_FILE" ] || { echo "--env needs a path, e.g. --env .env.production" >&2; exit 2; }
+
+ok()   { [ "$QUIET" -eq 1 ] || printf '  %sOK%s    %s\n' "$C_OK" "$C_OFF" "$*"; }
+bad()  { printf '  %sFAIL%s  %s\n' "$C_ERR" "$C_OFF" "$*"; FAILED=$((FAILED + 1)); }
+warn() { WARNED=$((WARNED + 1)); [ "$QUIET" -eq 1 ] || printf '  %sWARN%s  %s\n' "$C_WARN" "$C_OFF" "$*"; }
+# Rule width = length of the heading. `seq` is not in POSIX and is absent from
+# busybox and from macOS by default, so build the string in the shell instead of
+# assuming a GNU utility is installed on the operator's host.
+head_() {
+  [ "$QUIET" -eq 1 ] && return 0
+  printf '\n%s\n' "$*"
+  local rule='' i
+  for ((i = 0; i < ${#1}; i++)); do rule+='─'; done
+  printf '%s\n' "$rule"
+}
+
+FAILED=0
+CHECKS=0
+WARNED=0
+
+# ── read .env without executing it ──────────────────────────────────────────
+#
+# `source .env` would run whatever is in the file and would let a value with a
+# space or a backtick alter this script's behaviour. Values are read literally,
+# same helper the staging rehearsal uses.
+#
+# It must agree with how the APPLICATION reads the same file, or the verifier
+# reports failures the app does not have. Two differences were found by testing
+# against real .env shapes:
+#
+#   `export KEY=value` — dotenv strips the `export ` prefix and reads the value;
+#   a reader that does not would call a correctly-set variable BLANK. Nothing
+#   stops an operator from writing it, and it is a common habit.
+#
+#   CRLF line endings — a .env edited on Windows; the `tr` below removes the CR
+#   so the value does not end in a stray \r that breaks URL comparison.
+#
+# The key prefix is stripped with `sed` rather than `cut -d= -f2-` so a value
+# containing `=` of its own (base64, a signed token) survives intact.
+env_val() {
+  [ -f "$ENV_FILE" ] || return 0
+  grep -E "^[[:space:]]*(export[[:space:]]+)?$1=" "$ENV_FILE" 2>/dev/null | tail -1 \
+    | sed -E "s/^[[:space:]]*(export[[:space:]]+)?$1=//" \
+    | tr -d '\r' \
+    | sed "s/^['\"]//; s/['\"]$//" || true
+}
+
+if [ ! -f "$ENV_FILE" ]; then
+  printf '%sFAIL%s  %s does not exist. Copy .env.production.example and fill it in.\n' \
+    "$C_ERR" "$C_OFF" "$ENV_FILE" >&2
+  exit 2
+fi
+command -v curl >/dev/null 2>&1 || { echo "curl is required" >&2; exit 2; }
+
+PUBLIC_URL="$(env_val CLOUDFLARE_R2_PUBLIC_URL)"
+BUCKET="$(env_val CLOUDFLARE_R2_BUCKET_NAME)"
+ACCOUNT="$(env_val CLOUDFLARE_ACCOUNT_ID)"
+ACCESS_KEY="$(env_val CLOUDFLARE_R2_ACCESS_KEY_ID)"
+SECRET_KEY="$(env_val CLOUDFLARE_R2_SECRET_ACCESS_KEY)"
+BACKUP_BUCKET="$(env_val R2_BACKUP_BUCKET)"
+
+# ── A. the public base URL is set and shaped correctly ──────────────────────
+head_ "A. CLOUDFLARE_R2_PUBLIC_URL"
+
+if [ -z "$PUBLIC_URL" ]; then
+  bad "CLOUDFLARE_R2_PUBLIC_URL is blank."
+  bad "  POD capture, logo upload and inbox scans will return 503, and no file will be stored."
+  bad "  Set it to the bucket's public origin, e.g. https://assets.example.com"
+else
+  CHECKS=$((CHECKS + 1))
+  ok "set to ${PUBLIC_URL}"
+
+  # Track whether the value is usable as a URL at all. A scheme-less value is
+  # reported ONCE, here. Reachability below is skipped rather than run against a
+  # value that is not a URL, because curl would then fail for its own reason and
+  # report a second, unrelated failure — two failures for one defect, and the
+  # second one is noise that hides the first.
+  URL_SHAPE_OK=1
+  case "$PUBLIC_URL" in
+    http://*|https://*) ok "has a scheme" ;;
+    *) bad "no http(s) scheme — browsers treat '${PUBLIC_URL}/pod/...' as a RELATIVE path.
+  Prefix it: https://${PUBLIC_URL}"
+       URL_SHAPE_OK=0 ;;
+  esac
+
+  case "$PUBLIC_URL" in
+    */) warn "ends with a slash. Harmless here (the service strips it) but it will read as a
+  double slash in any hand-built URL. Prefer without." ;;
+  esac
+
+  # THE mistake: including the bucket name. A custom domain maps to one bucket
+  # at its root, and the object key already starts at `pod/`, so this produces
+  # /<bucket>/pod/... and a 404 on every single file.
+  #
+  # Compared case-insensitively. A case-sensitive match reported "does not repeat
+  # the bucket name — correct" for `.../Flowops-Waybills` and then exited 0, i.e.
+  # it PASSED the exact defect it exists to catch. R2 requires lowercase bucket
+  # names, so a real bucket is already lowercase and the risk is a hand-typed URL
+  # segment — but a check that depends on an unstated rule is a check that lies
+  # the first time the rule is broken.
+  if [ -n "$BUCKET" ]; then
+    PUBLIC_LC="$(printf '%s' "$PUBLIC_URL" | tr '[:upper:]' '[:lower:]')"
+    BUCKET_LC="$(printf '%s' "$BUCKET" | tr '[:upper:]' '[:lower:]')"
+    case "$PUBLIC_LC" in
+      */"$BUCKET_LC"|*/"$BUCKET_LC"/*)
+        bad "includes the bucket name ('${BUCKET}').
+  A custom domain maps to the bucket ROOT, and object keys already begin at
+  'pod/...'. This produces /${BUCKET}/pod/... and a 404 on every file.
+    wrong:  https://assets.example.com/${BUCKET}
+    right:  https://assets.example.com" ;;
+      *) ok "does not repeat the bucket name (correct — the key is already bucket-relative)" ;;
+    esac
+  fi
+
+  case "$PUBLIC_URL" in
+    *.r2.dev|*.r2.dev/*)
+      warn "this is an r2.dev host. Cloudflare documents it as rate-limited and NOT for
+  production. Fine for proving the wiring now; move to a custom domain before
+  serving signatures in a dispute." ;;
+  esac
+fi
+
+# ── B. the origin resolves and serves this bucket ───────────────────────────
+head_ "B. reachability (read-only)"
+
+if [ -z "$PUBLIC_URL" ]; then
+  warn "skipped — nothing to test"
+elif [ "${URL_SHAPE_OK:-1}" -eq 0 ]; then
+  # Already reported in A. Probing it here would add a second failure that is a
+  # consequence, not a cause, and would bury the real one.
+  [ "$QUIET" -eq 1 ] || printf '  %sSKIP%s  not a URL yet — fixed by section A\n' "$C_WARN" "$C_OFF"
+else
+  PROBE="${PUBLIC_URL%/}/verify-r2-probe-does-not-exist.png"
+
+  # `curl -I` exits 0 for a 404, a 403 AND a 401 alike, so its exit status says
+  # nothing about the verdict. Take the numeric status instead and decide on it.
+  # -sS: quiet, but still report transport errors. -o /dev/null: discard body.
+  # --max-time: never hang a deploy on a black-holed host.
+  HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -I "$PROBE" 2>/dev/null)"
+  CURL_RC=$?
+  CHECKS=$((CHECKS + 1))
+
+  if [ "$CURL_RC" -ne 0 ]; then
+    case "$CURL_RC" in
+      6)  bad "DNS: no such host. '${PUBLIC_URL}' does not resolve.
+  Check the custom domain is connected in R2 -> ${BUCKET:-<bucket>} -> Settings -> Public access,
+  or that the r2.dev subdomain has been enabled." ;;
+      28) bad "timed out reaching '${PUBLIC_URL}'. Network, firewall, or a blocked egress rule." ;;
+      35|60) bad "TLS failed for '${PUBLIC_URL}'. A custom domain needs its certificate issued by
+  Cloudflare first; that can take a few minutes after connecting it." ;;
+      *)  bad "could not reach '${PUBLIC_URL}' (curl exit ${CURL_RC})." ;;
+    esac
+  else
+    case "$HTTP_CODE" in
+      404)
+        ok "HTTP 404 for a nonexistent key — host resolves, bucket is public, routing is right."
+        ok "This is the SUCCESS case: we want the bucket answering, not the key." ;;
+      403)
+        bad "HTTP 403. The host resolves but the bucket is not public — or the object does not
+  exist and this bucket hides that behind a denial.
+  R2 -> ${BUCKET:-<bucket>} -> Settings -> Public access -> enable a custom domain
+  or the r2.dev subdomain. Public access is OFF by default." ;;
+      401)
+        bad "HTTP 401 Unauthorized. Something is demanding CREDENTIALS for a public object.
+  A correctly public R2 bucket never does this. The usual cause is that the URL is
+  not your bucket's public host at all — for example the S3 API endpoint
+  'https://<account>.r2.cloudflarestorage.com', which always requires SigV4.
+  Test by hand and read the WHOLE response:
+    curl -sS -o /dev/null -D- --max-time 15 '${PROBE}' | grep -iE '^HTTP|^www-authenticate|^server|^cf-'
+  If WWW-Authenticate reads 'AWS4-HMAC-SHA256', you are talking to the S3 API:
+  that endpoint is for WRITES (the app's token), never for the public base URL." ;;
+      200)
+        bad "HTTP 200 for a key that must not exist. The host is answering for everything —
+  probably an HTML error page or a proxy in front of the bucket, not R2 itself.
+  A file link built from this base would 'load' garbage." ;;
+      *)
+        bad "unexpected HTTP ${HTTP_CODE} from '${PUBLIC_URL}'." ;;
+    esac
+  fi
+fi
+
+# ── C. credentials and bucket ───────────────────────────────────────────────
+head_ "C. credentials and bucket"
+
+[ -n "$BUCKET" ] && { CHECKS=$((CHECKS + 1)); ok "CLOUDFLARE_R2_BUCKET_NAME=${BUCKET}"; } \
+  || { bad "CLOUDFLARE_R2_BUCKET_NAME is blank. The service falls back to 'flowops-waybills',
+  which may not be the bucket you created."; }
+
+[ -n "$ACCOUNT" ] && { CHECKS=$((CHECKS + 1)); ok "CLOUDFLARE_ACCOUNT_ID is set"; } \
+  || bad "CLOUDFLARE_ACCOUNT_ID is blank. The S3 write endpoint cannot be addressed without it."
+
+MISSING_CREDS=""
+[ -n "$ACCESS_KEY" ] || MISSING_CREDS="${MISSING_CREDS} CLOUDFLARE_R2_ACCESS_KEY_ID"
+[ -n "$SECRET_KEY" ] || MISSING_CREDS="${MISSING_CREDS} CLOUDFLARE_R2_SECRET_ACCESS_KEY"
+if [ -z "$MISSING_CREDS" ]; then
+  CHECKS=$((CHECKS + 1)); ok "access key id and secret are both set"
+else
+  bad "missing:${MISSING_CREDS}
+  Reads through the public URL will still WORK (it needs no credentials), which is
+  exactly why this is dangerous: uploads fail, the operator sees a generic 500, and
+  nothing points at the credential."
+fi
+
+# A public read URL needs NO credentials, so a configured URL with unconfigured
+# credentials passes every reachability test and still cannot store anything.
+if [ -n "$PUBLIC_URL" ] && [ -n "$MISSING_CREDS" ]; then
+  warn "public reads will pass while uploads fail. Do not read a green section B as
+  'storage works' — it only proves the read path."
+fi
+
+# ── D. backups must not share the assets bucket ─────────────────────────────
+head_ "D. backup destination"
+
+if [ -z "$BACKUP_BUCKET" ]; then
+  CHECKS=$((CHECKS + 1))
+  warn "R2_BACKUP_BUCKET is unset. backup-to-r2.sh will now default to 'flowops-backups'
+  (it no longer falls back to the assets bucket), so backups will fail until that
+  bucket exists. Create it and set R2_BACKUP_BUCKET=flowops-backups."
+elif [ -n "$BUCKET" ] && [ "$BACKUP_BUCKET" = "$BUCKET" ]; then
+  bad "R2_BACKUP_BUCKET and CLOUDFLARE_R2_BUCKET_NAME are both '${BUCKET}'.
+  One leaked upload token would reach the POD signatures AND the backups of their
+  index. backup-to-r2.sh and the staging preflight both refuse this. Use a
+  separate bucket, e.g. R2_BACKUP_BUCKET=flowops-backups."
+else
+  CHECKS=$((CHECKS + 1))
+  ok "R2_BACKUP_BUCKET='${BACKUP_BUCKET}' is separate from the assets bucket"
+fi
+
+# ── verdict ─────────────────────────────────────────────────────────────────
+printf '\n'
+if [ "$FAILED" -eq 0 ] && { [ "$STRICT" -eq 0 ] || [ "$WARNED" -eq 0 ]; }; then
+  printf '%sverify-r2: %d checks passed.%s\n' "$C_OK" "$CHECKS" "$C_OFF"
+  [ "$WARNED" -eq 0 ] || printf '  (%d warning(s); run with --strict to fail on these)\n' "$WARNED"
+  printf 'This proves the READ path. It cannot prove the token may WRITE —\n'
+  printf 'run ./deploy/backup-to-r2.sh --check for the write/read/delete probe.\n'
+  exit 0
+fi
+if [ "$FAILED" -eq 0 ]; then
+  printf '%sverify-r2: 0 failed, %d warning(s) treated as failures (--strict).%s\n' \
+    "$C_WARN" "$WARNED" "$C_OFF"
+  exit 1
+fi
+[ "$WARNED" -eq 0 ] || printf '%sverify-r2: %d failed, %d warning(s).%s\n' \
+  "$C_ERR" "$FAILED" "$WARNED" "$C_OFF"
+if [ "$WARNED" -eq 0 ]; then
+  printf '%sverify-r2: %d failed.%s The reasons above name the variable and the fix.\n' \
+    "$C_ERR" "$FAILED" "$C_OFF"
+fi
+exit 1

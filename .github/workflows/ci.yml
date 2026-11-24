@@ -88,6 +88,23 @@ jobs:
           chmod +x deploy/backup-to-r2.sh deploy/backup-to-r2.test.sh
           ./deploy/backup-to-r2.test.sh
 
+      # Object-storage host verification. This one guards CONFIGURATION rather
+      # than code, which is why no unit test could have caught the two defects it
+      # exists for: the service was correct and the host was wrong. Its value is
+      # that it can tell four outcomes apart — 404 (right host, bucket public),
+      # 403 (public access off), 401 (not the bucket's public host at all) and
+      # DNS/TLS (URL wrong) — so it is driven here against a curl stub that
+      # replays each one. A verifier that reports PASS for everything is worse
+      # than no verifier. See the header of deploy/verify-r2.test.sh.
+      #
+      # This suite was written but NOT wired, and nothing caught that: the
+      # guard-inventory ratchet only covers scripts/*.mjs, not deploy/*.test.sh.
+      # 36 assertions were sitting in the tree never executing on GitHub.
+      - name: Object-storage host verification (stubbed curl, no network)
+        run: |
+          chmod +x deploy/verify-r2.sh deploy/verify-r2.test.sh
+          ./deploy/verify-r2.test.sh
+
       # Restore/verify — the disaster path. It runs for the first time on the
       # worst day you have with this system, so its ORDERING is pinned here:
       # --restore-live must prove the dump loads BEFORE it drops the live
