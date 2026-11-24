@@ -186,7 +186,7 @@ else
     *paste*|*PASTE*|*your*host*|*YOUR*HOST*) PLACEHOLDER=1 ;;
     # example.com / .test / .invalid are RESERVED (RFC 2606, RFC 6761): they can
     # never be a real bucket host, so a value using one is a template that was
-    # copied. Enumerating cases does not work — `pub-EXAMPLE.r2.dev` slipped a
+    # copied. Enumerating cases does not work — an uppercase EXAMPLE label slipped a
     # lowercase-only pattern — so the value is lowercased once, above, and these
     # patterns are lowercase.
     # `example` anywhere, plus the reserved TLDs. This is a deliberate
@@ -222,8 +222,10 @@ else
   Your browser-facing URL needs Public access turned on for the bucket:
     Cloudflare -> R2 -> ${BUCKET:-<your bucket>} -> Settings -> Public access
     -> enable the r2.dev subdomain, or connect a custom domain.
-  That gives you a host like https://pub-1a2b3c4d5e6f.r2.dev — no bucket name,
-  no account id in it. Use THAT."
+  Use the host the dashboard shows you — no bucket name, no account id in it.
+  THIS SCRIPT WILL NOT PRINT AN EXAMPLE: *.r2.dev is a WILDCARD, so any made-up
+  name under it resolves and answers 401, and a fake example gets pasted
+  verbatim. Copy the real string."
       URL_SHAPE_OK=0
       NEEDS_PUBLIC_URL=1
       PLACEHOLDER=1
@@ -239,9 +241,10 @@ else
   is not: there is no host here to look up.
   Replace the WHOLE value with the host from
   Cloudflare -> R2 -> your bucket -> Settings -> Public access.
-  It looks like: https://pub-1a2b3c4d5e6f.r2.dev   (or your custom domain).
-  (If that IS your real host, this check is firing on the word 'example' and is
-  a false positive — say so and it gets fixed; it is a heuristic, not a rule.)"
+  (If that IS your real host, this check is firing on a word like 'example' and
+  is a false positive — say so and it gets fixed; it is a heuristic, not a rule.
+  No example host is printed here on purpose: *.r2.dev is a wildcard, so a made-up
+  name resolves, answers 401, and gets pasted verbatim.)"
     URL_SHAPE_OK=0
     NEEDS_PUBLIC_URL=1
   fi
@@ -286,8 +289,9 @@ else
         bad "includes the bucket name ('${BUCKET}').
   A custom domain maps to the bucket ROOT, and object keys already begin at
   'pod/...'. This produces /${BUCKET}/pod/... and a 404 on every file.
-    wrong:  https://assets.example.com/${BUCKET}
-    right:  https://assets.example.com" ;;
+    wrong:  <your public host>/${BUCKET}
+    right:  <your public host>
+  (no example host is printed: *.r2.dev is a wildcard, so a fake one resolves.)" ;;
       *) ok "does not repeat the bucket name (correct — the key is already bucket-relative)" ;;
     esac
   fi
@@ -296,7 +300,26 @@ else
     *.r2.dev|*.r2.dev/*)
       warn "this is an r2.dev host. Cloudflare documents it as rate-limited and NOT for
   production. Fine for proving the wiring now; move to a custom domain before
-  serving signatures in a dispute." ;;
+  serving signatures in a dispute."
+      # The r2.dev label is `pub-` + a long random hex string. A short or
+      # non-hex label is a fabricated or truncated host. Worth saying here
+      # because section B cannot: *.r2.dev is a wildcard, so a fabricated name
+      # RESOLVES and its 401 looks exactly like a permissions problem.
+      R2_LABEL="${PUBLIC_URL#*://}"
+      R2_LABEL="${R2_LABEL%%.*}"
+      R2_HEX="${R2_LABEL#pub-}"
+      case "$R2_HEX" in
+        ''|*[!0-9a-f]*)
+          warn "this r2.dev label ('${R2_LABEL}') is not 'pub-' followed by hex, so it did
+  not come from the dashboard. It is a made-up or partly-copied value. Every name
+  under *.r2.dev resolves, so it will answer — and answer 401 — but no bucket is
+  bound to it. Copy the exact host from
+  Cloudflare -> R2 -> <bucket> -> Settings -> Public access." ;;
+        *)
+          [ "${#R2_HEX}" -ge 16 ] || warn "this r2.dev label is unusually short ('${R2_LABEL}'). A real one is
+  'pub-' plus a long random hex string. Check it against the dashboard before
+  trusting a 404 from this run — a wildcard answers for any name." ;;
+      esac ;;
   esac
 fi
 
@@ -341,6 +364,27 @@ else
   R2 -> ${BUCKET:-<bucket>} -> Settings -> Public access -> enable a custom domain
   or the r2.dev subdomain. Public access is OFF by default." ;;
       401)
+        # The diagnosis depends on the HOST, and getting this wrong sends the
+        # operator to the wrong place. On 2026-11-24 an operator pasted an EXAMPLE
+        # host of the form pub-<made-up>.r2.dev and got 401; this text blamed the
+        # S3 endpoint, which was wrong and cost a round trip.
+        #
+        # *.r2.dev is a WILDCARD DNS record: EVERY name under it resolves,
+        # including ones that belong to nobody. An unclaimed name still answers,
+        # and answers 401. So on an r2.dev host, 401 means "no public bucket is
+        # bound to this name" — almost always a made-up or mis-copied subdomain —
+        # and never "you are on the S3 API".
+        case "$PUBLIC_URL" in
+          *.r2.dev|*.r2.dev/*)
+            bad "HTTP 401 on an r2.dev host means this subdomain is not bound to any
+  bucket. '*.r2.dev' is a WILDCARD DNS record: every name under it RESOLVES,
+  including names that belong to nobody, so a real connection and a 401 together
+  prove nothing about the bucket being public.
+  This is almost always a made-up or partly-copied hostname. Check it against the
+  exact string in Cloudflare -> R2 -> <bucket> -> Settings -> Public access.
+  A genuine r2.dev host is 'pub-' followed by a long random hex string."
+            ;;
+          *)
         bad "HTTP 401 Unauthorized. Something is demanding CREDENTIALS for a public object.
   A correctly public R2 bucket never does this. The usual cause is that the URL is
   not your bucket's public host at all — for example the S3 API endpoint
@@ -348,7 +392,9 @@ else
   Test by hand and read the WHOLE response:
     curl -sS -o /dev/null -D- --max-time 15 '${PROBE}' | grep -iE '^HTTP|^www-authenticate|^server|^cf-'
   If WWW-Authenticate reads 'AWS4-HMAC-SHA256', you are talking to the S3 API:
-  that endpoint is for WRITES (the app's token), never for the public base URL." ;;
+  that endpoint is for WRITES (the app's token), never for the public base URL."
+            ;;
+        esac ;;
       200)
         bad "HTTP 200 for a key that must not exist. The host is answering for everything —
   probably an HTML error page or a proxy in front of the bucket, not R2 itself.
@@ -445,9 +491,12 @@ if [ "$NEEDS_PUBLIC_URL" -eq 1 ] || [ "$NEEDS_BUCKET" -eq 1 ]; then
   printf '  Cloudflare dashboard -> R2 -> your bucket -> Settings -> Public access.\n'
   printf '  Enable the r2.dev subdomain (fast, rate-limited) or connect a custom domain\n'
   printf '  (production). The host it gives you is the ONLY thing that goes in the URL.\n\n'
-  printf '  Add to %s (values shown are placeholders, not commands):\n' "$ENV_FILE"
-  printf '    CLOUDFLARE_R2_PUBLIC_URL=https://pub-EXAMPLE.r2.dev\n'
-  printf '    CLOUDFLARE_R2_BUCKET_NAME=%s\n\n' "${BUCKET:-<the bucket you created>}"
+  printf '  No example value is printed here on purpose. *.r2.dev is a WILDCARD: a\n'
+  printf '  made-up name under it RESOLVES, answers 401, and looks like a real host.\n'
+  printf '  An example in this message gets copied verbatim. Copy the real string.\n\n'
+  printf '  Add to %s, replacing the WHOLE value with what the dashboard shows:\n' "$ENV_FILE"
+  printf '    CLOUDFLARE_R2_PUBLIC_URL=   <-- your bucket host, nothing else\n'
+  printf '    CLOUDFLARE_R2_BUCKET_NAME= <-- the bucket you created\n\n' 
   printf '  Then restart the service so the new values reach the container\n'
   printf '  (a plain restart REUSES the old environment and changes nothing):\n'
   printf '    docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d api\n\n'
