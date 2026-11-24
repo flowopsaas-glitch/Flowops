@@ -352,6 +352,50 @@ else
   no "the probe location is hardcoded or derived differently from the upload path"
 fi
 
+# ── every test suite must actually run somewhere ────────────────────────────
+#
+# A test that nothing executes is worse than no test: it still has to be
+# maintained, it still reads as coverage in review, and it proves nothing.
+# `deploy/verify-r2.test.sh` was written with 36 assertions and then not wired
+# into CI. Nothing failed. The guard-inventory ratchet did not catch it because
+# it only covers scripts/*.mjs, not deploy/*.test.sh, so a whole class of test
+# could go dark without a single red X.
+#
+# This asserts the seam BETWEEN the test files and the workflow that runs them.
+CI_WORKFLOW="$REPO_ROOT/.github/workflows/ci.yml"
+if [ -f "$CI_WORKFLOW" ]; then
+  # Match an INVOCATION, not a mention. A plain grep for the filename is wrong:
+  # the workflow's own explanatory comments name these files, so prose counted as
+  # coverage and removing the real step left the check green. Comments are
+  # stripped first, then only an actual `./x.test.sh` or `bash x.test.sh` counts.
+  # Strip comment lines AND `chmod` lines. Mentioning the file in a chmod does
+  # not run it, so leaving chmod in would let a suite look wired after its real
+  # invocation was deleted — which is exactly the failure being guarded.
+  CI_CODE="$(grep -vE '^[[:space:]]*#|chmod ' "$CI_WORKFLOW" 2>/dev/null || true)"
+  for suite in "$REPO_ROOT"/deploy/*.test.sh "$REPO_ROOT"/scripts/*.test.sh; do
+    [ -f "$suite" ] || continue
+    name="$(basename "$suite")"
+    case "$name" in
+      "$(basename "${BASH_SOURCE[0]}")") continue ;;  # this file, by definition
+      *check-compose-ports*|*check-deploy-compose-model*) ;;  # invoked by scripts below
+    esac
+    # Match with a case pattern rather than `printf | grep -q`. Under pipefail,
+    # `grep -q` exits as soon as it matches, printf takes SIGPIPE, and the
+    # pipeline reports failure — so a SUCCESSFUL match reads as "not wired".
+    # That is the same SIGPIPE-under-pipefail trap recorded in the header of
+    # deploy/backup-to-r2.sh, and it made this very check fail for all 12 suites.
+    # Match the bare name in comment-stripped, chmod-stripped code. An earlier
+    # pattern required `./$name`, which never matches because the workflow writes
+    # `./deploy/$name` — the directory sits between the prefix and the filename.
+    case "$CI_CODE" in
+      *"$name"*) ok "CI invokes $name" ;;
+      *) no "$name exists but no CI step invokes it (its assertions never run)" ;;
+    esac
+  done
+else
+  no "CI workflow not found at .github/workflows/ci.yml"
+fi
+
 # ── summary ─────────────────────────────────────────────────────────────────
 
 echo ""

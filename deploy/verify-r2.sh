@@ -44,11 +44,12 @@
 #   ./deploy/verify-r2.sh            # uses ./.env
 #   ./deploy/verify-r2.sh --env /path/to/.env
 #   ./deploy/verify-r2.sh --quiet    # failures only
+#   ./deploy/verify-r2.sh --strict   # treat warnings as failures (use in CI)
 #
 # EXIT
 #   0  every check passed
 #   1  a check failed (the reason is printed and named)
-#   2  could not run (no .env, no curl)
+#   2  could not run (no .env, no curl, bad argument)
 #
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -59,22 +60,50 @@ if [ ! -t 1 ]; then C_OK=''; C_ERR=''; C_WARN=''; C_OFF=''; fi
 
 ENV_FILE=".env"
 QUIET=0
+STRICT=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --env) ENV_FILE="${2:-}"; shift 2 ;;
+    --env)
+      # A missing value used to leave `shift 2` with nothing left to shift,
+      # which does not terminate the loop: the script hung forever. Refuse it.
+      [ $# -ge 2 ] || { echo "--env needs a path, e.g. --env .env.production" >&2; exit 2; }
+      ENV_FILE="$2"; shift 2 ;;
+    --env=*) ENV_FILE="${1#--env=}"; shift ;;
     --quiet) QUIET=1; shift ;;
-    -h|--help) sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --strict) STRICT=1; shift ;;
+    -h|--help)
+      # Print the header block literally: everything from line 2 up to the first
+      # line that is not a comment. A hardcoded line range silently rots every
+      # time the header above it is edited — it had already run past the block.
+      # Stop at the closing rule (line 2 onwards begins with '# ─'), which is the
+      # end of the header block, so the code below is not mistaken for help.
+      awk 'NR == 1 { next }
+           /^# ─/ { if (seen) exit; seen = 1; next }
+           /^#/   { sub(/^# ?/, ""); print; next }
+                  { exit }' "$0"
+      exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+[ -n "$ENV_FILE" ] || { echo "--env needs a path, e.g. --env .env.production" >&2; exit 2; }
 
 ok()   { [ "$QUIET" -eq 1 ] || printf '  %sOK%s    %s\n' "$C_OK" "$C_OFF" "$*"; }
 bad()  { printf '  %sFAIL%s  %s\n' "$C_ERR" "$C_OFF" "$*"; FAILED=$((FAILED + 1)); }
-warn() { [ "$QUIET" -eq 1 ] || printf '  %sWARN%s  %s\n' "$C_WARN" "$C_OFF" "$*"; }
-head_() { [ "$QUIET" -eq 1 ] || { printf '\n%s\n' "$*"; printf '%s\n' "$(printf '─%.0s' $(seq 1 ${#1}))"; }; }
+warn() { WARNED=$((WARNED + 1)); [ "$QUIET" -eq 1 ] || printf '  %sWARN%s  %s\n' "$C_WARN" "$C_OFF" "$*"; }
+# Rule width = length of the heading. `seq` is not in POSIX and is absent from
+# busybox and from macOS by default, so build the string in the shell instead of
+# assuming a GNU utility is installed on the operator's host.
+head_() {
+  [ "$QUIET" -eq 1 ] && return 0
+  printf '\n%s\n' "$*"
+  local rule='' i
+  for ((i = 0; i < ${#1}; i++)); do rule+='─'; done
+  printf '%s\n' "$rule"
+}
 
 FAILED=0
 CHECKS=0
+WARNED=0
 
 # ── read .env without executing it ──────────────────────────────────────────
 #
@@ -112,10 +141,17 @@ else
   CHECKS=$((CHECKS + 1))
   ok "set to ${PUBLIC_URL}"
 
+  # Track whether the value is usable as a URL at all. A scheme-less value is
+  # reported ONCE, here. Reachability below is skipped rather than run against a
+  # value that is not a URL, because curl would then fail for its own reason and
+  # report a second, unrelated failure — two failures for one defect, and the
+  # second one is noise that hides the first.
+  URL_SHAPE_OK=1
   case "$PUBLIC_URL" in
     http://*|https://*) ok "has a scheme" ;;
     *) bad "no http(s) scheme — browsers treat '${PUBLIC_URL}/pod/...' as a RELATIVE path.
-  Prefix it: https://${PUBLIC_URL}" ;;
+  Prefix it: https://${PUBLIC_URL}"
+       URL_SHAPE_OK=0 ;;
   esac
 
   case "$PUBLIC_URL" in
@@ -151,6 +187,10 @@ head_ "B. reachability (read-only)"
 
 if [ -z "$PUBLIC_URL" ]; then
   warn "skipped — nothing to test"
+elif [ "${URL_SHAPE_OK:-1}" -eq 0 ]; then
+  # Already reported in A. Probing it here would add a second failure that is a
+  # consequence, not a cause, and would bury the real one.
+  [ "$QUIET" -eq 1 ] || printf '  %sSKIP%s  not a URL yet — fixed by section A\n' "$C_WARN" "$C_OFF"
 else
   PROBE="${PUBLIC_URL%/}/verify-r2-probe-does-not-exist.png"
 
@@ -250,12 +290,22 @@ fi
 
 # ── verdict ─────────────────────────────────────────────────────────────────
 printf '\n'
-if [ "$FAILED" -eq 0 ]; then
+if [ "$FAILED" -eq 0 ] && { [ "$STRICT" -eq 0 ] || [ "$WARNED" -eq 0 ]; }; then
   printf '%sverify-r2: %d checks passed.%s\n' "$C_OK" "$CHECKS" "$C_OFF"
+  [ "$WARNED" -eq 0 ] || printf '  (%d warning(s); run with --strict to fail on these)\n' "$WARNED"
   printf 'This proves the READ path. It cannot prove the token may WRITE —\n'
   printf 'run ./deploy/backup-to-r2.sh --check for the write/read/delete probe.\n'
   exit 0
 fi
-printf '%sverify-r2: %d failed.%s The reasons above name the variable and the fix.\n' \
-  "$C_ERR" "$FAILED" "$C_OFF"
+if [ "$FAILED" -eq 0 ]; then
+  printf '%sverify-r2: 0 failed, %d warning(s) treated as failures (--strict).%s\n' \
+    "$C_WARN" "$WARNED" "$C_OFF"
+  exit 1
+fi
+[ "$WARNED" -eq 0 ] || printf '%sverify-r2: %d failed, %d warning(s).%s\n' \
+  "$C_ERR" "$FAILED" "$WARNED" "$C_OFF"
+if [ "$WARNED" -eq 0 ]; then
+  printf '%sverify-r2: %d failed.%s The reasons above name the variable and the fix.\n' \
+    "$C_ERR" "$FAILED" "$C_OFF"
+fi
 exit 1

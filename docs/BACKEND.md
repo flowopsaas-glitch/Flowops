@@ -455,5 +455,20 @@ It performs no writes. The write/read/delete probe lives in
 `./deploy/backup-to-r2.sh --check`, which is the right tool for "may this token
 write?", a question a public read URL cannot answer.
 
+`--strict` turns warnings into failures, for CI. It matters because an `r2.dev`
+host — which Cloudflare documents as rate-limited and not for production — is
+otherwise only a warning, so a pipeline could go green on a deployment that should
+not be serving signatures in a dispute.
+
+One defect is reported once. A `CLOUDFLARE_R2_PUBLIC_URL` with no scheme is
+reported in section A and the reachability probe is skipped, rather than probed
+and failing a second time for an unrelated reason: two failures for one defect
+buries the cause behind the consequence.
+
+The suite is wired into the **CI Tooling Guards** job with a stubbed `curl`, so it
+runs on every PR without network access. `deploy/item2-r2-schedule.test.sh` also
+asserts that every `deploy/*.test.sh` and `scripts/*.test.sh` is actually invoked
+by the workflow — a suite that nothing runs still reads as coverage in review.
+
 #### Backups go in a different bucket
 `./deploy/backup-to-r2.sh` refuses to run if `R2_BACKUP_BUCKET` resolves to the application's bucket. Sharing it means one compromised upload token can reach both the customer documents and the backups of their index, which defeats the point of an off-box backup. Both the script and the staging rehearsal's preflight treat this as an error, not a warning.

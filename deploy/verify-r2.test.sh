@@ -257,6 +257,150 @@ grep -qE '\-\-upload-file|PutObject' "$SCRIPT" \
   && no "verify-r2.sh can write an object" \
   || ok "no PutObject"
 
+# ── 15. argument handling must not hang ─────────────────────────────────────
+section "argument handling"
+#
+# `--env` with no value used to leave `shift 2` with nothing to shift. shift then
+# fails but does not terminate the loop, so the script spun forever — an operator
+# who typed the flag without the path got a silent hang instead of an error, and
+# a hang is indistinguishable from a slow network probe.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+# `timeout` is the assertion: if the script hangs, the wrapper kills it at 5s and
+# the exit status is 124, not the 2 we require.
+timeout 5 bash "$SCRIPT" --env >"$d/out.log" 2>&1
+RC=$?
+[ "$RC" -eq 2 ] && ok "--env with no value exits 2 (does not hang)" \
+  || no "--env with no value exited $RC, expected 2 (124 would mean it hung)"
+assert_contains "$(cat "$d/out.log")" "--env needs a path" "says what is missing"
+
+timeout 5 bash "$SCRIPT" --env= >"$d/out.log" 2>&1
+RC=$?
+[ "$RC" -eq 2 ] && ok "--env= with an empty value exits 2" || no "expected 2, got $RC"
+
+# The = form must actually be honoured, not silently ignored in favour of ./.env
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+mkdir -p "$d/alt"; cp "$d/.env" "$d/alt/custom.env"
+printf 'CLOUDFLARE_R2_PUBLIC_URL=https://this-file-was-not-read.example\n' >"$d/.env"
+STUB_CODE=404
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT" --quiet --env="$d/alt/custom.env"
+) >"$d/out.log" 2>&1
+RC=$?
+[ "$RC" -eq 0 ] && ok "--env=PATH reads that file, not ./.env" \
+  || no "--env=PATH ignored (exit $RC): $(cat "$d/out.log")"
+
+# ── 16. --help prints the header and nothing else ───────────────────────────
+section "--help"
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+timeout 5 bash "$SCRIPT" --help >"$d/out.log" 2>&1
+RC=$?
+[ "$RC" -eq 0 ] && ok "--help exits 0" || no "--help exited $RC"
+HELP="$(cat "$d/out.log")"
+assert_contains "$HELP" "EXIT" "documents the exit codes"
+assert_contains "$HELP" "verify-r2.sh — prove the object-storage" "prints the header"
+# A hardcoded line range ran past the header and dumped shell code into --help.
+assert_not_contains "$HELP" "C_OK=" "does not leak the script body"
+assert_not_contains "$HELP" "env_val()" "does not leak functions"
+
+# ── 17. one defect is reported once ─────────────────────────────────────────
+section "a scheme-less URL is reported once, not twice"
+#
+# It used to fall through to the reachability probe, which then failed for its
+# own unrelated reason. Two failures for one defect buries the cause behind the
+# consequence.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=assets.example.com" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+STUB_RC=3; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "exits 1" || no "expected 1, got $RC"
+assert_contains "$OUT" "no http(s) scheme" "names the real defect"
+assert_not_contains "$OUT" "curl exit" "does not add a second, derived failure"
+# The SKIP notice is success-side output, so --quiet correctly hides it. Run
+# without --quiet to see it.
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=3
+  bash "$SCRIPT"
+) >"$d/verbose.log" 2>&1
+assert_contains "$(cat "$d/verbose.log")" "SKIP" "skips the probe instead of probing a non-URL"
+
+# ── 17b. no dependency on `seq` ─────────────────────────────────────────────
+section "renders headings without a GNU seq on the host"
+#
+# The rule under each heading was built with `seq`, which is absent from busybox
+# and from macOS by default. On such a host the substitution returned nothing and
+# the headings printed with a one-character rule — cosmetic, but it is the canary
+# for the real hazard: this script is meant to be runnable on the operator's own
+# machine, not only on the VPS. A command that does not exist there is a portability
+# bug, and this test makes the dependency visible.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+mkdir -p "$d/noseq"
+printf '#!/bin/sh\nexit 127\n' >"$d/noseq/seq"
+chmod +x "$d/noseq/seq"
+(
+  cd "$d" || exit 1
+  export PATH="$d/noseq:$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+# Assert on BEHAVIOUR, not on how the rule looks: the whole run must be
+# byte-identical whether or not `seq` exists. A grep for repeated '─' was tried
+# first and is locale-dependent (in the C locale grep counts bytes, not
+# characters), so it mis-fired. Comparing two runs cannot mis-fire.
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT"
+) >"$d/out_with_seq.log" 2>&1
+
+if diff -q "$d/out.log" "$d/out_with_seq.log" >/dev/null 2>&1; then
+  ok "output is identical with and without seq — no dependency on it"
+else
+  no "output changes when seq is missing — the script depends on seq"
+  diff "$d/out.log" "$d/out_with_seq.log" | head -4 >&2
+fi
+
+# ── 18. --strict turns warnings into a failure ──────────────────────────────
+section "--strict fails on a warning"
+#
+# An r2.dev host is usable but is not for production. Without --strict it is a
+# warning that exits 0, so CI could go green on an r2.dev deployment.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://pub-abc123.r2.dev" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+STUB_CODE=404
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT" --strict
+) >"$d/out.log" 2>&1
+RC=$?
+[ "$RC" -eq 1 ] && ok "--strict exits 1 on the r2.dev warning" \
+  || no "--strict exited $RC, expected 1"
+assert_contains "$(cat "$d/out.log")" "treated as failures" "explains why it failed"
+
+# ... and it must still pass when the only thing present is a non-warning.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT" --strict
+) >"$d/out.log" 2>&1
+RC=$?
+[ "$RC" -eq 0 ] && ok "--strict still passes a clean config" \
+  || no "--strict failed a clean config (exit $RC): $(cat "$d/out.log")"
+
 printf '\n─────────────────────────────────────────────\n'
 printf 'verify-r2: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
