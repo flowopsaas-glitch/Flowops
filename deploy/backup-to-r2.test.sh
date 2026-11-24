@@ -239,6 +239,46 @@ grep -q "Verification passed" "$d/out.log" \
   && ok "exactly one file uploaded" \
   || no "expected 1 upload, got $(uploaded_count "$d")"
 
+# ── 1b. backups must not share the assets bucket ────────────────────────────
+#
+# Until this was a failure, `R2_BUCKET` fell back to `CLOUDFLARE_R2_BUCKET_NAME`,
+# so a host configured exactly the way .env.production.example shipped wrote its
+# database dumps into the same bucket as its POD signatures, reachable with the
+# same token. One leaked upload credential would then reach the customer
+# documents AND the backups of their index. An off-box backup sharing a blast
+# radius with the thing it protects is not an off-box backup.
+
+section "Backups refuse to share the application's bucket"
+
+d="$(new_case)"; valid_dump "$d"
+rc="$(
+  export CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills
+  export R2_BACKUP_BUCKET=flowops-waybills
+  run_check "$d"
+)"
+[ "$rc" -eq 1 ] \
+  && ok "writing into the assets bucket is refused" \
+  || no "expected refusal (1), got $rc: $(tail -2 "$d/out.log")"
+grep -q "application's file-storage bucket" "$d/out.log" \
+  && ok "the refusal says WHICH bucket and why" \
+  || no "refusal message missing the reason: $(tail -2 "$d/out.log")"
+grep -q "Set R2_BACKUP_BUCKET" "$d/out.log" \
+  && ok "the refusal names the variable to set" \
+  || no "refusal did not name R2_BACKUP_BUCKET"
+
+# The default must be a DIFFERENT bucket, not the app's. Asserting only that the
+# colocated case fails would still pass if the fallback had been swapped for
+# another name that happens to collide later.
+d="$(new_case)"; valid_dump "$d"
+rc="$(
+  export CLOUDFLARE_R2_BUCKET_NAME=acme-assets
+  unset R2_BACKUP_BUCKET
+  run_check "$d"
+)"
+grep -q "refusing to write backups into 'flowops-backups'" "$d/out.log" \
+  && no "an unset R2_BACKUP_BUCKET still inherited the assets bucket" \
+  || ok "an unset R2_BACKUP_BUCKET defaults to flowops-backups, not the assets bucket"
+
 # ── 2. a dump with no pg_dump header is refused ─────────────────────────────
 
 section "A dump with no pg_dump header is refused and not uploaded"

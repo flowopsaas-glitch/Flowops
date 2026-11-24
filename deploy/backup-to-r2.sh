@@ -109,11 +109,30 @@ done
 PG_CONTAINER="${PG_CONTAINER:-flowops-postgres-1}"
 POSTGRES_USER="${POSTGRES_USER:-flowops}"
 POSTGRES_DB="${POSTGRES_DB:-flowops}"
-R2_BUCKET="${R2_BACKUP_BUCKET:-${CLOUDFLARE_R2_BUCKET_NAME:-flowops-backups}}"
+# Backups get their OWN bucket. Falling back to CLOUDFLARE_R2_BUCKET_NAME put the
+# dumps in the same bucket as the customer documents, reachable with the same app
+# token — so one leaked upload credential could delete the POD signatures and the
+# backups of their index together. An off-box backup that shares a blast radius
+# with the thing it backs up is not an off-box backup.
+#
+# `R2_BACKUP_BUCKET` is therefore the only accepted name here. It used to fall
+# back to the app bucket, and the staging rehearsal merely *mentioned* the
+# overlap as an `info`, so a host configured the documented way shipped with the
+# two colocated and nothing ever failed.
+R2_BUCKET="${R2_BACKUP_BUCKET:-flowops-backups}"
 RETENTION_DAYS="${RETENTION_DAYS:-30}"
 R2_TRANSPORT="${R2_TRANSPORT:-auto}"
 R2_RCLONE_REMOTE="${R2_RCLONE_REMOTE:-}"
 R2_RCLONE_PATH="${R2_RCLONE_PATH:-${R2_BUCKET}/backups}"
+
+# ── Refuse to write backups into the assets bucket ───────────────────────────
+#
+# This is the belt to R2_BACKUP_BUCKET's braces: an operator who exports the app
+# bucket into R2_BACKUP_BUCKET, or a wrapper script that passes it through,
+# would otherwise recreate the colocation this file now avoids by default.
+if [ -n "${CLOUDFLARE_R2_BUCKET_NAME:-}" ] && [ "$R2_BUCKET" = "${CLOUDFLARE_R2_BUCKET_NAME}" ]; then
+  die "refusing to write backups into '${R2_BUCKET}', which is the application's file-storage bucket. Set R2_BACKUP_BUCKET to a separate bucket so one compromised upload token cannot reach the backups."
+fi
 
 # ── Resolve transport ────────────────────────────────────────────────────────
 if [ "$R2_TRANSPORT" = "auto" ]; then

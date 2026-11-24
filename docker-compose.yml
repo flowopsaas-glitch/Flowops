@@ -228,6 +228,10 @@ services:
       CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${CLOUDFLARE_R2_SECRET_ACCESS_KEY:-}
       CLOUDFLARE_R2_BUCKET_NAME: ${CLOUDFLARE_R2_BUCKET_NAME:-flowops-waybills}
       CLOUDFLARE_R2_PUBLIC_URL: ${CLOUDFLARE_R2_PUBLIC_URL:-}
+      # Passed through so backup-to-r2.sh (usually run on the host against this
+      # same .env) can see it, and so the value the app uses and the value the
+      # backup refuses to collide with cannot drift apart.
+      R2_BACKUP_BUCKET: ${R2_BACKUP_BUCKET:-flowops-backups}
 
       # ── WhatsApp (Meta Cloud API) ─────────────────────────────────────
       # After running `docker compose up`, configure these with your real values.
