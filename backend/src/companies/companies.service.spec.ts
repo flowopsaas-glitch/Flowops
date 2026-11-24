@@ -90,6 +90,11 @@ describe('company logo upload security', () => {
     const storage = {
       upload: jest.fn().mockResolvedValue(undefined),
       publicFileUrl: jest.fn().mockReturnValue('https://cdn.example/logo.jpg'),
+      // `uploadLogo` refuses before uploading when the deployment cannot serve a
+      // public URL. This double has to answer that question the way a configured
+      // deployment does, or the test exercises the refusal path instead of the
+      // validation path it exists to cover.
+      hasPublicBase: jest.fn().mockReturnValue(true),
     };
     const prisma = { company: { update: jest.fn().mockResolvedValue({ id: 'company-a' }) } };
     const service = new CompaniesService(prisma as any, storage as any, {} as any);

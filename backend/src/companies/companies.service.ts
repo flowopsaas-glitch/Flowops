@@ -1,4 +1,6 @@
-import { Injectable, BadRequestException, ForbiddenException, ConflictException } from '@nestjs/common';
+import {
+  Injectable, BadRequestException, ForbiddenException, ConflictException, ServiceUnavailableException,
+} from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { FileUploadValidator } from '../common/guards/file-upload.guard';
@@ -99,6 +101,16 @@ export class CompaniesService {
     };
     if (!allowedExtensions[safeMime]?.includes(extname(file.originalname).toLowerCase())) {
       throw new BadRequestException('Logo extension must match its declared image type');
+    }
+    // The logo is rendered on every branded customer-facing email and tracking
+    // page, so a `Company.logoUrl` that is actually a bare object key is a
+    // broken brand mark everywhere at once — and the upload has already
+    // succeeded by the time anyone notices. Refuse before writing anything.
+    if (!this.storage.hasPublicBase()) {
+      throw new ServiceUnavailableException(
+        'Logo upload is unavailable on this deployment: CLOUDFLARE_R2_PUBLIC_URL ' +
+          'is not configured, so the image could not be served. No logo was changed.',
+      );
     }
     const key = `logos/${companyId}/${uuid()}.${extensionByMime[safeMime]}`;
     await this.storage.upload(key, file.buffer, safeMime);

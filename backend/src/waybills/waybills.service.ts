@@ -1,5 +1,6 @@
 import {
-  Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, Logger,
+  Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException,
+  ServiceUnavailableException, Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
@@ -656,6 +657,22 @@ export class WaybillsService {
     let podSignatureUrl: string | undefined;
     let podImageUrl: string | undefined;
 
+    // Proof of delivery is the record a dispute is settled with. Refuse the
+    // capture BEFORE uploading anything rather than after: a thrown 500 once the
+    // signature is in the bucket leaves an orphaned object and tells the driver
+    // nothing, and silently storing the bare object key in a column named
+    // `podSignatureUrl` produces a link that 404s weeks later, when the customer
+    // says the load arrived damaged. Neither is acceptable here, so the
+    // deployment is checked while the request can still be rejected cleanly.
+    const needsPublicProof = dto.signatureBase64 != null || file != null;
+    if (needsPublicProof && !this.storage.hasPublicBase()) {
+      throw new ServiceUnavailableException(
+        'Proof of delivery capture is unavailable on this deployment: ' +
+          'CLOUDFLARE_R2_PUBLIC_URL is not configured, so the signature and photo ' +
+          'could not be served back. Contact the operator — no delivery was recorded.',
+      );
+    }
+
     if (dto.signatureBase64 !== undefined && dto.signatureBase64 !== null && typeof dto.signatureBase64 !== 'string') {
       throw new BadRequestException('Signature must be a PNG base64 string');
     }
@@ -855,6 +872,20 @@ export class WaybillsService {
       'image/png': 'png',
       'image/tiff': 'tiff',
     };
+    // Same ordering rule as `recordDelivery`: refuse before uploading.
+    //
+    // The inbox scan is what a waybill is later extracted from, and `fileUrl` is
+    // handed to `aiExtract` and stored on the row. Uploading first and then
+    // failing on the URL would leave the scan in the bucket with no row pointing
+    // at it — an orphan nobody can find and nobody can delete — while the
+    // operator sees only a 500.
+    if (!this.storage.hasPublicBase()) {
+      throw new ServiceUnavailableException(
+        'Waybill inbox upload is unavailable on this deployment: ' +
+          'CLOUDFLARE_R2_PUBLIC_URL is not configured, so the scan could not be ' +
+          'read back for extraction. No item was created.',
+      );
+    }
     const key = `waybills/inbox/${companyId}/${uuid()}.${extensionByMime[safeMime]}`;
 
     await this.storage.upload(key, file.buffer, safeMime);
