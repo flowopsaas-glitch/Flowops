@@ -11,7 +11,28 @@ export class QuotesService {
     );
   }
 
-  async create(companyId: string, dto: { fromAddress: string; toAddress: string; weight: number; clientName?: string }) {
+  /**
+   * `clientName` accepts `null` as well as `undefined`.
+   *
+   * `CreateQuoteDto` declares it `@IsOptional() @IsString() clientName?:
+   * string | null` — `@IsOptional()` in class-validator skips validation for
+   * BOTH `null` and `undefined`, so an explicit `{"clientName": null}` is a
+   * valid body the controller will forward. The parameter type used to say
+   * `clientName?: string`, which excludes that, and a strictNullChecks pass
+   * flagged the call site as TS2345.
+   *
+   * The runtime was never at risk: the write below is `dto.clientName ?? null`,
+   * which maps both absences onto the same nullable column (verified by
+   * capturing the `create` payload: `clientName` arrives as `null`, never
+   * `undefined`, so Prisma's "undefined means omit" rule cannot change the
+   * statement). This is a signature that under-described what it accepts —
+   * corrected so the type matches the contract instead of the compiler being
+   * silenced at the caller.
+   */
+  async create(
+    companyId: string,
+    dto: { fromAddress: string; toAddress: string; weight: number; clientName?: string | null },
+  ) {
     // Simple pricing calculation — replace with rate-card lookup in production
     const basePrice = 80;
     const pricePerKg = 15;

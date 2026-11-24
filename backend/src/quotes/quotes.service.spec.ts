@@ -187,3 +187,56 @@ describe('QuotesService — metrics', () => {
     expect(out.avgWonValue).toEqual(0);
   });
 });
+
+/**
+ * `clientName` accepts null as well as undefined.
+ *
+ * `CreateQuoteDto` marks the field `@IsOptional() @IsString()`, and
+ * class-validator's `@IsOptional()` skips validation for BOTH `null` and
+ * `undefined` — so `{"clientName": null}` is a body the controller will happily
+ * forward. The parameter type said `clientName?: string`, which excludes null;
+ * a strictNullChecks pass flagged that at the call site.
+ *
+ * These tests hold both absences against the same outcome, so the widened
+ * signature cannot drift into a behaviour change: the column must receive
+ * `null` either way, and never `undefined` (which Prisma treats as "omit this
+ * field from the INSERT", a different statement).
+ */
+describe('QuotesService — clientName nullability', () => {
+  const captureCreate = async (dto: any) => {
+    let data: any;
+    const prisma: any = {
+      withTenant: (_c: string, fn: (tx: any) => unknown) =>
+        fn({ quote: { create: (args: any) => { data = args.data; return Promise.resolve({ id: 'q1', ...args.data }); } } }),
+      // Required by scripts/prisma-double-parity.test.mjs: a double that defines
+      // `withTenant` must also define `scoped`, reusing the caller's tx when one
+      // is given. Without it, a service adopting `scoped` would throw "scoped is
+      // not a function" from inside this fake — and inside a try/catch that
+      // reads as a phantom domain bug rather than a missing stub.
+      scoped: (_c: string, tx: any, fn: (db: any) => unknown) => fn(tx ?? prisma),
+    };
+    await new QuotesService(prisma).create('co1', dto);
+    return data;
+  };
+
+  it('stores null when clientName is explicitly null', async () => {
+    const data = await captureCreate({ fromAddress: 'a', toAddress: 'b', weight: 5, clientName: null });
+    expect(data.clientName).toBeNull();
+  });
+
+  it('stores null when clientName is absent', async () => {
+    const data = await captureCreate({ fromAddress: 'a', toAddress: 'b', weight: 5 });
+    expect(data.clientName).toBeNull();
+  });
+
+  it('never passes undefined to the column — undefined would omit the field', async () => {
+    const data = await captureCreate({ fromAddress: 'a', toAddress: 'b', weight: 5 });
+    expect(Object.prototype.hasOwnProperty.call(data, 'clientName')).toBe(true);
+    expect(data.clientName).not.toBeUndefined();
+  });
+
+  it('preserves a real client name', async () => {
+    const data = await captureCreate({ fromAddress: 'a', toAddress: 'b', weight: 5, clientName: 'Acme' });
+    expect(data.clientName).toBe('Acme');
+  });
+});
