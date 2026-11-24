@@ -172,6 +172,22 @@ write_env "$d" \
 STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "the trailing-slash variant is caught too" || no "expected 1, got $RC"
 
+# The same mistake typed in a different case. R2 requires lowercase bucket names,
+# so a lowercased comparison against a lowercase bucket is the tempting shortcut
+# — and it PASSED the defect, reporting "does not repeat the bucket name —
+# correct" and exiting 0. A hand-typed URL segment is exactly where case drifts.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com/Flowops-Waybills" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+STUB_CODE=404; run "$d"; RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "the differently-cased variant is caught too" || no "expected 1, got $RC — a case-sensitive check passes the defect"
+assert_contains "$OUT" "includes the bucket name" "does not claim 'correct' for a case variant"
+
 # ── 9. a scheme-less value ──────────────────────────────────────────────────
 section "a public URL with no scheme is refused"
 

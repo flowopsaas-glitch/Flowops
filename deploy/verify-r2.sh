@@ -162,9 +162,18 @@ else
   # THE mistake: including the bucket name. A custom domain maps to one bucket
   # at its root, and the object key already starts at `pod/`, so this produces
   # /<bucket>/pod/... and a 404 on every single file.
+  #
+  # Compared case-insensitively. A case-sensitive match reported "does not repeat
+  # the bucket name — correct" for `.../Flowops-Waybills` and then exited 0, i.e.
+  # it PASSED the exact defect it exists to catch. R2 requires lowercase bucket
+  # names, so a real bucket is already lowercase and the risk is a hand-typed URL
+  # segment — but a check that depends on an unstated rule is a check that lies
+  # the first time the rule is broken.
   if [ -n "$BUCKET" ]; then
-    case "$PUBLIC_URL" in
-      */"$BUCKET"|*/"$BUCKET"/*)
+    PUBLIC_LC="$(printf '%s' "$PUBLIC_URL" | tr '[:upper:]' '[:lower:]')"
+    BUCKET_LC="$(printf '%s' "$BUCKET" | tr '[:upper:]' '[:lower:]')"
+    case "$PUBLIC_LC" in
+      */"$BUCKET_LC"|*/"$BUCKET_LC"/*)
         bad "includes the bucket name ('${BUCKET}').
   A custom domain maps to the bucket ROOT, and object keys already begin at
   'pod/...'. This produces /${BUCKET}/pod/... and a 404 on every file.
