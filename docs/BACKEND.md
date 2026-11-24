@@ -427,5 +427,33 @@ These are key prefixes, not R2 directories — R2 has no directories, and creati
 
 The value of `CLOUDFLARE_R2_PUBLIC_URL` must **not** include the bucket name. A custom domain maps to one bucket at its root, so `https://assets.example.com` is correct and `https://assets.example.com/flowops-waybills` produces a 404 on every file.
 
+#### Verify the host before a delivery fails
+
+```bash
+./deploy/verify-r2.sh            # reads ./.env, read-only, safe against production
+```
+
+It answers four questions the unit tests cannot, because they are configuration:
+is `CLOUDFLARE_R2_PUBLIC_URL` shaped correctly (the bucket name must **not** be in
+it), does the origin actually serve this bucket, are the credentials present, and
+is `R2_BACKUP_BUCKET` a different bucket. It distinguishes the four reachability
+outcomes and names the fix for each:
+
+| response | meaning |
+|---|---|
+| `404` for a missing key | **correct** — host resolves, bucket is public, routing is right |
+| `403` | bucket exists, public access is **off** (the default) |
+| `401` | you are not talking to the public bucket host — most often the S3 API endpoint, which always wants SigV4 |
+| no response | DNS or TLS never happened; the script separates the two |
+
+`curl -I` exits `0` for a 404, a 403 **and** a 401, so a check built on its exit
+status cannot tell them apart. That is why this script reads the numeric status
+and branches on it, and why instructions that say "expect a 404" are useless
+unless they also say how to read the answer.
+
+It performs no writes. The write/read/delete probe lives in
+`./deploy/backup-to-r2.sh --check`, which is the right tool for "may this token
+write?", a question a public read URL cannot answer.
+
 #### Backups go in a different bucket
 `./deploy/backup-to-r2.sh` refuses to run if `R2_BACKUP_BUCKET` resolves to the application's bucket. Sharing it means one compromised upload token can reach both the customer documents and the backups of their index, which defeats the point of an off-box backup. Both the script and the staging rehearsal's preflight treat this as an error, not a warning.
