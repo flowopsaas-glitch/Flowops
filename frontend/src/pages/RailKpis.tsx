@@ -30,11 +30,11 @@ function TransitRow({ row }: { row: Extract<KpiRow, { kind: "transit" }> }) {
       <td className="px-3 py-2 font-mono text-xs text-slate-500">{row.id}</td>
       <td className="px-3 py-2 text-sm">
         <span className="font-medium">{b?.hhmmss ?? "—"}</span>
-        <span className="ml-1 text-xs text-slate-400">h ({b?.serial.slice(0, 8)})</span>
+        <span className="ml-1 text-xs text-slate-400">h ({b?.serial?.slice(0, 8)})</span>
       </td>
       <td className="px-3 py-2 text-sm">
         <span className="font-medium text-emerald-600 dark:text-emerald-400">{t?.hhmmss ?? "—"}</span>
-        <span className="ml-1 text-xs text-slate-400">h ({t?.serial.slice(0, 8)})</span>
+        <span className="ml-1 text-xs text-slate-400">h ({t?.serial?.slice(0, 8)})</span>
       </td>
       <td className="px-3 py-2 text-sm">
         {improvement !== null ? (

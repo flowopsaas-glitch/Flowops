@@ -961,7 +961,7 @@ export default function MultimodalSwitchboard() {
 
                 <div className="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
                   <div className="text-xs text-white/50">
-                    {sim?.outcome.canExecute
+                    {sim?.outcome?.canExecute
                       ? "Atomic commit reserves TEU capacity, updates live cargo, syncs TripDocument & fires webhook."
                       : "Resolve all BLOCKED gates before execution."}
                   </div>

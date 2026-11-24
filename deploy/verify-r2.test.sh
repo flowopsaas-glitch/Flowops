@@ -633,6 +633,140 @@ write_env "$d" \
 run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 0 ] && ok "a genuine r2.dev host still passes" || no "r2.dev host failed (exit $RC)"
 
+# ── 17h. *.r2.dev is a wildcard — a fabricated name still answers ───────────
+section "a fabricated r2.dev name is not mistaken for a permissions problem"
+#
+# Verified in this sandbox: EVERY name under *.r2.dev resolves, including
+# `pub-zzzz9999qqqq.r2.dev`, because it is a wildcard DNS record. A made-up name
+# therefore connects and answers 401.
+#
+# On 2026-11-24 an operator pasted an example host of exactly this shape and got
+# 401; the script blamed the S3 API endpoint, which was wrong for that case and
+# cost a round trip. A wildcard miss and a wrong-endpoint 401 need different
+# fixes: one is "copy the real host", the other is "you are on the write
+# endpoint". They must not share a message.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://pub-1a2b3c4d5e6f.r2.dev" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+run_as "$d" 401 0; RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "401 on an r2.dev host fails" || no "expected 1, got $RC"
+assert_contains "$OUT" "WILDCARD" "explains the wildcard behaviour"
+assert_contains "$OUT" "not bound to any" "says no bucket is bound to the name"
+# Assert on the DIAGNOSIS, not on a URL fragment. An earlier version checked for
+# the string 'cloudflarestorage' and passed even when the branch was mutated to
+# say "the usual cause is the S3 API endpoint" — because the mutant contained
+# neither the host nor the fragment. The wrong claim is what must be absent.
+assert_not_contains "$OUT" "demanding CREDENTIALS" "does not use the wrong-endpoint diagnosis"
+assert_not_contains "$OUT" "AWS4-HMAC-SHA256" "does not offer SigV4 as the explanation here"
+
+# Section A should flag the short/fabricated label before B is even reached.
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=401 STUB_RC=0
+  bash "$SCRIPT"
+) >"$d/v.log" 2>&1
+assert_contains "$(cat "$d/v.log")" "unusually short" "flags the fabricated label in section A"
+
+# A genuine r2.dev host — 'pub-' plus a long hex string — must pass and must NOT
+# be flagged as fabricated. If this ever fires on a real host, the check is
+# wrong and worse than the bug it prevents.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://pub-9f8e7d6c5b4a39281706f5e4d3c2b1a0.r2.dev" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+# VERBOSE. `run_as` passes --quiet, which hides WARN lines — so an assertion about
+# what a warning does NOT say is vacuous under it. This is the third time that
+# trap produced a test that could not fail; assert on warnings only in verbose
+# runs, and take the verdict from the exit status separately.
+run_as "$d" 404 0; RC=$?
+[ "$RC" -eq 0 ] && ok "a genuine r2.dev host passes" || no "genuine host failed (exit $RC)"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT"
+) >"$d/v.log" 2>&1
+OUT="$(cat "$d/v.log")"
+assert_not_contains "$OUT" "unusually short" "a genuine label is not called fabricated"
+assert_not_contains "$OUT" "did not come from the dashboard" "a genuine label is not called made-up"
+
+# A short label that IS valid hex must be warned about as short, not as made-up.
+# Without this, the length guard can be deleted and nothing notices: the genuine
+# fixture above is 32 hex chars, so the guard never decides anything in it.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://pub-a1b2c3d4e5f6.r2.dev" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT"
+) >"$d/v.log" 2>&1
+S="$(cat "$d/v.log")"
+assert_contains "$S" "unusually short" "a short hex label is warned about"
+assert_not_contains "$S" "made-up or partly-copied value" "a short hex label is not called non-hex"
+
+# A non-hex label must be called made-up rather than merely short.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://pub-your-bucket-name-here.r2.dev" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT"
+) >"$d/v2.log" 2>&1
+S2="$(cat "$d/v2.log")"
+# The message wraps across lines, so assert on a fragment that sits on one line.
+assert_contains "$S2" "made-up or partly-copied value" "a non-hex label is called made-up"
+# It must be called ONLY made-up. Without the case split both warnings fire, and
+# "unusually short" is a weaker, partly-wrong statement about the same value.
+assert_not_contains "$S2" "unusually short" "a non-hex label is not merely called short"
+
+# And the S3 endpoint must STILL get its own message — the wildcard branch must
+# not have swallowed it.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://acct123.r2.cloudflarestorage.com/flowops-pods" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+run_as "$d" 401 0; OUT="$(cat "$d/out.log")"
+assert_contains "$OUT" "S3 API endpoint" "the S3 endpoint still gets the S3 message"
+
+# ── 17i. never print an example host ────────────────────────────────────────
+section "no example host is ever printed"
+#
+# Three times in one session an operator pasted a value this script printed as an
+# illustration. On a wildcard domain a fake host is not obviously fake: it
+# resolves and answers 401, which reads like a configuration problem.
+for f in "$SCRIPT"; do
+  txt="$(cat "$f")"
+  case "$txt" in
+    *"pub-1a2b3c4d5e6f"*|*"pub-EXAMPLE"*|*"pub-abc123"*)
+      no "an example r2.dev host is printed in $f — it will be pasted verbatim" ;;
+    *) ok "no example r2.dev host in the script" ;;
+  esac
+done
+
 # ── 17e. guidance must be runnable, and must name the real service ──────────
 section "the next steps printed are runnable"
 #
@@ -671,7 +805,7 @@ else
 fi
 
 # Every printed placeholder is labelled as such. `<` at a prompt is a redirect.
-assert_contains "$GUIDE" "not commands" "labels the placeholders as placeholders"
+assert_contains "$GUIDE" "WILDCARD" "explains why no example value is printed"
 
 # And the service name in the advice must match the compose file. If the service
 # is ever renamed, this fails rather than printing a command that cannot run.

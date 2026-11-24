@@ -389,6 +389,21 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      # Optional-chaining depth. On 2026-11-24 one unguarded access past an
+      # optional chain (`overview?.applications.needingAttention.length`) threw
+      # during render, and because App.tsx wraps the tree in an ErrorBoundary the
+      # WHOLE application became the error screen — reported by E2E as "element
+      # not found" for a button that had rendered fine a moment earlier.
+      #
+      # The type checker cannot see it: API responses declare the shape the
+      # server promises (`Promise<SlotOverview>`), so `applications` is not
+      # optional to TypeScript even though the bytes can omit it. 41 sites had
+      # the shape. See scripts/check-optional-chain-depth.mjs.
+      - name: Optional-chain depth (scripts/check-optional-chain-depth.mjs)
+        run: |
+          node scripts/check-optional-chain-depth.mjs src
+          node --test scripts/check-optional-chain-depth.test.mjs
+
       - name: Unit tests
         run: npm test
 

@@ -181,7 +181,7 @@ export default function FinanceDashboard() {
               icon: AlertTriangle,
               label: "Outstanding",
               val: money(metrics?.outstanding),
-              sub: `${aging?.buckets.find(b => b.label === "90+ days")?.count ?? 0} invoices 90+ days`,
+              sub: `${aging?.buckets?.find(b => b.label === "90+ days")?.count ?? 0} invoices 90+ days`,
               tone: "text-amber-300",
               border: "border-amber-400/20",
             },

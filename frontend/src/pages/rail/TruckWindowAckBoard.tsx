@@ -380,8 +380,8 @@ export default function TruckWindowAckBoard({ canWrite }: { canWrite: boolean })
                 </div>
                 <div className="text-slate-500">n={latency?.n ?? 0} acknowledgements</div>
                 <div className="mt-1 text-[10px] text-slate-500">
-                  Haulier n={latency?.byRecipientType.HAULIER.n ?? 0} (median {latency?.byRecipientType.HAULIER.medianText ?? "UNKNOWN"}) ·
-                  {" "}Driver n={latency?.byRecipientType.DRIVER.n ?? 0} (median {latency?.byRecipientType.DRIVER.medianText ?? "UNKNOWN"})
+                  Haulier n={latency?.byRecipientType?.HAULIER?.n ?? 0} (median {latency?.byRecipientType?.HAULIER?.medianText ?? "UNKNOWN"}) ·
+                  {" "}Driver n={latency?.byRecipientType?.DRIVER?.n ?? 0} (median {latency?.byRecipientType?.DRIVER?.medianText ?? "UNKNOWN"})
                 </div>
                 {/* Shown only when it applies: a driver assigned after the
                     window moved could not have answered before they were told,

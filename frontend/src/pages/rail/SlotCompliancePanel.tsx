@@ -72,7 +72,7 @@ export default function SlotCompliancePanel({ canWrite, canSign }: { canWrite: b
     return m;
   }, [compliance]);
 
-  const rsr = compliance?.rsrPermit ?? overview?.compliance.rsrPermit;
+  const rsr = compliance?.rsrPermit ?? overview?.compliance?.rsrPermit;
   const ref = overview?.reference;
   const corridorName = (code: string) => corridors.find((c) => c.code === code)?.name ?? code;
 
@@ -84,7 +84,12 @@ export default function SlotCompliancePanel({ canWrite, canSign }: { canWrite: b
     return <div className="flex items-center gap-2 py-12 text-slate-400"><Loader2 className="h-4 w-4 animate-spin" /> Loading…</div>;
   }
 
-  const att = overview?.applications.needingAttention.length ?? 0;
+  // `overview?.x.y` guards only `overview`. A response that omits `applications`
+  // (a malformed or partial 200) leaves this reading a property of `undefined`,
+  // which throws during render and unmounts the whole page — the tab bar goes
+  // with it, so the operator cannot switch away from the panel that broke.
+  // Every level needs its own guard.
+  const att = overview?.applications?.needingAttention?.length ?? 0;
   return (
     <div data-testid="slot-compliance-panel">
       {loadErrors.overview && (
@@ -115,8 +120,8 @@ export default function SlotCompliancePanel({ canWrite, canSign }: { canWrite: b
 
       <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
         {([
-          ["Applications", overview?.applications.total ?? "—"], ["Allocated", overview?.applications.byStatus.ALLOCATED ?? "—"],
-          ["Clocks needing attention", overview ? att : "—"], ["Awaiting assessment", overview ? (overview.applications.byStatus.SUBMITTED ?? 0) + (overview.applications.byStatus.UNDER_ASSESSMENT ?? 0) : "—"],
+          ["Applications", overview?.applications?.total ?? "—"], ["Allocated", overview?.applications?.byStatus?.ALLOCATED ?? "—"],
+          ["Clocks needing attention", overview ? att : "—"], ["Awaiting assessment", overview ? (overview.applications?.byStatus?.SUBMITTED ?? 0) + (overview.applications?.byStatus?.UNDER_ASSESSMENT ?? 0) : "—"],
         ] as const).map(([label, value]) => (
           <div key={label} className="rounded-2xl border border-white/10 bg-white/[0.02] p-4">
             <div className="text-[11px] font-semibold uppercase tracking-widest text-slate-400">{label}</div>

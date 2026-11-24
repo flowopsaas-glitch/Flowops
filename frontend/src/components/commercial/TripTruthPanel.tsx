@@ -97,8 +97,8 @@ export default function TripTruthPanel() {
 
   const inputClass =
     "rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-sm text-white focus:border-white/30 focus:outline-none";
-  const measured = data?.summary.measured;
-  const estimated = data?.summary.estimated;
+  const measured = data?.summary?.measured;
+  const estimated = data?.summary?.estimated;
   const measuredMarginPct =
     measured && measured.revenue > 0 ? (measured.margin / measured.revenue) * 100 : null;
   const allEstimated =

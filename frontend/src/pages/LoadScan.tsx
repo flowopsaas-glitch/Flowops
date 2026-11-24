@@ -103,10 +103,10 @@ export default function LoadScan() {
   };
 
   const loadedCount =
-    manifest?.waybills.filter((mw) => mw.waybill.status === "IN_TRANSIT").length ?? 0;
-  const totalCount = manifest?.waybills.length ?? 0;
+    manifest?.waybills?.filter((mw) => mw.waybill.status === "IN_TRANSIT").length ?? 0;
+  const totalCount = manifest?.waybills?.length ?? 0;
   const unscannedWaybills =
-    manifest?.waybills.filter((mw) => mw.waybill.status !== "IN_TRANSIT") ?? [];
+    manifest?.waybills?.filter((mw) => mw.waybill.status !== "IN_TRANSIT") ?? [];
 
   if (loading) {
     return (

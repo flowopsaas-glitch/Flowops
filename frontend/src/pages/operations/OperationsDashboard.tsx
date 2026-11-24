@@ -212,16 +212,16 @@ export default function OperationsDashboard() {
 
   const driverTotal = useMemo(
     () =>
-      (data?.drivers.available ?? 0) +
-      (data?.drivers.onRoute ?? 0) +
-      (data?.drivers.offline ?? 0),
+      (data?.drivers?.available ?? 0) +
+      (data?.drivers?.onRoute ?? 0) +
+      (data?.drivers?.offline ?? 0),
     [data]
   );
 
   const utilisation = useMemo(
     () =>
       driverTotal > 0
-        ? Math.round(((data?.drivers.onRoute ?? 0) / driverTotal) * 100)
+        ? Math.round(((data?.drivers?.onRoute ?? 0) / driverTotal) * 100)
         : 0,
     [data, driverTotal]
   );
@@ -326,35 +326,35 @@ export default function OperationsDashboard() {
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <Stat
             label="Pending Collections"
-            value={data?.today.pending ?? 0}
+            value={data?.today?.pending ?? 0}
             icon={Clock}
             color="border-amber-500/20"
             subtitle="awaiting dispatch"
           />
           <Stat
             label="In Progress"
-            value={data?.today.inProgress ?? 0}
+            value={data?.today?.inProgress ?? 0}
             icon={Truck}
             color="border-cyan-500/20"
             subtitle="drivers en-route"
           />
           <Stat
             label="Collected Today"
-            value={data?.today.collected ?? 0}
+            value={data?.today?.collected ?? 0}
             icon={CheckCircle2}
             color="border-emerald-500/20"
             subtitle="completed today"
           />
           <Stat
             label="Failed Today"
-            value={data?.today.failed ?? 0}
+            value={data?.today?.failed ?? 0}
             icon={XCircle}
             color="border-rose-500/20"
             subtitle="needs attention"
           />
           <Stat
             label="Waybills Delivered"
-            value={data?.today.deliveredWaybills ?? 0}
+            value={data?.today?.deliveredWaybills ?? 0}
             icon={CheckCircle2}
             color="border-emerald-500/10"
             subtitle="from start of today"
@@ -364,11 +364,11 @@ export default function OperationsDashboard() {
             value={`${deliveryRate}%`}
             icon={Activity}
             color="border-sky-500/20"
-            subtitle={`${data?.today.failedWaybills ?? 0} failures today`}
+            subtitle={`${data?.today?.failedWaybills ?? 0} failures today`}
           />
           <Stat
             label="Active Shipments"
-            value={data?.today.activeShipments ?? 0}
+            value={data?.today?.activeShipments ?? 0}
             icon={Zap}
             color="border-violet-500/20"
             subtitle="in transit right now"
@@ -378,7 +378,7 @@ export default function OperationsDashboard() {
             value={`${utilisation}%`}
             icon={Users}
             color="border-white/10"
-            subtitle={`${data?.drivers.onRoute ?? 0} / ${driverTotal} drivers active`}
+            subtitle={`${data?.drivers?.onRoute ?? 0} / ${driverTotal} drivers active`}
           />
         </div>
 
@@ -387,7 +387,7 @@ export default function OperationsDashboard() {
           {[
             {
               label: "Available",
-              value: data?.drivers.available ?? 0,
+              value: data?.drivers?.available ?? 0,
               dot: "bg-emerald-400",
               bg: "border-emerald-500/20 bg-emerald-500/6",
               text: "text-emerald-300",
@@ -395,7 +395,7 @@ export default function OperationsDashboard() {
             },
             {
               label: "On Route",
-              value: data?.drivers.onRoute ?? 0,
+              value: data?.drivers?.onRoute ?? 0,
               dot: "bg-cyan-400 animate-pulse",
               bg: "border-cyan-500/20 bg-cyan-500/6",
               text: "text-cyan-300",
@@ -403,7 +403,7 @@ export default function OperationsDashboard() {
             },
             {
               label: "Offline",
-              value: data?.drivers.offline ?? 0,
+              value: data?.drivers?.offline ?? 0,
               dot: "bg-white/25",
               bg: "border-white/10 bg-white/3",
               text: "text-white/50",
