@@ -320,3 +320,52 @@ describe('envelope checker', () => {
     await waitFor(() => expect((screen.getByRole('button', { name: /Run check/ }) as HTMLButtonElement).disabled).toBe(false));
   });
 });
+
+/**
+ * A malformed-but-successful response must not take the page down.
+ *
+ * On 2026-11-24 the E2E suite failed with `element(s) not found` for a tab
+ * button that had rendered fine moments earlier. The cause was here:
+ *
+ *   const att = overview?.applications.needingAttention.length ?? 0;
+ *
+ * `overview?.` guards `overview` and nothing else. Give it `{}` — which is what
+ * the E2E stub returned for any endpoint it had no fixture for — and it reads
+ * `.needingAttention` off `undefined` and throws DURING RENDER. In this app
+ * `App.tsx:228` wraps the tree in an ErrorBoundary, so a throw here does not
+ * degrade one panel: it replaces the entire application with the error screen,
+ * and the operator cannot even navigate away from the section that broke.
+ *
+ * The backend always returns the full shape, so this is hardening rather than a
+ * live outage — but the cost of being wrong is the whole app, which is a poor
+ * trade against a few `?.` operators.
+ */
+describe('a partial overview response does not crash the panel', () => {
+  const mountWith = async (overview: unknown) => {
+    const { getSlotOverview } = await import('../../api/railSlotApi');
+    vi.mocked(getSlotOverview).mockImplementationOnce(async () => overview as never);
+    render(<SlotCompliancePanel canWrite canSign />);
+    return screen.findByTestId('slot-compliance-panel', {}, { timeout: 3000 });
+  };
+
+  it('renders with {} — the shape an unstubbed endpoint used to return', async () => {
+    const panel = await mountWith({});
+    // The counters fall back to em-dashes rather than throwing.
+    expect(within(panel).getAllByText('—').length).toBeGreaterThan(0);
+  });
+
+  it('renders when applications is present but byStatus is missing', async () => {
+    const panel = await mountWith({ applications: { total: 3, needingAttention: [] } });
+    expect(within(panel).getByText('3')).toBeInTheDocument();
+  });
+
+  it('renders when applications is null rather than absent', async () => {
+    const panel = await mountWith({ applications: null });
+    expect(panel).toBeInTheDocument();
+  });
+
+  it('renders when compliance is null', async () => {
+    const panel = await mountWith({ applications: { total: 0, byStatus: {}, needingAttention: [] }, compliance: null });
+    expect(panel).toBeInTheDocument();
+  });
+});

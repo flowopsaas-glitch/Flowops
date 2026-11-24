@@ -24,7 +24,17 @@ async function installAuthenticatedApi(page: Page) {
   await page.route("https://tile.openstreetmap.org/**", (route) => route.abort());
   await page.route("**/api/v1/**", async (route) => {
     const pathname = new URL(route.request().url()).pathname.replace(/^\/api\/v1/, "");
-    let payload: unknown = {};
+    // No default payload. An UNHANDLED endpoint is answered with 404 rather than
+    // `{}`, because `{}` is a lie of a very specific kind: it is a 200, so it
+    // looks like a valid payment, and it defeats every guard downstream. A panel
+    // reading `overview?.applications.needingAttention` with `{}` throws during
+    // render and unmounts the page — which is how this suite failed on
+    // 2026-11-24, reported as "element not found" for a tab button that had
+    // rendered fine a moment earlier.
+    //
+    // 404 is honest: the endpoint was not stubbed, and the panel's own error
+    // state is exercised instead of a shape it will never see in production.
+    let payload: unknown;
 
     if (pathname === "/auth/me") {
       payload = {
@@ -86,6 +96,14 @@ async function installAuthenticatedApi(page: Page) {
       };
     }
 
+    if (payload === undefined) {
+      await route.fulfill({
+        status: 404,
+        contentType: "application/json",
+        body: JSON.stringify({ message: `E2E stub has no fixture for ${pathname}` }),
+      });
+      return;
+    }
     await route.fulfill({
       status: 200,
       contentType: "application/json",
