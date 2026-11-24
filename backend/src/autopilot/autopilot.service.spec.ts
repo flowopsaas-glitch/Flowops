@@ -162,7 +162,8 @@ describe('AutopilotService — an autonomous assignment happens exactly once', (
     // runs both see the same pickup before either has written.
     const runOnce = async () => {
       const signals = await h.svc.detectSignals(COMPANY);
-      const out = [];
+      // `[]` infers `never[]`; this array holds executor results. State it.
+      const out: unknown[] = [];
       for (const sig of signals) {
         out.push(await (h.svc as any).execute(COMPANY, sig));
       }

@@ -159,7 +159,10 @@ describe('GoodsReceiptProcessBridge', () => {
       );
 
       expect(result.blockDecision.blocked).toBe(true);
-      expect(result.blockDecision.reason).toContain('PUT_AWAY_MISSING');
+      // `reason` is present only on the blocked arm of the union — which is
+      // what this test proves. Read it through a narrowing rather than assuming.
+      const blocked = result.blockDecision as { blocked: boolean; reason?: string };
+      expect(blocked.reason).toContain('PUT_AWAY_MISSING');
       expect(() => bridge.assertCompletionAllowed(result.blockDecision)).toThrow(ConflictException);
 
       // The instance is blocked, so a human has to deal with it.

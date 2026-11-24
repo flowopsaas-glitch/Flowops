@@ -174,6 +174,21 @@ const dto = (consignmentId: string, over: Record<string, any> = {}) => ({ consig
 afterEach(() => jest.restoreAllMocks());
 
 // ═══════════════════════════════════════════════════════════════════════════════
+/**
+ * Look up a seeded row the test expects to exist, failing BY NAME when it does
+ * not — the same guard the other rail specs use.
+ *
+ * `.find()` returns `T | undefined`. Both call sites below dereferenced it
+ * immediately (`netB.id`), so a seed that did not land produced
+ * `Cannot read properties of undefined (reading 'id')` inside a tenant-scoping
+ * test — which reads like a broken test, not "the network was never seeded".
+ */
+function foundIn<T>(rows: readonly T[], predicate: (row: T) => boolean, what: string): T {
+  const row = rows.find(predicate);
+  if (!row) throw new Error(`${what} was not found among ${rows.length} row(s).`);
+  return row;
+}
+
 describe('entitlement and isolation', () => {
   it('every public method is refused without the `rail` feature, before any data access', async () => {
     const h = make({ entitled: false });
@@ -277,7 +292,7 @@ describe('where the limit comes from', () => {
     const h = make();
     h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
     h.networks.seed({ companyId: 'B', isDefault: true, name: 'B Network' });
-    const netB = h.networks.rows.find((n: any) => n.companyId === 'B');
+    const netB = foundIn(h.networks.rows, (n: any) => n.companyId === 'B', 'seeded network for company B');
     h.corridors.seed({
       code: 'COR-ORE', name: 'Ore', aliases: [], workbookRoutes: ['Ore'], isActive: true,
       maxAxleLoadTonnes: 20, dataStatus: 'VERIFIED', networkId: netB.id,
@@ -293,7 +308,7 @@ describe('where the limit comes from', () => {
     // The companion: scoping must not make the real limit disappear.
     const h = make();
     h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
-    const netA = h.networks.rows.find((n: any) => n.companyId === 'A');
+    const netA = foundIn(h.networks.rows, (n: any) => n.companyId === 'A', 'seeded network for company A');
     h.corridors.seed({
       code: 'COR-ORE', name: 'Ore', aliases: [], workbookRoutes: ['Ore'], isActive: true,
       maxAxleLoadTonnes: 20, dataStatus: 'VERIFIED', networkId: netA.id,

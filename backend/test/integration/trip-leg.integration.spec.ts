@@ -199,6 +199,9 @@ describe('TripLegService (PostgreSQL)', () => {
     const session = await prisma.borderDwellSession.findFirst({
       where: { companyId, state: 'GAPPED' },
     });
+    if (!session) {
+      throw new Error('no GAPPED border dwell session was produced; the test cannot proceed.');
+    }
     await prisma.borderDwellSession.update({
       where: { id: session.id },
       data: { gapLargestSeconds: 1800 },

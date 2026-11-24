@@ -236,7 +236,10 @@ describe('WaybillsService.requestRating — one token, one message', () => {
   it('loses the race when a concurrent request already minted the token', async () => {
     const { svc, db, sent } = makeRatingHarness();
     const p = svc.requestRating('wb-1', 'co-1');
-    db.waybill.ratingToken = 'someone-elses-token'; // competing request
+    // The harness seeds `ratingToken: null`, so the inferred literal type was
+    // `null`. This line is the whole point of the test — a competing request
+    // minted a token — so the column needs its real type.
+    (db.waybill as { ratingToken: string | null }).ratingToken = 'someone-elses-token';
     const res: any = await p;
     // Exactly one message, and we hand back the token that actually exists.
     expect(sent).toHaveLength(0);

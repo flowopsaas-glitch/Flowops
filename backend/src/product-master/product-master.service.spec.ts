@@ -15,6 +15,22 @@ const clerk: ActorContext = { userId: 'u-clerk', name: 'Onboarding Clerk', role:
  * monotonicity. Real row-lock behaviour under concurrent connections still
  * requires the database-backed integration suite before production.
  */
+/**
+ * Narrow a service result the test expects to exist.
+ *
+ * `approveVariant` throws rather than returning null, but the mock Prisma can
+ * still hand back nothing, and `.find()` returns `T | undefined`. Reading
+ * `.status` or `.sku` off that produced `Cannot read properties of null`, which
+ * reads as a broken test rather than "the variant was never approved". Stating
+ * the expectation is the whole fix — these are assertions, not casts.
+ */
+function present<T>(value: T | null | undefined, what: string): T {
+  if (value === null || value === undefined) {
+    throw new Error(`${what} was absent. The suite expects it to exist.`);
+  }
+  return value;
+}
+
 describe('ProductMasterService', () => {
   let prisma: FakePrisma;
   let service: ProductMasterService;
@@ -175,7 +191,9 @@ describe('ProductMasterService', () => {
         name: 'Red',
         attributes: { colour: 'Red' },
       });
-      const approved = await service.approveVariant(COMPANY_A, admin, variant.id, true);
+      const approved = present(
+        await service.approveVariant(COMPANY_A, admin, variant.id, true), 'approved variant',
+      );
       expect(approved.status).toBe('APPROVED');
       expect(approved.sku).toBe('SKU-00001');
       expect(approved.skuAllocatedAt).toBeInstanceOf(Date);
@@ -476,7 +494,9 @@ describe('ProductMasterService — concurrent approvals', () => {
     expect(events(prisma, 'VARIANT_APPROVED')).toHaveLength(1);
     // And one SKU: the number comes from a monotonic sequence that can never
     // be returned, so a second allocation would burn one permanently.
-    const stored = prisma.all('productVariant').find((v: any) => v.id === variant.id);
+    const stored = present(
+      prisma.all('productVariant').find((v: any) => v.id === variant.id), 'stored variant',
+    );
     expect(stored.status).toBe('APPROVED');
     expect(stored.sku).toBeTruthy();
     const allocated = prisma.all('productVariant').filter((v: any) => v.sku).length;

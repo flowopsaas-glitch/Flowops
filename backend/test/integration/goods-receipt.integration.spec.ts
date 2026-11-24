@@ -110,6 +110,9 @@ describe('Goods receipt → Process Book (PostgreSQL)', () => {
       attributes: { packSize: 1 },
     });
     const approved = await productMaster.approveVariant(companyId, adminActor, variant.id, true);
+    if (!approved) {
+      throw new Error(`approveVariant returned nothing for variant ${variant.id}; SKU was not allocated.`);
+    }
     return approved.sku as string;
   }
 
