@@ -26,6 +26,30 @@ const VERIFIED_ORE = {
   dataStatus: 'VERIFIED', contacts: [], sourceRef: 'synthetic test fixture', notes: null,
 };
 
+/**
+ * Look up a row that the test expects to exist, failing BY NAME when it does not.
+ *
+ * `array.find(...)` returns `T | undefined`. These call sites dereferenced the
+ * result immediately (`.id`, `.verifiedById`, `call[0].where`), so a lookahead
+ * that did not match produced `TypeError: Cannot read properties of undefined`
+ * at the assertion — which reads as a broken test rather than the real
+ * information, which is "the row you are asserting about was never created".
+ *
+ * A `!` would silence the compiler and keep the opaque crash. This names the
+ * thing that was missing and lists what the collection did contain.
+ */
+function foundIn<T>(rows: readonly T[], predicate: (row: T) => boolean, what: string): T {
+  const row = rows.find(predicate);
+  if (!row) {
+    const available = rows.map((r) => JSON.stringify(r).slice(0, 120)).join('\n  ');
+    throw new Error(
+      `${what} was not found. Either the service did not create it, or this ` +
+        `expectation is wrong.\nRows present (${rows.length}):\n  ${available || '(none)'}`,
+    );
+  }
+  return row;
+}
+
 function make(opts: { entitled?: boolean } = {}) {
   const apps = new FakeTable('sa', { unique: [['companyId', 'applicationNumber']], defaults: () => ({ status: 'DRAFT', isDangerousGoods: false }) });
   const docs = new FakeTable('doc');
@@ -228,7 +252,11 @@ describe('reference data', () => {
     const h = make();
     h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
     h.networks.seed({ companyId: 'B', isDefault: true, name: 'B Network' });
-    const netB = h.networks.rows.find((n: any) => n.companyId === 'B');
+    const netB = foundIn(
+      h.networks.rows,
+      (n: any) => n.companyId === 'B',
+      'seeded network for company B',
+    );
     h.corridors.seed({ ...VERIFIED_ORE, code: 'COR-ORE', networkId: 'net-a-mine' });
     h.corridors.seed({ ...VERIFIED_ORE, code: 'COR-B-ONLY', name: 'B Only Line', networkId: netB.id });
 
@@ -248,7 +276,11 @@ describe('reference data', () => {
     const h = make();
     h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
     h.networks.seed({ companyId: 'B', isDefault: true, name: 'B Network' });
-    const netB = h.networks.rows.find((n: any) => n.companyId === 'B');
+    const netB = foundIn(
+      h.networks.rows,
+      (n: any) => n.companyId === 'B',
+      'seeded network for company B',
+    );
     h.corridors.seed({ ...VERIFIED_ORE, code: 'COR-B-ONLY', networkId: netB.id });
 
     expect(await h.svc.listCorridors('A')).toEqual([]);
@@ -274,7 +306,11 @@ describe('reference data', () => {
     const h = make();
     h.networks.seed({ companyId: 'A', isDefault: true, name: 'A Network' });
     h.networks.seed({ companyId: 'B', isDefault: true, name: 'B Network' });
-    const netB = h.networks.rows.find((n: any) => n.companyId === 'B');
+    const netB = foundIn(
+      h.networks.rows,
+      (n: any) => n.companyId === 'B',
+      'seeded network for company B',
+    );
     h.corridors.seed({ ...VERIFIED_ORE, code: 'COR-B-ONLY', networkId: netB.id });
 
     await expect(
@@ -590,7 +626,11 @@ describe('a slot application only moves from the state it was read in', () => {
 
     await h.svc.submit('A', app.id, MANAGER, NOW);
 
-    const call = h.apps.updateMany.mock.calls.find((c: any[]) => c[0].data?.status === 'SUBMITTED');
+    const call = foundIn(
+      h.apps.updateMany.mock.calls,
+      (c: any[]) => c[0].data?.status === 'SUBMITTED',
+      'updateMany call that set status SUBMITTED',
+    );
     expect(call[0].where).toMatchObject({ id: app.id, companyId: 'A', status: 'DRAFT' });
   });
 
@@ -1274,7 +1314,9 @@ describe('compliance document transitions are claimed, not merely checked', () =
       /verified by someone else first/i,
     );
     // The winner's attestation is untouched; we did not re-stamp it.
-    expect(h.docs.rows.find((r: any) => r.id === doc.id).verifiedById).not.toBe('u-mgr');
+    expect(
+      foundIn(h.docs.rows, (r: any) => r.id === doc.id, `document row ${doc.id}`).verifiedById,
+    ).not.toBe('u-mgr');
   });
 
   it('a revocation that someone else already took is refused, and their reason survives', async () => {
@@ -1290,7 +1332,7 @@ describe('compliance document transitions are claimed, not merely checked', () =
       h.svc.revokeDoc('A', doc.id, { reason: 'my different reason' }, MANAGER, NOW),
     ).rejects.toThrow(/revoked by someone else first/i);
 
-    const row = h.docs.rows.find((r: any) => r.id === doc.id);
+    const row = foundIn(h.docs.rows, (r: any) => r.id === doc.id, `document row ${doc.id}`);
     // Their reason is the evidence of record, not ours.
     expect(row.revokedReason).toBe('permit suspended by RSR');
   });

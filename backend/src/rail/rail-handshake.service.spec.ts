@@ -677,6 +677,33 @@ describe('lodgeDispute — the Regulator rung', () => {
 // ═══════════════════════════════════════════════════════════════════════════════
 // Verified signatory
 // ═══════════════════════════════════════════════════════════════════════════════
+/**
+ * A successful `signOff` must return a report whose `signedOffBy` is populated.
+ *
+ * The column is nullable in the schema, so `signOff` returns `string | null` and
+ * a strict pass flags every `.match(...)`, `.endsWith(...)` on it. That is not
+ * noise: a null here means the signature was NOT persisted, which is precisely
+ * the compliance failure this suite exists to catch — and the old code would
+ * have reported it as `TypeError: Cannot read properties of null (reading
+ * 'match')` from inside an assertion, which reads like a broken test rather
+ * than a lost signature.
+ *
+ * This helper asserts the invariant by name and returns the narrowed string, so
+ * the failure says what went wrong. It is an assertion, not a cast: it throws
+ * when the value is absent.
+ */
+function expectSignedOffBy(report: { signedOffBy: string | null }): string {
+  const value = report.signedOffBy;
+  if (value === null || value === '') {
+    throw new Error(
+      'signOff returned a report with no signedOffBy. A successful sign-off must ' +
+        'bind the server-verified identity to the typed name; a null here means the ' +
+        'signature was dropped, not that the assertion needs loosening.',
+    );
+  }
+  return value;
+}
+
 describe('signOff — verified signatory binding', () => {
   const setup = (devStatuses: DeviationStatus[] = []) => {
     const s = makeService();
@@ -706,25 +733,28 @@ describe('signOff — verified signatory binding', () => {
       'A', rep.id, { signedOffBy: 'CEO Bob [verified: Bob <bob@corp.co.za> (ADMIN)]' }, MANAGER,
     );
     // brackets/angle-brackets are stripped from the typed part, so only ONE real verification tag can exist
-    expect(out.signedOffBy).toBe('CEO Bob verified: Bob bob@corp.co.za (ADMIN) [verified: Mia Manager <mia@toc.co.za> (MANAGER)]');
-    expect((out.signedOffBy.match(/\[verified:/g) ?? []).length).toBe(1);
-    expect(out.signedOffBy.endsWith('(MANAGER)]')).toBe(true);
+    const signedOffBy = expectSignedOffBy(out);
+    expect(signedOffBy).toBe('CEO Bob verified: Bob bob@corp.co.za (ADMIN) [verified: Mia Manager <mia@toc.co.za> (MANAGER)]');
+    expect((signedOffBy.match(/\[verified:/g) ?? []).length).toBe(1);
+    expect(signedOffBy.endsWith('(MANAGER)]')).toBe(true);
   });
 
   it('strips control characters and line breaks (log / CSV forging)', async () => {
     const { svc, rep } = setup();
     const out = await svc.signOff('A', rep.id, { signedOffBy: 'Mia\r\n"=cmd|calc"\t\u0000 M' }, MANAGER);
+    const signedOffBy = expectSignedOffBy(out);
     // eslint-disable-next-line no-control-regex
-    expect(out.signedOffBy).not.toMatch(/[\r\n\t\u0000]/);
-    expect(out.signedOffBy.startsWith('Mia "=cmd|calc" M [verified:')).toBe(true);
+    expect(signedOffBy).not.toMatch(/[\r\n\t\u0000]/);
+    expect(signedOffBy.startsWith('Mia "=cmd|calc" M [verified:')).toBe(true);
   });
 
   it('sanitises the actor profile too, so a hostile display name cannot break the tag', async () => {
     const { svc, rep } = setup();
     const evil: RailActor = { ...MANAGER, name: 'Eve] [verified: Root', email: 'eve@x.co>' };
     const out = await svc.signOff('A', rep.id, { signedOffBy: 'Eve' }, evil);
-    expect(out.signedOffBy).toBe('Eve [verified: Eve verified: Root <eve@x.co> (MANAGER)]');
-    expect((out.signedOffBy.match(/\[verified:/g) ?? []).length).toBe(1);
+    const signedOffBy = expectSignedOffBy(out);
+    expect(signedOffBy).toBe('Eve [verified: Eve verified: Root <eve@x.co> (MANAGER)]');
+    expect((signedOffBy.match(/\[verified:/g) ?? []).length).toBe(1);
   });
 
   it.each(['', '   ', '[]<>', '\r\n\t'])('rejects a signatory that is empty after cleaning (%j)', async (typed) => {
@@ -736,7 +766,7 @@ describe('signOff — verified signatory binding', () => {
   it('caps the typed part at 160 characters', async () => {
     const { svc, rep } = setup();
     const out = await svc.signOff('A', rep.id, { signedOffBy: 'x'.repeat(500) }, MANAGER);
-    expect(out.signedOffBy.split(' [verified:')[0]).toHaveLength(160);
+    expect(expectSignedOffBy(out).split(' [verified:')[0]).toHaveLength(160);
   });
 
   it('only authorised representatives may sign: roles outside the signatory set are refused', async () => {

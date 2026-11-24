@@ -131,8 +131,52 @@ function seedCapacity(capacity: FakeTable, over: Partial<Record<string, unknown>
   } as any);
 }
 
+/**
+ * Fetch helpers that FAIL BY NAME.
+ *
+ * `array.find(...)` returns `T | undefined`, and this suite dereferenced the
+ * result straight away in 26 places — `proposal.decision`, `proposal.reasons`,
+ * and so on. When the row was missing (which is exactly what these tests are
+ * asserting about — a corridor with no capacity statement, a proposal that was
+ * never produced), the failure was:
+ *
+ *     TypeError: Cannot read properties of undefined (reading 'decision')
+ *
+ * which says nothing about WHICH corridor or WHICH application was absent, and
+ * reads like a product bug rather than a wrong expectation. A strictNullChecks
+ * pass flags all 26; the fix is not a `!` (that would keep the opaque crash and
+ * merely hide it from the compiler) but a lookup that names what it could not
+ * find.
+ *
+ * These throw with the identifier and the available keys, so a missing row
+ * fails loudly, locally, and legibly.
+ */
+function found<T>(rows: readonly T[], predicate: (row: T) => boolean, what: string): T {
+  const row = rows.find(predicate);
+  if (!row) {
+    const available = rows.map((r) => JSON.stringify(r).slice(0, 120)).join('\n  ');
+    throw new Error(
+      `${what} was not produced. The suite expected it to exist, so either the ` +
+        `service changed behaviour or this expectation is wrong.\n` +
+        `Rows present (${rows.length}):\n  ${available || '(none)'}`,
+    );
+  }
+  return row;
+}
+
 const utilizationFor = (result: any, corridorCode: string) =>
-  result.utilization.find((u: any) => u.corridorCode === corridorCode);
+  found(
+    result.utilization,
+    (u: any) => u.corridorCode === corridorCode,
+    `utilization row for corridor ${corridorCode}`,
+  );
+
+const proposalFor = (result: any, applicationId: string) =>
+  found(
+    result.proposals,
+    (p: any) => p.applicationId === applicationId,
+    `proposal for application ${applicationId}`,
+  );
 
 describe('RailOptimizerService capacity resolution', () => {
   it('uses the ledger statement, not a caller-supplied figure', async () => {
@@ -200,7 +244,7 @@ describe('RailOptimizerService capacity resolution', () => {
     const result = await svc.run(COMPANY, {} as any, NOW);
 
     expect(utilizationFor(result, 'COR-ORE').capacityPerWeek).toBeNull();
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
     expect(proposal.decision).toBe('DEFER');
     expect(proposal.reasons.join(' ')).toMatch(/No weekly capacity has been declared/);
   });
@@ -232,7 +276,7 @@ describe('RailOptimizerService capacity resolution', () => {
 
     const result = await svc.run(COMPANY, {} as any, NOW);
 
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
     expect(proposal.decision).toBe('DEFER');
     expect(utilizationFor(result, 'COR-ORE').capacityPerWeek).toBeNull();
   });
@@ -279,7 +323,7 @@ describe('RailOptimizerService possessions', () => {
     seedPossession(possessions);
 
     const result = await svc.run(COMPANY, {} as any, NOW);
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
 
     expect(proposal.decision).toBe('DEFER');
     expect(proposal.reasons.join(' ')).toMatch(/lies entirely inside planned possession/);
@@ -292,7 +336,7 @@ describe('RailOptimizerService possessions', () => {
     seedPossession(possessions);
 
     const result = await svc.run(COMPANY, {} as any, NOW);
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
 
     expect(proposal.decision).toBe('ALLOCATE');
     expect(proposal.warnings.join(' ')).toMatch(/partially overlaps planned possession/);
@@ -308,7 +352,7 @@ describe('RailOptimizerService possessions', () => {
 
     const result = await svc.run(COMPANY, {} as any, NOW);
 
-    expect(result.proposals.find((p: any) => p.applicationId === 'app-1').decision).toBe('ALLOCATE');
+    expect(proposalFor(result, 'app-1').decision).toBe('ALLOCATE');
   });
 
   it('ignores a possession that has already been completed', async () => {
@@ -321,7 +365,7 @@ describe('RailOptimizerService possessions', () => {
 
     // The read filters to PLANNED/ACTIVE, so a finished window is not a
     // constraint on future capacity.
-    expect(result.proposals.find((p: any) => p.applicationId === 'app-1').decision).toBe('ALLOCATE');
+    expect(proposalFor(result, 'app-1').decision).toBe('ALLOCATE');
   });
 });
 
@@ -337,7 +381,7 @@ describe('RailOptimizerService compliance', () => {
     docs.rows.filter((r: any) => r.docType === 'RSR_PERMIT').forEach((r: any) => { r.validUntil = at(-1); });
 
     const result = await svc.run(COMPANY, {} as any, NOW);
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
 
     expect(proposal.decision).toBe('DEFER');
     expect(proposal.reasons.join(' ')).toMatch(/compliance not satisfied/i);
@@ -534,7 +578,7 @@ describe('RailOptimizerService tenant isolation', () => {
       isDangerousGoods: false } as any);
 
     const result = await svc.run(COMPANY, {} as any, NOW);
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
 
     // 4 of 10 fits, because their 8 is not ours to count.
     expect(proposal.decision).toBe('ALLOCATE');
@@ -553,7 +597,7 @@ describe('RailOptimizerService tenant isolation', () => {
 
     const result = await svc.run(COMPANY, {} as any, NOW);
 
-    expect(result.proposals.find((p: any) => p.applicationId === 'app-1').decision).toBe('ALLOCATE');
+    expect(proposalFor(result, 'app-1').decision).toBe('ALLOCATE');
   });
 
   it("does not pass compliance on another tenant's documents", async () => {
@@ -576,7 +620,7 @@ describe('RailOptimizerService tenant isolation', () => {
     }
 
     const result = await svc.run(COMPANY, {} as any, NOW);
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
 
     expect(proposal.decision).toBe('DEFER');
     expect(proposal.reasons.join(' ')).toMatch(/compliance not satisfied/i);
@@ -605,7 +649,7 @@ describe('RailOptimizerService decision classes', () => {
     ample(capacity);
 
     const result = await svc.run(COMPANY, {} as any, NOW);
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
 
     expect(proposal.decision).toBe('REJECT');
     expect(proposal.reasons.join(' ')).toMatch(/INCOMPATIBLE/);
@@ -619,7 +663,7 @@ describe('RailOptimizerService decision classes', () => {
     ample(capacity);
 
     const result = await svc.run(COMPANY, {} as any, NOW);
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
 
     expect(proposal.decision).toBe('REJECT');
     expect(proposal.reasons.join(' ')).toMatch(/already passed/);
@@ -634,7 +678,7 @@ describe('RailOptimizerService decision classes', () => {
     ample(capacity);
 
     const result = await svc.run(COMPANY, {} as any, NOW);
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
 
     expect(proposal.decision).toBe('DEFER');
     expect(proposal.reasons.join(' ')).toMatch(/not stated/);
@@ -646,7 +690,7 @@ describe('RailOptimizerService decision classes', () => {
     ample(capacity);
 
     const result = await svc.run(COMPANY, {} as any, NOW);
-    const proposal = result.proposals.find((p: any) => p.applicationId === 'app-1');
+    const proposal = proposalFor(result, 'app-1');
 
     // Unverified is not the same as incompatible: the fit is unproven, not
     // violated. Blocking it would stall every corridor without a survey.

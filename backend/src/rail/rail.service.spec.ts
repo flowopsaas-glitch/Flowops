@@ -73,7 +73,13 @@ function makeDb() {
       }),
       findMany: jest.fn(async ({ where }: any) => db.consignments.filter((c) => matches(c, where)).map((c) => ({ ...c }))),
       update: jest.fn(async ({ where, data }: any) => {
-        const row = db.consignments.find((c) => c.id === where.id);
+        // A miss here means the test asked the fake to update a row it never
+        // seeded. Throwing with the id beats `Object.assign(undefined, ...)`.
+        const row = foundIn(
+          db.consignments,
+          (c) => c.id === where.id,
+          `consignment to update (id ${where?.id})`,
+        );
         Object.assign(row, data);
         return { ...row };
       }),
@@ -145,7 +151,9 @@ function makeDb() {
         return row ? { ...row } : null;
       }),
       update: jest.fn(async ({ where, data }: any) => {
-        const row = db.legs.find((l) => l.id === where.id);
+        // Same reason as the consignment double above: a miss must name the
+        // leg, not fail inside Object.assign with `undefined`.
+        const row = foundIn(db.legs, (l) => l.id === where.id, `leg to update (id ${where?.id})`);
         Object.assign(row, data);
         return { ...row };
       }),
@@ -238,6 +246,30 @@ function makeDb() {
   return { db, prisma, seedConsignment, seedWagon, seedLeg, seedPricedTariff, seedHandoffApproval };
 }
 
+/**
+ * Look up a row the test expects to exist, failing BY NAME when it does not.
+ *
+ * Used in two places that both dereferenced a `.find(...)` result immediately:
+ *
+ *   - the consignment `update` double below, where a miss means the test asked
+ *     the fake to update a row it never seeded — the old failure was
+ *     `Object.assign(undefined, data)`, whose message names nothing;
+ *   - the waybill-link assertions, where a miss means the link never happened.
+ *
+ * A `!` would compile and keep both opaque. This names what was missing.
+ */
+function foundIn<T>(rows: readonly T[], predicate: (row: T) => boolean, what: string): T {
+  const row = rows.find(predicate);
+  if (!row) {
+    const available = rows.map((r) => JSON.stringify(r).slice(0, 120)).join('\n  ');
+    throw new Error(
+      `${what} was not found. Either the service did not create or leave it, ` +
+        `or this expectation is wrong.\nRows present (${rows.length}):\n  ${available || '(none)'}`,
+    );
+  }
+  return row;
+}
+
 function makeService(opts: { entitled?: boolean } = {}) {
   const harness = makeDb();
   const billing = { hasFeature: jest.fn().mockResolvedValue(opts.entitled ?? true) };
@@ -279,7 +311,10 @@ describe('rail entitlement gate', () => {
 
     expect(billing.hasFeature).toHaveBeenCalledTimes(calls.length);
     expect(billing.hasFeature).toHaveBeenCalledWith('A', 'rail');
-    for (const [name, table] of Object.entries(prisma)) {
+    // `Object.entries` on an untyped mock yields `unknown` table values, which
+    // `Object.values` cannot take. The shape is known here — a map of model name
+    // to its jest mocks — so state it rather than leaving the loop untyped.
+    for (const [name, table] of Object.entries(prisma as Record<string, Record<string, unknown>>)) {
       if (name === '$transaction' || name === 'withTenant') continue;
       for (const fn of Object.values(table)) expect(fn).not.toHaveBeenCalled();
     }
@@ -1246,8 +1281,8 @@ describe('tenant context on every operation (RLS phase-2 ready)', () => {
     await svc.create('A', { commodity: 'Coal', waybillIds: ['wb-1'] } as any, MANAGER);
     expect(db.consignments).toHaveLength(1);
     // The link honoured companyId: only this operator's waybill moved.
-    expect(db.waybills.find((w: any) => w.id === 'wb-1').railConsignmentId).toBeTruthy();
-    expect(db.waybills.find((w: any) => w.id === 'wb-2').railConsignmentId).toBeNull();
+    expect(foundIn(db.waybills, (w: any) => w.id === 'wb-1', 'waybill wb-1').railConsignmentId).toBeTruthy();
+    expect(foundIn(db.waybills, (w: any) => w.id === 'wb-2', 'waybill wb-2').railConsignmentId).toBeNull();
   });
 
   it('updates a consignment in ONE context: entitlement, read, write', async () => {
