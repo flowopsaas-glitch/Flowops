@@ -269,9 +269,10 @@ fi
 # ── C. credentials and bucket ───────────────────────────────────────────────
 head_ "C. credentials and bucket"
 
-[ -n "$BUCKET" ] && { CHECKS=$((CHECKS + 1)); ok "CLOUDFLARE_R2_BUCKET_NAME=${BUCKET}"; } \
-  || { bad "CLOUDFLARE_R2_BUCKET_NAME is blank. The service falls back to 'flowops-waybills',
-  which may not be the bucket you created."; }
+# A blank bucket name is reported in section E, not here. Two sections naming the
+# same missing variable is one defect counted twice, and the operator cannot tell
+# whether they have one problem or two.
+[ -n "$BUCKET" ] && { CHECKS=$((CHECKS + 1)); ok "CLOUDFLARE_R2_BUCKET_NAME=${BUCKET}"; }
 
 [ -n "$ACCOUNT" ] && { CHECKS=$((CHECKS + 1)); ok "CLOUDFLARE_ACCOUNT_ID is set"; } \
   || bad "CLOUDFLARE_ACCOUNT_ID is blank. The S3 write endpoint cannot be addressed without it."
@@ -300,9 +301,14 @@ head_ "D. backup destination"
 
 if [ -z "$BACKUP_BUCKET" ]; then
   CHECKS=$((CHECKS + 1))
-  warn "R2_BACKUP_BUCKET is unset. backup-to-r2.sh will now default to 'flowops-backups'
-  (it no longer falls back to the assets bucket), so backups will fail until that
-  bucket exists. Create it and set R2_BACKUP_BUCKET=flowops-backups."
+  warn "R2_BACKUP_BUCKET is unset in this .env.
+  This does NOT affect the production backup: that is /usr/local/bin/flowops-backup-r2
+  (deploy/item2-r2-runner.sh), which hardcodes its bucket as 'flowops-backups' and
+  never reads .env. Run 'crontab -l | grep FLOWOPS_ITEM2_R2' to confirm it is scheduled.
+  It matters only for deploy/backup-to-r2.sh, the legacy manual tool, which now
+  defaults to 'flowops-backups' rather than the assets bucket. That tool should not
+  be installed alongside the runner — the runner preflight aborts if unmarked
+  backup jobs exist in root's crontab."
 elif [ -n "$BUCKET" ] && [ "$BACKUP_BUCKET" = "$BUCKET" ]; then
   bad "R2_BACKUP_BUCKET and CLOUDFLARE_R2_BUCKET_NAME are both '${BUCKET}'.
   One leaked upload token would reach the POD signatures AND the backups of their
@@ -311,6 +317,27 @@ elif [ -n "$BUCKET" ] && [ "$BACKUP_BUCKET" = "$BUCKET" ]; then
 else
   CHECKS=$((CHECKS + 1))
   ok "R2_BACKUP_BUCKET='${BACKUP_BUCKET}' is separate from the assets bucket"
+fi
+
+# ── E. does the app read the bucket you actually created? ───────────────────
+head_ "E. bucket the application will read from"
+
+# This is the failure this script was born from, one level up: the host is
+# correct, the credentials are correct, every check above passes — and the
+# application looks in a DIFFERENT bucket than the one holding the files, because
+# CLOUDFLARE_R2_BUCKET_NAME is unset and the code falls back to its default
+# (backend/src/storage/storage.service.ts:59, 'flowops-waybills'). Section B
+# cannot see it: it probes the public URL, which answers 404 for any bucket.
+#
+# So it has to be SAID, with the value, every time the app is on its default. An
+# operator who created 'flowops-pods' and left the variable unset gets a green
+# run and discovers the truth at the first POD capture.
+if [ -z "$BUCKET" ]; then
+  bad "CLOUDFLARE_R2_BUCKET_NAME is blank, so the application will use its built-in
+  default 'flowops-waybills' — NOT necessarily the bucket you created. Files would
+  be written to one bucket while you were verifying another, and every section
+  above would still pass. Set it explicitly:
+    CLOUDFLARE_R2_BUCKET_NAME=<the bucket you created>"
 fi
 
 # ── verdict ─────────────────────────────────────────────────────────────────

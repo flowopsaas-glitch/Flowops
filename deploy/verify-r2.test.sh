@@ -462,6 +462,89 @@ else
   diff "$d/out.log" "$d/out_with_seq.log" | head -4 >&2
 fi
 
+# ── 17c. a green run must not hide a bucket mismatch ────────────────────────
+section "the application's bucket is named, not assumed"
+#
+# The scenario that motivated this: an operator creates bucket `flowops-pods`,
+# never sets CLOUDFLARE_R2_BUCKET_NAME, and the app falls back to its default
+# `flowops-waybills` (storage.service.ts:59). Sections A-D all pass — the public
+# URL is fine, the credentials are fine, the backup bucket is separate — while the
+# app writes to a bucket nobody created. The public probe cannot detect it,
+# because a 404 is a 404 in every bucket.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+run_as "$d" 404 0; RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "an unset bucket name fails rather than passing quietly" \
+  || no "an unset bucket name passed (exit $RC) — the app would use the fallback"
+assert_contains "$OUT" "flowops-waybills" "names the default the app would use"
+assert_contains "$OUT" "CLOUDFLARE_R2_BUCKET_NAME" "names the variable to set"
+
+# And it must be reported once. This used to live in section C, so adding it to E
+# without removing it there would double-count one defect — the same mistake as
+# the scheme-less URL.
+dup="$(printf '%s\n' "$OUT" | grep -c 'CLOUDFLARE_R2_BUCKET_NAME is blank')"
+[ "$dup" -eq 1 ] && ok "reported exactly once, not in both C and E" \
+  || no "reported $dup times — one defect, two failures"
+
+# A set bucket name must produce no such failure.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+run_as "$d" 404 0; OUT="$(cat "$d/out.log")"
+assert_not_contains "$OUT" "flowops-waybills" "a configured bucket never warns about the default"
+
+# ── 17d. the unset-backup-bucket warning must not misdescribe the real backup ─
+section "the backup advice matches which script actually runs"
+#
+# The production backup is the hourly runner (deploy/item2-r2-runner.sh,
+# installed as /usr/local/bin/flowops-backup-r2). It hardcodes its bucket —
+# `readonly R2_BUCKET="flowops-backups"` — and never reads .env. An earlier
+# version of this warning said an unset R2_BACKUP_BUCKET would make "backups fail
+# at 03:00", which is FALSE: the runner is unaffected. That text would have sent
+# an operator chasing a backup failure that cannot happen, on the one night they
+# needed the backup most.
+d="$(new_case)"
+write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://assets.example.com" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
+  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk"
+# --quiet hides WARN lines, so this case runs verbose. The verdict is still taken
+# from the exit status.
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0
+  bash "$SCRIPT"
+) >"$d/verbose.log" 2>&1
+RC=$?; OUT="$(cat "$d/verbose.log")"
+[ "$RC" -eq 0 ] && ok "an unset backup bucket is a warning, not a failure" \
+  || no "unset backup bucket failed the run (exit $RC)"
+assert_contains "$OUT" "item2-r2-runner" "names the script that actually takes the backup"
+assert_contains "$OUT" "flowops-backups" "names the bucket the runner hardcodes"
+assert_not_contains "$OUT" "03:00" "does not claim a nightly backup time it cannot know"
+
+# The claim must stay true of the runner itself. If someone changes the runner's
+# bucket, this warning becomes a lie again — assert against the source.
+RUNNER="$SCRIPT_DIR/item2-r2-runner.sh"
+if [ -f "$RUNNER" ]; then
+  if grep -qE '^readonly R2_BUCKET="flowops-backups"' "$RUNNER"; then
+    ok "the runner still hardcodes flowops-backups, as the warning states"
+  else
+    no "the runner's R2_BUCKET changed — verify-r2.sh's advice is now wrong"
+  fi
+  if grep -q 'R2_BACKUP_BUCKET' "$RUNNER"; then
+    no "the runner reads R2_BACKUP_BUCKET after all — the warning understates it"
+  else
+    ok "the runner does not read R2_BACKUP_BUCKET, as the warning states"
+  fi
+else
+  no "deploy/item2-r2-runner.sh is missing — the advice cannot be verified"
+fi
+
 # ── 18. --strict turns warnings into a failure ──────────────────────────────
 section "--strict fails on a warning"
 #
