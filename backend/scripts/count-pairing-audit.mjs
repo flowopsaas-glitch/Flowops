@@ -460,10 +460,19 @@ export function audit({ root = ROOT } = {}) {
     // A module-level /g regex carries lastIndex between files.
     COUNT_READ.lastIndex = 0;
 
+    // Line numbers are tracked by advancing through the text rather than
+    // re-slicing from offset 0 for every read: on a 20k-line service the
+    // difference is quadratic, and this script runs on every backend change.
+    let lineCursor = 0;
+    let lineNumber = 1;
+
     let match;
     while ((match = COUNT_READ.exec(text)) !== null) {
       const key = match[1];
-      const line = text.slice(0, match.index).split('\n').length;
+      for (; lineCursor < match.index; lineCursor += 1) {
+        if (text[lineCursor] === '\n') lineNumber += 1;
+      }
+      const line = lineNumber;
 
       // The receiver is everything up to the dot: a plain binding (`row`), or a
       // call chain (`stats.find(s => s.status === 'DELIVERED')`). Capturing only

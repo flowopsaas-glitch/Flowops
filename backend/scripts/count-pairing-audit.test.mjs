@@ -397,6 +397,34 @@ test('the audit still finds reads at all - a silent scanner passes nothing', () 
   );
 });
 
+test('reports the real line, not an offset from the previous read', () => {
+  // The line counter advances through the text instead of re-slicing from zero
+  // for every read. That is a performance change, and a wrong one would misplace
+  // every finding after the first on a file — so pin exact numbers on a fixture
+  // with known blank lines.
+  const fixture = [
+    'export class Lines {',                 // 1
+    '  constructor(private readonly p: any) {}', // 2
+    '  async a(id: string) {',              // 3
+    '    const one = await tx.m.groupBy({ by: [1] });', // 4
+    '    const two = await tx.m.groupBy({ by: [2] });', // 5
+    '',                                     // 6
+    '    return [one._count._all, two._count._all];', // 7
+    '  }',                                  // 8
+    '}',                                    // 9
+  ].join('\n');
+  const findings = runOn({ 'lines.service.ts': fixture });
+  assert.deepEqual(
+    findings.map((f) => f.line).sort((a, b) => a - b),
+    [7, 7],
+    `expected both reads on line 7, got lines ${findings.map((f) => f.line).join(', ')}`,
+  );
+  assert.deepEqual(
+    findings.map((f) => f.receiver).sort(),
+    ['one', 'two'],
+  );
+});
+
 test('every finding carries a tier, a reason and a place', () => {
   const findings = audit({ root: join(process.cwd(), 'src') });
   for (const f of findings) {
