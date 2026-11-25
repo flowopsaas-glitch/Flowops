@@ -1329,13 +1329,29 @@ d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
 RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "a 401 from the S3 API fails the run" || no "expected 1, got $RC"
 assert_contains "$OUT" "refused the signature (401" "names the signature as the problem"
-assert_contains "$OUT" "not 403" "says 401 is not the scope problem"
-assert_contains "$OUT" "printenv CLOUDFLARE_R2_ACCESS_KEY_ID" "says how to compare the two"
 # The 401 text deliberately MENTIONS AccessDenied to say a 403 is the scope case.
 # What must not happen is it REUSING the 403 advice — so assert on the advice, not
 # on the word. (The first version of this assertion failed on the word alone.)
 assert_not_contains "$OUT" "not scoped to" "gives no scope-rescoping advice for a 401"
-assert_contains "$OUT" "is the scope problem" "says explicitly that 403 is the scope case"
+
+# ── 19e. a 401 must not be reported as PROOF of a bad credential ────────────
+# This replaced three assertions that pinned the opposite claim ("401 is not the
+# scope problem", "401 is about the CREDENTIAL"). That wording was wrong, and it
+# cost two rounds of chasing a credential that was valid: this probe signs with
+# `curl --aws-sigv4`, the application signs with @aws-sdk/client-s3, and a
+# well-formed, active, correctly-scoped token is documented in the wild as
+# answering 401 to SDK clients too. A verifier may report what it OBSERVED; it
+# may not upgrade an observation into a diagnosis it cannot verify.
+# Asserted in two pieces on purpose: the sentence wraps in the script, and a
+# single literal spanning the newline fails even though the wording is right.
+assert_contains "$OUT" "That is NOT proof" "a 401 does not assert the credential is wrong"
+assert_contains "$OUT" "that the credential is wrong" "and says so in full"
+assert_contains "$OUT" "consistent with a bad credential" "still names the credential as one reading"
+assert_contains "$OUT" "Section G" "points the operator at the cross-check in G"
+
+# And the failure must be attributed to the probe's client only when G has
+# actually proved it, never pre-emptively in the 401 text.
+assert_not_contains "$OUT" "rotate the key" "does not tell the operator to rotate on a 401"
 
 # ── 19d. the probe must sign the way R2 actually requires ───────────────────
 section "the write probe sends x-amz-content-sha256"
@@ -1421,6 +1437,208 @@ RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "no SHA-256 tool fails the run" || no "expected 1, got $RC"
 assert_contains "$OUT" "no SHA-256 tool" "names the missing tool"
 assert_contains "$OUT" "NOT a fault in the storage configuration" "says whose fault it is"
+
+# ── 19f. section G: ask the APPLICATION's client, not curl ──────────────────
+section "G cross-checks a 401 against the app's own S3 client"
+
+# WHY THIS SECTION EXISTS
+# -----------------------
+# F signs with `curl --aws-sigv4`; the application signs with @aws-sdk/client-s3.
+# They are different clients and they send different requests, and that gap has
+# now produced two false accusations against a valid credential. G removes the
+# approximation: it runs the SDK in the api container and reports what IT got.
+#
+# The two outcomes are opposite decisions for the operator, so both are pinned:
+#   SDK succeeds -> do NOT rotate the key; the probe was the liar.
+#   SDK fails    -> our code is not the cause; stop editing scripts.
+#
+# The docker stub answers `compose exec -T api node -` from $G_STDOUT, and only
+# that, so a test cannot accidentally pass by the script asking something else.
+
+mk_docker_g() { # dir
+  local d="$1"
+  mkdir -p "$d/bin"
+  cat >"$d/bin/docker" <<'DK'
+#!/usr/bin/env bash
+# C2 sends `compose exec -T api env`; G sends `compose exec -T api node -`.
+# Both are answered here because both run in the same invocation of the script.
+[ "$1" = "compose" ] && [ "$2" = "exec" ] || exit 1
+last=""
+for a in "$@"; do last="$a"; done
+case "$last" in
+  env)  printf '%s\n' ${DK_ENV:-} ;;
+  -)    # The probe arrives on STDIN; drain it so the writer does not see EPIPE.
+        cat >/dev/null
+        printf '%s\n' ${G_STDOUT:-} ;;
+  *)    exit 1 ;;
+esac
+DK
+  chmod +x "$d/bin/docker"
+}
+
+# A container whose env matches .env, so C2 is green and G is the only voice.
+G_ENV_MATCH="CLOUDFLARE_ACCOUNT_ID=acct123 CLOUDFLARE_R2_ACCESS_KEY_ID=ak CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work"
+
+# 1. THE CASE THAT STARTED THIS: curl is refused, the SDK succeeds.
+#    The run must STILL FAIL on F (a write probe that could not write is a real
+#    finding) but it must say plainly that the credential is not at fault, and
+#    it must not ask for a new token.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"; mk_docker_g "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=200
+  export STUB_PUT_CODE=401 DK_ENV="$G_ENV_MATCH"
+  export G_STDOUT="CLIENT=ok
+PUT=200
+GET=200
+ROUNDTRIP=identical
+DEL=204"
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "curl refused + SDK wrote: the run still fails on F" \
+  || no "expected 1, got $RC"
+assert_contains "$OUT" "F AND G DISAGREE" "says outright that F and G disagree"
+assert_contains "$OUT" "the application's own S3 client WROTE" "reports the SDK write"
+assert_contains "$OUT" "Do NOT rotate the key" "forbids the pointless key rotation"
+assert_not_contains "$OUT" "rotate the token once" "does not advise a new token when the SDK works"
+
+# 1b. The verdict must survive --quiet. --quiet hides passing checks; it must
+#     not hide the sentence that stops the operator rotating a working key.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"; mk_docker_g "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=200
+  export STUB_PUT_CODE=401 DK_ENV="$G_ENV_MATCH"
+  export G_STDOUT="CLIENT=ok
+PUT=200
+GET=200
+ROUNDTRIP=identical"
+  bash "$SCRIPT" --quiet
+) >"$d/out.log" 2>&1
+OUT="$(cat "$d/out.log")"
+assert_contains "$OUT" "Do NOT rotate the key" "--quiet still prints the do-not-rotate verdict"
+
+# 2. The SDK is refused with the same 401: our code is exonerated, and the
+#    operator is told to stop editing scripts.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"; mk_docker_g "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=200
+  export STUB_PUT_CODE=401 DK_ENV="$G_ENV_MATCH"
+  export G_STDOUT="CLIENT=ok
+SDKERR=Unauthorized
+PUT=401
+CODE=Unauthorized"
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "curl refused + SDK refused: fails" || no "expected 1, got $RC"
+assert_contains "$OUT" "was refused TOO" "reports that the app's client was refused too"
+assert_contains "$OUT" "This is not a curl artefact" "names the probe as exonerated"
+assert_contains "$OUT" "Unauthorized" "surfaces the R2 error code"
+assert_not_contains "$OUT" "F AND G DISAGREE" "does not claim a disagreement that did not happen"
+# The one thing it must NOT do is send the operator back to the shell.
+assert_contains "$OUT" "So the next step is NOT another script" "tells the operator to stop editing scripts"
+
+# 3. The SDK is missing from the image: a NOTE, never a failure. production runs
+#    `npm ci --omit=dev`; if the SDK is absent the app itself cannot write, and
+#    that is worth saying without inventing a second defect.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"; mk_docker_g "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=200
+  export STUB_PUT_CODE=401 DK_ENV="$G_ENV_MATCH"
+  export G_STDOUT="CLIENT=nopkg"
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+OUT="$(cat "$d/out.log")"
+assert_contains "$OUT" "has no @aws-sdk/client-s3" "reports a missing SDK as a note"
+assert_not_contains "$OUT" "was refused TOO" "does not report an SDK verdict it never got"
+
+# 4. The container could not be asked at all: a note, and NO verdict.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"; mk_docker_g "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=200
+  export STUB_PUT_CODE=401 DK_ENV="$G_ENV_MATCH"
+  export G_STDOUT=""
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+OUT="$(cat "$d/out.log")"
+assert_contains "$OUT" "did not run in the container" "says the probe never ran"
+assert_not_contains "$OUT" "F AND G DISAGREE" "draws no conclusion from no data"
+
+# 5. G must not run when F never wrote because of something else. A red section B
+#    already has its own explanation; a second voice here is noise that reads as
+#    a second defect.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"; mk_docker_g "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_STORE="$d/store" STUB_CODE=403 DK_ENV="$G_ENV_MATCH"
+  export G_STDOUT="CLIENT=ok
+PUT=200"
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+OUT="$(cat "$d/out.log")"
+assert_not_contains "$OUT" "F AND G DISAGREE" "stays quiet when B already failed"
+# Asserted on the B gate's OWN wording. Without this the two gates mask each
+# other: both suppress G, so removing either one left the suite green and neither
+# was actually pinned. Each gate now has behaviour only it can produce.
+assert_contains "$OUT" "not run — see F, which did not write either" \
+  "names section B, not a missing 401, as the reason G was skipped"
+
+# 5b. B is GREEN and the PUT is refused with 403 — so the B gate does not fire
+#     and the outcome gate is the only thing keeping G quiet. Without this the two
+#     gates mask each other and neither is individually tested: removing the
+#     outcome gate alone left the suite green, which is the mutation telling us
+#     the test was not reaching the code it claimed to.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"; mk_docker_g "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_STORE="$d/store" STUB_CODE=404 STUB_SERVED_CODE=200
+  export STUB_PUT_CODE=403 DK_ENV="$G_ENV_MATCH"
+  export G_STDOUT="CLIENT=ok
+PUT=200"
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+OUT="$(cat "$d/out.log")"
+assert_not_contains "$OUT" "F AND G DISAGREE" "a 403 PUT does not trigger the cross-check"
+assert_contains "$OUT" "only runs when F failed to AUTHENTICATE" "says why G stayed quiet"
+
+# 6. A successful curl write means G has nothing to add.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"; mk_docker_g "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_STORE="$d/store" STUB_SERVED_CODE=200 DK_ENV="$G_ENV_MATCH"
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+OUT="$(cat "$d/out.log")"
+assert_contains "$OUT" "not needed: the curl probe wrote successfully" "skips G when F passed"
+
+# 7. The probe file must SHIP. G is worthless if r2-sdk-probe.js is not in the
+#    repo next to the script, and a missing file is a silent skip.
+[ -f "$(dirname "$SCRIPT")/r2-sdk-probe.js" ] \
+  && ok "r2-sdk-probe.js ships beside verify-r2.sh" \
+  || no "r2-sdk-probe.js is missing — section G can never run"
+
+# 8. The shipped probe must construct the client the same way the application
+#    does. A divergence reintroduces exactly the gap G exists to close.
+PROBE_JS="$(dirname "$SCRIPT")/r2-sdk-probe.js"
+grep -q "forcePathStyle: true" "$PROBE_JS" && ok "the probe uses forcePathStyle, as storage.service.ts does" \
+  || no "the probe does not use forcePathStyle — it would test a different request"
+grep -q "region: 'auto'" "$PROBE_JS" && ok "the probe signs with region 'auto'" \
+  || no "the probe does not use region 'auto'"
+grep -q 'r2.cloudflarestorage.com' "$PROBE_JS" && ok "the probe uses the account-scoped endpoint" \
+  || no "the probe does not build the endpoint from the account id"
+grep -q "CLOUDFLARE_R2_ACCESS_KEY_ID" "$PROBE_JS" && ok "the probe reads the container environment" \
+  || no "the probe does not read the credentials from the environment"
+
+# 9. It must not print a secret. The probe's whole output is parsed and shown;
+#    a console.log of the credentials would put them in the operator's terminal.
+grep -qE "console\.log\(.*(secretAccessKey|accessKeyId)" "$PROBE_JS" \
+  && no "the probe logs a credential" \
+  || ok "the probe never logs a credential"
 
 # ── 20. the shipped templates must not point at a bucket nobody created ─────
 section "the .env templates name the real bucket"
