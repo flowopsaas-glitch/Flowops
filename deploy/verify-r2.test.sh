@@ -1245,6 +1245,98 @@ for bcase in "403 0:not public" "401 0:CREDENTIALS" "200 0:nonexistent" "404 7:c
     || ok "B=$st/$rc ($label): no write attempted"
 done
 
+# ── 19c. C2 compares .env against the running container ─────────────────────
+section "C2 catches a container that does not have what .env says"
+
+# The failure this exists for: .env is corrected, the service is RESTARTED (not
+# recreated), and the container keeps the old environment. Every check that reads
+# .env passes, the application keeps using the old credential, and the S3 API
+# answers 401 with nothing to say. A plain restart is the documented trap.
+
+# A `docker` stub that answers `compose exec -T api env` with $DK_ENV.
+# The script makes exactly one call and parses it, so the stub must answer the
+# command it actually receives — not the `printenv KEY` shape an earlier version
+# of this test invented, which the script never sends.
+mk_docker() { # dir
+  local d="$1"
+  mkdir -p "$d/bin"
+  cat >"$d/bin/docker" <<'DK'
+#!/usr/bin/env bash
+# The script sends exactly: docker compose exec -T api env
+# Asserting on argument POSITIONS made this stub answer the wrong command three
+# times in a row while the assertions blamed the script. Check the SHAPE instead:
+# the command starts with `compose exec` and the executable is the LAST argument.
+[ "$1" = "compose" ] && [ "$2" = "exec" ] || exit 1
+last=""
+for a in "$@"; do last="$a"; done
+[ "$last" = "env" ] || exit 1
+printf '%s\n' ${DK_ENV:-}
+DK
+  chmod +x "$d/bin/docker"
+}
+
+# Matching container: reported as a pass, with a fingerprint rather than a value.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+mk_docker "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store"
+  export DK_ENV="CLOUDFLARE_ACCOUNT_ID=acct123 CLOUDFLARE_R2_ACCESS_KEY_ID=ak CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work"
+  bash "$SCRIPT" --quiet
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 0 ] && ok "a matching container passes" || no "a matching container failed (exit $RC): $OUT"
+
+# Mismatched credential: must FAIL, must name the variable, must not print the secret.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+mk_docker "$d"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=200
+  export DK_ENV="CLOUDFLARE_ACCOUNT_ID=acct123 CLOUDFLARE_R2_ACCESS_KEY_ID=DIFFERENTKEY CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills CLOUDFLARE_R2_PUBLIC_URL=https://assets.flowop.work"
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "a credential that differs in the container fails the run" \
+  || no "a container/`.env` mismatch was not caught (exit $RC)"
+assert_contains "$OUT" "CLOUDFLARE_R2_ACCESS_KEY_ID DIFFERS" "names the variable that differs"
+assert_contains "$OUT" "The application uses the CONTAINER value" "says which one wins"
+assert_contains "$OUT" "up -d api" "says to recreate, not restart"
+# The whole point of a fingerprint is that the secret stays out of the log.
+assert_not_contains "$OUT" "DIFFERENTKEY" "does not print the container's value"
+assert_not_contains "$OUT" "sk" "does not print the secret"
+
+# No docker: SKIPPED is not a pass, and must not fail a clean config under --strict.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store"
+  bash "$SCRIPT" --strict
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 0 ] && ok "no docker is a NOTE, not a --strict failure" \
+  || no "no docker made --strict fail a clean config (exit $RC)"
+assert_contains "$OUT" "could not be" "says the comparison did not happen"
+
+# A 401 from the S3 API is about the CREDENTIAL, not the token's scope. The
+# operator must not be sent to re-scope a correctly scoped token.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_PUT_CODE=401
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "a 401 from the S3 API fails the run" || no "expected 1, got $RC"
+assert_contains "$OUT" "refused the signature (401" "names the signature as the problem"
+assert_contains "$OUT" "not 403" "says 401 is not the scope problem"
+assert_contains "$OUT" "printenv CLOUDFLARE_R2_ACCESS_KEY_ID" "says how to compare the two"
+# The 401 text deliberately MENTIONS AccessDenied to say a 403 is the scope case.
+# What must not happen is it REUSING the 403 advice — so assert on the advice, not
+# on the word. (The first version of this assertion failed on the word alone.)
+assert_not_contains "$OUT" "not scoped to" "gives no scope-rescoping advice for a 401"
+assert_contains "$OUT" "is the scope problem" "says explicitly that 403 is the scope case"
+
 # ── 20. the shipped templates must not point at a bucket nobody created ─────
 section "the .env templates name the real bucket"
 

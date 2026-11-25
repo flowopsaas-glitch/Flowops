@@ -527,6 +527,99 @@ if [ "$NEEDS_PUBLIC_URL" -eq 1 ] || [ "$NEEDS_BUCKET" -eq 1 ]; then
   printf '    ./deploy/verify-r2.sh\n'
 fi
 
+# ── C2. does the RUNNING CONTAINER have the same credentials this script read? ─
+#
+# This script reads .env. The application reads its process environment, which
+# compose builds from the same file — but only for keys the compose allowlist
+# passes through, and only after the container has been recreated. A plain
+# `restart` reuses the old environment, and a value that is correct in .env can
+# therefore be absent, stale or different inside the running api.
+#
+# That divergence is invisible everywhere else: this script says the credential
+# is set, the application says storage is misconfigured (or authenticates with
+# the wrong key), and every check on both sides passes. Comparing them is cheap
+# and it is the first thing to rule out when the S3 API answers 401.
+#
+# Best-effort and never fatal: no docker, no permissions, or a compose project
+# that is not running all mean "cannot check", which is not "mismatch".
+head_ "C2. credentials visible to the running api (this script reads ${ENV_FILE})"
+
+# One `env` call, not twelve: it answers both questions at once — is the service
+# there, and what does it actually hold — and it cannot report "unset" for a key
+# that simply failed to print.
+CONTAINER_ENV=""
+CONTAINER_REACHABLE=0
+if command -v docker >/dev/null 2>&1; then
+  if CONTAINER_ENV="$(docker compose exec -T api env 2>/dev/null | tr -d '\r')"; then
+    [ -n "$CONTAINER_ENV" ] && CONTAINER_REACHABLE=1
+  fi
+fi
+
+container_env() { # KEY -> value in the container, empty if absent
+  [ "$CONTAINER_REACHABLE" -eq 1 ] || return 0
+  printf '%s\n' "$CONTAINER_ENV" | sed -n "s/^$1=//p" | head -1
+}
+
+# Compare identity WITHOUT publishing the secret. A credential comparison that
+# prints both values puts an R2 secret key into a terminal scrollback, a CI log
+# and whatever transcript the operator pastes into a chat window — which is how
+# the credential being checked ends up leaked by the check. First and last four
+# characters are enough to tell "same key" from "different key" and not enough
+# to use it.
+fingerprint() {
+  local v="$1"
+  [ -n "$v" ] || { printf '(absent in the container)'; return 0; }
+  if [ "${#v}" -le 10 ]; then printf '(too short to fingerprint)'; return 0; fi
+  printf '%s...%s (%d chars)' "${v:0:4}" "${v: -4}" "${#v}"
+}
+
+if ! command -v docker >/dev/null 2>&1; then
+  # A NOTE, not a warning: this is not a fault in the deployment, and under
+  # --strict a warning fails the run — so a correctly configured host checked
+  # from a machine without docker would report failure for the absence of a
+  # comparison it never needed.
+  [ "$QUIET" -eq 1 ] || printf '  %sNOTE%s  docker is not available here, so %s could not be\n' \
+    "$C_WARN" "$C_OFF" "$ENV_FILE"
+  [ "$QUIET" -eq 1 ] || printf '        compared with the running container. That comparison is the first\n'
+  [ "$QUIET" -eq 1 ] || printf '        thing to rule out if the write probe fails with 401.\n' 
+else
+  C2_CHECKED=0
+  for pair in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_R2_ACCESS_KEY_ID CLOUDFLARE_R2_SECRET_ACCESS_KEY CLOUDFLARE_R2_BUCKET_NAME CLOUDFLARE_R2_PUBLIC_URL; do
+    case "$pair" in
+      CLOUDFLARE_ACCOUNT_ID)            in_file="$ACCOUNT" ;;
+      CLOUDFLARE_R2_ACCESS_KEY_ID)      in_file="$ACCESS_KEY" ;;
+      CLOUDFLARE_R2_SECRET_ACCESS_KEY)  in_file="$SECRET_KEY" ;;
+      CLOUDFLARE_R2_BUCKET_NAME)        in_file="$BUCKET" ;;
+      CLOUDFLARE_R2_PUBLIC_URL)         in_file="$PUBLIC_URL" ;;
+    esac
+    in_container="$(container_env "$pair")"
+    # "Could not ask" is not a mismatch; "asked, and it is absent" IS one. The
+    # distinction matters: a credential that never reached the container is the
+    # commonest cause of a 401, and skipping it hides the exact failure this
+    # section exists for.
+    [ "$CONTAINER_REACHABLE" -eq 1 ] || continue
+    C2_CHECKED=$((C2_CHECKED + 1))
+    CHECKS=$((CHECKS + 1))
+    if [ "$in_container" = "$in_file" ]; then
+      ok "${pair}: container matches ${ENV_FILE}  [$(fingerprint "$in_container")]"
+    else
+      bad "${pair} DIFFERS between ${ENV_FILE} and the running api container.
+  ${ENV_FILE}:            $(fingerprint "$in_file")
+  container:      $(fingerprint "$in_container")
+  The application uses the CONTAINER value, so a fix made only in ${ENV_FILE}
+  has not reached it. Recreate rather than restart — a plain restart reuses the
+  old environment:
+    docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d api"
+    fi
+  done
+  if [ "$C2_CHECKED" -eq 0 ]; then
+    [ "$QUIET" -eq 1 ] || printf '  %sNOTE%s  the api container'"'"'s environment could not be read (project down,\n' \
+      "$C_WARN" "$C_OFF"
+    [ "$QUIET" -eq 1 ] || printf '        or the service is not called '"'"'api'"'"'). This comparison was SKIPPED —\n'
+    [ "$QUIET" -eq 1 ] || printf '        it has not passed.\n'
+  fi
+fi
+
 # ── F. can the token WRITE to this bucket, and is the result servable? ──────
 #
 # Sections A–D prove the READ path. That is not the property that matters: a
@@ -643,6 +736,27 @@ else
                               Cloudflare -> R2 -> Manage R2 API Tokens -> the
                               token -> Object Read & Write must include this bucket
   Body: ${PUT_BODY:-<empty>}" ;;
+        401)
+          # A 401 from the S3 API is NOT the same fact as a 403, and telling an
+          # operator to go and re-scope a token that has the right scope wastes
+          # their evening. R2 answers an S3 request it cannot authenticate with
+          # 'Unauthorized' (no <Code> naming a key or a signature), and it does
+          # that for exactly three reasons — all of them credential-shaped, none
+          # of them scope-shaped.
+          bad "the S3 API refused the signature (401 Unauthorized) for '${BUCKET}'.
+  R2 answers 401 — not 403 — when it cannot authenticate the request at all, so
+  this is about the CREDENTIAL, not about which bucket the token may touch.
+  In order of likelihood on a working box:
+    1. the credentials are not reaching this script. It reads ${ENV_FILE}, while
+       the application reads the container environment. A value that works in
+       Docker and not here, or the reverse, means the two disagree:
+         docker compose exec -T api printenv CLOUDFLARE_R2_ACCESS_KEY_ID
+       Compare the FIRST and LAST four characters with what is in ${ENV_FILE}.
+    2. CLOUDFLARE_R2_ACCESS_KEY_ID / CLOUDFLARE_R2_SECRET_ACCESS_KEY do not
+       belong together — a key copied from one token and a secret from another.
+    3. the token was deleted or rotated after these were pasted.
+  A 403 with <Code>AccessDenied</Code> is the scope problem; a 401 is not.
+  Body: ${PUT_BODY:-<empty>}" ;;
         404)
           bad "PUT returned 404 — no bucket called '${BUCKET}' in account '${ACCOUNT}'.
   Check CLOUDFLARE_R2_BUCKET_NAME against Cloudflare -> R2. Names are exact,
@@ -691,7 +805,14 @@ else
         case "$SERVED" in
           200)
             ok "and it is SERVABLE at the public host — a POD link from this base would load" ;;
-          403|401)
+          401)
+            bad "uploaded fine, but the public host answered 401 for an object that
+  exists in '${BUCKET}'. On an *.r2.dev host a 401 means the name is not bound to
+  any bucket — the object was written through the S3 API under one identity and
+  the public host is serving something else entirely. Re-copy the host from
+  Cloudflare -> R2 -> ${BUCKET} -> Settings -> Public access.
+  This is NOT a public-access toggle: that answers 403." ;;
+          403)
             bad "uploaded fine, but the public host refuses to serve it (${SERVED}).
   The bucket is NOT public, so every POD signature, delivery photo, company logo
   and inbox scan is stored and then unreadable by the customer.
