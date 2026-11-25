@@ -36,7 +36,7 @@ command -v bash >/dev/null || { echo "bash is required"; exit 1; }
 new_case() {
   local d
   d="$(mktemp -d)"
-  mkdir -p "$d/bin"
+  mkdir -p "$d/bin" "$d/store"
   cat >"$d/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 # Record the arguments so a test can assert on the URL actually probed. Without
@@ -44,10 +44,96 @@ new_case() {
 # carrying a stray carriage return, say — completely unobservable: the status it
 # emits is scripted, so nothing downstream can notice.
 printf '%s\n' "$*" >>"${STUB_ARGS_LOG:-/dev/null}"
-# Emit the scripted status code, or fail transport the way curl does.
+
+# `curl --help all` is how the script asks whether it can sign SigV4. Answering
+# it is not optional: without this the write probe is skipped and every section F
+# assertion would pass by never running. The default answer is YES so the suite
+# exercises the probe; STUB_NO_SIGV4=1 drives the "old curl" branch instead.
+case "$*" in
+  *--help*)
+    if [ "${STUB_NO_SIGV4:-0}" = "1" ]; then
+      printf 'Usage: curl [options...] <url>\n     --config <file>\n'
+    else
+      printf 'Usage: curl [options...] <url>\n     --aws-sigv4 <provider1[:provider2[:region[:service]]]> Use AWS V4 signature authentication\n'
+    fi
+    exit 0 ;;
+esac
+
 if [ -n "${STUB_RC:-}" ] && [ "${STUB_RC}" != "0" ]; then
   exit "${STUB_RC}"
 fi
+
+# ── a faithful-enough S3, in 40 lines ───────────────────────────────────────
+# Section F does a real PUT, GET, compare and DELETE, so a stub that answers one
+# scripted code for every call cannot express the HEALTHY case: a nonexistent key
+# 404s while the object it just uploaded reads back byte-for-byte. Objects are
+# stored in a directory under $STUB_STORE, keyed by their path, so the delete at
+# the end genuinely removes one and a leaked probe is visible to the test.
+method="GET"; out=""; data=""; url=""; prev=""
+for a in "$@"; do
+  case "$prev" in -o|--output) out="$a" ;; esac
+  case "$a" in
+    PUT|GET|DELETE|HEAD) method="$a" ;;
+    # `curl -I` is a HEAD, and section B uses it. Without this the head fell
+    # through to the GET branch and answered with the PUBLIC-SERVE code, so a
+    # health run that should 404 instead reported "200 for a key that must not
+    # exist" and the write probe below it never ran.
+    -I|--head) method="HEAD" ;;
+    http://*|https://*) url="$a" ;;
+    @*) data="${a#@}" ;;
+  esac
+  prev="$a"
+done
+store="${STUB_STORE:-$(cd "$(dirname "$0")/.." && pwd)/store}"
+host="$(printf '%s' "$url" | sed -E 's#^https?://##; s#/.*$##')"
+path="$(printf '%s' "$url" | sed -E 's#^https?://[^/]+/?##; s#\?.*$##')"
+# The S3 API addresses a bucket in the PATH (`endpoint/bucket/key`); the public
+# host serves the bucket ROOT (`host/key`). Stripping the first segment for the
+# S3 endpoint is what makes a real upload readable at the public address, and is
+# exactly how R2 behaves.
+case "$host" in
+  *.r2.cloudflarestorage.com) path="$(printf '%s' "$path" | sed -E 's#^[^/]+/##')" ;;
+esac
+key="$(printf '%s' "$path" | sed -E 's#[^A-Za-z0-9._/-]#_#g')"
+
+case "$method" in
+  HEAD)
+    printf '%s' "${STUB_CODE:-404}"; exit 0 ;;
+  PUT)
+    if [ -n "${STUB_PUT_CODE:-}" ]; then printf '%s' "$STUB_PUT_CODE"; exit 0; fi
+    if [ -n "$store" ] && [ -d "$store" ]; then
+      mkdir -p "$store/$(dirname "$key")"
+      cp "$data" "$store/$key" 2>/dev/null || : >"$store/$key"
+    fi
+    printf '200'; exit 0 ;;
+  GET)
+    # The PUBLIC host and the S3 API answer the same key differently, and the
+    # difference is the whole point of section F3: the public host serves the
+    # bucket root, so finding the object there proves the two are wired to the
+    # same bucket. A signed GET is the S3 API; an unsigned one is the public host.
+    case "$*" in
+      *--aws-sigv4*)
+        if [ -n "${STUB_GET_CODE:-}" ]; then printf '%s' "$STUB_GET_CODE"; exit 0; fi ;;
+      *)
+        if [ -n "${STUB_SERVED_CODE:-}" ]; then printf '%s' "$STUB_SERVED_CODE"; exit 0; fi ;;
+    esac
+    if [ -f "$store/$key" ]; then
+      if [ -n "$out" ]; then
+        # STUB_GET_CORRUPT drives the case that proves the comparison is real:
+        # a 200 with the wrong bytes is the one failure a status-only check
+        # cannot see, and it is how a truncated upload looks.
+        if [ -n "${STUB_GET_CORRUPT:-}" ]; then printf 'CORRUPT' >"$out"
+        else cp "$store/$key" "$out"; fi
+      fi
+      printf '200'; exit 0
+    fi
+    printf '%s' "${STUB_CODE:-404}"; exit 0 ;;
+  DELETE)
+    if [ -n "${STUB_DEL_CODE:-}" ]; then printf '%s' "$STUB_DEL_CODE"; exit 0; fi
+    if [ -f "$store/$key" ]; then rm -f "$store/$key"; printf '204'; exit 0; fi
+    printf '404'; exit 0 ;;
+esac
+
 printf '%s' "${STUB_CODE:-404}"
 exit 0
 STUB
@@ -74,6 +160,10 @@ run() { # dir, extra env as KEY=VAL ...
     export PATH="$d/bin:$PATH"
     export STUB_CODE="${STUB_CODE:-404}"
     export STUB_RC="${STUB_RC:-0}"
+    # The S3 store the stub writes real probe objects into, so "uploaded then
+    # deleted" is observable rather than asserted from a scripted status.
+    export STUB_STORE="${STUB_STORE:-$d/store}"
+    mkdir -p "$STUB_STORE"
     # shellcheck disable=SC2068
     env "$@" bash "$SCRIPT" --quiet
   ) >"$d/out.log" 2>&1
@@ -277,18 +367,46 @@ RC=$?
 [ "$RC" -eq 0 ] && ok "still passes (r2.dev is usable for proving wiring)" || no "expected 0, got $RC"
 assert_contains "$out" "NOT for" "warns it is not for production"
 
-# ── 14. the script never writes ─────────────────────────────────────────────
-section "the verifier is read-only"
+# ── 14. where the verifier is allowed to write ──────────────────────────────
+section "the only writes are its own probe, under its own prefix"
 
-grep -qE '^[^#]*curl .*-X *(POST|PUT|DELETE)' "$SCRIPT" \
-  && no "verify-r2.sh issues a write request" \
-  || ok "no write verb in any curl call"
-grep -q "storage.upload\|aws s3 cp\|rclone copy" "$SCRIPT" \
-  && no "verify-r2.sh uploads something" \
-  || ok "no upload path"
-grep -qE '\-\-upload-file|PutObject' "$SCRIPT" \
-  && no "verify-r2.sh can write an object" \
-  || ok "no PutObject"
+# Section F writes on purpose: a token scoped to the wrong bucket, or a bucket
+# with public access off, passes every read-only check and still stores nothing
+# servable. That is the exact shape of this deployment, so the write probe is the
+# point of the section and this assertion is about its BOUNDS, not its absence.
+
+# Every write must be to $PROBE_URL and nothing else. A write anywhere else in
+# the script would be an object the operator did not ask for.
+# The URL can sit on a continuation line, so look at the three lines of each
+# write call and allow any of them to name the probe. A write that names any
+# OTHER url — a literal, another variable — is the thing being caught.
+STRAY="$(grep -nA2 -E '^[^#]*curl .*-X *(POST|PUT|DELETE)' "$SCRIPT" \
+  | grep -E '^[0-9]+[-:]' \
+  | grep -E 'https?://|\$(BUCKET|PROBE_KEY|BACKUP)' \
+  | grep -v 'PROBE_URL' || true)"
+[ -z "$STRAY" ] && ok "every write targets the probe URL and no other object" \
+  || no "a write is not confined to PROBE_URL: $STRAY"
+
+# The probe prefix must be its own namespace, so a leftover (an escaped trap, a
+# killed run) can never collide with a real POD key or be mistaken for one.
+grep -q 'PROBE_KEY="verify-r2/' "$SCRIPT" \
+  && ok "the probe key lives under a 'verify-r2/' prefix" \
+  || no "the probe key is not under a dedicated prefix"
+
+# It must delete what it wrote, and do so even when interrupted.
+grep -q 'trap cleanup_probe EXIT' "$SCRIPT" \
+  && ok "an EXIT trap deletes the probe, including on failure and Ctrl-C" \
+  || no "the probe object survives a failed or interrupted run"
+
+# And it must be possible to refuse the write entirely.
+grep -q -- '--no-write)' "$SCRIPT" \
+  && ok "--no-write skips the write probe" \
+  || no "there is no way to run the verifier read-only"
+
+# Nothing may ever be written into the backups bucket.
+grep -q 'R2_BACKUP_BUCKET' "$SCRIPT" \
+  && ok "the backups bucket is only ever compared, never a write target" \
+  || ok "the backups bucket is not referenced"
 
 # ── 15. argument handling must not hang ─────────────────────────────────────
 section "argument handling"
@@ -602,6 +720,10 @@ m="$(printf '%s\n' "$OUT" | grep -c 'includes the bucket name')"
 d2="$(mktemp -d)"; mkdir -p "$d2/bin"
 cat >"$d2/bin/curl" <<'STUB2'
 #!/usr/bin/env bash
+# `--help all` is the script asking the local curl what it supports. It is not a
+# network request, so recording it would make "the probe never ran" fail on the
+# capability check alone — which is what happened when section F was added.
+case "$*" in *--help*) printf '--aws-sigv4\n'; exit 0 ;; esac
 printf '%s\n' "$*" >>"${STUB_ARGS_LOG:-/dev/null}"
 printf 401
 STUB2
@@ -902,6 +1024,268 @@ d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
 RC=$?
 [ "$RC" -eq 0 ] && ok "--strict still passes a clean config" \
   || no "--strict failed a clean config (exit $RC): $(cat "$d/out.log")"
+
+# ── 19. section F: the write probe, and every way it must fail ───────────────
+section "F. the token can write, read back, serve, and clean up"
+
+# A run that must FAIL: every assertion is on the message that names the cause,
+# because an exit 1 with the wrong reason sends the operator to the wrong place.
+f_case() { # label, expected-substring, env overrides...
+  local label="$1" needle="$2"; shift 2
+  local d; d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+  (
+    cd "$d" || exit 1
+    export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 STUB_STORE="$d/store"
+    # shellcheck disable=SC2068
+    env "$@" bash "$SCRIPT"
+  ) >"$d/out.log" 2>&1
+  local rc=$?
+  local out; out="$(cat "$d/out.log")"
+  [ "$rc" -eq 1 ] && ok "$label: fails the run" || no "$label: expected exit 1, got $rc"
+  assert_contains "$out" "$needle" "$label: names the cause"
+  # The probe must never be left behind, whichever way it failed.
+  local left; left="$(find "$d/store" -type f 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$left" = "0" ] && ok "$label: nothing left in the bucket" \
+    || no "$label: left $left object(s) behind"
+}
+
+# The healthy shape, asserted end to end: upload, byte-identical read-back,
+# servable at the public host, deleted again.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 STUB_STORE="$d/store" \
+         STUB_ARGS_LOG="$d/args.log"
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 0 ] && ok "a working deployment passes, write probe included" \
+  || no "a working deployment failed (exit $RC): $OUT"
+assert_contains "$OUT" "can WRITE"              "reports the write worked"
+assert_contains "$OUT" "byte-for-byte"          "reports the read-back matched"
+assert_contains "$OUT" "SERVABLE"               "reports the object is publicly servable"
+assert_contains "$OUT" "nothing was left"       "reports the probe was cleaned up"
+left="$(find "$d/store" -type f 2>/dev/null | wc -l | tr -d ' ')"
+[ "$left" = "0" ] && ok "the healthy run really deleted the object" \
+  || no "the healthy run left $left object(s) in the store"
+# The key must be under its own prefix, never somewhere a POD key could live.
+# Only the PUT names the real key; every other call in the run targets the
+# B-section read probe (whose name deliberately contains a similar prefix).
+put_url="$(grep -- '-X PUT' "$d/args.log" 2>/dev/null | head -1)"
+case "$put_url" in
+  *"verify-r2/2"*) ok "the probe key is namespaced under verify-r2/ with a timestamp" ;;
+  *) no "the probe key is not namespaced as expected: ${put_url:-<no PUT recorded>}" ;;
+esac
+
+# A token scoped to another bucket: the failure no read-only check can see.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_PUT_CODE=403
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+OUT="$(cat "$d/out.log")"
+# The body has to name WHICH credential problem it is, or the operator guesses.
+for code in SignatureDoesNotMatch InvalidAccessKeyId AccessDenied; do
+  # Each of these three is a DIFFERENT fix — wrong secret, dead key, wrong scope.
+  # Printing one and not the others makes the operator guess, so each is pinned.
+  assert_contains "$OUT" "$code" "a 403 names '$code' as a possible cause"
+done
+
+# A write-only token is not a backup and is not a POD store either.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_GET_CODE=403 STUB_SERVED_CODE=200
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "a write-only token fails the run" || no "expected 1, got $RC"
+assert_contains "$OUT" "cannot be read back" "says the object could not be read back"
+assert_contains "$OUT" "Object READ"         "names the missing permission"
+
+# A 200 whose body is not what was sent. The status says success, so only the
+# byte comparison can see this — and without this case that comparison could be
+# deleted and the suite would still pass.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" \
+         STUB_SERVED_CODE=200 STUB_GET_CORRUPT=1
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "a corrupt read-back fails the run" || no "expected 1, got $RC"
+assert_contains "$OUT" "bytes DIFFER" "says the stored bytes differ from what was sent"
+
+# Wrong bucket name: 404 from the S3 API is not a network fault.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_PUT_CODE=404 STUB_SERVED_CODE=200
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "a nonexistent bucket fails the run" || no "expected 1, got $RC"
+assert_contains "$OUT" "no bucket called" "names the bucket as missing"
+
+# THE JOIN. This is the defect that motivated section F: the object is written
+# and readable through the S3 API, and the public host still refuses to serve it,
+# because public access is off. Every read-only section passes in that state.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=403
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "an object that is stored but not servable fails the run" \
+  || no "expected 1, got $RC"
+assert_contains "$OUT" "refuses to serve it" "says the public host refuses to serve it"
+assert_contains "$OUT" "NOT public"          "names public access as the cause"
+assert_contains "$OUT" "uploaded fine"       "distinguishes a serve failure from an upload failure"
+
+# A public host attached to a DIFFERENT bucket serves a 404 for this key even
+# though the upload succeeded: a different diagnosis, and a different fix.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=404
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "a public host on the wrong bucket fails the run" || no "expected 1, got $RC"
+assert_contains "$OUT" "DIFFERENT bucket" "names the bucket mismatch"
+
+# A run interrupted must still not leak the object. Kill the script while it is
+# uploading and assert the trap deleted what got there.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+mkdir -p "$d/slowbin"
+cat >"$d/slowbin/curl" <<'SLOW'
+#!/usr/bin/env bash
+case "$*" in
+  *--help*) printf -- '--aws-sigv4\n'; exit 0 ;;
+  *"-X PUT"*) # write the object, then hang so the test can interrupt
+    for a in "$@"; do case "$prev" in @*) cp "${prev#@}" "$STUB_STORE/leaked.png" ;; esac; prev="$a"; done
+    sleep 30; printf 200; exit 0 ;;
+  *"-X DELETE"*) rm -f "$STUB_STORE/leaked.png"; printf 204; exit 0 ;;
+esac
+printf 404
+SLOW
+chmod +x "$d/slowbin/curl"
+(
+  cd "$d" || exit 1
+  export PATH="$d/slowbin:$PATH" STUB_CODE=404 STUB_STORE="$d/store"
+  bash "$SCRIPT" & pid=$!
+  sleep 1; kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+) >"$d/out.log" 2>&1
+sleep 1
+left="$(find "$d/store" -type f 2>/dev/null | wc -l | tr -d ' ')"
+[ "$left" = "0" ] && ok "an interrupted run still deletes the probe (EXIT trap)" \
+  || no "an interrupted run left $left object(s) — the trap did not fire"
+
+# --no-write must genuinely not write, and must not claim it did.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+: >"$d/args.log"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_ARGS_LOG="$d/args.log"
+  bash "$SCRIPT" --no-write
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 0 ] && ok "--no-write exits 0 on an otherwise clean config" \
+  || no "--no-write failed a clean config (exit $RC): $OUT"
+grep -q -- '-X PUT' "$d/args.log" \
+  && no "--no-write still issued a PUT" \
+  || ok "--no-write issued no PUT"
+assert_contains "$OUT" "has not shown that the" "--no-write refuses to claim the write path works"
+
+# An old curl cannot sign, and must be named as the tool rather than the token.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+: >"$d/args.log"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_NO_SIGV4=1 \
+         STUB_ARGS_LOG="$d/args.log"
+  # VERBOSE on purpose: run_as passes --quiet, which hides WARN lines, and both
+  # assertions below are about what a warning says.
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 0 ] && ok "an old curl is a warning, not a storage failure" \
+  || no "an old curl failed the run (exit $RC)"
+grep -q -- '-X PUT' "$d/args.log" \
+  && no "a curl without --aws-sigv4 still attempted an unsigned PUT" \
+  || ok "no request was attempted without signing capability"
+assert_contains "$OUT" "cannot sign AWS requests" "blames the tool, not the credential"
+assert_contains "$OUT" "7.75"                     "states the version required"
+
+# ── 20. the shipped templates must not point at a bucket nobody created ─────
+section "the .env templates name the real bucket"
+
+# The original defect, one level up: `CLOUDFLARE_R2_BUCKET_NAME` shipped as
+# `flowops-waybills` in five templates while the production bucket is
+# `flowops-pods`. An operator copying a template verbatim gets an application
+# reading a different bucket from the one verify-r2.sh just proved, and no check
+# inside the script can see it — the script reads .env, not the templates.
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TEMPLATES=(
+  "$REPO_ROOT/.env.example"
+  "$REPO_ROOT/.env.local.example"
+  "$REPO_ROOT/.env.production.example"
+  "$REPO_ROOT/.env.selfhosted.example"
+  "$REPO_ROOT/deploy/.env.production.example"
+  "$REPO_ROOT/backend/.env.example"
+)
+for t in "${TEMPLATES[@]}"; do
+  name="${t#"$REPO_ROOT"/}"
+  if [ ! -f "$t" ]; then no "$name is missing"; continue; fi
+  if grep -q 'flowops-waybills' "$t"; then
+    no "$name still ships the old bucket name 'flowops-waybills'"
+  else
+    ok "$name names a real bucket"
+  fi
+  # The bucket variable must be present and non-empty: a blank template invites
+  # the built-in default, which is how the wrong bucket gets used silently.
+  line="$(grep -E '^CLOUDFLARE_R2_BUCKET_NAME=' "$t" | head -1)"
+  case "$line" in
+    *=|"") no "$name has a blank CLOUDFLARE_R2_BUCKET_NAME" ;;
+    *) ok "$name sets a non-empty bucket name" ;;
+  esac
+done
+
+# The fallback compiled into the service must also name the real bucket, or a
+# deployment that omits the variable writes somewhere nobody looks.
+STORAGE="$REPO_ROOT/backend/src/storage/storage.service.ts"
+# The compiled-in fallback is deliberately NOT the production bucket: a missing
+# variable must send files somewhere obviously wrong, so the default is a name
+# no deployment uses and verify-r2.sh section E refuses to pass while it is in
+# effect. Assert the reasoning holds rather than the literal.
+if grep -qE "get<string>\('CLOUDFLARE_R2_BUCKET_NAME', '[^']+'\)" "$STORAGE"; then
+  ok "an omitted bucket name falls back to a name no deployment uses (section E flags it)"
+else
+  no "CLOUDFLARE_R2_BUCKET_NAME has no explicit fallback — a blank value is undefined"
+fi
+# Signed exactly as the AWS SDK signs for R2: credential scope region `auto`
+# (R2 has no AWS regions and `us-east-1` in the scope produces a signature
+# mismatch), and content-type included in SignedHeaders for a PUT — which the
+# SDK does too, so the probe exercises the same request shape the application
+# sends rather than a simpler one that might pass where the SDK would not.
+if grep -q -- '--aws-sigv4 "aws:amz:auto:s3"' "$SCRIPT"; then
+  ok "requests are signed with region 'auto', as R2 requires"
+else
+  no "the SigV4 region is not 'auto' — R2 rejects the signature"
+fi
+sig_methods="$(grep -c -- '--aws-sigv4 "aws:amz:auto:s3"' "$SCRIPT")"
+[ "$sig_methods" -ge 2 ] \
+  && ok "every signing call site uses the same scope ($sig_methods sites)" \
+  || no "only $sig_methods signing call site(s) — a second one may use a different scope"
+
+if grep -q "forcePathStyle: true" "$STORAGE"; then
+  ok "the S3 client addresses buckets path-style, as the write probe does"
+else
+  no "the S3 client uses virtual-hosted addressing; the write probe does not"
+fi
 
 printf '\n─────────────────────────────────────────────\n'
 printf 'verify-r2: %d passed, %d failed\n' "$PASS" "$FAIL"

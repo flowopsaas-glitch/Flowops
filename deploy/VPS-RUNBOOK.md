@@ -453,6 +453,53 @@ With the two account-wide tokens deleted, nothing outside the Cloudflare dashboa
 reach `old-pond-afc0`, and only `flowops-pods-access` reaches `flowops-pods`. The security
 review still owes an answer on whether either bucket holds live data. **A.5 is closed.**
 
+### A.6 Enabling file storage from an empty bucket
+
+The bucket exists and is empty. That is not the same as working: an empty bucket
+has no object anyone can read, so "the bucket is there" proves nothing about the
+token, the public host, or whether the two are pointed at each other.
+
+Two variables in `.env` decide it, and both must be set. `CLOUDFLARE_ACCOUNT_ID`,
+`CLOUDFLARE_R2_ACCESS_KEY_ID` and `CLOUDFLARE_R2_SECRET_ACCESS_KEY` are separate
+and are checked by section C.
+
+| variable | value |
+|---|---|
+| `CLOUDFLARE_R2_BUCKET_NAME` | the bucket you created, exactly as named in the dashboard |
+| `CLOUDFLARE_R2_PUBLIC_URL` | the bucket's public host, **bucket root only** |
+
+No example host is written here on purpose. `*.r2.dev` is a wildcard DNS record:
+every name under it resolves, including names that belong to nobody, and an
+unclaimed name answers `401` — which looks exactly like a permissions problem and
+has already cost a round trip on this box. Copy the string the dashboard shows you
+under **R2 → the bucket → Settings → Public access**.
+
+The public URL must not contain the bucket name. A custom domain and an r2.dev
+host both map to one bucket at its **root**, while object keys already begin at
+`pod/`, so appending the bucket produces `/<bucket>/pod/...` and a 404 on every
+file.
+
+Then prove the whole path, which is the step that was missing:
+
+```bash
+./deploy/verify-r2.sh
+```
+
+Section F uploads a 68-byte PNG, reads it back byte-for-byte, fetches that exact
+key from the public host, and deletes it. It is the only check that can tell these
+three apart, and all three pass every read-only test:
+
+- the token is scoped to a different bucket → `PUT 403`
+- the bucket has no public access → upload succeeds, public read `403`
+- the public host is attached to a different bucket → upload succeeds, public read `404`
+
+Expected on a correctly wired bucket: A–E green, F green, exit `0`, and no object
+left behind. `--no-write` skips F; the verdict then states that the write path is
+unproven rather than implying it passed.
+
+Restarting the service is required for new values to reach the container — a plain
+`docker compose restart` reuses the old environment and changes nothing.
+
 ### B. Cloudflared hardening (current)
 
 Cloudflared runs as a Compose sidecar (service `cloudflared`) pinned to a dated
