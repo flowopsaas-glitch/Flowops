@@ -1337,6 +1337,91 @@ assert_contains "$OUT" "printenv CLOUDFLARE_R2_ACCESS_KEY_ID" "says how to compa
 assert_not_contains "$OUT" "not scoped to" "gives no scope-rescoping advice for a 401"
 assert_contains "$OUT" "is the scope problem" "says explicitly that 403 is the scope case"
 
+# ── 19d. the probe must sign the way R2 actually requires ───────────────────
+section "the write probe sends x-amz-content-sha256"
+
+# THE DEFECT THIS PINS
+# --------------------
+# Section F shipped without `x-amz-content-sha256`. The AWS SDK sends it on every
+# request; curl's --aws-sigv4 does not, and a request without it looks perfectly
+# formed. R2 answered 401 Unauthorized — not a 403, and with no <Code> naming a
+# key or a signature, because it never reached either check.
+#
+# The script then reported "the token cannot write to this bucket" against a
+# valid token, and the operator's next move was to rotate a working credential.
+# A verifier that invents the problem it is meant to detect is worse than none.
+#
+# The earlier "signature shape" assertions all passed throughout, because they
+# checked the credential SCOPE (region `auto`) and not the signed HEADERS. That
+# gap is exactly why this is a test on the request body hash and not a comment.
+
+# 1. The PUT must carry the header.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+: >"$d/args.log"
+(
+  cd "$d" || exit 1
+  export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_ARGS_LOG="$d/args.log" \
+         STUB_SERVED_CODE=200
+  bash "$SCRIPT"
+) >"$d/out.log" 2>&1
+put_call="$(grep -- '-X PUT' "$d/args.log" 2>/dev/null | head -1)"
+case "$put_call" in
+  *"x-amz-content-sha256:"*) ok "the PUT carries x-amz-content-sha256" ;;
+  *) no "the PUT has no x-amz-content-sha256 — R2 answers 401 for a valid token" ;;
+esac
+
+# 2. It must be the hash OF THE PROBE FILE, not a placeholder. A wrong hash is
+#    rejected exactly like a missing one, so "the header is present" is not
+#    enough to prove this works.
+want="36c907715b80d7cdad0e196256966a3353b771387aefb1116d8769dacc81b675"
+case "$put_call" in
+  *"${want}"*) ok "the hash is the SHA-256 of the exact bytes uploaded" ;;
+  *) no "the payload hash does not match the uploaded body (want ${want:0:12}...)" ;;
+esac
+
+# 3. GET and DELETE have no payload and still need the empty-body hash. The SDK
+#    sends it for them, and a 401 on the read-back or the cleanup would look like
+#    a permissions problem on an object the probe had just written.
+for verb in GET DELETE; do
+  case "$(grep -- "-X $verb" "$d/args.log" 2>/dev/null | head -1)" in
+    *"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"*)
+      ok "the $verb carries the empty-body hash" ;;
+    *) no "the $verb carries no x-amz-content-sha256" ;;
+  esac
+done
+
+# 4. No SHA-256 tool means no probe. Uploading without a hash is what started
+#    this, and an upload with an EMPTY hash would be accepted by the shell and
+#    rejected by R2 — reported as a credential fault.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+mkdir -p "$d/sha-free"
+(
+  cd "$d" || exit 1
+  # A PATH that has every ordinary tool but NOT sha256sum, shasum or openssl —
+  # i.e. what a minimal container image looks like. Two earlier attempts did not
+  # test anything:
+  #   * shadowing them with non-executable files — `command -v` skips a file it
+  #     cannot execute and finds the real one further down PATH;
+  #   * a PATH holding only the curl stub — which also hid grep, sed and mktemp,
+  #     so the script could not read .env and failed for an unrelated reason.
+  mkdir -p "$d/nohash"
+  for real in /usr/bin /bin; do
+    [ -d "$real" ] || continue
+    for f in "$real"/*; do
+      b="$(basename "$f")"
+      case "$b" in sha256sum|shasum|openssl) continue ;; esac
+      [ -x "$f" ] && [ ! -e "$d/nohash/$b" ] && ln -s "$f" "$d/nohash/$b" 2>/dev/null
+    done
+  done
+  export PATH="$d/bin:$d/nohash"
+  export STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=200
+  "$BASH" "$SCRIPT"
+) >"$d/out.log" 2>&1
+RC=$?; OUT="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "no SHA-256 tool fails the run" || no "expected 1, got $RC"
+assert_contains "$OUT" "no SHA-256 tool" "names the missing tool"
+assert_contains "$OUT" "NOT a fault in the storage configuration" "says whose fault it is"
+
 # ── 20. the shipped templates must not point at a bucket nobody created ─────
 section "the .env templates name the real bucket"
 
