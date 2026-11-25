@@ -672,9 +672,31 @@ else
   # actually uploads. base64 and not xxd: xxd is absent from busybox/alpine and
   # from a minimal VPS image, and a probe that cannot build its own payload
   # would report a storage failure that is really a missing utility.
+  # SHA-256 of zero bytes. GET and DELETE have no payload, and the SDK still
+  # sends the header for them.
+  EMPTY_SHA='e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
   PROBE_PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP4DwQACfsD/Wj6HMwAAAAASUVORK5CYII='
   PROBE_KEY="verify-r2/$(date -u +%Y%m%dT%H%M%SZ)-$$.png"
   PROBE_URL="${R2_ENDPOINT}/${BUCKET}/${PROBE_KEY}"
+
+  # SHA-256 of a file, for the payload hash.
+  #
+  # `x-amz-content-sha256` is not optional on R2. The AWS SDK sets it on every
+  # request; curl's --aws-sigv4 does NOT, and nothing about the request looks
+  # wrong until R2 answers 401 Unauthorized — with no <Code> naming a key or a
+  # signature, because it never got far enough to check either.
+  #
+  # This probe shipped without the header and reported "the token cannot write to
+  # this bucket" against a token that was perfectly valid. That is the worst
+  # possible failure for a verifier: it invents a credential problem and sends
+  # the operator to rotate a working key. Every call below now carries the hash,
+  # which is what makes the probe test the same request the application sends.
+  sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+    elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 -r "$1" | cut -d' ' -f1
+    else printf ''; fi
+  }
   PROBE_BODY="$(mktemp)"; PROBE_ERR="$(mktemp)"
   PROBE_WROTE=0
 
@@ -689,6 +711,7 @@ else
     # A mutation test caught this: the object survived a SIGTERM.
     curl -sS -o /dev/null --max-time 20 -X DELETE \
       --aws-sigv4 "aws:amz:auto:s3" --user "${ACCESS_KEY}:${SECRET_KEY}" \
+      -H "x-amz-content-sha256: ${EMPTY_SHA}" \
       "$PROBE_URL" 2>/dev/null || true
     rm -f "$PROBE_BODY" "$PROBE_ERR" "$PROBE_BODY.read"
   }
@@ -711,8 +734,19 @@ else
   This is a fault in the checking environment, NOT the storage configuration.
   Nothing has been proven about the write path."
   else
+    BODY_SHA="$(sha256_of "$PROBE_BODY")"
+    if [ -z "$BODY_SHA" ]; then
+      # Without a hash the request cannot be signed the way R2 requires, and a
+      # 401 from it would be this script's fault, not the credential's.
+      bad "no SHA-256 tool (sha256sum, shasum or openssl) is available, so the
+  write probe cannot sign a request the way R2 requires. This is a gap in the
+  checking environment, NOT a fault in the storage configuration.
+  Nothing has been proven about the write path."
+    fi
+
     PUT_CODE="$(sigv4 PUT "$PROBE_URL" \
       -H 'Content-Type: image/png' \
+      -H "x-amz-content-sha256: ${BODY_SHA}" \
       --data-binary @"$PROBE_BODY" \
       -o "$PROBE_ERR" -w '%{http_code}' 2>/dev/null)"
     CHECKS=$((CHECKS + 1))
@@ -776,7 +810,9 @@ else
     #
     # Proves the write was durable and readable, not merely acknowledged.
     if [ "$PROBE_WROTE" -eq 1 ]; then
-      GET_CODE="$(sigv4 GET "$PROBE_URL" -o "$PROBE_BODY.read" -w '%{http_code}' 2>/dev/null)"
+      GET_CODE="$(sigv4 GET "$PROBE_URL" \
+        -H "x-amz-content-sha256: ${EMPTY_SHA}" \
+        -o "$PROBE_BODY.read" -w '%{http_code}' 2>/dev/null)"
       CHECKS=$((CHECKS + 1))
       if [ "$GET_CODE" = "200" ] && cmp -s "$PROBE_BODY" "$PROBE_BODY.read"; then
         ok "read it back byte-for-byte (signed GET 200, $(wc -c <"$PROBE_BODY" | tr -d ' ') bytes)"
@@ -838,7 +874,9 @@ else
 
     # ── F4. clean up now, and confirm it ───────────────────────────────────
     if [ "$PROBE_WROTE" -eq 1 ]; then
-      DEL_CODE="$(sigv4 DELETE "$PROBE_URL" -o /dev/null -w '%{http_code}' 2>/dev/null)"
+      DEL_CODE="$(sigv4 DELETE "$PROBE_URL" \
+        -H "x-amz-content-sha256: ${EMPTY_SHA}" \
+        -o /dev/null -w '%{http_code}' 2>/dev/null)"
       PROBE_WROTE=0
       CHECKS=$((CHECKS + 1))
       case "$DEL_CODE" in
