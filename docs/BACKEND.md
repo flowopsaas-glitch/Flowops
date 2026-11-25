@@ -425,15 +425,16 @@ Object keys are namespaced by tenant:
 
 These are key prefixes, not R2 directories — R2 has no directories, and creating folders in the dashboard does nothing.
 
-The value of `CLOUDFLARE_R2_PUBLIC_URL` must **not** include the bucket name. A custom domain maps to one bucket at its root, so `https://assets.example.com` is correct and `https://assets.example.com/flowops-waybills` produces a 404 on every file.
+The value of `CLOUDFLARE_R2_PUBLIC_URL` must **not** include the bucket name. A custom domain maps to one bucket at its root, so `https://assets.example.com` is correct and `https://assets.example.com/<bucket>` produces a 404 on every file.
 
 #### Verify the host before a delivery fails
 
 ```bash
-./deploy/verify-r2.sh            # reads ./.env, read-only, safe against production
+./deploy/verify-r2.sh            # reads ./.env; one 68-byte object, written and deleted
+./deploy/verify-r2.sh --no-write # read path only, writes nothing at all
 ```
 
-It answers four questions the unit tests cannot, because they are configuration:
+It answers five questions the unit tests cannot, because they are configuration:
 is `CLOUDFLARE_R2_PUBLIC_URL` shaped correctly (the bucket name must **not** be in
 it), does the origin actually serve this bucket, are the credentials present, and
 is `R2_BACKUP_BUCKET` a different bucket. It distinguishes the four reachability
@@ -451,9 +452,38 @@ status cannot tell them apart. That is why this script reads the numeric status
 and branches on it, and why instructions that say "expect a 404" are useless
 unless they also say how to read the answer.
 
-It performs no writes. The write/read/delete probe lives in
-`./deploy/backup-to-r2.sh --check`, which is the right tool for "may this token
-write?", a question a public read URL cannot answer.
+Section F is the fifth question, and the only one that writes: **can this token
+actually store a POD signature here, and can the customer load it back?**
+
+A-D are all read-only, and that is not enough. A token scoped to a different
+bucket, or a bucket with public access off, passes every read-only check and
+stores nothing servable. On a bucket that has never held a file — which is the
+state `flowops-pods` was in when POD was enabled — there is no evidence at all
+for the write path until something is written.
+
+F therefore uploads one 68-byte PNG to `verify-r2/<utc-timestamp>-<pid>.png`,
+reads it back and compares it byte-for-byte, fetches the same key from
+`CLOUDFLARE_R2_PUBLIC_URL`, and deletes it. The URL is the section that matters
+most: it is the only check that spans both halves of the configuration, because
+the S3 API and the public host are different services that can disagree about
+which bucket they serve.
+
+| section F result | meaning |
+|---|---|
+| `PUT 403` | the token cannot write — wrong secret, deleted key, or a token not scoped to this bucket. The body distinguishes them |
+| `PUT 404` | no bucket by that name in this account |
+| read-back differs | the write is not durable, or is being transformed |
+| `GET 403` | write-only token: it can store POD and cannot show it to anyone |
+| uploaded but the public host 403s | public access is off. Uploads keep succeeding, which is why this goes unnoticed |
+| uploaded but the public host 404s | the public host serves a **different** bucket |
+
+The object is deleted in the same run, and also from an `EXIT` trap, so an
+interrupted run does not leave it behind. `--no-write` skips F for a deployment
+where even a short-lived object is unacceptable; the verdict then says in as many
+words that the write path is unproven.
+
+`./deploy/backup-to-r2.sh --check` remains the probe for the **backups** bucket.
+It is a different credential and a different bucket on purpose.
 
 `--strict` turns warnings into failures, for CI. It matters because an `r2.dev`
 host — which Cloudflare documents as rate-limited and not for production — is

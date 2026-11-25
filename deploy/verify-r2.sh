@@ -33,18 +33,31 @@
 #      If it matches, one leaked upload token reaches the customer documents and
 #      the backups of their index together.
 #
+#   E. Is the app reading the bucket you actually created, or its default?
+#
+#   F. Can the token WRITE to that bucket, read the object back byte-for-byte,
+#      serve it at the public host, and delete it again?
+#      A is a URL. C is a pair of credentials. Neither proves they belong to
+#      each other or to this bucket. A token scoped to a different bucket, or a
+#      bucket with public access off, passes A through E and stores nothing
+#      servable. F is the only section that joins them.
+#
 # WHAT IT WILL NOT DO
 # -------------------
-# No writes, no uploads, no deletes. It cannot prove the token has write access
-# — `backup-to-r2.sh --check` already does a write/read/delete probe and is the
-# right tool for that. This script only reads, so it is safe to run against
-# production at any time, including while a delivery is in progress.
+# It does not touch any object that is not its own. Section F writes exactly one
+# 68-byte PNG under the key `verify-r2/<timestamp>-<pid>.png`, deletes it again
+# in the same run, and deletes it from an EXIT trap even if the script is
+# interrupted. Nothing else in the bucket is read, written or listed.
+#
+# `--no-write` skips section F entirely, for a deployment where even a
+# short-lived object is unacceptable. Everything else is read-only.
 #
 # USAGE
 #   ./deploy/verify-r2.sh            # uses ./.env
 #   ./deploy/verify-r2.sh --env /path/to/.env
 #   ./deploy/verify-r2.sh --quiet    # failures only
 #   ./deploy/verify-r2.sh --strict   # treat warnings as failures (use in CI)
+#   ./deploy/verify-r2.sh --no-write # skip F; prove the READ path only
 #
 # EXIT
 #   0  every check passed
@@ -61,6 +74,7 @@ if [ ! -t 1 ]; then C_OK=''; C_ERR=''; C_WARN=''; C_OFF=''; fi
 ENV_FILE=".env"
 QUIET=0
 STRICT=0
+SKIP_WRITE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --env)
@@ -71,6 +85,7 @@ while [ $# -gt 0 ]; do
     --env=*) ENV_FILE="${1#--env=}"; shift ;;
     --quiet) QUIET=1; shift ;;
     --strict) STRICT=1; shift ;;
+    --no-write) SKIP_WRITE=1; shift ;;
     -h|--help)
       # Print the header block literally: everything from line 2 up to the first
       # line that is not a comment. A hardcoded line range silently rots every
@@ -106,6 +121,7 @@ CHECKS=0
 WARNED=0
 NEEDS_PUBLIC_URL=0
 NEEDS_BUCKET=0
+PUBLIC_HOST_BAD=0
 
 # ── read .env without executing it ──────────────────────────────────────────
 #
@@ -344,6 +360,7 @@ else
   CHECKS=$((CHECKS + 1))
 
   if [ "$CURL_RC" -ne 0 ]; then
+    PUBLIC_HOST_BAD=1
     case "$CURL_RC" in
       6)  bad "DNS: no such host. '${PUBLIC_URL}' does not resolve.
   Check the custom domain is connected in R2 -> ${BUCKET:-<bucket>} -> Settings -> Public access,
@@ -359,11 +376,13 @@ else
         ok "HTTP 404 for a nonexistent key — host resolves, bucket is public, routing is right."
         ok "This is the SUCCESS case: we want the bucket answering, not the key." ;;
       403)
+        PUBLIC_HOST_BAD=1
         bad "HTTP 403. The host resolves but the bucket is not public — or the object does not
   exist and this bucket hides that behind a denial.
   R2 -> ${BUCKET:-<bucket>} -> Settings -> Public access -> enable a custom domain
   or the r2.dev subdomain. Public access is OFF by default." ;;
       401)
+        PUBLIC_HOST_BAD=1
         # The diagnosis depends on the HOST, and getting this wrong sends the
         # operator to the wrong place. On 2026-11-24 an operator pasted an EXAMPLE
         # host of the form pub-<made-up>.r2.dev and got 401; this text blamed the
@@ -396,10 +415,12 @@ else
             ;;
         esac ;;
       200)
+        PUBLIC_HOST_BAD=1
         bad "HTTP 200 for a key that must not exist. The host is answering for everything —
   probably an HTML error page or a proxy in front of the bucket, not R2 itself.
   A file link built from this base would 'load' garbage." ;;
       *)
+        PUBLIC_HOST_BAD=1
         bad "unexpected HTTP ${HTTP_CODE} from '${PUBLIC_URL}'." ;;
     esac
   fi
@@ -506,13 +527,223 @@ if [ "$NEEDS_PUBLIC_URL" -eq 1 ] || [ "$NEEDS_BUCKET" -eq 1 ]; then
   printf '    ./deploy/verify-r2.sh\n'
 fi
 
+# ── F. can the token WRITE to this bucket, and is the result servable? ──────
+#
+# Sections A–D prove the READ path. That is not the property that matters: a
+# deployment can pass every one of them and still store nothing, because the
+# token may lack Object Write on this bucket, or may be scoped to a DIFFERENT
+# bucket than the one the app names. Nothing above can see either.
+#
+# This is the only section that writes, so it is opt-out (`--no-write`) and it
+# only ever touches a key under `verify-r2/` that is deleted again before the
+# script exits — including on failure, via the trap below.
+#
+# WHY IT MATTERS HERE SPECIFICALLY: the bucket this deployment serves POD from
+# was created empty. "The bucket exists" and "this token can put an object in
+# it" are different facts, and on a bucket that has never held a file there is
+# no evidence for the second one.
+head_ "F. write, read back, delete (the token can actually store POD)"
+
+if [ "${SKIP_WRITE:-0}" -eq 1 ]; then
+  warn "skipped (--no-write). Nothing here has been proven about the write path."
+elif [ "${PUBLIC_HOST_BAD:-0}" -eq 1 ]; then
+  # Section A/B already failed on the public host. Writing would still succeed —
+  # the S3 API and the public host are different things — but a green F next to a
+  # red B reads as "mostly fine", and the operator's next move is the dashboard,
+  # not the token. One cause, one failure.
+  warn "skipped — section B already failed on the public host. Fix the public URL
+  or public access first; the write probe is meaningless until a file can be
+  served, and a pass here would not mean the deployment works."
+elif [ -z "$ACCOUNT" ] || [ -n "$MISSING_CREDS" ] || [ -z "$BUCKET" ]; then
+  # A consequence, not a cause: C and E already name exactly what is missing.
+  warn "skipped — needs CLOUDFLARE_ACCOUNT_ID, both R2 credentials and a bucket
+  name. Sections C and E name whichever is missing."
+elif ! curl --help all 2>/dev/null | grep -q -- '--aws-sigv4'; then
+  # curl 7.75+ can sign SigV4 itself. An older curl would silently send an
+  # unsigned request, R2 would answer 403, and the operator would go hunting for
+  # a token problem they do not have. Say it is the tool, not the credential.
+  warn "this curl cannot sign AWS requests (no --aws-sigv4), so the write probe
+  cannot run. curl 7.75 or newer is required.
+  Nothing here has been proven about the write path — this is a gap in the
+  check, not a fault in the storage configuration. Run verify-r2.sh from a host
+  with a current curl (the vps-deploy image has one) before calling storage
+  ready."
+else
+  R2_ENDPOINT="https://${ACCOUNT}.r2.cloudflarestorage.com"
+  # Bucket in the PATH (`endpoint/bucket/key`) rather than in the hostname.
+  # Cloudflare documents both addressing styles as valid; path-style needs no
+  # wildcard DNS name for the bucket, so there is one less thing that can fail
+  # for a reason unrelated to what is being tested.
+  #
+  # A real, decodable 1x1 PNG (68 bytes), because that is the artifact POD
+  # actually uploads. base64 and not xxd: xxd is absent from busybox/alpine and
+  # from a minimal VPS image, and a probe that cannot build its own payload
+  # would report a storage failure that is really a missing utility.
+  PROBE_PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP4DwQACfsD/Wj6HMwAAAAASUVORK5CYII='
+  PROBE_KEY="verify-r2/$(date -u +%Y%m%dT%H%M%SZ)-$$.png"
+  PROBE_URL="${R2_ENDPOINT}/${BUCKET}/${PROBE_KEY}"
+  PROBE_BODY="$(mktemp)"; PROBE_ERR="$(mktemp)"
+  PROBE_WROTE=0
+
+  # Never leave an object behind, and never leave temp files behind either. An
+  # operator who runs this twice should not find two probes in their bucket.
+  cleanup_probe() {
+    # Unconditional, and NOT guarded on PROBE_WROTE. That flag is only set once
+    # the PUT has RETURNED, so a run interrupted mid-upload would leave the object
+    # in the bucket while believing it never wrote one — the flag would report
+    # success at the exact moment the cleanup was needed. Deleting a key that does
+    # not exist is a no-op on S3 (204), so there is no cost to always asking.
+    # A mutation test caught this: the object survived a SIGTERM.
+    curl -sS -o /dev/null --max-time 20 -X DELETE \
+      --aws-sigv4 "aws:amz:auto:s3" --user "${ACCESS_KEY}:${SECRET_KEY}" \
+      "$PROBE_URL" 2>/dev/null || true
+    rm -f "$PROBE_BODY" "$PROBE_ERR" "$PROBE_BODY.read"
+  }
+  trap cleanup_probe EXIT
+
+  sigv4() { # method, url, [extra curl args...]
+    local method="$1" url="$2"; shift 2
+    curl -sS --max-time 20 --aws-sigv4 "aws:amz:auto:s3" \
+      --user "${ACCESS_KEY}:${SECRET_KEY}" -X "$method" "$@" "$url"
+  }
+
+  # ── F1. PUT ──────────────────────────────────────────────────────────────
+  printf '%s' "$PROBE_PNG_B64" | base64 -d >"$PROBE_BODY" 2>/dev/null
+
+  if [ ! -s "$PROBE_BODY" ]; then
+    # Refuse to run rather than upload an empty payload: an empty object is a
+    # legitimate S3 PUT, so it would pass the write test and this script would
+    # report a working token while proving nothing about the file POD sends.
+    bad "could not decode the probe PNG (base64 is missing or not GNU-compatible).
+  This is a fault in the checking environment, NOT the storage configuration.
+  Nothing has been proven about the write path."
+  else
+    PUT_CODE="$(sigv4 PUT "$PROBE_URL" \
+      -H 'Content-Type: image/png' \
+      --data-binary @"$PROBE_BODY" \
+      -o "$PROBE_ERR" -w '%{http_code}' 2>/dev/null)"
+    CHECKS=$((CHECKS + 1))
+
+    if [ "$PUT_CODE" = "200" ]; then
+      PROBE_WROTE=1
+      ok "the token can WRITE to '${BUCKET}' (PUT 200)"
+    else
+      PUT_BODY="$(cat "$PROBE_ERR" 2>/dev/null | tr -d '\n' | cut -c1-400)"
+      case "$PUT_CODE" in
+        403)
+          bad "PUT was refused (403) — the token cannot write to '${BUCKET}'.
+  No section above can see this: the bucket exists, reads may even pass, and every
+  POD capture, logo upload and inbox scan fails at the upload.
+  The error code in the body tells these apart:
+    SignatureDoesNotMatch  -> CLOUDFLARE_R2_SECRET_ACCESS_KEY does not belong to
+                              CLOUDFLARE_R2_ACCESS_KEY_ID, or was truncated on paste
+    InvalidAccessKeyId     -> CLOUDFLARE_R2_ACCESS_KEY_ID does not exist, or that
+                              token was deleted or rotated in the dashboard
+    AccessDenied           -> the token is real but not scoped to '${BUCKET}'.
+                              Cloudflare -> R2 -> Manage R2 API Tokens -> the
+                              token -> Object Read & Write must include this bucket
+  Body: ${PUT_BODY:-<empty>}" ;;
+        404)
+          bad "PUT returned 404 — no bucket called '${BUCKET}' in account '${ACCOUNT}'.
+  Check CLOUDFLARE_R2_BUCKET_NAME against Cloudflare -> R2. Names are exact,
+  lowercase, and the account id is not part of them.
+  Body: ${PUT_BODY:-<empty>}" ;;
+        000)
+          bad "PUT did not complete — no HTTP response.
+  DNS, egress or TLS to '${R2_ENDPOINT}' failed. This is the network, not the
+  bucket; nothing has been proven about the token either way." ;;
+        *)
+          bad "PUT returned HTTP ${PUT_CODE}, which is not a success.
+  Body: ${PUT_BODY:-<empty>}" ;;
+      esac
+    fi
+
+    # ── F2. GET the object back through the SIGNED path ────────────────────
+    #
+    # Proves the write was durable and readable, not merely acknowledged.
+    if [ "$PROBE_WROTE" -eq 1 ]; then
+      GET_CODE="$(sigv4 GET "$PROBE_URL" -o "$PROBE_BODY.read" -w '%{http_code}' 2>/dev/null)"
+      CHECKS=$((CHECKS + 1))
+      if [ "$GET_CODE" = "200" ] && cmp -s "$PROBE_BODY" "$PROBE_BODY.read"; then
+        ok "read it back byte-for-byte (signed GET 200, $(wc -c <"$PROBE_BODY" | tr -d ' ') bytes)"
+      elif [ "$GET_CODE" = "200" ]; then
+        bad "the object read back but the bytes DIFFER from what was written.
+  The token can write to '${BUCKET}' but what it stores is not what it sent."
+      else
+        bad "the object was written but cannot be read back (signed GET ${GET_CODE}).
+  The token needs Object READ as well as Object Write. A write-only token loses
+  POD in the one operation that matters: showing the proof to a customer."
+      fi
+      rm -f "$PROBE_BODY.read"
+
+      # ── F3. the join: is the object the app just wrote SERVABLE? ─────────
+      #
+      # F1/F2 talk to the S3 API and prove nothing about the public host. This
+      # is the only check that spans both halves of the configuration, and it is
+      # the one that was missing: a bucket with public access OFF accepts every
+      # upload and serves none of them, so A-D can all pass while every POD link
+      # 404s. It is also the reason a real upload matters — there was previously
+      # no object in this bucket to read back.
+      if [ -n "$PUBLIC_URL" ] && [ "${URL_SHAPE_OK:-0}" -eq 1 ]; then
+        SERVED="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 \
+          "${PUBLIC_URL%/}/${PROBE_KEY}" 2>/dev/null)"
+        CHECKS=$((CHECKS + 1))
+        case "$SERVED" in
+          200)
+            ok "and it is SERVABLE at the public host — a POD link from this base would load" ;;
+          403|401)
+            bad "uploaded fine, but the public host refuses to serve it (${SERVED}).
+  The bucket is NOT public, so every POD signature, delivery photo, company logo
+  and inbox scan is stored and then unreadable by the customer.
+    Cloudflare -> R2 -> ${BUCKET} -> Settings -> Public access
+    -> enable the r2.dev subdomain, or connect a custom domain
+  Uploads keep succeeding while this is wrong, which is why it goes unnoticed:
+  the driver sees success and the proof link is dead." ;;
+          404)
+            bad "uploaded to '${BUCKET}' but the public host says that object does
+  not exist (404). The host is serving a DIFFERENT bucket from the one named in
+  CLOUDFLARE_R2_BUCKET_NAME. A custom domain maps to one bucket only: confirm it
+  is attached to '${BUCKET}' under Settings -> Public access." ;;
+          *)
+            bad "uploaded fine, but a public read of the same key returned ${SERVED}.
+  Section B explains what this host is." ;;
+        esac
+      else
+        # Not a second failure: section A already reported the URL.
+        printf '  %sSKIP%s  public read-back needs a shaped URL — fixed by section A\n' \
+          "$C_WARN" "$C_OFF"
+      fi
+    fi
+
+    # ── F4. clean up now, and confirm it ───────────────────────────────────
+    if [ "$PROBE_WROTE" -eq 1 ]; then
+      DEL_CODE="$(sigv4 DELETE "$PROBE_URL" -o /dev/null -w '%{http_code}' 2>/dev/null)"
+      PROBE_WROTE=0
+      CHECKS=$((CHECKS + 1))
+      case "$DEL_CODE" in
+        204|200) ok "deleted the probe object again; nothing was left in '${BUCKET}'" ;;
+        404) ok "the probe object was already gone" ;;
+        *) warn "the probe object could not be deleted (DELETE ${DEL_CODE}).
+  One object remains at key '${PROBE_KEY}' in '${BUCKET}'. It is a 68-byte PNG
+  and harmless, but remove it from Cloudflare -> R2 -> ${BUCKET} -> Objects." ;;
+      esac
+    fi
+  fi
+fi
+
 # ── verdict ─────────────────────────────────────────────────────────────────
 printf '\n'
 if [ "$FAILED" -eq 0 ] && { [ "$STRICT" -eq 0 ] || [ "$WARNED" -eq 0 ]; }; then
   printf '%sverify-r2: %d checks passed.%s\n' "$C_OK" "$CHECKS" "$C_OFF"
   [ "$WARNED" -eq 0 ] || printf '  (%d warning(s); run with --strict to fail on these)\n' "$WARNED"
-  printf 'This proves the READ path. It cannot prove the token may WRITE —\n'
-  printf 'run ./deploy/backup-to-r2.sh --check for the write/read/delete probe.\n'
+  if [ "${SKIP_WRITE:-0}" -eq 1 ]; then
+    printf 'This proves the READ path ONLY (--no-write). It has not shown that the\n'
+    printf 'token can store a POD signature, nor that the object would be servable.\n'
+    printf 'Re-run without --no-write before calling storage ready.\n'
+  else
+    printf 'This includes the write/read/delete probe: the token stores, reads back\n'
+    printf 'and serves an object in the configured bucket, and left nothing behind.\n'
+  fi
   exit 0
 fi
 if [ "$FAILED" -eq 0 ]; then

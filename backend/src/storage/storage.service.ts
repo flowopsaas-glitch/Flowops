@@ -90,6 +90,18 @@ export class StorageService {
         accessKeyId: accessKeyId as string,
         secretAccessKey: secretAccessKey as string,
       },
+      // Address the bucket in the PATH (`endpoint/bucket/key`) instead of the
+      // hostname (`bucket.endpoint/key`).
+      //
+      // R2 accepts both, so this is not a bug fix — it is removing a dependency
+      // on wildcard DNS for every bucket name. In virtual-hosted mode the SDK
+      // prefixes the bucket to the host, so a bucket whose name is not a valid
+      // DNS label, or a network that resolves `*.r2.cloudflarestorage.com`
+      // differently, fails with an error that names no configuration variable.
+      // Path-style needs nothing beyond the endpoint we already have, and it is
+      // what `deploy/verify-r2.sh` section F uses, so the probe and the
+      // application now address the bucket the same way.
+      forcePathStyle: true,
     });
   }
 

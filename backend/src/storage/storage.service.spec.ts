@@ -1,4 +1,5 @@
 import { ConfigService } from '@nestjs/config';
+import { S3Client } from '@aws-sdk/client-s3';
 import { InternalServerErrorException } from '@nestjs/common';
 import { StorageService } from './storage.service';
 
@@ -177,5 +178,36 @@ describe('StorageService — client-supplied URLs', () => {
 
   it('refuses embedded credentials', () => {
     expect(() => service().assertClientSuppliedUrl('https://user:pass@cdn.example.com/a.png', 'signatureUrl')).toThrow(/credentials/);
+  });
+});
+
+describe('StorageService — how the bucket is addressed', () => {
+  /**
+   * Path-style addressing (`endpoint/bucket/key`) rather than virtual-hosted
+   * (`bucket.endpoint/key`).
+   *
+   * R2 accepts both, so this is not correcting a wrong URL — it is removing a
+   * dependency. In virtual-hosted mode the SDK moves the bucket name into the
+   * HOSTNAME, so every bucket needs a resolvable `bucket.<account>.r2.
+   * cloudflarestorage.com` name. That works on R2 today, but it means the
+   * application's ability to store a POD signature depends on wildcard DNS for
+   * a name derived from a config value, and a failure there produces an error
+   * naming no variable at all.
+   *
+   * Pinned here because it is invisible in every other test: the service writes
+   * to `this.s3` and a mocked client cannot be wrong. `deploy/verify-r2.sh`
+   * section F addresses the bucket path-style too, so this assertion keeps the
+   * probe and the application speaking to R2 the same way.
+   */
+  it('addresses the bucket path-style, so no bucket needs its own DNS name', () => {
+    const client = (serviceWith(CONFIGURED) as unknown as { s3: S3Client }).s3;
+    expect(client.config.forcePathStyle).toBe(true);
+  });
+
+  it('still points at this account\'s R2 endpoint', () => {
+    const client = (serviceWith(CONFIGURED) as unknown as { s3: S3Client }).s3;
+    return expect(client.config.endpoint?.()).resolves.toMatchObject({
+      hostname: 'acct_123.r2.cloudflarestorage.com',
+    });
   });
 });
