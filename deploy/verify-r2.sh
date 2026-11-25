@@ -382,6 +382,7 @@ else
   R2 -> ${BUCKET:-<bucket>} -> Settings -> Public access -> enable a custom domain
   or the r2.dev subdomain. Public access is OFF by default." ;;
       401)
+        PUBLIC_HOST_BAD=1
         # The diagnosis depends on the HOST, and getting this wrong sends the
         # operator to the wrong place. On 2026-11-24 an operator pasted an EXAMPLE
         # host of the form pub-<made-up>.r2.dev and got 401; this text blamed the

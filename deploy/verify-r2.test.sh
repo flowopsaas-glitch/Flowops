@@ -1220,6 +1220,31 @@ grep -q -- '-X PUT' "$d/args.log" \
 assert_contains "$OUT" "cannot sign AWS requests" "blames the tool, not the credential"
 assert_contains "$OUT" "7.75"                     "states the version required"
 
+# ── 19b. one cause, one failure: F defers to a failed B ─────────────────────
+section "section F is skipped, not failed, when section B already failed"
+
+# A green write probe sitting under a red public host reads as "mostly fine" and
+# sends the operator to the token instead of the dashboard. So F must decline to
+# report anything — and it must do that on EVERY failing branch of B, not just
+# the common one. This was written after a merge resolution silently dropped the
+# flag from the 401 branch: the suite stayed green because nothing tested it.
+for bcase in "403 0:not public" "401 0:CREDENTIALS" "200 0:nonexistent" "404 7:could not reach"; do
+  code="${bcase%%:*}"; label="${bcase##*:}"
+  st="${code%% *}"; rc="${code##* }"
+  d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+  : >"$d/args.log"
+  (
+    cd "$d" || exit 1
+    export PATH="$d/bin:$PATH" STUB_STORE="$d/store" STUB_ARGS_LOG="$d/args.log"
+    STUB_CODE="$st" STUB_RC="$rc" bash "$SCRIPT"
+  ) >"$d/out.log" 2>&1
+  OUT="$(cat "$d/out.log")"
+  assert_contains "$OUT" "section B already failed" "B=$st/$rc ($label): F says why it declined"
+  grep -q -- '-X PUT' "$d/args.log" \
+    && no "B=$st/$rc ($label): F wrote to the bucket anyway" \
+    || ok "B=$st/$rc ($label): no write attempted"
+done
+
 # ── 20. the shipped templates must not point at a bucket nobody created ─────
 section "the .env templates name the real bucket"
 
