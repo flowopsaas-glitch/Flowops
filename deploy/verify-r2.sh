@@ -42,6 +42,18 @@
 #      bucket with public access off, passes A through E and stores nothing
 #      servable. F is the only section that joins them.
 #
+#   G. If F could not AUTHENTICATE, was that the credential or was it curl?
+#      F signs with `curl --aws-sigv4`; the application signs with
+#      @aws-sdk/client-s3. They are different clients and they send different
+#      requests, and this script has twice reported a valid credential as broken
+#      because of that gap. So G runs the APPLICATION's own SDK inside the api
+#      container, with the container's own environment, and reports what IT got.
+#        SDK writes  -> the probe was the liar; do not rotate the key.
+#        SDK 401s    -> nothing in this codebase is the cause; it is a Cloudflare
+#                       question, and editing more scripts will not answer it.
+#      G can only be run where the container is (the VPS). Elsewhere it is a
+#      NOTE, never a failure: an unanswerable question is not a defect.
+#
 # WHAT IT WILL NOT DO
 # -------------------
 # It does not touch any object that is not its own. Section F writes exactly one
@@ -101,6 +113,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$ENV_FILE" ] || { echo "--env needs a path, e.g. --env .env.production" >&2; exit 2; }
+
+# Located relative to THIS script, not the working directory: the operator runs
+# `./deploy/verify-r2.sh` from the project root, and `bash deploy/verify-r2.sh`
+# from anywhere else. $0 is the only reliable anchor for a sibling file.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SDK_PROBE_JS="${SCRIPT_DIR}/r2-sdk-probe.js"
 
 ok()   { [ "$QUIET" -eq 1 ] || printf '  %sOK%s    %s\n' "$C_OK" "$C_OFF" "$*"; }
 bad()  { printf '  %sFAIL%s  %s\n' "$C_ERR" "$C_OFF" "$*"; FAILED=$((FAILED + 1)); }
@@ -699,6 +717,11 @@ else
   }
   PROBE_BODY="$(mktemp)"; PROBE_ERR="$(mktemp)"
   PROBE_WROTE=0
+  # What F concluded, kept separately from what is currently IN the bucket.
+  # PROBE_WROTE is a cleanup flag and is cleared once the object is deleted again,
+  # so it cannot be used after F to answer "did the write succeed?" — G needs that
+  # answer, and reading the cleared flag made its "already wrote" branch dead code.
+  PROBE_OUTCOME=""   # wrote | auth | refused | error
 
   # Never leave an object behind, and never leave temp files behind either. An
   # operator who runs this twice should not find two probes in their bucket.
@@ -753,9 +776,15 @@ else
 
     if [ "$PUT_CODE" = "200" ]; then
       PROBE_WROTE=1
+      PROBE_OUTCOME=wrote
       ok "the token can WRITE to '${BUCKET}' (PUT 200)"
     else
       PUT_BODY="$(cat "$PROBE_ERR" 2>/dev/null | tr -d '\n' | cut -c1-400)"
+      case "$PUT_CODE" in
+        401) PROBE_OUTCOME=auth ;;
+        403) PROBE_OUTCOME=refused ;;
+        *)   PROBE_OUTCOME=error ;;
+      esac
       case "$PUT_CODE" in
         403)
           bad "PUT was refused (403) — the token cannot write to '${BUCKET}'.
@@ -773,23 +802,25 @@ else
         401)
           # A 401 from the S3 API is NOT the same fact as a 403, and telling an
           # operator to go and re-scope a token that has the right scope wastes
-          # their evening. R2 answers an S3 request it cannot authenticate with
-          # 'Unauthorized' (no <Code> naming a key or a signature), and it does
-          # that for exactly three reasons — all of them credential-shaped, none
-          # of them scope-shaped.
+          # their evening. But a 401 is also NOT proof that the credential is
+          # wrong: this script has twice accused a valid credential, because it
+          # signs with `curl --aws-sigv4` and the application signs with
+          # @aws-sdk/client-s3. Section G settles that with the app's own client,
+          # so this text must not claim more than curl can know.
           bad "the S3 API refused the signature (401 Unauthorized) for '${BUCKET}'.
-  R2 answers 401 — not 403 — when it cannot authenticate the request at all, so
-  this is about the CREDENTIAL, not about which bucket the token may touch.
-  In order of likelihood on a working box:
-    1. the credentials are not reaching this script. It reads ${ENV_FILE}, while
-       the application reads the container environment. A value that works in
-       Docker and not here, or the reverse, means the two disagree:
-         docker compose exec -T api printenv CLOUDFLARE_R2_ACCESS_KEY_ID
-       Compare the FIRST and LAST four characters with what is in ${ENV_FILE}.
+  R2 answers 401 when it cannot authenticate the request — no <Code> naming a
+  key or a signature, because it never reached either check. That is NOT proof
+  that the credential is wrong. It is consistent with a bad credential, and it
+  is equally consistent with a request curl built differently from the one the
+  application sends.
+  Section G below asks the application's OWN client, so read it before changing
+  anything here.
+  If G is skipped or absent, the credential-shaped causes, in order:
+    1. C2 above reported a DIFFERENCE between ${ENV_FILE} and the container —
+       trust that over anything in this file, and recreate rather than restart.
     2. CLOUDFLARE_R2_ACCESS_KEY_ID / CLOUDFLARE_R2_SECRET_ACCESS_KEY do not
        belong together — a key copied from one token and a secret from another.
     3. the token was deleted or rotated after these were pasted.
-  A 403 with <Code>AccessDenied</Code> is the scope problem; a 401 is not.
   Body: ${PUT_BODY:-<empty>}" ;;
         404)
           bad "PUT returned 404 — no bucket called '${BUCKET}' in account '${ACCOUNT}'.
@@ -887,6 +918,104 @@ else
   and harmless, but remove it from Cloudflare -> R2 -> ${BUCKET} -> Objects." ;;
       esac
     fi
+  fi
+fi
+
+# ── G. was the WRITE probe's own client the problem? ────────────────────────
+#
+# Run only when section F failed to authenticate (it put nothing in the bucket).
+# A 401 is the one result that accuses the credential, and this script has twice
+# made that accusation against a credential that was fine, because it signs with
+# `curl --aws-sigv4` while the application signs with @aws-sdk/client-s3. Those
+# are different clients and they send different requests:
+#
+#   * curl does not send `x-amz-content-sha256` at all; the SDK always does.
+#   * The SDK also signs amz-sdk-invocation-id / amz-sdk-request.
+#
+# Rather than keep guessing which difference matters, ask the application's OWN
+# client: run the SDK inside the api container, with the container's own
+# environment, doing the same PutObject the application does. That turns "a curl
+# request was refused" into one of two facts an operator can act on:
+#
+#   SDK writes fine            -> the credential and bucket are good, and this
+#                                 probe's curl approximation was the liar.
+#   SDK gets the same 401      -> nothing in our code is at fault; the next step
+#                                 is a Cloudflare ticket, not a key rotation.
+#
+# Skipped, never failed, when it cannot run (no docker, no container, no node,
+# no SDK in the image). An unanswerable question is not a defect.
+head_ "G. cross-check: does the APPLICATION's own client get further than curl?"
+
+if [ "${SKIP_WRITE:-0}" -eq 1 ] || [ "${PUBLIC_HOST_BAD:-0}" -eq 1 ]; then
+  [ "$QUIET" -eq 1 ] || printf '  %sSKIP%s  not run — see F, which did not write either\n' "$C_WARN" "$C_OFF"
+elif [ "${PROBE_OUTCOME:-}" = "wrote" ]; then
+  [ "$QUIET" -eq 1 ] || printf '  %sSKIP%s  not needed: the curl probe wrote successfully\n' "$C_WARN" "$C_OFF"
+elif [ "${PROBE_OUTCOME:-}" != "auth" ]; then
+  # G exists for ONE question: is the 401 curl's fault? A 403, a 404 or a dead
+  # socket is already answered by F, and a second voice there reads as a second
+  # defect — which is the failure mode this whole script exists to avoid.
+  [ "$QUIET" -eq 1 ] || printf '  %sSKIP%s  only runs when F failed to AUTHENTICATE (got %s)\n' \
+    "$C_WARN" "$C_OFF" "${PROBE_OUTCOME:-nothing}"
+elif [ ! -f "$SDK_PROBE_JS" ]; then
+  [ "$QUIET" -eq 1 ] || printf '  %sSKIP%s  %s is not present next to this script\n' \
+    "$C_WARN" "$C_OFF" "$SDK_PROBE_JS"
+elif ! command -v docker >/dev/null 2>&1; then
+  [ "$QUIET" -eq 1 ] || printf '  %sSKIP%s  docker is not available here, so the client the app\n' "$C_WARN" "$C_OFF"
+  [ "$QUIET" -eq 1 ] || printf '        actually uses could not be asked. This leaves the 401 in F\n'
+  [ "$QUIET" -eq 1 ] || printf '        unexplained — run this from the VPS host.\n'
+else
+  # `node -` reads the program from STDIN, so nothing has to be copied into the
+  # image, mounted, or rebuilt. The image's own node and its own node_modules are
+  # what run; there is no second copy of the SDK to drift.
+  G_OUT="$(docker compose exec -T api node - <"$SDK_PROBE_JS" 2>/dev/null | tr -d '\r')" || G_OUT=""
+  g_field() { printf '%s\n' "$G_OUT" | sed -n "s/^$1=//p" | head -1; }
+  G_CLIENT="$(g_field CLIENT)"; G_PUT="$(g_field PUT)"; G_GET="$(g_field GET)"
+  G_CODE="$(g_field CODE)"; G_ERR="$(g_field ERR)"; G_RT="$(g_field ROUNDTRIP)"
+
+  if [ "$G_CLIENT" = "nopkg" ]; then
+    [ "$QUIET" -eq 1 ] || printf '  %sNOTE%s  the api image has no @aws-sdk/client-s3 built into it, so\n' "$C_WARN" "$C_OFF"
+    [ "$QUIET" -eq 1 ] || printf '        the application could not have written either. (This is a\n'
+    [ "$QUIET" -eq 1 ] || printf '        production image built with --omit=dev?)\n'
+  elif [ -z "$G_CLIENT" ]; then
+    [ "$QUIET" -eq 1 ] || printf '  %sNOTE%s  the probe did not run in the container (not started, or the\n' "$C_WARN" "$C_OFF"
+    [ "$QUIET" -eq 1 ] || printf '        service is not called api). Nothing was proven either way.\n'
+  elif [ "$G_PUT" = "200" ]; then
+    CHECKS=$((CHECKS + 1))
+    ok "the application's own S3 client WROTE to '${BUCKET}' (SDK PUT 200)"
+    if [ "$G_RT" = "identical" ]; then
+      CHECKS=$((CHECKS + 1))
+      ok "and read the object back byte-for-byte (SDK GET 200)"
+    elif [ -n "$G_GET" ]; then
+      CHECKS=$((CHECKS + 1))
+      bad "the SDK wrote the object but did not read it back intact (GET ${G_GET} ${G_RT}).
+  The token needs Object READ as well as Object Write."
+    fi
+    # NOT wrapped in a $QUIET test. Every other line here is a passing check,
+    # which --quiet is entitled to hide; this one is a verdict that changes what
+    # the operator does next, and hiding it would leave them rotating a key.
+    [ "$QUIET" -eq 1 ] || printf '\n%sREAD THIS — F AND G DISAGREE, AND THE CREDENTIAL IS FINE.%s\n' "$C_OK" "$C_OFF"
+    printf '  curl was refused and the application'"'"'s own client was not. The token,\n'
+    printf '  the account id and the bucket are all correct. Do NOT rotate the key.\n'
+    printf '  The difference is in the request curl builds; it is a limitation of\n'
+    printf '  this probe, not a fault in your deployment. The upload path the app\n'
+    printf '  uses is proven working, and no POD capture will fail for this reason.\n'
+  elif [ "$G_PUT" = "NO_CREDS" ] || [ "$G_PUT" = "NO_ACCOUNT" ] || [ "$G_PUT" = "NO_BUCKET" ]; then
+    CHECKS=$((CHECKS + 1))
+    bad "the application's own client is missing configuration the container needs:
+  ${G_PUT}. C2 compares ${ENV_FILE} with the container; if it reported matches
+  above, the api service is not receiving these variables at all — check that its
+  compose environment allowlist passes them through."
+  else
+    CHECKS=$((CHECKS + 1))
+    bad "the application's own S3 client was refused TOO (PUT ${G_PUT:-no response}${G_CODE:+, ${G_CODE}}).
+  This is not a curl artefact: the exact library the backend uses, running with
+  the exact environment the container has, could not authenticate.
+  ${G_ERR:+(SDK said: ${G_ERR})}
+  So the next step is NOT another script. Rotate the token once and re-run; if a
+  brand-new token still answers 401 here, the request never reaches a code path
+  we control and the question belongs to Cloudflare support. Do not change
+  CLOUDFLARE_ACCOUNT_ID speculatively — it addresses the endpoint, and a wrong
+  value gives a 404 or a TLS failure, not this 401."
   fi
 fi
 
