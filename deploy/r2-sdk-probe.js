@@ -216,6 +216,7 @@ function main() {
   // the temporal dead zone: it happened to work only because the first `await`
   // suspended execution, which is not something to rely on.
   let winner = '';
+  let jurisdiction = '';
 
   (async () => {
     try {
@@ -256,14 +257,59 @@ function main() {
     // authenticates while every PUT fails, the credential is valid and the fault
     // is in the PUT request shape. If this also fails, the credential or the
     // account id is wrong and no amount of PUT fiddling will help.
+    let listCode = 'ERROR';
     try {
       const l = await replicaClient.send(new ListObjectsV2Command({ Bucket: bucket, MaxKeys: 1 }));
+      listCode = '200';
       out('LIST', '200');
       out('LIST_KEYS', (l.KeyCount != null ? l.KeyCount : (l.Contents || []).length));
     } catch (e) {
-      out('LIST', String((e && e.$metadata && e.$metadata.httpStatusCode) || 'ERROR'));
+      listCode = String((e && e.$metadata && e.$metadata.httpStatusCode) || 'ERROR');
+      out('LIST', listCode);
       const lc = (e && e.Code) || '';
       if (lc) out('LIST_CODE', lc);
+    }
+
+    // ── C. JURISDICTION ────────────────────────────────────────────────────
+    // Cloudflare's data-location docs are explicit: a bucket created in the EU
+    // (or FedRAMP) JURISDICTION "can only be accessed via the corresponding
+    // jurisdictional endpoint", and pointing a client at the plain account
+    // endpoint means "the bucket is simply not there" — which surfaces as the
+    // most common "my keys must be wrong" report that is not about keys.
+    //
+    // Both this probe and storage.service.ts build the GLOBAL endpoint from
+    // CLOUDFLARE_ACCOUNT_ID. If the bucket lives in a jurisdiction, every request
+    // is signed correctly and still refused, because it is being sent to an
+    // endpoint where that bucket does not exist. Nothing before this could see
+    // that: the public r2.dev URL (sections A/B) is jurisdiction-agnostic, and C2
+    // only compares .env with the container.
+    //
+    // ORDER MATTERS: only worth probing when the global endpoint did NOT work,
+    // so this costs one extra request on an already-failing run and nothing at all
+    // on a healthy one.
+    if (listCode !== '200' && put.code !== '200') {
+      const jurisdictions = ['eu', 'fedramp', 'us'];
+      for (const j of jurisdictions) {
+        const host = `https://${accountId}.${j}.r2.cloudflarestorage.com`;
+        let ok = 'ERROR';
+        try {
+          const c = new S3Client({
+            region: 'auto',
+            endpoint: host,
+            credentials: { accessKeyId, secretAccessKey },
+            forcePathStyle: true,
+            maxAttempts: 1,
+            ...(limits ? { requestHandler: limits } : {}),
+          });
+          await c.send(new ListObjectsV2Command({ Bucket: bucket, MaxKeys: 1 }));
+          ok = '200';
+        } catch (e) {
+          ok = String((e && e.$metadata && e.$metadata.httpStatusCode) || 'ERROR');
+        }
+        out(`J_${j}`, ok);
+        if (ok === '200' && !jurisdiction) jurisdiction = j;
+      }
+      if (jurisdiction) out('JURISDICTION', jurisdiction);
     }
 
     const variants = [

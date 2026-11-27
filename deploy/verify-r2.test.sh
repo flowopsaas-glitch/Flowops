@@ -1596,6 +1596,32 @@ assert_contains "$OUT" "listed the bucket successfully" "list-ok: cites the proo
 assert_contains "$OUT" "not in authentication" "list-ok: rules authentication out"
 assert_contains "$OUT" "Do NOT rotate the key" "list-ok: forbids rotation"
 
+# 2f. THE JURISDICTION CASE. A bucket created in the EU/FedRAMP jurisdiction
+#     exists ONLY on that jurisdiction's endpoint; the global endpoint returns an
+#     authentication-shaped refusal for a perfectly valid credential. Every other
+#     branch here would blame the token, the checksum or the addressing style, so
+#     this verdict must outrank all of them.
+OUT="$(run_g "CLIENT=ok
+PUT=401
+CODE=Unauthorized
+LIST=401
+J_eu=200
+J_fedramp=403
+J_us=403
+JURISDICTION=eu
+V_no_checksum=401
+V_host_style=401
+V_both=401")"
+assert_contains "$OUT" "it is in a" "jurisdiction: names the cause"
+assert_contains "$OUT" "JURISDICTION" "jurisdiction: says the word"
+assert_contains "$OUT" "Do NOT rotate the key" "jurisdiction: forbids rotation"
+assert_contains "$OUT" "storage.service.ts" "jurisdiction: names the app file to fix"
+assert_contains "$OUT" ".eu.r2.cloudflarestorage.com" "jurisdiction: shows the host to use"
+assert_contains "$OUT" "cannot be changed after creation" "jurisdiction: warns it is permanent"
+# And it must NOT fall through to the credential advice.
+assert_not_contains "$OUT" "failed at BOTH ends" "jurisdiction: does not blame authentication"
+assert_not_contains "$OUT" "Re-issue the token ONCE" "jurisdiction: does not ask for a new token"
+
 # Nothing authenticates at all: the credential really is in play, and the advice
 # is allowed to say so — with a bound on how far to take it.
 OUT="$(run_g "CLIENT=ok
@@ -1755,6 +1781,19 @@ done
 grep -q "attempt('replica', {})" "$PROBE_JS" \
   && ok "the replica is measured with NO overrides" \
   || no "the replica is measured with an override — it is not the app's request"
+
+# 8d. The jurisdiction probe has TWO halves that a shell test cannot reach — the
+#     detection runs inside the container against real R2 endpoints. What CAN be
+#     pinned is that the probe still emits the key and still gates the probing, so
+#     a future edit cannot quietly remove either. (Behaviour was verified against
+#     a local stand-in: a 200 on one jurisdiction endpoint yields
+#     JURISDICTION=eu; a 200 on every endpoint yields nothing.)
+grep -q "out('JURISDICTION', jurisdiction)" "$PROBE_JS" \
+  && ok "the probe reports which jurisdiction endpoint answered" \
+  || no "the probe no longer reports JURISDICTION — section G cannot see the cause"
+grep -q "if (listCode !== '200' && put.code !== '200')" "$PROBE_JS" \
+  && ok "the probe only tries jurisdiction endpoints when the global one failed" \
+  || no "the probe probes jurisdictions unconditionally — two wasted requests per run"
 
 # 9. It must not print a secret. The probe's whole output is parsed and shown;
 #    a console.log of the credentials would put them in the operator's terminal.

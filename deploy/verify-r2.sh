@@ -978,6 +978,7 @@ else
   G_ERR="$(g_field ERR | tr -d '\r' | tr '\n' ' ')"
   G_LIST="$(g_field LIST)"; G_LIST_CODE="$(g_field LIST_CODE)"
   G_SDK="$(g_field SDK)"; G_CHK="$(g_field CHK)"; G_WIN="$(g_field WIN)"
+  G_JUR="$(g_field JURISDICTION)"
 
   if [ "$G_CLIENT" = "nopkg" ]; then
     [ "$QUIET" -eq 1 ] || printf '  %sNOTE%s  the api image has no @aws-sdk/client-s3 built into it, so\n' "$C_WARN" "$C_OFF"
@@ -1039,7 +1040,24 @@ else
   fix is in forcePathStyle — not in the credential, and not in the token scope."
         ;;
       *)
-        if [ "$G_LIST" = "200" ]; then
+        if [ -n "$G_JUR" ]; then
+          bad "the bucket is not at the endpoint this deployment uses — it is in a
+  JURISDICTION. ${BUCKET} answered on the ${G_JUR} endpoint and refused on the
+  global one, with the SAME credential, so nothing about the token is wrong.
+  This is why every request 401'd regardless of client, request shape or
+  checksum: the request was well-formed and being sent to an endpoint where
+  that bucket does not exist, so it is rejected before any key or signature is
+  examined.
+  Cloudflare: 'buckets created with jurisdictions must be accessed via
+  jurisdiction-specific endpoints' — this is that rule, and it is not optional.
+  FIX, in both places that build the endpoint:
+    backend/src/storage/storage.service.ts   (the app)
+    deploy/verify-r2.sh, deploy/r2-sdk-probe.js, deploy/backup-to-r2.sh
+  Add the jurisdiction to the HOST: ${ACCOUNT}.${G_JUR}.r2.cloudflarestorage.com
+  Do NOT rotate the key — it just authenticated.
+  NOTE: once added, this is a permanent property of that bucket: Cloudflare
+  states a bucket's jurisdiction cannot be changed after creation."
+        elif [ "$G_LIST" = "200" ]; then
           bad "the application's own client could not PUT (${G_PUT:-no response}${G_CODE:+, ${G_CODE}}),
   but the SAME credential and endpoint listed the bucket successfully (LIST 200).
   So the credential, the account id and the bucket name are all correct: this is
