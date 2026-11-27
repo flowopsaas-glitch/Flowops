@@ -105,6 +105,33 @@ jobs:
           chmod +x deploy/verify-r2.sh deploy/verify-r2.test.sh
           ./deploy/verify-r2.test.sh
 
+      # The live-migration adoption script rewrites the ledger that decides which
+      # migrations Prisma considers applied, and then deploys a delta against a
+      # LIVE database. Until now it had no test at all — `destructive-script-
+      # coverage` listed it as the last untested destructive script in deploy/,
+      # and that ratchet has now moved to empty.
+      #
+      # The migration itself needs Docker and PostgreSQL, so it is not run here.
+      # What IS run is the part that has actually bitten shell verification code
+      # in this repository: bash treats an empty summand as zero, so a failed
+      # count query is indistinguishable from a table with no rows — and this
+      # script's job is to prove a migration wrote no data.
+      - name: Live-migration adoption arithmetic (no docker, no database)
+        run: |
+          chmod +x deploy/live-migration-adoption.sh deploy/live-migration-adoption.test.sh
+          ./deploy/live-migration-adoption.test.sh
+
+      # `feature-batch-deploy.sh` runs `prisma db push` against a LIVE database
+      # and then restarts services. Its safety is `set -e` rather than a hand
+      # written status check, which is a real mechanism but a fragile one: any
+      # `set +e`, `|| true` or `if` wrapping the push cancels it silently. Both
+      # halves are pinned here, along with the rule that an advisory diff can
+      # never abort a deploy that would otherwise work.
+      - name: Feature-batch deploy guards (no docker, no database)
+        run: |
+          chmod +x deploy/feature-batch-deploy.sh deploy/feature-batch-deploy.test.sh
+          ./deploy/feature-batch-deploy.test.sh
+
       # Restore/verify — the disaster path. It runs for the first time on the
       # worst day you have with this system, so its ORDERING is pinned here:
       # --restore-live must prove the dump loads BEFORE it drops the live

@@ -124,8 +124,11 @@ fi
 
 COUNTS_BEFORE="$(run_sql "$COUNTS_SQL")"
 TABLES_BEFORE_LIST="$(run_sql "$TABLE_LIST_SQL")"
+# Count first, then decide: the +1 of a comma-free string, and the reset for an
+# empty list, have to happen in that order or a failed query leaves 1 here.
 TABLE_COUNT_BEFORE="$(printf '%s' "$TABLES_BEFORE_LIST" | tr -cd ',' | wc -c | tr -d ' ')"
-TABLE_COUNT_BEFORE=$((TABLE_COUNT_BEFORE + 1)); [ -n "$TABLES_BEFORE_LIST" ] || TABLE_COUNT_BEFORE=0
+[ -n "$TABLES_BEFORE_LIST" ] || TABLE_COUNT_BEFORE=0
+TABLE_COUNT_BEFORE=$((TABLE_COUNT_BEFORE + 1))
 FINGERPRINT_BEFORE="$(row_fingerprint "$TABLES_BEFORE_LIST")"
 say "counts before (tables|enums|indexes|fks): $COUNTS_BEFORE"
 say "row fingerprint before: $FINGERPRINT_BEFORE"
@@ -212,7 +215,11 @@ say ""
 say "== verification =="
 COUNTS_AFTER="$(run_sql "$COUNTS_SQL")"
 TABLES_AFTER_LIST="$(run_sql "$TABLE_LIST_SQL")"
-TABLE_COUNT_AFTER="$(printf '%s' "$TABLES_AFTER_LIST" | tr -cd ',' | wc -c | tr -d ' ')"; TABLE_COUNT_AFTER=$((TABLE_COUNT_AFTER + 1)); [ -n "$TABLES_AFTER_LIST" ] || TABLE_COUNT_AFTER=0
+# Reset BEFORE the +1, as above: the other order leaves 1 for an empty (or
+# failed) list, which would then be compared against an expected count.
+TABLE_COUNT_AFTER="$(printf '%s' "$TABLES_AFTER_LIST" | tr -cd ',' | wc -c | tr -d ' ')"
+[ -n "$TABLES_AFTER_LIST" ] || TABLE_COUNT_AFTER=0
+TABLE_COUNT_AFTER=$((TABLE_COUNT_AFTER + 1))
 say "counts after  (tables|enums|indexes|fks): $COUNTS_AFTER"
 say "tables: $TABLE_COUNT_BEFORE -> $TABLE_COUNT_AFTER (expected +17)"
 
@@ -224,16 +231,42 @@ HAS_DELTA_AFTER="$(run_sql "SELECT count(*) FROM _prisma_migrations WHERE migrat
   && ok "17 new tables present" || bad "expected $((TABLE_COUNT_BEFORE + 17)) tables, found $TABLE_COUNT_AFTER"
 
 NEW_ROWS=0
+COUNT_FAILED=""
 for t in $(printf '%s' "$TABLES_AFTER_LIST" | tr ',' '\n'); do
   case ",$TABLES_BEFORE_LIST," in *",$t,"*) continue;; esac
   n="$(run_sql "SELECT count(*) FROM public.\"$t\"" | tr -d '[:space:]')"
+  # A count that did not come back is NOT a count of zero. In bash,
+  # `$((0 + ""))` evaluates to 0 silently, so a failed query used to turn this
+  # line into "all new tables empty (no data written)" — a PASS on the one
+  # assertion whose job is to catch a migration that wrote data. A verifier that
+  # reports success when it could not measure is worse than one that reports
+  # nothing, so an unreadable count is recorded as a failure in its own right.
+  case "$n" in
+    ''|*[!0-9]*) COUNT_FAILED="${COUNT_FAILED} $t"; continue ;;
+  esac
   NEW_ROWS=$((NEW_ROWS + n))
 done
-[ "$NEW_ROWS" -eq 0 ] && ok "all new tables empty (no data written)" || bad "new tables contain $NEW_ROWS rows"
+if [ -n "$COUNT_FAILED" ]; then
+  bad "could not count new tables:${COUNT_FAILED}
+  Nothing is known about whether the migration wrote data. Treat as unproven."
+else
+  [ "$NEW_ROWS" -eq 0 ] && ok "all new tables empty (no data written)" || bad "new tables contain $NEW_ROWS rows"
+fi
 
 FINGERPRINT_AFTER="$(row_fingerprint "$TABLES_BEFORE_LIST")"
 say "row fingerprint after:  $FINGERPRINT_AFTER"
-if [ "$FINGERPRINT_AFTER" = "$FINGERPRINT_BEFORE" ]; then
+# An md5 must be 32 hex characters. Two EMPTY fingerprints compare equal, so a
+# pair of failed queries used to satisfy this check by accident — the same
+# false-pass class as NEW_ROWS above, and the same reason for closing it.
+if ! printf '%s' "$FINGERPRINT_AFTER" | grep -qE '^[0-9a-f]{32}$'; then
+  bad "could not fingerprint pre-existing row counts (got '${FINGERPRINT_AFTER}').
+  This check did not run, so whether the migration preserved existing data is
+  UNKNOWN — not confirmed."
+elif ! printf '%s' "$FINGERPRINT_BEFORE" | grep -qE '^[0-9a-f]{32}$'; then
+  bad "the 'before' fingerprint was never captured ('${FINGERPRINT_BEFORE}'), so the
+  comparison below cannot be trusted. Restore the baseline from the backups and
+  re-run before treating this migration as verified."
+elif [ "$FINGERPRINT_AFTER" = "$FINGERPRINT_BEFORE" ]; then
   ok "pre-existing row counts unchanged"
 else
   say "  INFO  pre-existing row counts moved (live traffic writes while the migration ran);"
