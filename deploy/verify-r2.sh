@@ -455,6 +455,53 @@ head_ "C. credentials and bucket"
 [ -n "$ACCOUNT" ] && { CHECKS=$((CHECKS + 1)); ok "CLOUDFLARE_ACCOUNT_ID is set"; } \
   || bad "CLOUDFLARE_ACCOUNT_ID is blank. The S3 write endpoint cannot be addressed without it."
 
+# The account id is the one input NOTHING else here can validate, and it decides
+# which endpoint every request goes to. A wrong-but-well-formed id builds a
+# perfectly valid endpoint where your bucket does not exist, so R2 refuses a
+# correctly-signed request — and the operator goes looking at the token, because
+# nothing in the output mentions the account.
+#
+# It can, however, be cross-checked for free when the public host is a managed
+# r2.dev host: Cloudflare names those `pub-<account id>.r2.dev`, because that
+# bucket is served from that account. No request, no secret, no guessing.
+#
+# The two r2.dev forms in the wild differ only in separators, so both are
+# accepted as a match:
+#   pub-<32 hex>.r2.dev                 (the host this deployment actually has)
+#   pub-<hex>-<hex>-<hex>-<hex>-<hex>.r2.dev  (the same id, hyphen-grouped)
+if [ -n "$ACCOUNT" ]; then
+  # Two forms exist in the wild. Extract whichever is present and normalise both
+  # to bare hex, so the comparison is about the ACCOUNT and not about punctuation:
+  #   pub-<32 hex>.r2.dev
+  #   pub-<8>-<4>-<4>-<4>-<12>.r2.dev
+  PUBLIC_ID="$(printf '%s' "$PUBLIC_URL" \
+    | sed -nE 's#^[a-z]*://pub-([0-9a-f]{32})\..*#\1#p')"
+  if [ -z "$PUBLIC_ID" ]; then
+    PUBLIC_ID="$(printf '%s' "$PUBLIC_URL" \
+      | sed -nE 's#^[a-z]*://pub-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\..*#\1#p' \
+      | tr -d '-')"
+  fi
+  if [ -n "$PUBLIC_ID" ]; then
+    CHECKS=$((CHECKS + 1))
+    ACCOUNT_HEX="$(printf '%s' "$ACCOUNT" | tr -d '-')"
+    if [ "$PUBLIC_ID" = "$ACCOUNT_HEX" ]; then
+      ok "CLOUDFLARE_ACCOUNT_ID matches the account in the public host"
+    else
+      bad "CLOUDFLARE_ACCOUNT_ID does not match the account the public host belongs to.
+  CLOUDFLARE_ACCOUNT_ID:  ${ACCOUNT}
+  from CLOUDFLARE_R2_PUBLIC_URL:  ${PUBLIC_ID}
+  A managed r2.dev host is named 'pub-<account id>.r2.dev', so these two values
+  describe DIFFERENT accounts. Both cannot be right.
+  This matters more than it looks: the account id is what the S3 write endpoint
+  is built from, so a wrong one sends every upload to an endpoint where your
+  bucket does not exist — which R2 reports as an authentication failure, not as
+  a missing bucket. Section B still passes, because the public host is real.
+  Fix CLOUDFLARE_ACCOUNT_ID to the value in Cloudflare -> R2 (top right), then
+  recreate the api container so it picks the change up."
+    fi
+  fi
+fi
+
 MISSING_CREDS=""
 [ -n "$ACCESS_KEY" ] || MISSING_CREDS="${MISSING_CREDS} CLOUDFLARE_R2_ACCESS_KEY_ID"
 [ -n "$SECRET_KEY" ] || MISSING_CREDS="${MISSING_CREDS} CLOUDFLARE_R2_SECRET_ACCESS_KEY"

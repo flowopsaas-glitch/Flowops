@@ -26,7 +26,7 @@ measurement supports it. Findings are ranked by consequence.
 | 12 | **Medium** | Two of my own tests proved nothing | ✅ |
 | 13 | **Low** | `CHK` sampled off the live client, not the replica | ✅ |
 | 14 | ⚠️ | `usage: --no-write` skips the only join between credential and bucket | ⚠️ |
-| 15 | ⚠️ | Account ID is never validated beyond "is set" | ⚠️ |
+| 15 | **High** | Account ID was never validated beyond "is set" | ✅ |
 | 16 | ℹ️ | `backup-to-r2.sh` builds the global endpoint too | ℹ️ |
 
 ---
@@ -122,14 +122,29 @@ an operator who only ever runs `--no-write` never learns the write path is broke
 *Recommendation:* make `--strict` refuse `--no-write`. Not done here because it
 changes CI behaviour and deserves its own PR.
 
-### 4.2 The account ID is never validated
+### 4.2 The account ID was never validated — now it is (raised to High, fixed)
 
-`CLOUDFLARE_ACCOUNT_ID` is checked for non-emptiness and compared `.env` vs
-container. A wrong-but-well-formed ID builds a valid endpoint where the bucket
-does not exist. Section G partially covers this (a wrong ID tends to give a TLS
-failure or a 404), and the jurisdiction probe now catches the closest real-world
-variant. *Recommendation:* consider asserting the ID matches the account in
-`CLOUDFLARE_R2_PUBLIC_URL` when that host is an r2.dev host, which encodes it.
+`CLOUDFLARE_ACCOUNT_ID` was checked for non-emptiness and compared `.env` vs
+container, and nothing more. It is the **one input that decides which endpoint
+every request goes to**, and a wrong-but-well-formed value builds a perfectly
+valid endpoint where the bucket does not exist. R2 then refuses a correctly
+signed request and reports an authentication failure — so the operator goes
+looking at the token, which is exactly the mistake this whole series is about.
+
+It can be cross-checked for free: a managed r2.dev host is named
+`pub-<account id>.r2.dev`, because that bucket is served from that account. No
+request, no secret, no guess. Section C now compares the two and fails loudly on
+a mismatch, showing both values.
+
+Both r2.dev spellings exist in the wild (`pub-<32 hex>` and the hyphen-grouped
+`pub-8-4-4-4-12`), so both are normalised before comparison — otherwise a real
+host would produce a false accusation, which is the defect this review is
+supposed to prevent. A custom domain carries no account id, so the check stays
+silent there rather than inventing one.
+
+**This is the leading remaining suspect for the live 401:** if the two values
+disagree, the deployment has been signing correctly for the wrong endpoint the
+whole time, and no token rotation would ever have fixed it.
 
 ### 4.3 `backup-to-r2.sh` builds the global endpoint too
 
@@ -152,9 +167,10 @@ on a hypothesis would be exactly the guess this review is about.
 | jurisdiction buckets answer only on their endpoint | Cloudflare data-location docs; probe added |
 | the probe cannot hang | bounded; 76 s → 25 s measured |
 | the probe cleans up | recorded keys + SIGINT/SIGTERM handler |
-| the suite actually tests the guards | 4 mutations, all caught after two were fixed |
+| the account id agrees with the account the host belongs to | section C cross-check; 4 mutations, all caught |
+| the suite actually tests the guards | 8 mutations across the series, all caught after two were fixed |
 
-**Assertions: 189 at the start of this series → 256.**
+**Assertions: 189 at the start of this series → 265.**
 
 ---
 
