@@ -87,6 +87,32 @@ if [[ $DO_BACKEND -eq 1 ]]; then
   else
     npm install --no-audit --no-fund
   fi
+  # Show what `db push` is about to do to a LIVE database BEFORE it does it.
+  #
+  # `db push` is not additive by default — it will drop a column — and on the dev
+  # box this script targets, the first indication of that was the outage. The
+  # diff is advisory (it cannot fail the deploy on its own, because the schema
+  # legitimately moves forward), but it is printed into the deploy log where the
+  # operator can see a DROP before it happens. `|| true` because a diff that
+  # cannot be produced must not block a deploy that would otherwise work.
+  # `${DATABASE_URL:-}` and NOT `$DATABASE_URL`: this script runs under `set -u`,
+  # so referencing an unset variable ABORTS it. The database URL normally comes
+  # from backend/.env via Prisma's own dotenv loading, not from the shell — so a
+  # bare reference here would have killed every deploy on a box where it is not
+  # exported. An advisory diff must never be able to stop a deploy that would
+  # otherwise work.
+  if [[ -n "${DATABASE_URL:-}" ]]; then
+    info "Schema delta about to be applied to the live database:"
+    npx prisma migrate diff \
+      --from-url "$DATABASE_URL" \
+      --to-schema-datamodel ./prisma/schema.prisma \
+      --script 2>/dev/null | sed 's/^/    /' || warn "could not compute the schema delta (continuing)"
+  else
+    warn "DATABASE_URL is not exported here, so the schema delta cannot be shown before the push."
+    warn "Run 'npx prisma migrate diff --from-url <url> --to-schema-datamodel prisma/schema.prisma --script'"
+    warn "by hand first if this batch changes an existing column."
+  fi
+
   npx prisma db push          # additive schema changes
   npx prisma generate
   npm run build

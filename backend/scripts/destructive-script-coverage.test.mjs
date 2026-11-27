@@ -89,16 +89,14 @@ const SCRIPT_DIRS = ['deploy'];
  * next person can see whether the gap is still acceptable rather than having to
  * re-derive the judgement.
  */
-const KNOWN_UNCOVERED = [
-  {
-    path: 'deploy/live-migration-adoption.sh',
-    why:
-      'Runs `DELETE FROM _prisma_migrations` to adopt a migration baseline — ' +
-      'it rewrites the ledger that decides which migrations Prisma considers ' +
-      'applied. One-shot, run by hand, untested. It is the last destructive ' +
-      'script in deploy/ without coverage.',
-  },
-];
+// EMPTY, and that is the point: the ratchet only moves one way. The last entry
+// was `deploy/live-migration-adoption.sh`, which now has
+// deploy/live-migration-adoption.test.sh covering the arithmetic that could
+// report a false PASS over a live database.
+//
+// If something has to be added here later, say WHY in the entry — the reason is
+// the only thing that distinguishes a deliberate exception from an oversight.
+const KNOWN_UNCOVERED = [];
 
 function trackedShellScripts() {
   const out = execFileSync('git', ['ls-files', '-s', '--', '*.sh'], {
