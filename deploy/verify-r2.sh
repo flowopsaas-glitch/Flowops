@@ -970,7 +970,14 @@ else
   G_OUT="$(docker compose exec -T api node - <"$SDK_PROBE_JS" 2>/dev/null | tr -d '\r')" || G_OUT=""
   g_field() { printf '%s\n' "$G_OUT" | sed -n "s/^$1=//p" | head -1; }
   G_CLIENT="$(g_field CLIENT)"; G_PUT="$(g_field PUT)"; G_GET="$(g_field GET)"
-  G_CODE="$(g_field CODE)"; G_ERR="$(g_field ERR)"; G_RT="$(g_field ROUNDTRIP)"
+  G_CODE="$(g_field CODE)"; G_RT="$(g_field ROUNDTRIP)"
+  # Flattened at the BOUNDARY, not trusted from the producer. The probe already
+  # strips newlines, but G_OUT travelled through `docker compose exec -T`, and a
+  # diagnostic is printed with its own indentation: one stray newline in an error
+  # message either breaks that layout or lets text look like a separate finding.
+  G_ERR="$(g_field ERR | tr -d '\r' | tr '\n' ' ')"
+  G_LIST="$(g_field LIST)"; G_LIST_CODE="$(g_field LIST_CODE)"
+  G_SDK="$(g_field SDK)"; G_CHK="$(g_field CHK)"; G_WIN="$(g_field WIN)"
 
   if [ "$G_CLIENT" = "nopkg" ]; then
     [ "$QUIET" -eq 1 ] || printf '  %sNOTE%s  the api image has no @aws-sdk/client-s3 built into it, so\n' "$C_WARN" "$C_OFF"
@@ -1007,15 +1014,65 @@ else
   compose environment allowlist passes them through."
   else
     CHECKS=$((CHECKS + 1))
-    bad "the application's own S3 client was refused TOO (PUT ${G_PUT:-no response}${G_CODE:+, ${G_CODE}}).
-  This is not a curl artefact: the exact library the backend uses, running with
-  the exact environment the container has, could not authenticate.
+    # A bare "it failed too" is not a diagnosis and leads an operator straight to
+    # rotating a credential that may be fine. The replica is a byte-exact copy of
+    # the application's own PUT, and the isolation variants changed ONE input
+    # each — so the shape of the failure says WHICH input is wrong.
+    case "$G_WIN" in
+      no_checksum|both)
+        bad "the application's own client was refused, and the reason is now identified:
+  the installed @aws-sdk/client-s3 (${G_SDK:-unknown}) signs a CRC32 CHECKSUM onto
+  every upload by default (x-amz-sdk-checksum-algorithm / x-amz-checksum-crc32).
+  That is a newer AWS feature than R2 implements, and R2 rejects the request at
+  the authentication layer — a bare 401, not an AccessDenied.
+  PROOF, from this run: the same credential and bucket succeeded once that single
+  setting was removed (variant '${G_WIN}' returned 200).
+  NOT a credential problem. Do not rotate or re-issue the token.
+  The fix belongs in backend/src/storage/storage.service.ts: construct the
+  S3Client with requestChecksumCalculation: 'WHEN_REQUIRED'."
+        ;;
+      host_style)
+        bad "the application's own client was refused, and the reason is now identified:
+  the same credential and bucket succeeded with VIRTUAL-HOSTED addressing
+  (variant '${G_WIN}' returned 200) and failed PATH-style.
+  That is the opposite of what this probe and storage.service.ts assume, so the
+  fix is in forcePathStyle — not in the credential, and not in the token scope."
+        ;;
+      *)
+        if [ "$G_LIST" = "200" ]; then
+          bad "the application's own client could not PUT (${G_PUT:-no response}${G_CODE:+, ${G_CODE}}),
+  but the SAME credential and endpoint listed the bucket successfully (LIST 200).
+  So the credential, the account id and the bucket name are all correct: this is
+  a fault in the UPLOAD REQUEST, not in authentication.
+  No isolation variant fixed it, and none of the request-shape differences this
+  probe knows about is the cause.
   ${G_ERR:+(SDK said: ${G_ERR})}
-  So the next step is NOT another script. Rotate the token once and re-run; if a
-  brand-new token still answers 401 here, the request never reaches a code path
-  we control and the question belongs to Cloudflare support. Do not change
-  CLOUDFLARE_ACCOUNT_ID speculatively — it addresses the endpoint, and a wrong
-  value gives a 404 or a TLS failure, not this 401."
+  Next: capture the exact headers of one failing upload and compare them with
+  Cloudflare's R2 S3 documentation. Do NOT rotate the key — it demonstrably works."
+        elif [ -n "$G_LIST" ]; then
+          bad "the application's own client failed at BOTH ends: PUT ${G_PUT:-no response}
+  and LIST ${G_LIST}${G_LIST_CODE:+ (${G_LIST_CODE})}.
+  A request that cannot list either is failing before any object logic runs, so
+  this is authentication or endpoint — not the payload, not the checksum, not the
+  addressing style.
+  ${G_ERR:+(SDK said: ${G_ERR})}
+  In order, and only these:
+    1. the credential pair. Re-issue the token ONCE; if a new pair also fails
+       with LIST, the request is being rejected before it reaches your bucket.
+    2. the account id addresses the endpoint — a wrong one gives 404 or a TLS
+       failure, so this is unlikely but free to confirm against the dashboard.
+  If a brand-new token also fails here, stop changing configuration: the request
+  never reaches a code path you control and the question belongs to Cloudflare
+  support. This is the evidence to send them."
+        else
+          bad "the application's own S3 client was refused (PUT ${G_PUT:-no response}${G_CODE:+, ${G_CODE}})
+  and the follow-up LIST did not report a result.
+  ${G_ERR:+(SDK said: ${G_ERR})}
+  This is not a curl artefact — it is the exact library the backend uses, with the
+  exact environment the container has."
+        fi
+        ;;
+    esac
   fi
 fi
 

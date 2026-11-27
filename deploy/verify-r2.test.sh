@@ -1534,12 +1534,81 @@ CODE=Unauthorized"
 ) >"$d/out.log" 2>&1
 RC=$?; OUT="$(cat "$d/out.log")"
 [ "$RC" -eq 1 ] && ok "curl refused + SDK refused: fails" || no "expected 1, got $RC"
-assert_contains "$OUT" "was refused TOO" "reports that the app's client was refused too"
-assert_contains "$OUT" "This is not a curl artefact" "names the probe as exonerated"
+assert_contains "$OUT" "was refused" "reports that the app's client was refused too"
 assert_contains "$OUT" "Unauthorized" "surfaces the R2 error code"
 assert_not_contains "$OUT" "F AND G DISAGREE" "does not claim a disagreement that did not happen"
-# The one thing it must NOT do is send the operator back to the shell.
-assert_contains "$OUT" "So the next step is NOT another script" "tells the operator to stop editing scripts"
+
+# 2b-2e. EACH DIAGNOSIS BRANCH, because the point of the isolation variants is
+# that the shape of the failure selects a DIFFERENT actionable fix. If only the
+# generic branch were tested, a mis-wired key name would silently print advice
+# about the wrong subsystem — which is the exact class of bug this whole file
+# exists to prevent.
+run_g() { # $1 = G_STDOUT
+  local d; d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"; mk_docker_g "$d"
+  (
+    cd "$d" || exit 1
+    export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_STORE="$d/store" STUB_SERVED_CODE=200
+    export STUB_PUT_CODE=401 DK_ENV="$G_ENV_MATCH" G_STDOUT="$1"
+    bash "$SCRIPT"
+  ) >"$d/out.log" 2>&1
+  cat "$d/out.log"
+}
+
+# The checksum hypothesis: the same credential wrote once the CRC32 pair was off.
+OUT="$(run_g "CLIENT=ok
+SDK=3.1067.0
+CHK=WHEN_SUPPORTED
+PUT=401
+CODE=Unauthorized
+LIST=403
+V_no_checksum=200
+V_host_style=401
+V_both=200
+WIN=no_checksum")"
+assert_contains "$OUT" "the reason is now identified" "checksum win: says it is identified"
+assert_contains "$OUT" "CRC32 CHECKSUM" "checksum win: names the checksum"
+assert_contains "$OUT" "Do not rotate or re-issue the token" "checksum win: forbids rotation"
+assert_contains "$OUT" "requestChecksumCalculation" "checksum win: names the one-line fix"
+assert_contains "$OUT" "storage.service.ts" "checksum win: says which file to fix"
+
+# Addressing style instead.
+OUT="$(run_g "CLIENT=ok
+PUT=401
+LIST=403
+V_no_checksum=401
+V_host_style=200
+WIN=host_style")"
+assert_contains "$OUT" "VIRTUAL-HOSTED addressing" "host-style win: names the addressing"
+assert_contains "$OUT" "forcePathStyle" "host-style win: names the setting"
+assert_not_contains "$OUT" "Do not rotate or re-issue the token" "host-style win: gives no rotation advice"
+
+# LIST works, every PUT fails, no variant fixes it. The credential is PROVEN
+# good by the LIST, so the advice must not be about the credential.
+OUT="$(run_g "CLIENT=ok
+PUT=401
+CODE=Unauthorized
+LIST=200
+LIST_KEYS=0
+V_no_checksum=401
+V_host_style=401
+V_both=401")"
+assert_contains "$OUT" "listed the bucket successfully" "list-ok: cites the proof"
+assert_contains "$OUT" "not in authentication" "list-ok: rules authentication out"
+assert_contains "$OUT" "Do NOT rotate the key" "list-ok: forbids rotation"
+
+# Nothing authenticates at all: the credential really is in play, and the advice
+# is allowed to say so — with a bound on how far to take it.
+OUT="$(run_g "CLIENT=ok
+PUT=401
+CODE=Unauthorized
+LIST=403
+LIST_CODE=AccessDenied
+V_no_checksum=401
+V_host_style=401
+V_both=401")"
+assert_contains "$OUT" "failed at BOTH ends" "both-fail: says so"
+assert_contains "$OUT" "Re-issue the token ONCE" "both-fail: bounds the credential advice"
+assert_contains "$OUT" "belongs to Cloudflare" "both-fail: names where it ends"
 
 # 3. The SDK is missing from the image: a NOTE, never a failure. production runs
 #    `npm ci --omit=dev`; if the SDK is absent the app itself cannot write, and
@@ -1633,6 +1702,59 @@ grep -q 'r2.cloudflarestorage.com' "$PROBE_JS" && ok "the probe uses the account
   || no "the probe does not build the endpoint from the account id"
 grep -q "CLOUDFLARE_R2_ACCESS_KEY_ID" "$PROBE_JS" && ok "the probe reads the container environment" \
   || no "the probe does not read the credentials from the environment"
+
+# 8b. Audit findings on the probe itself. Each of these was a real defect found
+#     by reviewing the file rather than by a red test, so each gets a guard.
+#     A probe that can hang, or that leaves objects in a customer bucket, or that
+#     crashes instead of reporting, is a worse defect than the 401 it explains.
+grep -q "maxAttempts: 1" "$PROBE_JS" \
+  && ok "the probe makes ONE attempt per request, so it cannot hang on retries" \
+  || no "the probe left the SDK's 3-attempt retry on — a 401 would take 3x as long"
+grep -q "requestTimeout" "$PROBE_JS" \
+  && ok "the probe bounds each request in time, like curl --max-time in section F" \
+  || no "the probe has no request timeout — it can hang indefinitely"
+# Presence guards, not behavioural ones: proving SIGINT handling for real would
+# mean spawning the probe against a slow server and interrupting it, which is a
+# different (and flakier) test harness than this suite has. What these DO catch is
+# the realistic regression — someone deleting the handler or the signal list while
+# editing the file. Both halves are required: a registration with no cleanup call
+# looks present and does nothing. Stated plainly so nobody reads more into it.
+if grep -q "for (const sig of \['SIGINT', 'SIGTERM'\])" "$PROBE_JS" \
+   && grep -q "cleanup().finally" "$PROBE_JS"; then
+  ok "the probe registers SIGINT/SIGTERM cleanup, as F's EXIT trap does"
+else
+  no "the probe leaves objects behind if the operator interrupts it"
+fi
+# And it must still be valid JavaScript after any edit. A guard that greps for a
+# string cannot tell a working registration from a broken one; this can.
+if command -v node >/dev/null 2>&1; then
+  node --check "$PROBE_JS" 2>/dev/null \
+    && ok "the probe is syntactically valid JavaScript" \
+    || no "the probe does not parse — section G would report nothing"
+else
+  ok "node is absent here, so the probe's syntax is checked inside the container"
+fi
+grep -q "if (got.Body)" "$PROBE_JS" \
+  && ok "the probe guards a 200 with no Body instead of throwing a TypeError" \
+  || no "the probe iterates got.Body unguarded"
+
+# 8c. THE REPLICA MUST MATCH THE SERVICE. Section G's whole value is that it
+#     measures the request the APPLICATION makes. If the two constructions drift,
+#     the probe confidently reports on a request the app never sends — which is
+#     the original defect of this file, reintroduced one layer down.
+#     storage.service.spec.ts already asserts region/endpoint/forcePathStyle on the
+#     service; these assert the probe holds the same three, so a future edit to
+#     either side trips a test instead of silently invalidating the other.
+for prop in "region: 'auto'" "forcePathStyle: true" "r2.cloudflarestorage.com"; do
+  grep -qF "$prop" "$PROBE_JS" \
+    && ok "the probe's client matches storage.service.ts ($prop)" \
+    || no "the probe diverges from storage.service.ts on: $prop"
+done
+# And the variant overrides must be OPT-IN: the baseline call passes {} so the
+# replica really is the service's configuration, not an already-modified one.
+grep -q "attempt('replica', {})" "$PROBE_JS" \
+  && ok "the replica is measured with NO overrides" \
+  || no "the replica is measured with an override — it is not the app's request"
 
 # 9. It must not print a secret. The probe's whole output is parsed and shown;
 #    a console.log of the credentials would put them in the operator's terminal.
