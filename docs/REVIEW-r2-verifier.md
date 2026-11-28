@@ -170,7 +170,7 @@ on a hypothesis would be exactly the guess this review is about.
 | the account id agrees with the account the host belongs to | section C cross-check; 4 mutations, all caught |
 | the suite actually tests the guards | 8 mutations across the series, all caught after two were fixed |
 
-**Assertions: 189 at the start of this series → 265.**
+**Assertions: 189 at the start of this series → 270.**
 
 ---
 
@@ -184,3 +184,38 @@ credential is proven good and the fault is in the upload request — at which po
 the next step is capturing one failing request's headers, not another script.
 
 This review deliberately stops short of claiming which of those it is.
+
+---
+
+## 7. Review of the cross-check itself
+
+The account cross-check was reviewed before merge and had three ways to mislead,
+all silent, all now fixed:
+
+1. **It could cry wolf.** Hex is case-insensitive and the comparison was not, so
+   an id pasted as `8D68…` against a host naming `8d68…` reported a mismatch that
+   does not exist. That is worse than no check: acting on it changes a value that
+   was already correct.
+2. **It could skip itself.** `^[a-z]*://` does not match `HTTPS://`, which is a
+   valid URL, so the pattern fell through and the check vanished without output.
+3. **It could stay silent.** Any r2.dev host whose account could not be parsed
+   produced nothing at all. "We did not check" and "we checked and it passed" must
+   never look the same, so this now prints a `NOTE` saying the account was **not**
+   cross-checked.
+
+Writing the tests for those fixes exposed a worse problem, in the tests:
+
+> **Three of the four new assertions were passing on stale data.** The last
+> `write_env` line in each case ended with a trailing backslash, so the following
+> `out="$(…)"` was consumed as a seventh argument, written into `.env`, and `$out`
+> kept the *previous* case's value.
+
+The tests were green because they were reading the wrong run. That is the same
+false-PASS failure mode this whole review is about — reproduced in the tests meant
+to catch it. It was found only by instrumenting a failing assertion and noticing
+that the captured output described a different fixture, which is worth recording
+as a technique: **when a test fails for an unexpected reason, print the input it
+actually consumed.** The debug line proved the fixture was not the one written.
+
+Each of the three fixes is mutation-tested (removing the account lowercasing, the
+host lowercasing, or the note each fails the suite). Assertions 265 → **270**.
