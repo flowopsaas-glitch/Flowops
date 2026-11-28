@@ -422,6 +422,46 @@ d="$(new_case)"; write_env "$d" \
 out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
 assert_contains "$out" "matches the account in the public host" "the hyphen-grouped host form is not a false alarm"
 
+# Hex is case-insensitive, so an id that differs only in case is the SAME
+# account. Without normalisation this reports a mismatch that does not exist and
+# sends the operator to change a value that is already correct — the worst kind
+# of false alarm, because acting on it breaks a working config.
+d="$(new_case)"; write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=${ACCT_HOST}" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=8D6831C657ED49F0954C8FC11452C96E" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
+assert_contains "$out" "matches the account in the public host" "an upper-case account id is the same account"
+assert_not_contains "$out" "does not match the account" "and is not reported as a mismatch"
+
+# An upper-case HOST is a valid URL. It used to fall through both patterns, so
+# the check skipped itself and said nothing — indistinguishable from passing.
+d="$(new_case)"; write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://PUB-8D6831C657ED49F0954C8FC11452C96E.R2.DEV" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=8d6831c657ed49f0954c8fc11452c96e" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
+assert_contains "$out" "matches the account in the public host" "an upper-case host is still cross-checked"
+
+# An r2.dev host whose account cannot be parsed must SAY that it was not
+# checked. Silence is the bug: it reads exactly like a pass.
+d="$(new_case)"; write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://pub-notanaccount.r2.dev" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=8d6831c657ed49f0954c8fc11452c96e" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
+assert_contains "$out" "was NOT cross-checked" "an unparseable r2.dev host says so instead of staying silent"
+assert_not_contains "$out" "does not match the account" "and does not pretend to know it is wrong"
+
 # A custom domain carries no account id, so there is nothing to compare and the
 # check must stay silent rather than invent a failure.
 d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"

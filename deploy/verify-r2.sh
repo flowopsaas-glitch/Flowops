@@ -474,16 +474,31 @@ if [ -n "$ACCOUNT" ]; then
   # to bare hex, so the comparison is about the ACCOUNT and not about punctuation:
   #   pub-<32 hex>.r2.dev
   #   pub-<8>-<4>-<4>-<4>-<12>.r2.dev
-  PUBLIC_ID="$(printf '%s' "$PUBLIC_URL" \
+  #
+  # Both sides are lowercased FIRST. Hex is case-insensitive, and an account id
+  # pasted from a dashboard that upper-cased it is the same account — without
+  # this, `8D68...` against `8d68...` reports a mismatch that does not exist and
+  # sends the operator to change a value that is already correct. The scheme is
+  # lowercased too: `HTTPS://` is a valid URL that the old `^[a-z]*://` silently
+  # failed to match, which made the check skip itself with no note.
+  PUBLIC_ID="$(printf '%s' "$PUBLIC_URL" | tr '[:upper:]' '[:lower:]' \
     | sed -nE 's#^[a-z]*://pub-([0-9a-f]{32})\..*#\1#p')"
   if [ -z "$PUBLIC_ID" ]; then
-    PUBLIC_ID="$(printf '%s' "$PUBLIC_URL" \
+    PUBLIC_ID="$(printf '%s' "$PUBLIC_URL" | tr '[:upper:]' '[:lower:]' \
       | sed -nE 's#^[a-z]*://pub-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\..*#\1#p' \
       | tr -d '-')"
   fi
+  # An r2.dev host whose account could not be read is not a match and not a
+  # mismatch — it is an unanswered question. Say so, because silence here looks
+  # identical to "the check passed".
+  if [ -z "$PUBLIC_ID" ] && printf '%s' "$PUBLIC_URL" | grep -q 'r2\.dev'; then
+    [ "$QUIET" -eq 1 ] || printf '  %sNOTE%s  %s points at r2.dev but its account id could not be\n' \
+      "$C_WARN" "$C_OFF" "$PUBLIC_URL"
+    [ "$QUIET" -eq 1 ] || printf '        read, so CLOUDFLARE_ACCOUNT_ID was NOT cross-checked.\n'
+  fi
   if [ -n "$PUBLIC_ID" ]; then
     CHECKS=$((CHECKS + 1))
-    ACCOUNT_HEX="$(printf '%s' "$ACCOUNT" | tr -d '-')"
+    ACCOUNT_HEX="$(printf '%s' "$ACCOUNT" | tr -d '-' | tr '[:upper:]' '[:lower:]')"
     if [ "$PUBLIC_ID" = "$ACCOUNT_HEX" ]; then
       ok "CLOUDFLARE_ACCOUNT_ID matches the account in the public host"
     else
