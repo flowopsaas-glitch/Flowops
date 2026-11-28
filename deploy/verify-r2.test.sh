@@ -355,6 +355,11 @@ assert_contains "$OUT" "503" "predicts the runtime behaviour"
 # ── 13. r2.dev gets a production warning but still passes ───────────────────
 section "an r2.dev host is allowed but flagged"
 
+# Not a 32-hex name on purpose: this section is about the r2.dev WARNING. A
+# real-shaped host here would now also trip the account cross-check, and the
+# section would fail for a reason it is not testing. (A comment inside the
+# argument list breaks the line continuation — it did, and this section failed
+# with "no expected failure" until it was moved out.)
 d="$(new_case)"; write_env "$d" \
   "CLOUDFLARE_R2_PUBLIC_URL=https://pub-abc123.r2.dev" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-waybills" \
@@ -366,6 +371,103 @@ out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$S
 RC=$?
 [ "$RC" -eq 0 ] && ok "still passes (r2.dev is usable for proving wiring)" || no "expected 0, got $RC"
 assert_contains "$out" "NOT for" "warns it is not for production"
+
+# ── 13b. the account id is cross-checked against the managed public host ────
+section "CLOUDFLARE_ACCOUNT_ID is cross-checked against the r2.dev host"
+
+# WHY: the account id is the one input that decides which endpoint every request
+# goes to and that nothing else could validate. A wrong-but-well-formed id sends
+# correctly-signed uploads to an endpoint where the bucket does not exist, which
+# R2 reports as an authentication failure — sending the operator to the token.
+# A managed r2.dev host is named pub-<account id>.r2.dev, so it is a free check.
+read -r -d '' ACCT_HOST <<'EOS'
+https://pub-8d6831c657ed49f0954c8fc11452c96e.r2.dev
+EOS
+
+# Match: no complaint.
+d="$(new_case)"; write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=${ACCT_HOST}" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=8d6831c657ed49f0954c8fc11452c96e" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
+assert_contains "$out" "matches the account in the public host" "a matching account id passes"
+
+# Mismatch: must FAIL, must show both values, must say what it costs.
+d="$(new_case)"; write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=${ACCT_HOST}" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=79cf165f569466bf78903d688adf5f62" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT") >"$d/out.log" 2>&1
+RC=$?; out="$(cat "$d/out.log")"
+[ "$RC" -eq 1 ] && ok "a mismatched account id fails the run" || no "expected 1, got $RC"
+assert_contains "$out" "does not match the account" "names the mismatch"
+assert_contains "$out" "8d6831c657ed49f0954c8fc11452c96e" "prints the account the host belongs to"
+assert_contains "$out" "endpoint where your" "explains why it matters for uploads"
+assert_contains "$out" "reports as an authentication failure" "says R2 reports it as auth"
+
+# The hyphen-grouped host form is the SAME account; it must not be a false alarm.
+d="$(new_case)"; write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://pub-8d6831c6-57ed-49f0-954c-8fc11452c96e.r2.dev" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=8d6831c657ed49f0954c8fc11452c96e" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
+assert_contains "$out" "matches the account in the public host" "the hyphen-grouped host form is not a false alarm"
+
+# Hex is case-insensitive, so an id that differs only in case is the SAME
+# account. Without normalisation this reports a mismatch that does not exist and
+# sends the operator to change a value that is already correct — the worst kind
+# of false alarm, because acting on it breaks a working config.
+d="$(new_case)"; write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=${ACCT_HOST}" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=8D6831C657ED49F0954C8FC11452C96E" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
+assert_contains "$out" "matches the account in the public host" "an upper-case account id is the same account"
+assert_not_contains "$out" "does not match the account" "and is not reported as a mismatch"
+
+# An upper-case HOST is a valid URL. It used to fall through both patterns, so
+# the check skipped itself and said nothing — indistinguishable from passing.
+d="$(new_case)"; write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://PUB-8D6831C657ED49F0954C8FC11452C96E.R2.DEV" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=8d6831c657ed49f0954c8fc11452c96e" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
+assert_contains "$out" "matches the account in the public host" "an upper-case host is still cross-checked"
+
+# An r2.dev host whose account cannot be parsed must SAY that it was not
+# checked. Silence is the bug: it reads exactly like a pass.
+d="$(new_case)"; write_env "$d" \
+  "CLOUDFLARE_R2_PUBLIC_URL=https://pub-notanaccount.r2.dev" \
+  "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
+  "CLOUDFLARE_ACCOUNT_ID=8d6831c657ed49f0954c8fc11452c96e" \
+  "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
+  "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
+  "R2_BACKUP_BUCKET=flowops-backups"
+out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
+assert_contains "$out" "was NOT cross-checked" "an unparseable r2.dev host says so instead of staying silent"
+assert_not_contains "$out" "does not match the account" "and does not pretend to know it is wrong"
+
+# A custom domain carries no account id, so there is nothing to compare and the
+# check must stay silent rather than invent a failure.
+d="$(new_case)"; write_env "$d" "${GOOD_ENV[@]}"
+out="$(cd "$d" && export PATH="$d/bin:$PATH" STUB_CODE=404 STUB_RC=0 && bash "$SCRIPT" 2>&1)"
+assert_not_contains "$out" "does not match the account" "a custom domain is not cross-checked"
+assert_not_contains "$out" "matches the account in the public host" "and adds no check for it"
 
 # ── 14. where the verifier is allowed to write ──────────────────────────────
 section "the only writes are its own probe, under its own prefix"
@@ -797,11 +899,16 @@ assert_contains "$(cat "$d/v.log")" "unusually short" "flags the fabricated labe
 # A genuine r2.dev host — 'pub-' plus a long hex string — must pass and must NOT
 # be flagged as fabricated. If this ever fires on a real host, the check is
 # wrong and worse than the bug it prevents.
+# The account id must AGREE with that host: a real-shaped r2.dev name is now
+# cross-checked against CLOUDFLARE_ACCOUNT_ID, so a placeholder here would make
+# this section fail on the account check instead of testing the shape check.
+# (This comment sat INSIDE the argument list at first, which broke the line
+# continuation and left the script without credentials. Same trap as section 13.)
 d="$(new_case)"
 write_env "$d" \
   "CLOUDFLARE_R2_PUBLIC_URL=https://pub-9f8e7d6c5b4a39281706f5e4d3c2b1a0.r2.dev" \
   "CLOUDFLARE_R2_BUCKET_NAME=flowops-pods" \
-  "CLOUDFLARE_ACCOUNT_ID=acct123" \
+  "CLOUDFLARE_ACCOUNT_ID=9f8e7d6c5b4a39281706f5e4d3c2b1a0" \
   "CLOUDFLARE_R2_ACCESS_KEY_ID=ak" \
   "CLOUDFLARE_R2_SECRET_ACCESS_KEY=sk" \
   "R2_BACKUP_BUCKET=flowops-backups"
