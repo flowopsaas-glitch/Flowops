@@ -41,6 +41,29 @@ TEMP_DB=""
 RESTORE_GRACE_SECONDS="${RESTORE_GRACE_SECONDS:-5}"
 VERIFY_ERR_FILE="${VERIFY_ERR_FILE:-/tmp/restore_verify_err}"
 VERIFY_COUNTS_ERR_FILE="${VERIFY_COUNTS_ERR_FILE:-/tmp/restore_verify_counts_err}"
+
+# ── These two files must be writable, and that must be proven FIRST ──────────
+# Both are used as `cmd 2>"$FILE"` on the commands that do the actual work. If a
+# redirection cannot be opened — full disk, tightened /tmp, a TMPDIR that no
+# longer exists — bash fails the whole pipeline WITHOUT RUNNING IT, and the
+# error goes to the very file that could not be opened. The load then never
+# happens and nothing is printed anywhere the operator can see.
+#
+# Checking up front turns that invisible failure into a sentence. `: >` is the
+# cheapest possible test of "can I create and write this file", and it is the
+# same operation the redirection will perform later.
+for _f in "$VERIFY_ERR_FILE" "$VERIFY_COUNTS_ERR_FILE"; do
+  if ! : >"$_f" 2>/dev/null; then
+    # Deliberately NOT die-ing into the same unwritable path. This is plain
+    # stderr, which is the terminal.
+    echo "ERROR: cannot write to '$_f'." >&2
+    echo "       The restore's error capture depends on this file. Without it the" >&2
+    echo "       load cannot be checked, and a load that cannot be checked must not" >&2
+    echo "       be reported as a pass. Free space, or set TMPDIR to a writable" >&2
+    echo "       directory (or VERIFY_ERR_FILE / VERIFY_COUNTS_ERR_FILE)." >&2
+    exit 1
+  fi
+done
 cleanup() {
   if [ -n "$TMP_DUMP" ]; then rm -f "$TMP_DUMP"; fi
   if [ -n "$TEMP_DB" ]; then
@@ -119,9 +142,21 @@ verify_dump_loadable() {
   # ON_ERROR_STOP=0 here is deliberate: verify wants to see EVERY error the
   # dump produces, not stop at the first. The counts check below is what
   # decides pass or fail.
-  if ! feed_dump | docker exec -i "$PG_CONTAINER" psql -q -v ON_ERROR_STOP=0 \
-       -U "$POSTGRES_USER" -d "$TEMP_DB" >/dev/null 2>"$VERIFY_ERR_FILE"; then
-    log "psql reported issues during restore; tail of stderr:"
+  LOAD_RC=0
+  feed_dump | docker exec -i "$PG_CONTAINER" psql -q -v ON_ERROR_STOP=0 \
+       -U "$POSTGRES_USER" -d "$TEMP_DB" >/dev/null 2>"$VERIFY_ERR_FILE" || LOAD_RC=$?
+  if [ "$LOAD_RC" -eq 124 ]; then
+    # 124 is "the shell could not set the command up" — a redirection that would
+    # not open, or a timeout. The pipeline never ran, so NOT ONE BYTE of the
+    # dump reached the database. This is the one case that must never be
+    # downgraded to a note: the counts below would be reading an empty database
+    # and could still look plausible.
+    die "the restore pipeline could not be started (rc=124), so THE DUMP WAS
+NOT LOADED AT ALL. This is not a bad backup — it is a restore that never ran.
+Check that ${VERIFY_ERR_FILE} is writable and that docker responds, then retry.
+Verify FAILED."
+  elif [ "$LOAD_RC" -ne 0 ]; then
+    log "psql reported issues during restore (rc=$LOAD_RC); tail of stderr:"
     tail -5 "$VERIFY_ERR_FILE" || true
   fi
 
@@ -194,7 +229,41 @@ if [ "$MODE" = "restore-live" ]; then
     die "RESTORE FAILED PART-WAY. The live schema was dropped and NOT fully rebuilt — ${POSTGRES_DB} is in a partial state. Restore the next-most-recent dump now, and do not point the api at this database until it is."
   fi
 
-  log "LIVE restore complete. Restart the api container: docker restart ${PG_CONTAINER%postgres-1}api-1"
+  # ── Prove the LIVE database, not just the temp one ────────────────────────
+  #
+  # Everything up to here proved the DUMP is loadable, into a temp database that
+  # was then dropped. None of it says what happened to production. This script
+  # used to print "LIVE restore complete" with no query against ${POSTGRES_DB} at
+  # all — so a load that silently did nothing, or that psql reported success for
+  # while erroring, was announced as a successful recovery.
+  #
+  # The counts are the same core-table query used for verify, run against the
+  # database that now holds your only copy.
+  LIVE_COUNTS="$(docker exec "$PG_CONTAINER" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+    -t -A -F': ' -c "
+  SELECT 'companies', count(*) FROM companies
+  UNION ALL SELECT 'users', count(*) FROM users
+  UNION ALL SELECT 'drivers', count(*) FROM drivers
+  UNION ALL SELECT 'waybills', count(*) FROM waybills
+  UNION ALL SELECT 'collections', count(*) FROM collections;
+" 2>"$VERIFY_COUNTS_ERR_FILE")" || {
+    tail -3 "$VERIFY_COUNTS_ERR_FILE" 2>/dev/null || true
+    die "the live restore reported success but the live database cannot be queried.
+  ${POSTGRES_DB} has NO core tables. Do not point the api at it. Restore the
+  next-most-recent dump now."
+  }
+
+  log "Live database after restore:"
+  echo "$LIVE_COUNTS" | sed 's/^/    /'
+  LIVE_COMPANIES="$(echo "$LIVE_COUNTS" | awk -F': ' '/^companies/{print $2}')"
+  if [ "${LIVE_COMPANIES:-0}" = "0" ]; then
+    die "the live restore completed but ${POSTGRES_DB} holds ZERO companies.
+  The schema may be present and empty. This is NOT a successful recovery —
+  restore the next-most-recent dump and count again before restarting the api."
+  fi
+
+  log "LIVE restore complete and VERIFIED on the live database (${LIVE_COMPANIES} companies)."
+  log "Restart the api container: docker restart ${PG_CONTAINER%postgres-1}api-1"
   exit 0
 fi
 
