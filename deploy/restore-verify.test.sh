@@ -94,11 +94,25 @@ if [ "$is_load" = "1" ] && [ "$has_c" = "0" ] \
   exit "${STUB_LIVE_LOAD_EXIT:-0}"
 fi
 
+# A verify-mode load that reports 124. 124 is what bash itself returns when it
+# cannot set up a pipeline (an unopenable redirection), as distinct from psql
+# running and reporting SQL errors. The stub has to drain stdin first or the
+# writer takes SIGPIPE and the pipeline fails for the wrong reason.
+if [ "$is_load" = "1" ] && [ "$has_c" = "0" ] && [ "${STUB_DOCKER_EXIT_124:-0}" = "1" ]; then
+  cat >/dev/null || true
+  exit 124
+fi
+
 for a in "$@"; do
   case "$a" in
     # The core-table count query. Its output decides pass/fail, so it is the
     # one command whose stdout the script actually parses.
     *"SELECT 'companies'"*)
+      if [ "${STUB_COUNTS_ZERO_ON_LIVE:-0}" = "1" ] \
+         && [ "$target_db" = "${STUB_LIVE_DB:-flowops}" ]; then
+        printf 'companies: 0\nusers: 0\ndrivers: 0\nwaybills: 0\ncollections: 0\n'
+        exit 0
+      fi
       printf '%s\n' "${STUB_COUNTS:-companies: 2
 users: 5
 drivers: 3
@@ -132,8 +146,13 @@ run_script() {
     export PATH="$d/bin:$PATH"
     export STUB_LOG="$d/stub.log"
     export RESTORE_GRACE_SECONDS=0
-    export VERIFY_ERR_FILE="$d/tmp/verify_err"
-    export VERIFY_COUNTS_ERR_FILE="$d/tmp/counts_err"
+    # Honour a caller-supplied path. Without the `:-` default this export
+    # overwrote whatever the caller set, so a test that deliberately pointed
+    # these at an unwritable location silently got the writable one instead —
+    # the case passed for the wrong reason, which is the same trap as the
+    # dangling continuation in verify-r2.test.sh.
+    export VERIFY_ERR_FILE="${VERIFY_ERR_FILE:-$d/tmp/verify_err}"
+    export VERIFY_COUNTS_ERR_FILE="${VERIFY_COUNTS_ERR_FILE:-$d/tmp/counts_err}"
     export PG_CONTAINER=flowops-postgres-1
     export POSTGRES_USER=flowops
     export POSTGRES_DB=flowops
@@ -144,6 +163,8 @@ run_script() {
     [ -n "${STUB_COUNTS_EXIT:-}" ]    && export STUB_COUNTS_EXIT
     [ -n "${STUB_PSQL_EXIT:-}" ]      && export STUB_PSQL_EXIT
     [ -n "${STUB_LIVE_LOAD_EXIT:-}" ] && export STUB_LIVE_LOAD_EXIT
+    [ -n "${STUB_DOCKER_EXIT_124:-}" ] && export STUB_DOCKER_EXIT_124
+    [ -n "${STUB_COUNTS_ZERO_ON_LIVE:-}" ] && export STUB_COUNTS_ZERO_ON_LIVE
     bash "$SCRIPT" "$@" >"$d/out.log" 2>&1
   )
   echo "$?"
@@ -236,6 +257,124 @@ rc="$(run_script "$d" --restore-live "$d/dump.sql.gz")"
 [ "$(dropped_live_schema "$d")" -eq 0 ] && ok "nothing dropped" || no "dropped anyway"
 
 # ── 7. the script itself ────────────────────────────────────────────────────
+
+# ── the restore must actually be checked ────────────────────────────────────
+
+section "A load that could not run is not a PASS"
+
+# THE DEFECT: the stderr capture for the dump load is a redirection on a docker
+# command:
+#
+#   feed_dump | docker exec -i ... psql ... 2>"$VERIFY_ERR_FILE"
+#
+# If that file cannot be opened — a full disk, a tightened /tmp, a bad TMPDIR,
+# a rotated directory — bash fails to set the pipeline up and the LOAD NEVER
+# RUNS. It reports 124, and the script's
+#   if ! feed_dump | docker exec ...; then log "issues"; fi
+# treats a failed redirect as "warn, keep going". The timeout's own stderr was
+# itself the unwritable file, so the operator saw NOTHING.
+#
+# The counts query then runs against an EMPTY temp database. With empty counts
+# the script correctly dies "ZERO companies" — but with plausible counts
+# (any stub, any error path that yields a non-empty result) it printed
+# "VERIFY PASSED" having loaded ZERO BYTES of the dump.
+#
+# This is the same false-PASS class as live-migration-adoption.sh: a check that
+# could not measure, reporting success. Pinned here so it cannot come back.
+
+d="$(new_case)"
+# An err file inside a directory that does not exist == a redirection that cannot open.
+rc="$(E_ERR="$d/nope/verify_err"       VERIFY_ERR_FILE="$d/nope/verify_err" VERIFY_COUNTS_ERR_FILE="$d/tmp/counts_err"       STUB_COUNTS="companies: 3
+users: 9
+drivers: 4
+waybills: 11
+collections: 2"       run_script "$d" "$d/dump.sql.gz")"
+load_bytes="$(grep -c 'STDIN' "$d/stub.log" 2>/dev/null | tr -d ' ')"
+[ "$rc" -ne 0 ] \
+  && ok "an unopenable stderr file FAILS the run (rc=$rc)" \
+  || no "an unopenable stderr file still exits 0 — VERIFY PASSED with nothing loaded"
+
+grep -q "cannot write to" "$d/out.log" 2>/dev/null \
+  && ok "names the file it cannot write, before anything is attempted" \
+  || no "does not say which file blocked the restore"
+
+# And the operator must be able to SEE the problem, which means the message
+# cannot also be going to the unwritable file.
+grep -qi "verify failed\|cannot\|unable" "$d/out.log" 2>/dev/null \
+  && ok "the failure reaches stdout, not just the unusable file" \
+  || no "the failure is invisible"
+
+# The precheck above catches the common cause, but a redirection can still fail
+# after it passes (the directory is removed mid-run, the filesystem goes
+# read-only). rc=124 means the pipeline could not be set up, so no byte of the
+# dump was sent. If the counts query still returns something plausible — which a
+# stub does on purpose — the run would otherwise report a pass over an empty
+# database. That is why 124 is its own fatal case, and why it is pinned
+# separately from the precheck.
+d="$(new_case)"
+rc="$(STUB_DOCKER_EXIT_124=1 \
+      STUB_COUNTS="companies: 3
+users: 9" \
+      run_script "$d" "$d/dump.sql.gz")"
+[ "$rc" -ne 0 ] \
+  && ok "a load whose pipeline never started FAILS even when counts look plausible (rc=$rc)" \
+  || no "rc=124 was treated as a warning — VERIFY PASSED without loading the dump"
+grep -q "NOT LOADED AT ALL" "$d/out.log" 2>/dev/null \
+  && ok "says the dump was not loaded at all" \
+  || no "does not distinguish 'never loaded' from 'loaded with errors'"
+
+section "A live restore must prove the live database afterwards"
+
+# verify_dump_loadable proves the dump loads into a TEMP database. It says
+# nothing about what happened to the LIVE one. --restore-live dropped
+# `public`, piped the dump in, and then printed "LIVE restore complete" with no
+# query against the live database at all. A load that silently did nothing (or
+# half-worked) would be reported as a successful recovery.
+d="$(new_case)"
+rc="$(STUB_LIVE_LOAD_EXIT=0 run_script "$d" "$d/dump.sql.gz" --restore-live --i-understand)"
+# The SQL is passed as a single argv element containing newlines, and `-d flowops`
+# comes BEFORE it. The first version of this pattern had the two the other way
+# round, so it could never match and the assertion was unprovable in both
+# directions — a test that fails for the right reason by accident is no better
+# than one that passes for the wrong reason.
+# `grep -c` counts LINES, and the SQL argument spans several lines, so the
+# pattern and the SQL are never on the same line and -c always returned 0.
+# Count OCCURRENCES across the whole log instead.
+live_counts="$(grep -o -- '-d flowops' "$d/stub.log" 2>/dev/null | wc -l | tr -d ' ')"
+[ "${live_counts:-0}" -ge 2 ] \
+  && ok "the live database is queried after the restore, not only dropped" \
+  || no "nothing queries the LIVE database after restoring into it"
+
+if [ "$rc" -eq 0 ]; then
+  grep -q "LIVE restore complete" "$d/out.log" 2>/dev/null \
+    && ok "a good restore still reports success" \
+    || no "a good restore no longer says it completed"
+fi
+
+# A live load that exits non-zero must abort, not print success.
+d="$(new_case)"
+rc="$(STUB_LIVE_LOAD_EXIT=3 run_script "$d" "$d/dump.sql.gz" --restore-live --i-understand)"
+[ "$rc" -ne 0 ] && ok "a failing live load exits non-zero (rc=$rc)" || no "a failing live load exits 0"
+grep -q "LIVE restore complete" "$d/out.log" 2>/dev/null \
+  && no "claims completion over a failed load" \
+  || ok "does not claim completion over a failed load"
+
+# The live database can come back with the schema present and NO rows. That is
+# the shape a half-finished restore leaves, and it is not a recovery. It must be
+# fatal, because the next thing the operator does is restart the api.
+d="$(new_case)"
+# Counts are plausible during verify (temp DB) but zero on the LIVE database;
+# STUB_COUNTS_ZERO_ON_LIVE switches the stub by target database.
+rc="$(STUB_COUNTS_ZERO_ON_LIVE=1 run_script "$d" "$d/dump.sql.gz" --restore-live --i-understand)"
+[ "$rc" -ne 0 ] \
+  && ok "a live restore holding ZERO companies exits non-zero (rc=$rc)" \
+  || no "an empty live database was reported as a successful recovery"
+grep -q "ZERO companies" "$d/out.log" 2>/dev/null \
+  && ok "names the problem as zero companies" \
+  || no "does not say why the live restore is not a recovery"
+grep -q "LIVE restore complete" "$d/out.log" 2>/dev/null \
+  && no "claims completion over an empty live database" \
+  || ok "does not claim completion over an empty live database"
 
 section "Script hygiene"
 
