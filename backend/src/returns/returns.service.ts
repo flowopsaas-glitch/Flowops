@@ -250,7 +250,13 @@ export class ReturnsService {
     return this.prisma.withTenant(companyId, async (tx) => {
       let waybillId = dto.waybillId ?? null;
       let trackingNumber = dto.trackingNumber ?? null;
-      let suggestedRefund = dto.refundAmount;
+      // Non-negative on BOTH paths. The DTO bound covers what the caller sends;
+      // the waybill fallback below reads codAmount/totalAmount straight out of
+      // the database, where a historic bad row could still be negative. A refund
+      // is a summand of openRefundExposure, so a negative one hides liability.
+      const nonNeg = (v: number | null | undefined) =>
+        v == null || !Number.isFinite(v) ? undefined : Math.max(0, v);
+      let suggestedRefund = nonNeg(dto.refundAmount);
 
       if (!waybillId && trackingNumber) {
         const wb = await tx.waybill.findFirst({
@@ -259,7 +265,7 @@ export class ReturnsService {
         });
         if (wb) {
           waybillId = wb.id;
-          if (suggestedRefund == null) suggestedRefund = wb.codAmount ?? wb.totalAmount ?? undefined;
+          if (suggestedRefund == null) suggestedRefund = nonNeg(wb.codAmount ?? wb.totalAmount);
         }
       } else if (waybillId) {
         const wb = await tx.waybill.findFirst({
@@ -268,7 +274,7 @@ export class ReturnsService {
         });
         if (!wb) throw new BadRequestException('Linked waybill not found for this company');
         trackingNumber = wb.trackingNumber;
-        if (suggestedRefund == null) suggestedRefund = wb.codAmount ?? wb.totalAmount ?? undefined;
+        if (suggestedRefund == null) suggestedRefund = nonNeg(wb.codAmount ?? wb.totalAmount);
       }
 
       const rmaNumber = await this.allocateRmaNumber(tx, companyId, new Date());

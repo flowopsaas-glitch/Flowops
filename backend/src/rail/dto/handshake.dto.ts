@@ -1,5 +1,5 @@
 import {
-  IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsOptional, IsString, MaxLength, Min,
+  IsBoolean, IsDateString, IsEnum, IsInt, IsNotEmpty, IsNumber, IsOptional, IsString, Max, MaxLength, Min,
 } from 'class-validator';
 import {
   DeviationCategory, ResponsibleParty, SlotImpact,
@@ -80,7 +80,7 @@ export class LogDeviationDto {
   @IsOptional() @IsEnum(SlotImpact)
   slotImpact?: SlotImpact;
 
-  @IsOptional() @IsNumber() @Min(0)
+  @IsOptional() @IsNumber() @Min(0) @Max(1_000_000_000)
   costZar?: number;
 
   /** NS §6.6.1.3.3 — other Train Paths impacted or delayed by this deviation. */
@@ -117,7 +117,7 @@ export class UpdateDeviationDto {
   @IsOptional() @IsEnum(SlotImpact)
   slotImpact?: SlotImpact;
 
-  @IsOptional() @IsNumber() @Min(0)
+  @IsOptional() @IsNumber() @Min(0) @Max(1_000_000_000)
   costZar?: number;
 
   @RawBoolean() @IsOptional() @IsBoolean()

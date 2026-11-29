@@ -1,11 +1,11 @@
-import { IsString, IsOptional, IsNumber } from 'class-validator';
+import { IsString, IsOptional, IsNumber, Max, Min } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class StartTrackingDto {
   @ApiProperty() @IsString() driverId: string;
   @ApiPropertyOptional() @IsOptional() @IsString() vehicleId?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() manifestId?: string;
-  @ApiPropertyOptional() @IsOptional() @IsNumber() totalStops?: number;
+  @ApiPropertyOptional() @IsOptional() @IsNumber() @Min(0) @Max(10_000) totalStops?: number;
 }
 
 export class UpdateLocationDto {

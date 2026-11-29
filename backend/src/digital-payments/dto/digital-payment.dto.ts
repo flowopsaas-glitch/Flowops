@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsNumber, IsEnum, IsEmail } from 'class-validator';
+import { IsString, IsOptional, IsNumber, IsEnum, IsEmail, Max, Min } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export enum PaymentMethod {
@@ -17,7 +17,7 @@ export enum PaymentGateway {
 }
 
 export class CreatePaymentDto {
-  @ApiProperty() @IsNumber() amount: number;
+  @ApiProperty() @IsNumber() @Min(0.01) @Max(1_000_000_000) amount: number;
   @ApiPropertyOptional() @IsOptional() @IsString() currency?: string;
   @ApiProperty({ enum: PaymentMethod }) @IsEnum(PaymentMethod) method: PaymentMethod;
   @ApiPropertyOptional() @IsOptional() @IsString() waybillId?: string;

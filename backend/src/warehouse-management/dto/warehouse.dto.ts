@@ -55,8 +55,8 @@ export class CreateWarehouseDto {
   @IsOptional() @IsString() @MaxLength(120) city?: string;
   @IsOptional() @Type(() => Number) @IsNumber() @Min(-90) @Max(90) lat?: number;
   @IsOptional() @Type(() => Number) @IsNumber() @Min(-180) @Max(180) lng?: number;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) totalAreaSqm?: number;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) usableAreaSqm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(10_000_000) totalAreaSqm?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(10_000_000) usableAreaSqm?: number;
   @IsOptional() @Type(() => Number) @IsInt() @Min(0) @Max(1_000_000) maxPalletCapacity?: number;
   @IsOptional() @IsString() @MaxLength(10) operatingHoursStart?: string;
   @IsOptional() @IsString() @MaxLength(10) operatingHoursEnd?: string;
