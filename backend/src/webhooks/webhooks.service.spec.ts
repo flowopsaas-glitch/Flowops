@@ -3,6 +3,14 @@ import { cronLockStub } from '../testing/cron-lock-double';
 import { Test } from '@nestjs/testing';
 import { WebhooksService } from './webhooks.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { fetch as undiciFetch } from 'undici';
+
+jest.mock('undici', () => {
+  const actual = jest.requireActual('undici');
+  // The Agent is real (its lookup is only exercised against a live socket,
+  // which a unit test never opens); only `fetch` needs stubbing.
+  return { ...actual, fetch: jest.fn() };
+});
 
 // ── Prisma mock factory ───────────────────────────────────────────────────────
 
@@ -31,12 +39,22 @@ function makePrisma() {
   return prisma as unknown as PrismaService;
 }
 
+// The service now uses undici's fetch with a validating DNS dispatcher
+// (common/security/outbound-url.util.ts) instead of global fetch, so that is
+// what these tests must stub. Stubbing `global.fetch` would leave the real
+// undici path running — it would resolve DNS and open a socket in a unit test.
 const mockFetch = (status: number, body = 'ok') => {
-  global.fetch = jest.fn().mockResolvedValue({
-    ok: status >= 200 && status < 300,
+  (undiciFetch as unknown as jest.Mock).mockResolvedValue({
     status,
-    text: jest.fn().mockResolvedValue(body),
-  } as any);
+    ok: status >= 200 && status < 300,
+    headers: { get: () => null },
+    body: {
+      cancel: jest.fn().mockResolvedValue(undefined),
+      [Symbol.asyncIterator]: async function* () {
+        yield Buffer.from(body, 'utf8');
+      },
+    },
+  });
 };
 
 describe('WebhooksService', () => {
