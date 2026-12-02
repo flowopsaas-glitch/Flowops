@@ -1,0 +1,17 @@
+{
+  "_comment": [
+    "Exemptions for scripts/date-bomb-audit.mjs.",
+    "",
+    "Key:   path below backend/src/, then '::', then the date literal.",
+    "Value: why this date must sit near the period the service computes.",
+    "",
+    "Ships empty on purpose. When this file was written, no date in the tree",
+    "needed an exemption: every near-future fixture was in a spec that either",
+    "installs fake timers or passes its own clock, which is the fix, not a",
+    "workaround. The mechanism exists so the first legitimate exception has",
+    "somewhere to go other than a rule someone deletes.",
+    "",
+    "An entry that stops matching fails --check. That is deliberate: an",
+    "allowlist nobody re-reads is how a guard becomes a shrug."
+  ]
+}
