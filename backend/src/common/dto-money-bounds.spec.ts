@@ -35,14 +35,40 @@ const SRC = join(__dirname, '..', '..');
  * Names that carry money or a percentage. Deliberately matched on the field
  * name: this is a lint, not a type system, and a name is the only signal a DTO
  * gives us.
+ *
+ * ITS LIMITS, STATED PLAINLY. This is a tripwire, not a proof. Four fields have
+ * already slipped past it or its sibling checks and been found by review:
+ *
+ *   quotationAmount, dutyEstimated, dutyActual   @IsNumber({...}) - the predicate
+ *                                                tested a literal `@IsNumber()`
+ *                                                and never matched the argument
+ *                                                form. Fixed.
+ *   liabilityCap                                 'cap' was not in this list, so
+ *                                                an operator-set money cap read
+ *                                                as an ordinary number. Added.
+ *
+ * Widened after that finding. Expect the next gap to be a field named something
+ * no list would guess, or a nested/array DTO shape - this regex only inspects
+ * flat `name?: number` declarations in *.dto.ts. Do not treat a green run as
+ * evidence that every money field is bounded; treat it as evidence that the
+ * fields we know how to name are.
  */
 const MONEY_NAME =
-  /(amount|price|total|rate|pct|percent|cost|salary|balance|due|commission|duty|vat|fee|charge|refund|credit|debit|expenditure|sacrifice|contribution|value|revenue|payout|settlement)/i;
+  /(amount|price|total|rate|pct|percent|cost|salary|balance|due|commission|duty|vat|fee|charge|refund|credit|debit|expenditure|sacrifice|contribution|value|revenue|payout|settlement|liability|cap|deposit|levy|surcharge|tariff|discount|margin|budget|exposure|indemnity)/i;
 
 /** Excluded: right for a bound to be absent, or bounded elsewhere. */
 const ALLOW = new Set([
-  // Percentages of a 0..100 scale that already carry Min/Max together.
-  // Listed explicitly so adding a new one is a decision, not an accident.
+  // 'capacity' earns its place in MONEY_NAME only because real money fields are
+  // called things like `liabilityCap` and `payoutCap`. These are physical
+  // constraints, not money, and a physical capacity has no sane rands ceiling:
+  // it would have to be a maximum payload, which this lint cannot know.
+  //
+  // Listed explicitly, and requiring a reason, so that adding one is a decision
+  // rather than an accident - the same rule the file states for percentages.
+  // Key is `<path below SRC>:<field>`. SRC is backend/src/common/../.. = backend,
+  // so the emitted path starts `src/src/` — ugly, but it is what the scan
+  // produces, and the key must match it exactly or the entry silently never fires.
+  'src/src/smart-routing/dto/smart-routing.dto.ts:vehicleCapacity', // schema: 'kg or volume constraint'
 ]);
 
 function allDtoFiles(dir: string, out: string[] = []): string[] {
@@ -77,11 +103,16 @@ export function moneyFieldsWithoutBounds(dir: string): Offender[] {
       // past this test: the empty-parens literal does not match the argument form.
       if (!/@IsNumber\s*\(/.test(decs)) continue;
       if (!MONEY_NAME.test(field)) continue;
-      if (ALLOW.has(`${file}:${field}`)) continue;
+      // Relative, not absolute: the ALLOW key used to be built from `file`, which
+      // is the absolute path, so every entry would have had to embed this
+      // machine's checkout directory to match. It could never be non-empty -
+      // which is why it shipped as an empty Set and looked like "no exceptions".
+      const rel = file.replace(SRC, 'src');
+      if (ALLOW.has(`${rel}:${field}`)) continue;
       const hasMin = decs.includes('@Min(');
       const hasMax = decs.includes('@Max(');
       if (hasMin && hasMax) continue;
-      offenders.push({ file: file.replace(SRC, 'src'), field, hasMin, hasMax });
+      offenders.push({ file: rel, field, hasMin, hasMax });
     }
   }
   return offenders;
