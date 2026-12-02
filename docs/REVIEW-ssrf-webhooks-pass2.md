@@ -161,3 +161,73 @@ Recording these because a review that only lists problems is not a review:
 | 8 | `deliveries()` scoped to endpoints, not to 200 rows across the tenant |
 | 9 | Atomic registration: nothing written if the secret or the insert fails |
 | 10 | Empty/omitted `events` is rejected instead of silently defaulting to one event |
+
+---
+
+## What the fix actually became
+
+**The address check is now a table.** `net.BlockList` with 27 declared ranges (15 IPv4,
+12 IPv6). Node parses, normalises v4-mapped forms against the IPv4 rules, and owns the
+ranges. There is no encoding left for me to get wrong because there is no string matching.
+49 addresses verified before the code was written: every reserved range for both families,
+plus 15 boundary cases that must stay public (`172.15/172.32`, `100.63/100.128`,
+`198.17/198.20`, `223.255.255.255`).
+
+**`sso.service.ts` is −121/+61 lines** and has no private copy of anything. It imports the
+shared module. An IPv6-only identity provider can now be configured.
+
+**`blockedRangeFor` explains itself.** A v4-mapped address is blocked correctly by
+`BlockList` but matches none of the declared IPv6 ranges, so "why" initially came back as
+"reserved range" — true and useless. `embeddedIpv4` extracts the tail and the answer becomes
+`IPv4-mapped (169.254.169.254): link-local — cloud metadata`.
+
+**The lookup is now a named, exported function.** It was buried inside an `Agent`
+constructor where no test could reach it without opening a socket, which is why the most
+important control in the file was untested. `createValidatingLookup` is directly callable.
+
+## Mutation results — the whole point of this pass
+
+Seven deliberate breakages, each of which must fail the suite:
+
+| Mutation | Result |
+|---|---|
+| `::ffff:7f00:1` treated as public (the original bug) | **6 fail** |
+| `169.254.0.0/16` removed from the table | **6 fail** |
+| Lookup timeout removed | **2 fail** |
+| Private-address refusal removed from the lookup | **2 fail** |
+| `redirect: 'follow'` | **1 fail** |
+| 3xx rejection removed | **1 fail** |
+| `describeOutboundError` reverted to `err.message` | **3 fail** |
+| Private `isPublicIpv4` reintroduced in `sso` (wiring guard) | **1 fail** |
+
+**Two of these were green on the first attempt**, which is the finding that matters most:
+
+1. **The lookup timeout had no real test.** It used the sandbox's resolver, which fails with
+   `ENOTFOUND` in microseconds — so it passed whether or not the timeout existed. Rewritten
+   against a mocked resolver the test controls.
+2. **The redirect refusal had no test at all.** `redirect: 'manual'` is the single most
+   important line in `safeOutboundFetch` and nothing asserted on it. Now `safeOutboundFetch`
+   has its own suite, including one test that reads the `redirect` option out of the call.
+
+That is the second time in this task that a green suite told me nothing. Both times the
+evidence came from breaking the code, not from reading it.
+
+## What was verified and left alone
+
+- `redirect: 'manual'` against a real socket: a 302 to a second local server produced **0
+  hits** on that server and the signature header never arrived.
+- Mid-body abort: undici **throws** (`DOMException`), it does not return a truncated body.
+  My concern was wrong; no code change.
+- The retry schedule `[0,60,300,1800,7200][attempts]` is **correct** for attempts 2..5. I
+  misread it. No change — it does lack a direct test for the "due" query, which is a gap.
+- CRLF in an event name is rejected by Node's own `http` layer (`ERR_INVALID_CHAR`), and the
+  event is catalog-filtered anyway.
+
+## Still open
+
+- **P2** — `WebhookEndpoint` has no soft-delete column, so deleting an endpoint cascades its
+  delivery history away. The tenant loses the audit trail at the moment it becomes relevant.
+- **P2** — the retry sweep reads `nextRetryAt <= now` with no index hint; fine at 50 rows per
+  minute, not fine at scale.
+- **P3** — there is no endpoint `update` route. Changing a URL means deleting and recreating,
+  which loses the history — see above.
