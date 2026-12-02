@@ -1,101 +1,149 @@
 /**
- * Money-bearing DTO bounds.
+ * Money-bearing DTO bounds - proved by running the validator, not by reading text.
  *
- * WHY THIS FILE EXISTS
- * --------------------
- * A commission rate and a VAT rate are not ordinary numbers: they MULTIPLY a
- * money amount. `Money.percent(base, ratePct)` will faithfully compute whatever
- * it is given, which is exactly the problem — the arithmetic was correct and the
- * input was not.
+ * WHY THIS FILE WAS REWRITTEN
+ * ---------------------------
+ * The first version of this spec parsed the DTO *source* with regular expressions
+ * and asserted things about the text. That is a weaker claim than it looks, and
+ * it was measured to be false in the one case that mattered:
+ *
+ *   `CreateSalespersonDto.defaultCommissionPct` carries an explanatory comment
+ *   between its decorators and its field name. The block-splitting regex did not
+ *   skip comments, so the field was never captured as a block containing
+ *   `@IsNumber()` - it was invisible to the very test written to watch it.
+ *
+ * Mutation-tested: strip `@Max(100)` from that field and add an unrelated bounded
+ * field, and both assertions in the old spec stayed green while `ratePct: 1000`
+ * was once again accepted. A guard that cannot fail is not a guard.
+ *
+ * These tests now instantiate the real classes and ask the real decorators. They
+ * cannot be fooled by formatting, comments or refactors, and they fail when a
+ * `@Max` is deleted because class-validator stops rejecting.
  *
  * Measured before the fix, with the same integer-cent logic the service uses:
  *
  *   ratePct=5      base R1,000 -> commission R50        (correct)
  *   ratePct=1000   base R1,000 -> commission R10,000    (10x the invoice)
- *   ratePct=1e9    base R1,000 -> commission R1e10
  *   taxRate=1e6    subtotal R1,000 -> total R10,000,100
- *
- * The service only rejected a rate that was `<= 0`. Anything above 100 is not a
- * rate: a commission is a share of an invoice and VAT is a share of a subtotal.
- *
- * These assertions read the DTO source rather than instantiating the classes,
- * because there is no TypeScript build in this part of CI. They pin the exact
- * thing that was missing — a ceiling — so that deleting `@Max` fails here.
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { plainToInstance } from 'class-transformer';
+import { validateSync, ValidationError } from 'class-validator';
+import { CreateSalespersonDto, GenerateCommissionDto, UpdateSalespersonDto } from './commission.dto';
+import { ApplyCreditNoteDto, CreateNoteDto, NoteItemDto, UpdateNoteDto } from './note.dto';
 
-// __dirname, not import.meta: this project compiles to commonjs and the rest of
-// the suite relies on the jest globals. An import.meta here would not build, and
-// a spec that does not build proves nothing.
-const HERE = __dirname;
-const read = (rel: string) => readFileSync(join(HERE, rel), 'utf8');
-
-const commissionDto = read('commission.dto.ts');
-const noteDto = read('note.dto.ts');
-
-/** Every `@IsNumber()` field in a DTO block must also carry a bound. */
-function unboundedNumberFields(source: string): string[] {
-  // Split into decorator blocks: everything from an @ApiProperty line up to the
-  // property declaration (`name?: type;`).
-  const blocks = source.match(/@ApiProperty[^;]*?;\n\n/g) ?? [];
-  const offenders: string[] = [];
-  for (const block of blocks) {
-    if (!block.includes('@IsNumber()')) continue;
-    if (block.includes('@Min(') && block.includes('@Max(')) continue;
-    const name = block.match(/(\w+)\??:\s*number/)?.[1] ?? '(unknown)';
-    offenders.push(name);
-  }
-  return offenders;
+/** Same helper shape the maintenance spec uses: a plain body -> DTO instance. */
+function instantiate<T extends object>(cls: new () => T, plain: Record<string, unknown>): T {
+  return plainToInstance(cls, plain, { enableImplicitConversion: false });
 }
 
-describe('commission rates are bounded', () => {
-  it('every @IsNumber field in commission.dto.ts carries @Min and @Max', () => {
-    expect(unboundedNumberFields(commissionDto)).toEqual([]);
+const fields = (errors: ValidationError[]) => errors.map((e) => e.property).sort();
+
+const commissionBody = { salespersonId: 'sp-1', periodMonth: '2026-06' };
+
+describe('commission rate cannot exceed 100%', () => {
+  it('rejects a generate override of 1000% - the reported exploit', () => {
+    // R1,000 invoice at 1000% pays R10,000. That is not a rate.
+    const dto = instantiate(GenerateCommissionDto, { ...commissionBody, ratePct: 1000 });
+    expect(fields(validateSync(dto))).toEqual(['ratePct']);
   });
 
-  it('caps the rate at 100 — a commission is a share of an invoice', () => {
-    // Three fields: create-default, update-default, generate-override.
-    const maxima = commissionDto.match(/@Min\(0\)\s*@Max\(100\)/g) ?? [];
-    expect(maxima.length).toBe(3);
+  it('rejects a rate so large it can only be an error', () => {
+    const dto = instantiate(GenerateCommissionDto, { ...commissionBody, ratePct: 1e9 });
+    expect(fields(validateSync(dto))).toEqual(['ratePct']);
   });
 
-  it('still allows zero on the DEFAULT fields (unset means "no rate yet")', () => {
-    // The service rejects a rate of 0 when GENERATING (nothing to pay), but a
-    // salesperson may legitimately exist before a rate is agreed. Rejecting 0 at
-    // the DTO would make the salesperson uncreatable.
-    expect(commissionDto).toMatch(/@Min\(0\) @Max\(100\)\n\s+defaultCommissionPct\?: number;/);
+  it('accepts 100 - exactly the whole invoice, which is the ceiling', () => {
+    expect(validateSync(instantiate(GenerateCommissionDto, { ...commissionBody, ratePct: 100 }))).toEqual([]);
+  });
+
+  it('accepts a normal rate', () => {
+    expect(validateSync(instantiate(GenerateCommissionDto, { ...commissionBody, ratePct: 5 }))).toEqual([]);
+  });
+
+  it('rejects a negative override', () => {
+    const dto = instantiate(GenerateCommissionDto, { ...commissionBody, ratePct: -1 });
+    expect(fields(validateSync(dto))).toEqual(['ratePct']);
+  });
+
+  it('rejects 1000% on create, so an abusive default cannot be stored', () => {
+    const dto = instantiate(CreateSalespersonDto, { name: 'Lerato Dlamini', defaultCommissionPct: 1000 });
+    expect(fields(validateSync(dto))).toEqual(['defaultCommissionPct']);
+  });
+
+  it('rejects 1000% on update - the path that changes an existing salesperson', () => {
+    const dto = instantiate(UpdateSalespersonDto, { defaultCommissionPct: 1000 });
+    expect(fields(validateSync(dto))).toEqual(['defaultCommissionPct']);
+  });
+
+  it('still allows zero on the default fields: no rate agreed yet is a real state', () => {
+    // The service rejects 0 when GENERATING (nothing to pay), but a salesperson
+    // may legitimately exist before a rate is agreed. Rejecting 0 here would
+    // make the salesperson uncreatable.
+    const dto = instantiate(CreateSalespersonDto, { name: 'New Hire', defaultCommissionPct: 0 });
+    expect(validateSync(dto)).toEqual([]);
+  });
+
+  it('still allows the field to be omitted entirely', () => {
+    expect(validateSync(instantiate(CreateSalespersonDto, { name: 'New Hire' }))).toEqual([]);
   });
 });
 
 describe('credit and debit note amounts are bounded', () => {
-  it('every @IsNumber field in note.dto.ts carries @Min and @Max', () => {
-    expect(unboundedNumberFields(noteDto)).toEqual([]);
+  // `items` is a required field (`@IsArray()`), so a body without it fails for a
+  // reason unrelated to the bound under test. Supplying one valid line keeps each
+  // assertion pointed at the money field it names.
+  const noteBody = {
+    clientName: 'Acme (Pty) Ltd',
+    items: [{ description: 'Re-delivery fee reversal', unitPrice: 150 }],
+  };
+
+  it('rejects taxRate 1e6 - it produced a note for 1000x the amount credited', () => {
+    const dto = instantiate(CreateNoteDto, { ...noteBody, taxRate: 1e6 });
+    expect(fields(validateSync(dto))).toEqual(['taxRate']);
   });
 
-  it('caps taxRate at 100 on both create and update', () => {
-    const caps = noteDto.match(/@Min\(0\) @Max\(100\)/g) ?? [];
-    expect(caps.length).toBe(2);
+  it('rejects taxRate above 100 on update too', () => {
+    const dto = instantiate(UpdateNoteDto, { taxRate: 1e6 });
+    expect(fields(validateSync(dto))).toEqual(['taxRate']);
   });
 
-  it('keeps unitPrice non-negative — direction is credit-note vs debit-note', () => {
-    // A negative line let a credit note CREDITING R500 be written as
-    // unitPrice: -500, giving a negative total that the apply path then treated
-    // as already exhausted: money owed to the customer, invisible in the ledger.
-    expect(noteDto).toMatch(/@Min\(0\) @Max\(1_000_000_000\)\n\s+unitPrice: number;/);
+  it('accepts zero VAT - zero-rated supplies are real (exports, some foodstuffs)', () => {
+    expect(validateSync(instantiate(CreateNoteDto, { ...noteBody, taxRate: 0 }))).toEqual([]);
   });
 
-  it('bounds the applied amount', () => {
-    expect(noteDto).toMatch(/@Min\(0\) @Max\(1_000_000_000\)\n\s+amount\?: number;/);
+  it('accepts the standard 15%', () => {
+    expect(validateSync(instantiate(CreateNoteDto, { ...noteBody, taxRate: 15 }))).toEqual([]);
   });
-});
 
-describe('the arithmetic that made these dangerous is unchanged', () => {
-  // Guard against someone "fixing" the bound problem by changing the maths:
-  // Money.percent must stay a plain percentage of the base.
-  it('Money.percent multiplies by the rate, so the ceiling is the only guard', () => {
-    const money = read('../../common/money.util.ts');
-    expect(money).toMatch(/percent\(base: unknown, percentToApply: unknown\): number \{/);
-    expect(money).toMatch(/toCents\(base\) \* num\(percentToApply\)/);
+  it('rejects a negative unitPrice - direction is the note type, not the sign', () => {
+    // A negative line let a credit note CREDITING R500 be written as -500,
+    // producing a negative total the apply path treats as already exhausted:
+    // money owed to the customer, invisible in the ledger.
+    const dto = instantiate(NoteItemDto, { description: 'Reversal', unitPrice: -500 });
+    expect(fields(validateSync(dto))).toEqual(['unitPrice']);
+  });
+
+  it('rejects an unbounded unitPrice', () => {
+    const dto = instantiate(NoteItemDto, { description: 'x', unitPrice: 1e12 });
+    expect(fields(validateSync(dto))).toEqual(['unitPrice']);
+  });
+
+  it('rejects an unbounded quantity - it multiplies unitPrice', () => {
+    const dto = instantiate(NoteItemDto, { description: 'x', quantity: 1e12, unitPrice: 150 });
+    expect(fields(validateSync(dto))).toEqual(['quantity']);
+  });
+
+  it('rejects a negative applied amount', () => {
+    const dto = instantiate(ApplyCreditNoteDto, { amount: -1 });
+    expect(fields(validateSync(dto))).toEqual(['amount']);
+  });
+
+  it('rejects an unbounded applied amount', () => {
+    const dto = instantiate(ApplyCreditNoteDto, { amount: 1e12 });
+    expect(fields(validateSync(dto))).toEqual(['amount']);
+  });
+
+  it('accepts a normal applied amount', () => {
+    expect(validateSync(instantiate(ApplyCreditNoteDto, { amount: 1499 }))).toEqual([]);
   });
 });

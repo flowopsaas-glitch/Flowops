@@ -274,7 +274,7 @@ export class UpdateCommercialDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0.01)
+  @Min(0.01) @Max(1_000_000_000)
   quotationAmount?: number | null;
 
   @ApiPropertyOptional({ description: 'When the quotation went to the customer.' })

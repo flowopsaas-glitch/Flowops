@@ -73,7 +73,9 @@ export function moneyFieldsWithoutBounds(dir: string): Offender[] {
     while ((m = re.exec(source))) {
       const decs = m[1];
       const field = m[2];
-      if (!decs.includes('@IsNumber()')) continue;
+      // `@IsNumber({...})` is common (maxDecimalPlaces etc.) and must not slip
+      // past this test: the empty-parens literal does not match the argument form.
+      if (!/@IsNumber\s*\(/.test(decs)) continue;
       if (!MONEY_NAME.test(field)) continue;
       if (ALLOW.has(`${file}:${field}`)) continue;
       const hasMin = decs.includes('@Min(');

@@ -17,6 +17,22 @@ const INCLUDE = {
   },
 } as const;
 
+/**
+ * Non-negative, finite, whole money - or undefined.
+ *
+ * Rounded, not merely clamped: this guards values that come out of the database
+ * (a waybill's codAmount/totalAmount), and `openRefundExposure` rounds the SUM.
+ * A stored 1499.999 would otherwise sit unrounded in a money column and be
+ * rounded only in aggregate. `Math.round` is already this module's unit of
+ * currency (see `refundValue`, `openRefundExposure`).
+ *
+ * Module scope because BOTH `create` and `transition` write caller money; the
+ * original local copy guarded only `create`, leaving the resolve path - the one
+ * that actually completes a refund - unclamped.
+ */
+const nonNegMoney = (v: number | null | undefined): number | undefined =>
+  v == null || !Number.isFinite(v) ? undefined : Math.round(Math.max(0, v));
+
 @Injectable()
 export class ReturnsService {
   constructor(
@@ -254,9 +270,7 @@ export class ReturnsService {
       // the waybill fallback below reads codAmount/totalAmount straight out of
       // the database, where a historic bad row could still be negative. A refund
       // is a summand of openRefundExposure, so a negative one hides liability.
-      const nonNeg = (v: number | null | undefined) =>
-        v == null || !Number.isFinite(v) ? undefined : Math.max(0, v);
-      let suggestedRefund = nonNeg(dto.refundAmount);
+      let suggestedRefund = nonNegMoney(dto.refundAmount);
 
       if (!waybillId && trackingNumber) {
         const wb = await tx.waybill.findFirst({
@@ -265,7 +279,7 @@ export class ReturnsService {
         });
         if (wb) {
           waybillId = wb.id;
-          if (suggestedRefund == null) suggestedRefund = nonNeg(wb.codAmount ?? wb.totalAmount);
+          if (suggestedRefund == null) suggestedRefund = nonNegMoney(wb.codAmount ?? wb.totalAmount);
         }
       } else if (waybillId) {
         const wb = await tx.waybill.findFirst({
@@ -274,7 +288,7 @@ export class ReturnsService {
         });
         if (!wb) throw new BadRequestException('Linked waybill not found for this company');
         trackingNumber = wb.trackingNumber;
-        if (suggestedRefund == null) suggestedRefund = nonNeg(wb.codAmount ?? wb.totalAmount);
+        if (suggestedRefund == null) suggestedRefund = nonNegMoney(wb.codAmount ?? wb.totalAmount);
       }
 
       const rmaNumber = await this.allocateRmaNumber(tx, companyId, new Date());
@@ -405,8 +419,13 @@ export class ReturnsService {
         data.status = 'COMPLETED';
         data.resolution = body.resolution;
         data.resolvedAt = new Date();
-        if (body.refundAmount != null) data.refundAmount = body.refundAmount;
-        if (body.restockFee != null) data.restockFee = body.restockFee;
+        // Clamped here for the same reason `create` clamps: a refund is a summand
+        // of openRefundExposure, so a negative one hides liability. The DTO bound
+        // covers what a caller sends; this covers the path as a whole.
+        const refund = nonNegMoney(body.refundAmount);
+        const restock = nonNegMoney(body.restockFee);
+        if (refund != null) data.refundAmount = refund;
+        if (restock != null) data.restockFee = restock;
         if (body.condition) data.condition = body.condition;
         if (body.restocked != null) data.restocked = body.restocked;
         else if (body.resolution === 'RESTOCK') data.restocked = true;
