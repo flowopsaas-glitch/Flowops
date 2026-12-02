@@ -40,6 +40,18 @@ function withoutApprovalSecrets<T>(row: T): T {
   return safe as T;
 }
 
+
+/**
+ * Impersonation token lifetime.
+ *
+ * Deliberately the same 15 minutes as a normal access token: this is the most
+ * privileged credential the system mints (it acts as a tenant admin inside
+ * someone else's data), and it was the longest-lived at 8h. The comment above
+ * the method claimed 30 minutes for as long as the code said 8 hours.
+ */
+export const IMPERSONATION_TTL = '15m';
+export const IMPERSONATION_TTL_MINUTES = 15;
+
 @Injectable()
 export class OwnerService {
   private readonly logger = new Logger(OwnerService.name);
@@ -300,8 +312,10 @@ export class OwnerService {
   //
   // Mints a short-lived, tenant-scoped access token impersonating an ADMIN
   // user of the target tenant, so the owner can debug a tenant exactly as
-  // they see it. The token carries an `impersonatedBy` claim and a 30-minute
-  // expiry, and every issuance is written to the audit trail.
+  // they see it. The token carries an `impersonatedBy` claim and a 15-minute
+  // expiry (IMPERSONATION_TTL), and every issuance is written to the audit
+  // trail. The expiry used to read "30-minute" here while the code signed 8h;
+  // the constant is now the only place either number lives.
   async impersonate(tenantId: string, actor?: OwnerActor) {
     const company = await this.platform.company.findUnique({
       where: { id: tenantId },
@@ -337,7 +351,13 @@ export class OwnerService {
       },
       {
         secret: this.config.get<string>('JWT_SECRET'),
-        expiresIn: '8h',
+        // Was '8h' while the comment three paragraphs up promised "a 30-minute
+        // expiry". Neither was true of the other, and 8h is the longest-lived
+        // token in the system: an impersonation credential that outlives the
+        // owner's own session by a working day. Fifteen minutes now, matching
+        // every other access token — an operator viewing a tenant can re-issue
+        // in one click, and the audit row is written either way.
+        expiresIn: IMPERSONATION_TTL,
       },
     );
 
@@ -353,7 +373,7 @@ export class OwnerService {
 
     return {
       access_token: accessToken,
-      expiresInMinutes: 480,
+      expiresInMinutes: IMPERSONATION_TTL_MINUTES,
       tenant: { id: company.id, name: company.name },
       impersonatedUser: { id: target.id, email: target.email, role: target.role },
     };

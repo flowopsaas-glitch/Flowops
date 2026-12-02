@@ -12,8 +12,10 @@ import api, {
   setLoginMode,
   setRefreshToken,
   setToken,
+  scheduleProactiveRefresh,
 } from "../api/client";
-import { getRefreshToken } from "../lib/session";
+import { getRefreshToken, getStoredUser, setStoredUser } from "../lib/session";
+import { isFatalAuthFailure } from "../lib/tokenLifecycle";
 
 /** Login modes the backend distinguishes between. */
 export type LoginMode = "tenant" | "owner";
@@ -110,7 +112,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // initial value is already false and refreshMe needs no synchronous
   // setState on those paths.
   const [booting, setBooting] = useState(() => Boolean(getToken()) && isTenantMode());
-  const [user, setUser] = useState<User | null>(null);
+  // Seed from the cached profile, not null.
+  //
+  // WHY: `isAuthenticated` is `!!user` (below), and ProtectedRoute redirects when
+  // it is false. Seeding null meant that ANY failed /auth/me — including a
+  // network blip on a train — left user null and bounced a perfectly valid
+  // session to /login. The previous fix in this file stopped CLEARING the
+  // session on transient errors but left this hole: the token survived, and the
+  // user was redirected anyway.
+  //
+  // The cached profile is not authority. `/auth/me` overwrites it moments later
+  // and a fatal 401 clears it. It only prevents a wrong redirect during the
+  // window where the server has not answered.
+  const [user, setUser] = useState<User | null>(() =>
+    Boolean(getToken()) && isTenantMode() ? getStoredUser<User>() : null,
+  );
 
   const refreshMe = useCallback(() => {
     if (!getToken()) {
@@ -127,10 +143,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return api.get<User>("/auth/me")
       .then((res) => {
         setUser(res.data);
+        // Keep the cached profile fresh; it is what the NEXT boot hydrates from.
+        setStoredUser(res.data);
       })
-      .catch(() => {
-        clearClientSession();
-        setUser(null);
+      .catch((err) => {
+        // Only a rejected credential ends the session. The old handler cleared
+        // on ANY failure, so a flaky connection at boot logged the user out and
+        // made them sign in again. The api client already retries transient
+        // failures; anything that reaches here and is not a 401/403 should
+        // leave the stored session intact and let a later request decide.
+        if (isFatalAuthFailure(err)) {
+          clearClientSession();
+          setUser(null);
+        }
+        // Anything else: keep the hydrated user. The session is still valid
+        // until the server says otherwise, and the next request will decide.
       })
       .finally(() => {
         setBooting(false);
@@ -138,6 +165,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // A reload restores the token from storage but arms no timer, so the first
+    // expiry would fall back to the reactive path. Re-arm on hydration.
+    scheduleProactiveRefresh();
     void refreshMe();
   }, [refreshMe]);
 
@@ -157,6 +187,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setToken(token);
     setRefreshToken(data.refresh_token ?? data.refreshToken ?? null);
     setLoginMode(mode);
+    // Arm proactive refresh now that a token exists. Without this the app
+    // relies entirely on the 401 path, which at a 15-minute lifetime means a
+    // doomed request every quarter hour instead of a quiet refresh.
+    scheduleProactiveRefresh(token);
 
     // The backend sometimes returns `{ user }`, sometimes the user fields are
     // flattened on the response root. Accept both.
