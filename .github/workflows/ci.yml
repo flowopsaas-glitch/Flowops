@@ -662,15 +662,49 @@ jobs:
       - name: Unit tests
         # Keep failure annotations, and publish observed counts on successful
         # runs as well (job logs are not reachable from every environment).
+        #
+        # Node's default heap on a GitHub runner is ~2 GB *total* for all test
+        # workers, and the full suite now goes past it. On 2026-12-02 this step
+        # died with `FATAL ERROR: Ineffective mark-compacts near heap limit`
+        # and `Aborted (core dumped)` -> exit 134, twice out of four runs, with
+        # no failing test named: the process was killed, not the test.
+        #
+        # Raising the limit is the right fix rather than shrinking workers.
+        # Each worker is bounded by its own heap, and the OOM came from the
+        # *total* being divided too thin, so fewer workers would only trade a
+        # crash for a timeout. The runner has 16 GB; this caps the suite at 6.
+        #
+        # `--max-old-space-size` must go to every worker process, which jest
+        # does not do for its children -- NODE_OPTIONS is inherited by them.
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         shell: bash
         run: |
           set +e
           npm test -- --reporters=default --reporters=github-actions --json --outputFile=unit-report.json
           status=$?
+          # On a crash there is no report to read. Say so explicitly rather than
+          # letting the summary script fail with a bare ENOENT, which reads like a
+          # missing-artifact problem instead of an out-of-memory kill.
+          if [ ! -s unit-report.json ]; then
+            echo "::error::Unit tests produced no report — the runner usually crashed (exit $status). Check for a heap out-of-memory kill above."
+          fi
           node scripts/ci-test-summary.mjs unit-report.json unit
           summary_status=$?
           if [ "$status" -ne 0 ]; then exit "$status"; fi
           exit "$summary_status"
+
+      # Publish the report even when the step fails, so a crashed or timed-out
+      # run leaves evidence behind. Without this the only artefact of a SIGABRT
+      # is a log line, and log retention is shorter than the investigation.
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-unit-report
+          path: backend/unit-report.json
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Prisma query keys (blocking)
         # Catches a mistyped Prisma field (`where.waybillID` for
