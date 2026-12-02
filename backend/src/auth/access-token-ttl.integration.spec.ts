@@ -27,6 +27,13 @@ function buildService(jwtExpiresIn: string | undefined) {
     user: { update: jest.fn().mockResolvedValue({}) },
     refreshToken: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
     withTenant: jest.fn(async (_c: string, fn: (tx: any) => unknown) => fn(prisma)),
+    // Required alongside withTenant: the service calls `scoped` on some paths,
+    // and a double that omits it throws "scoped is not a function" — or, inside
+    // a try/catch, silently does nothing and blames a domain bug. Enforced by
+    // scripts/prisma-double-parity.test.mjs.
+    scoped: jest.fn(async (_companyId: string, txArg: any, fn: (tx: any) => unknown) =>
+      txArg ? fn(txArg) : fn(prisma),
+    ),
     $transaction: jest.fn(async (cb: (tx: any) => unknown) => cb(prisma)),
   };
   const config = {
