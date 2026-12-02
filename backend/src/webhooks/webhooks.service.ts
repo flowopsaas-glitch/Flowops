@@ -6,12 +6,31 @@ import { PrismaService } from '../prisma/prisma.service';
 import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { CronMutex } from '../common/utils/cron-mutex';
 import { isKnownEvent } from './event-catalog';
+import {
+  assertSafeOutboundUrl,
+  createOutboundDispatcher,
+  safeOutboundFetch,
+} from '../common/security/outbound-url.util';
+import type { Agent } from 'undici';
 import * as crypto from 'crypto';
 
 @Injectable()
 export class WebhooksService {
   private readonly logger = new Logger(WebhooksService.name);
   private readonly retryMutex = new CronMutex('webhook-retries');
+
+  /**
+   * Connection pool for delivery, with a DNS lookup that refuses to resolve to a
+   * private address (see common/security/outbound-url.util.ts).
+   *
+   * One instance for the life of the service: a new agent per delivery would
+   * leak sockets, and this may run hundreds of times an hour.
+   */
+  private readonly deliveryDispatcher: Agent = createOutboundDispatcher({ connections: 8 });
+
+  async onModuleDestroy(): Promise<void> {
+    await this.deliveryDispatcher.close();
+  }
 
   constructor(
     private prisma: PrismaService,
@@ -34,6 +53,11 @@ export class WebhooksService {
   }
 
   async create(companyId: string, dto: { url: string; events?: string[] }) {
+    // Validate BEFORE anything is written. A tenant-supplied URL is an
+    // instruction to the server to make a request from inside the network; it
+    // is a capability, not a destination. Rejecting only at delivery time would
+    // leave a poisoned row that fails every event silently.
+    const safeUrl = assertSafeOutboundUrl(dto?.url, 'Webhook URL');
     const secret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
     // Keep only events from the published catalog; fall back to the pre-existing
     // default when nothing valid is supplied.
@@ -42,7 +66,7 @@ export class WebhooksService {
       tx.webhookEndpoint.create({
         data: {
           companyId,
-          url: dto.url,
+          url: safeUrl.toString(),
           events: events.length ? events : ['waybill.status_changed'],
           secret,
         },
@@ -101,9 +125,16 @@ export class WebhooksService {
         } catch { /* non-critical, continue with delivery */ }
 
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 8000);
-          const res = await fetch(ep.url, {
+          // Re-validate at DELIVERY time, not only at registration.
+          //
+          // Rows registered before this guard existed are still in the database
+          // pointing at whatever the tenant typed. Validating only on write
+          // would leave every existing poisoned row live — the stored ones are
+          // the actual hazard. The dispatcher's DNS lookup is the second half of
+          // this; this call is the cheap rejection and the readable error.
+          assertSafeOutboundUrl(ep.url, 'Webhook URL');
+
+          const res = await safeOutboundFetch(ep.url, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -111,12 +142,11 @@ export class WebhooksService {
               'X-FlowOps-Signature': `sha256=${signature}`,
             },
             body,
-            signal: controller.signal,
+            dispatcher: this.deliveryDispatcher,
           });
-          clearTimeout(timer);
 
           if (deliveryId) {
-            const responseBody = await res.text().catch(() => '');
+            const responseBody = res.text;
             await this.prisma.withTenant(companyId, (tx) =>
               tx.webhookDelivery.update({
                 where: { id: deliveryId },
@@ -282,26 +312,23 @@ export class WebhooksService {
     const event = String(body.event ?? 'unknown');
 
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      let res: Response;
-      try {
-        res = await fetch(endpoint.url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-FlowOps-Event': event,
-            'X-FlowOps-Signature': `sha256=${signature}`,
-            'X-FlowOps-Retry': String(newAttempts),
-          },
-          body: delivery.payload,
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timer);
-      }
+      // A retry runs minutes or hours after the original attempt, which is
+      // exactly the window a DNS rebind needs. Validating here is not
+      // belt-and-braces — it is a different point in time.
+      assertSafeOutboundUrl(endpoint.url, 'Webhook URL');
+      const res = await safeOutboundFetch(endpoint.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-FlowOps-Event': event,
+          'X-FlowOps-Signature': `sha256=${signature}`,
+          'X-FlowOps-Retry': String(newAttempts),
+        },
+        body: delivery.payload,
+        dispatcher: this.deliveryDispatcher,
+      });
 
-      const responseBody = await res.text().catch(() => '');
+      const responseBody = res.text;
       await write({
         attempts:       newAttempts,
         status:         res.ok ? 'DELIVERED' : (newAttempts >= 5 ? 'EXHAUSTED' : 'RETRYING'),

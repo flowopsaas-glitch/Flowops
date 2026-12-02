@@ -6,6 +6,7 @@ import { FeatureGuard } from '../billing/feature.guard';
 import { RequireFeature } from '../billing/require-feature.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { UserRole } from '@prisma/client';
+import { CreateWebhookDto } from './dto/create-webhook.dto';
 
 @ApiTags('Webhooks')
 @ApiBearerAuth()
@@ -22,7 +23,10 @@ export class WebhooksController {
   }
 
   @Post()
-  create(@CurrentUser() u: any, @Body() body: { url: string; events?: string[] }) {
+  create(@CurrentUser() u: any, @Body() body: CreateWebhookDto) {
+    // The DTO is a class with runtime metadata, so the global ValidationPipe
+    // now actually validates it. As a bare `{ url: string }` interface it was
+    // erased at compile time and nothing was checked.
     return this.svc.create(u.companyId, body);
   }
 
