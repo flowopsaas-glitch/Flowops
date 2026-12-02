@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, ReturnStatus } from '@prisma/client';
 import { claimTransition } from '../common/state-transition';
+import { Money } from '../common/money.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CreateReturnDto } from './dto/create-return.dto';
@@ -18,20 +19,25 @@ const INCLUDE = {
 } as const;
 
 /**
- * Non-negative, finite, whole money - or undefined.
+ * Non-negative, finite money to 2 decimals - or undefined.
  *
- * Rounded, not merely clamped: this guards values that come out of the database
- * (a waybill's codAmount/totalAmount), and `openRefundExposure` rounds the SUM.
- * A stored 1499.999 would otherwise sit unrounded in a money column and be
- * rounded only in aggregate. `Math.round` is already this module's unit of
- * currency (see `refundValue`, `openRefundExposure`).
+ * Clamped because this guards values that come out of the database (a waybill's
+ * codAmount/totalAmount), where a historic bad row could still be negative, and
+ * a refund is a summand of `openRefundExposure`: a negative one hides liability.
+ *
+ * Rounded via `Money.round`, NOT `Math.round`. `Math.round` takes a number of
+ * rands and returns a whole rand, so it turns R1,499.99 into R1,500 and R100.49
+ * into R100 - silently destroying cents on every refund. `Money.round` works in
+ * integer cents and is the platform's one correct implementation. The
+ * `Math.round` calls elsewhere in this file (`refundValue`, `openRefundExposure`)
+ * are display-level roundings of an aggregate and are a separate question.
  *
  * Module scope because BOTH `create` and `transition` write caller money; the
  * original local copy guarded only `create`, leaving the resolve path - the one
  * that actually completes a refund - unclamped.
  */
 const nonNegMoney = (v: number | null | undefined): number | undefined =>
-  v == null || !Number.isFinite(v) ? undefined : Math.round(Math.max(0, v));
+  v == null || !Number.isFinite(v) ? undefined : Money.round(Math.max(0, v));
 
 @Injectable()
 export class ReturnsService {
