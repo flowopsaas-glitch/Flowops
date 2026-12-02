@@ -411,7 +411,9 @@ export class ReturnsService {
         if (body.condition) data.condition = body.condition;
         if (body.note) data.inspectionNotes = body.note;
         break;
-      case 'resolve':
+      // Braced block: `no-case-declarations` rejects lexical declarations in a
+      // bare case, and the clamp below needs two of them.
+      case 'resolve': {
         allowed = ['INSPECTING', 'RECEIVED'];
         if (!body.resolution || body.resolution === 'PENDING') {
           throw new BadRequestException('A concrete resolution is required to complete a return');
@@ -430,6 +432,7 @@ export class ReturnsService {
         if (body.restocked != null) data.restocked = body.restocked;
         else if (body.resolution === 'RESTOCK') data.restocked = true;
         break;
+      }
       case 'cancel':
         allowed = [
           'REQUESTED', 'APPROVED', 'SCHEDULED', 'IN_TRANSIT', 'RECEIVED', 'INSPECTING',
