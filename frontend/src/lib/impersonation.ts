@@ -12,6 +12,7 @@ import {
   setLoginMode,
   type LoginMode,
 } from "./session";
+import { scheduleProactiveRefresh } from "../api/client";
 
 const BACKUP_KEY = "flowops.impersonation";
 
@@ -48,6 +49,12 @@ export function startImpersonation(tenantToken: string, tenantName: string) {
   }
   setAccessToken(tenantToken);
   setLoginMode("tenant");
+  // The owner's token was just swapped out of memory, so any armed refresh now
+  // refers to a token that is no longer current — it would refresh the TENANT
+  // session early and, worse, persist a rotated pair under the tenant identity
+  // while the owner's backup still points at the old one. Re-arm from the token
+  // actually in use.
+  scheduleProactiveRefresh(tenantToken);
 }
 
 export function isImpersonating(): boolean {
@@ -69,5 +76,10 @@ export function exitImpersonation() {
   if (backup) {
     setAccessToken(backup.ownerToken);
     setLoginMode(((backup.ownerMode || "owner") as LoginMode));
+    // Re-arm from the restored owner token. On a 15-minute lifetime the owner
+    // token captured at impersonation start may be close to expiry by the time
+    // the operator exits — the scheduler will refresh it rather than let the
+    // first request after exit fail with a 401.
+    scheduleProactiveRefresh(backup.ownerToken);
   }
 }

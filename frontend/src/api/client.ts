@@ -37,6 +37,13 @@ export const setLoginMode = (mode: string) => {
 };
 
 export const clearAuth = (): void => {
+  // Cancel any armed refresh BEFORE clearing storage. A timer that survives a
+  // logout fires against a session that no longer exists: at best it is a
+  // wasted request, at worst it presents a refresh token the server has already
+  // revoked and trips reuse-detection. Centralised here because every logout,
+  // impersonation exit and fatal-401 path already routes through this function,
+  // so none of them can forget.
+  cancelProactiveRefresh();
   // `clearAuth` is the atomic logout the rest of the codebase already calls;
   // route it through the canonical cleanup so legacy keys also disappear.
   clearSession();

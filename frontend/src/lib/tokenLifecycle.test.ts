@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   REFRESH_SKEW_MS,
   MIN_REFRESH_DELAY_MS,
+  MAX_TOKEN_LIFETIME_MS,
   TRANSIENT_STATUSES,
   decodeJwtPayload,
   tokenExpiryMs,
@@ -92,9 +93,12 @@ describe('refreshDelayMs', () => {
   });
 
   it('does not schedule from implausible expiry', () => {
-    // 30 days out is not an access token; treating it as one would set a timer
-    // that never fires and silently disable proactive refresh.
-    const exp = Math.floor((NOW + 30 * 24 * 60 * 60_000) / 1000);
+    // Note the boundary moved: this used to reject anything over 24h, which also
+    // rejected legitimate long tokens and silently disabled proactive refresh
+    // for them. The cutoff is now MAX_TOKEN_LIFETIME_MS (30 days) and exists
+    // only to catch a garbled payload, not to police session length.
+    const exp = Math.floor((NOW + 400 * 24 * 60 * 60_000) / 1000);
+    expect(MAX_TOKEN_LIFETIME_MS).toBe(30 * 24 * 60 * 60_000);
     expect(refreshDelayMs(jwt({ exp }), NOW)).toBeNull();
   });
 });
@@ -125,5 +129,25 @@ describe('isFatalAuthFailure', () => {
     // Logging the user out would hide the bug.
     expect(isFatalAuthFailure({ response: { status: 400 } })).toBe(false);
     expect(isFatalAuthFailure({ response: { status: 404 } })).toBe(false);
+  });
+});
+
+describe('longer-lived tokens (impersonation, future configs)', () => {
+  it('still schedules a refresh for a token beyond the 24h sanity cap', () => {
+    // The cap exists to reject a garbled `exp` (30 days out is not an access
+    // token), but an impersonation token from a differently-configured
+    // deployment could legitimately exceed it. Refusing to arm there would
+    // silently fall back to reactive refresh — the exact regression P0 #13 is
+    // trying to avoid.
+    const exp = Math.floor((NOW + 30 * 60 * 60_000) / 1000); // 30 hours
+    const delay = refreshDelayMs(jwt({ exp }), NOW);
+    expect(delay).not.toBeNull();
+    // 30h minus the out-of-range float precision, minus the skew.
+    expect(delay).toBe(30 * 60 * 60_000 - REFRESH_SKEW_MS);
+  });
+
+  it('still rejects an absurd expiry that is almost certainly not a duration', () => {
+    const exp = Math.floor((NOW + 400 * 24 * 60 * 60_000) / 1000); // 400 days
+    expect(refreshDelayMs(jwt({ exp }), NOW)).toBeNull();
   });
 });

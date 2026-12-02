@@ -1,5 +1,7 @@
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import * as bcrypt from 'bcrypt';
 import { AuthService } from './auth.service';
 
@@ -117,5 +119,36 @@ describe('access token lifetime reaches the signed token', () => {
       password: 'correct horse',
     });
     expect(lifetimeSeconds(jwt, tokens.access_token)).toBe(15 * 60);
+  });
+});
+
+describe('every access token in the system uses the same lifetime', () => {
+  /**
+   * The bug this covers: the first pass converted the three tenant/owner
+   * signing sites and MISSED the driver one, which still had a literal '4h'.
+   * A driver token is the same kind of bearer credential — same localStorage,
+   * same XSS exposure — so leaving it at four hours would have kept the exact
+   * exposure P0 #13 is about, on the surface most likely to be on a shared
+   * device.
+   */
+  it('signs a 15-minute driver token', async () => {
+    const { service, jwt } = buildService(undefined);
+    const platform = (service as any).platformPrisma;
+    platform.driverRefreshToken = { create: jest.fn().mockResolvedValue({}) };
+
+    const tokens = (service as any).issueDriverTokenPair(
+      { id: 'd-1', phone: '+27821234567', companyId: 'co-1', name: 'Sipho' },
+      'sid-driver',
+    );
+    expect(lifetimeSeconds(jwt, tokens.accessToken)).toBe(15 * 60);
+  });
+
+  it('no signing site in auth.service.ts uses a literal TTL', () => {
+    // A source-level assertion, because the failure mode is a MISSING call site:
+    // a future edit that adds `expiresIn: '4h'` would pass every behavioural
+    // test above and reintroduce the gap silently.
+    const source = readFileSync(join(__dirname, 'auth.service.ts'), 'utf8');
+    const literals = source.match(/expiresIn:\s*'[^']+'/g) ?? [];
+    expect(literals).toEqual([]);
   });
 });

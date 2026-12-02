@@ -45,6 +45,15 @@ export const REFRESH_SKEW_MS = 60_000;
 export const MIN_REFRESH_DELAY_MS = 5_000;
 
 /**
+ * Expiry beyond this is a corrupt payload, not a session duration.
+ *
+ * Access tokens are measured in minutes; refresh tokens are the long-lived
+ * credential and are not decoded here. 30 days is far past any plausible access
+ * token and far short of the values a garbled base64 payload produces.
+ */
+export const MAX_TOKEN_LIFETIME_MS = 30 * 24 * 60 * 60_000;
+
+/**
  * HTTP statuses that mean "the connection is unwell", not "you are logged out".
  *
  * A refresh that fails with one of these must NOT destroy the session. Before
@@ -120,10 +129,21 @@ export function refreshDelayMs(
   const expiresAt = tokenExpiryMs(token);
   if (expiresAt === null) return null;
   const remaining = expiresAt - nowMs;
-  // More than a day out cannot be a real access token; treat as unreadable
-  // rather than setting a timer that will never meaningfully fire.
-  if (remaining > 24 * 60 * 60 * 1000) return null;
-  // Already expired by a long way: let the 401 path handle it.
+
+  // An absurd expiry (400 days) is a garbled payload, not a long-lived token:
+  // scheduling from it would arm a timer for next year and silently disable
+  // proactive refresh in the meantime. This is the only upper cutoff.
+  //
+  // It deliberately does NOT cap at 24h. An earlier version did, and a test then
+  // showed that a 30-hour token — a plausible impersonation or differently
+  // configured deployment — returned null and armed nothing, falling back to
+  // exactly the reactive refresh this whole module exists to avoid. A long
+  // token is a reason to schedule a LATER refresh, not to refuse to schedule.
+  if (remaining > MAX_TOKEN_LIFETIME_MS) return null;
+
+  // Already expired by more than the skew: the next request fails first, so a
+  // scheduled refresh adds nothing. Let the 401 path handle it.
   if (remaining < -REFRESH_SKEW_MS) return null;
+
   return Math.max(MIN_REFRESH_DELAY_MS, remaining - REFRESH_SKEW_MS);
 }

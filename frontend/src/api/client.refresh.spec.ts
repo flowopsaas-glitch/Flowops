@@ -219,3 +219,36 @@ describe('401 handling distinguishes a revoked token from a bad connection', () 
     }
   });
 });
+
+describe('logout cancels the armed refresh', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    clearAuth();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    __cancelProactiveRefreshForTests();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  it('clearAuth disarms the timer, so no refresh fires after logout', async () => {
+    // A timer that outlives the session fires against a revoked refresh token.
+    // At best that is a wasted request; at worst it trips reuse-detection and
+    // invalidates a session the user is about to start on another device.
+    setLoginMode('tenant');
+    setRefreshToken('refresh-old');
+    setToken(jwt({ exp: expIn(15 * 60_000) }));
+    scheduleProactiveRefresh(undefined, NOW);
+    expect(__proactiveRefreshState().armed).toBe(true);
+
+    const postSpy = vi.spyOn(axios, 'post');
+    clearAuth();
+
+    expect(__proactiveRefreshState().armed).toBe(false);
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(postSpy).not.toHaveBeenCalled();
+  });
+});

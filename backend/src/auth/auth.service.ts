@@ -868,7 +868,11 @@ export class AuthService {
     };
     const accessToken = this.jwt.sign(payload, {
       secret:    this.config.get<string>('JWT_SECRET'),
-      expiresIn: '4h',   // shortened from 12h — refresh handles silent renewal
+      // Was a literal '4h'. A driver token is the SAME kind of bearer credential
+      // as a tenant token — same localStorage, same XSS exposure, same refresh
+      // endpoint — so it must not keep the old lifetime while the tenant path
+      // moves to 15 minutes. This was the one signing site the first pass missed.
+      expiresIn: this.accessTokenTtl(),
     });
 
     // Refresh token stored in DB for rotation — 7 day expiry
