@@ -147,12 +147,22 @@ const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.arg
 if (isMain) {
   const args = process.argv.slice(2);
   const check = args.includes('--check');
-  const asJson = args.includes('--format') && args[args.indexOf('--format') + 1] === 'json';
+  const formatIdx = args.indexOf('--format');
+  const format = formatIdx === -1 ? 'text' : args[formatIdx + 1];
+  if (format !== 'text' && format !== 'json') {
+    console.error(`money-field-audit: --format must be text or json (got ${format ?? 'nothing'})`);
+    process.exit(2);
+  }
+  const asJson = format === 'json';
   const { scanned, offenders, stale } = scan();
+  // One verdict, used by both output formats. A first version returned 1 for
+  // stale exemptions in the text path but 0 in the JSON path, so the same tree
+  // passed or failed depending on how it was asked.
+  const failing = offenders.length > 0 || stale.length > 0;
 
   if (asJson) {
-    console.log(JSON.stringify({ scanned, offenders, stale }, null, 2));
-    process.exit(check && offenders.length ? 1 : 0);
+    console.log(JSON.stringify({ scanned, offenders, stale, failing }, null, 2));
+    process.exit(check && failing ? 1 : 0);
   }
 
   if (!offenders.length) {
@@ -176,5 +186,5 @@ if (isMain) {
     console.error('\n  Remove them, or the allowlist becomes a junk drawer.\n');
   }
 
-  process.exit(check && (offenders.length || stale.length) ? 1 : 0);
+  process.exit(check && failing ? 1 : 0);
 }

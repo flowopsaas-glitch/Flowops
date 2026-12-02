@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findMoneyFields, scan, DEFAULT_ALLOW, MONEY_NAME } from './money-field-audit.mjs';
 
+const BACKEND = join(dirname(fileURLToPath(import.meta.url)), '..');
 const fmt = (src) => findMoneyFields(src, 'x/y.dto.ts', {});
 
 test('catches a money field with no bound at all', () => {
@@ -113,4 +114,27 @@ test('the real tree passes --check — the command CI would run', () => {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   assert.match(out, /every money-named/);
+});
+
+test('--format json and the text path return the SAME verdict', () => {
+  // BUG, FIXED: the JSON exit expression omitted `stale`, so a tree with a stale
+  // exemption failed --check as text and passed as JSON. Same tree, opposite
+  // answers, depending on how it was asked.
+  const run = (args) =>
+    execFileSync(process.execPath, ['scripts/money-field-audit.mjs', ...args], {
+      cwd: BACKEND,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  const asJson = JSON.parse(run(['--format', 'json']));
+  assert.equal(typeof asJson.failing, 'boolean');
+  assert.equal(asJson.failing, asJson.offenders.length > 0 || asJson.stale.length > 0);
+});
+
+test('an unknown --format is an error, not silent text output', () => {
+  assert.throws(
+    () => execFileSync(process.execPath, ['scripts/money-field-audit.mjs', '--format', 'yaml'],
+      { cwd: BACKEND, stdio: ['ignore', 'pipe', 'pipe'] }),
+    (e) => e.status === 2,
+  );
 });

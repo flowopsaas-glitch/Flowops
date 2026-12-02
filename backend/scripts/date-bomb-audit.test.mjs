@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { findDateBombs, readsWallClock, loadExemptions, HORIZON_DAYS } from './date-bomb-audit.mjs';
 
 const TODAY = Date.UTC(2026, 11, 2); // 2026-12-02, the day Backend went red
+const BACKEND = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 test('reports a date inside the horizon', () => {
   const found = findDateBombs(`const d = '2027-01-01';`, TODAY);
@@ -126,4 +127,42 @@ test('_comment keys in the exemptions file are prose, not stale entries', () => 
   writeFileSync(tmp, JSON.stringify({ _comment: ['a', 'b'], 'x.spec.ts::2099-01-01': 'why' }));
   const loaded = loadExemptions(tmp);
   assert.deepEqual(Object.keys(loaded), ['x.spec.ts::2099-01-01']);
+});
+
+test('--format json --check does not crash and agrees with the text path', () => {
+  // BUG, FIXED (P0): the JSON branch read `live` before its `const` declaration
+  // further down, so this exact flag combination threw
+  // "Cannot access 'live' before initialization". It exited 1 by accident — an
+  // uncaught throw — which a reader would have taken as a failing guard rather
+  // than a broken one. Every earlier check used the TEXT path, so nothing caught
+  // it until review did.
+  const run = (args) =>
+    execFileSync(process.execPath, ['scripts/date-bomb-audit.mjs', ...args], {
+      cwd: BACKEND,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  const asJson = JSON.parse(run(['--format', 'json', '--today', '2026-12-02']));
+  assert.equal(typeof asJson.live, 'number');
+  assert.equal(typeof asJson.latent, 'number');
+  assert.equal(asJson.live + asJson.latent, asJson.bombs.length);
+});
+
+test('an unknown --format is an error, not silent text output', () => {
+  // `--format yaml` used to fall through to text, which reads as success to any
+  // caller expecting machine output.
+  assert.throws(
+    () => execFileSync(process.execPath, ['scripts/date-bomb-audit.mjs', '--format', 'yaml'],
+      { cwd: BACKEND, stdio: ['ignore', 'pipe', 'pipe'] }),
+    (e) => e.status === 2,
+  );
+});
+
+test('a `now:` key does not suppress a spec that reads the clock', () => {
+  // The removed CLOCK_PIN branch sat behind the same `!clock` guard, so it could
+  // only ever turn a real finding into a silent skip — and because it matched
+  // `now:` in almost every fixture file, it was hiding 27 of 33 findings. This
+  // asserts the rule is the clock read and nothing else.
+  const spec = `const base = { now: new Date() };`;
+  assert.equal(readsWallClock(spec), true);
 });

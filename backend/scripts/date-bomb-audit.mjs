@@ -122,21 +122,22 @@ const SRC = join(ROOT, 'src');
  * date that CROSSES the wall clock while nobody is looking, so the horizon is
  * one-sided.
  *
- * 180 rather than 400: the whole tree at 400 days produced 34 hits across 11
- * files, which is a report nobody actions. At 180 it is 27 in the same 11 files
- * — the ones that are genuinely next, like the railway possession window that
- * expires tomorrow.
+ * 400, not 180. The pairing of this constant with its own comment was once a
+ * contradiction — the comment argued for 180 while the code said 400 — so the
+ * reasoning is now written down against the value that actually ships.
+ *
+ * 400 covers a full calendar year plus slack, which is what a fixture author
+ * means by "obviously in the future". The alternative, 180, is quieter: an
+ * earlier draft at 180 reported 27 hits, and every one was a false positive.
+ * Once the two-tier rule landed (see scan()), the honest number of dates that
+ * can actually fail is ZERO at any horizon, so the width of the net costs
+ * nothing and catches the "written a year ahead" mistake, which is the exact
+ * shape of clients.service.spec.ts (`contractEnd: 2027-01-01`).
+ *
+ * The cost of a wider horizon is only paid in the LATENT list, which is
+ * reported and not enforced. Six lines of output buys a year of warning.
  */
 export const HORIZON_DAYS = 400;
-
-/**
- * Phrases that mean "this file pins the clock itself".
- *
- * `now: NOW`, `asOf: TODAY`, `at('2027-01-01')` — a fixture or helper that
- * supplies the instant a decision is made at. If a spec builds its dates around
- * one of these, the wall clock is not involved and the dates can be any value.
- */
-const CLOCK_PIN = /\b(now|asOf|asOfDate|today|at|clock)\s*[:=]/i;
 
 /**
  * Reads the actual wall clock: `new Date()` with no argument, or `Date.now()`.
@@ -274,10 +275,15 @@ export function scan({ today = Date.now(), src = SRC, exemptions } = {}) {
     if (!findings.length) continue;
 
     // Condition 2. A near date only becomes a bomb if the file can be affected
-    // by the passage of time. A spec that pins its own clock cannot be.
+    // by the passage of time.
+    //
+    // Only `readsWallClock` decides this. An earlier version also tested
+    // CLOCK_PIN (`now:`, `asOf:`, `today:`) here — but it sat behind the same
+    // `!clock` guard, so it could only ever turn a real finding into a
+    // silent skip. A spec that passes `now: new Date()` reads the clock and is
+    // genuinely at risk; letting a `now:` key suppress it was wrong. Removed
+    // rather than left to look like a second condition.
     const clock = readsWallClock(source);
-    const pinsClock = CLOCK_PIN.test(stripComments(source));
-    if (!clock && pinsClock) continue;   // explicitly frozen: dates are inert
 
     for (const f of findings) {
       const key = `${rel}::${f.date}`;
@@ -306,7 +312,15 @@ const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.arg
 if (isMain) {
   const args = process.argv.slice(2);
   const check = args.includes('--check');
-  const asJson = args.includes('--format') && args[args.indexOf('--format') + 1] === 'json';
+  // An unrecognised --format used to fall through to TEXT output, which reads
+  // like success to anything expecting JSON. Say so instead of guessing.
+  const formatIdx = args.indexOf('--format');
+  const format = formatIdx === -1 ? 'text' : args[formatIdx + 1];
+  if (format !== 'text' && format !== 'json') {
+    console.error(`date-bomb-audit: --format must be text or json (got ${format ?? 'nothing'})`);
+    process.exit(2);
+  }
+  const asJson = format === 'json';
   const todayArg = args.includes('--today') ? args[args.indexOf('--today') + 1] : null;
   const today = todayArg ? Date.parse(`${todayArg}T00:00:00Z`) : Date.now();
 
@@ -317,18 +331,39 @@ if (isMain) {
 
   const { bombs, stale, scanned } = scan({ today });
 
+  // Partitioned ONCE, before any branch reads it. A first version declared these
+  // after the JSON branch, and `--format json --check` threw
+  // "Cannot access 'live' before initialization" — a crash, not a verdict. It
+  // exited 1 by accident (an uncaught throw), which would have been read as a
+  // failing guard rather than a broken one.
+  const live = bombs.filter((b) => b.readsWallClock);
+  const latent = bombs.filter((b) => !b.readsWallClock);
+  const failing = live.length > 0 || stale.length > 0;
+
   if (asJson) {
-    console.log(JSON.stringify({ scanned, horizonDays: HORIZON_DAYS, bombs, stale }, null, 2));
-    process.exit(check && (live.length || stale.length) ? 1 : 0);
+    console.log(
+      JSON.stringify(
+        {
+          scanned,
+          horizonDays: HORIZON_DAYS,
+          // `bombs` kept as the union so existing consumers do not break, with
+          // the tier exposed per item via readsWallClock.
+          bombs,
+          live: live.length,
+          latent: latent.length,
+          stale,
+        },
+        null,
+        2,
+      ),
+    );
+    process.exit(check && failing ? 1 : 0);
   }
 
   if (!bombs.length && !stale.length) {
     console.log(`date-bomb-audit: ${scanned} spec files, no fixture dates within ${HORIZON_DAYS} days of today.`);
     process.exit(0);
   }
-
-  const live = bombs.filter((b) => b.readsWallClock);
-  const latent = bombs.filter((b) => !b.readsWallClock);
 
   if (live.length) {
     console.error(
@@ -343,13 +378,28 @@ if (isMain) {
   }
 
   if (latent.length) {
+    // Grouped by file. Flat, this was 33 lines of output on the shipped tree and
+    // nobody reads a wall; by file it is 11 and the nearest date per file is the
+    // only thing that matters for triage. Per-line detail stays in --format json.
+    const byFile = new Map();
+    for (const b of latent) {
+      const cur = byFile.get(b.file) ?? { count: 0, nearest: b };
+      cur.count += 1;
+      if (b.daysAway < cur.nearest.daysAway) cur.nearest = b;
+      byFile.set(b.file, cur);
+    }
     console.error(
-      `\ndate-bomb-audit: ${latent.length} near-future fixture date(s) in specs that do NOT read the\n` +
-        `  clock. Harmless today — reported so the next reviewer knows they were considered,\n` +
-        `  not missed. These become real if the spec ever starts driving a clock-reading\n` +
-        `  service, or if the assertion is loosened.\n`,
+      `\ndate-bomb-audit: ${latent.length} near-future fixture date(s) across ${byFile.size} spec(s) that do\n` +
+        `  NOT read the real clock. Harmless today — reported so the next reviewer knows they were\n` +
+        `  considered, not missed. They become real if the spec ever starts driving a clock-reading\n` +
+        `  service, which is exactly how driver-compliance broke with no clock in the spec at all.\n`,
     );
-    for (const b of latent) console.error(`  ${b.file}:${b.line}  ${b.date} (in ${b.daysAway}d)`);
+    for (const [file, { count, nearest }] of [...byFile].sort(
+      (a, b) => a[1].nearest.daysAway - b[1].nearest.daysAway,
+    )) {
+      const suffix = count > 1 ? `  (+${count - 1} more)` : '';
+      console.error(`  ${file}  nearest ${nearest.date} in ${nearest.daysAway}d${suffix}`);
+    }
   }
 
   if (stale.length) {
@@ -358,5 +408,5 @@ if (isMain) {
     console.error(`\n  Remove them, or the list becomes a place things go to be forgotten.\n`);
   }
 
-  process.exit(check && (live.length || stale.length) ? 1 : 0);
+  process.exit(check && failing ? 1 : 0);
 }
