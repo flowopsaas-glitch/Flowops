@@ -1,4 +1,4 @@
-import { IsBoolean, IsNumber, IsOptional, IsString, Matches } from 'class-validator';
+import { IsBoolean, IsNumber, IsOptional, IsString, Matches, Max, Min } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class CreateSalespersonDto {
@@ -12,6 +12,12 @@ export class CreateSalespersonDto {
 
   @ApiPropertyOptional({ example: 5, description: 'Default commission rate (%)' })
   @IsOptional() @IsNumber()
+  // Bounded because this number MULTIPLIES a money amount. It was unbounded, and
+  // the service only rejected <= 0 — so ratePct: 1000 paid out ten times the
+  // invoice value, and the response reported it as a normal commission. 100 is
+  // the ceiling because a commission is a share of the invoice; anything above
+  // it is not a rate, it is a typo or an abuse.
+  @Min(0) @Max(100)
   defaultCommissionPct?: number;
 }
 
@@ -26,6 +32,7 @@ export class UpdateSalespersonDto {
 
   @ApiPropertyOptional()
   @IsOptional() @IsNumber()
+  @Min(0) @Max(100)
   defaultCommissionPct?: number;
 
   @ApiPropertyOptional()
@@ -44,6 +51,7 @@ export class GenerateCommissionDto {
 
   @ApiPropertyOptional({ description: 'Override commission rate (%). Defaults to the salesperson rate.' })
   @IsOptional() @IsNumber()
+  @Min(0) @Max(100)
   ratePct?: number;
 
   @ApiPropertyOptional({

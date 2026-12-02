@@ -1,4 +1,4 @@
-import { IsDateString, IsEnum, IsNumber, IsOptional, IsString, IsBoolean } from 'class-validator';
+import { IsDateString, IsEnum, IsNumber, IsOptional, IsString, IsBoolean, Max, Min } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import {
   ReturnReason, ReturnResolution, ReturnStatus, ReturnCondition,
@@ -40,10 +40,12 @@ export class UpdateReturnDto {
 
   @ApiPropertyOptional()
   @IsOptional() @IsNumber()
+  @Min(0) @Max(1_000_000_000)
   refundAmount?: number;
 
   @ApiPropertyOptional()
   @IsOptional() @IsNumber()
+  @Min(0) @Max(1_000_000_000)
   restockFee?: number;
 
   @ApiPropertyOptional({ description: 'Driver assigned to collect the return' })
@@ -83,10 +85,12 @@ export class ReturnTransitionDto {
 
   @ApiPropertyOptional()
   @IsOptional() @IsNumber()
+  @Min(0) @Max(1_000_000_000)
   refundAmount?: number;
 
   @ApiPropertyOptional()
   @IsOptional() @IsNumber()
+  @Min(0) @Max(1_000_000_000)
   restockFee?: number;
 
   @ApiPropertyOptional({ enum: ReturnCondition })

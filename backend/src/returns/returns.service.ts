@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, ReturnStatus } from '@prisma/client';
 import { claimTransition } from '../common/state-transition';
+import { Money } from '../common/money.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CreateReturnDto } from './dto/create-return.dto';
@@ -16,6 +17,27 @@ const INCLUDE = {
     },
   },
 } as const;
+
+/**
+ * Non-negative, finite money to 2 decimals - or undefined.
+ *
+ * Clamped because this guards values that come out of the database (a waybill's
+ * codAmount/totalAmount), where a historic bad row could still be negative, and
+ * a refund is a summand of `openRefundExposure`: a negative one hides liability.
+ *
+ * Rounded via `Money.round`, NOT `Math.round`. `Math.round` takes a number of
+ * rands and returns a whole rand, so it turns R1,499.99 into R1,500 and R100.49
+ * into R100 - silently destroying cents on every refund. `Money.round` works in
+ * integer cents and is the platform's one correct implementation. The
+ * `Math.round` calls elsewhere in this file (`refundValue`, `openRefundExposure`)
+ * are display-level roundings of an aggregate and are a separate question.
+ *
+ * Module scope because BOTH `create` and `transition` write caller money; the
+ * original local copy guarded only `create`, leaving the resolve path - the one
+ * that actually completes a refund - unclamped.
+ */
+const nonNegMoney = (v: number | null | undefined): number | undefined =>
+  v == null || !Number.isFinite(v) ? undefined : Money.round(Math.max(0, v));
 
 @Injectable()
 export class ReturnsService {
@@ -250,7 +272,11 @@ export class ReturnsService {
     return this.prisma.withTenant(companyId, async (tx) => {
       let waybillId = dto.waybillId ?? null;
       let trackingNumber = dto.trackingNumber ?? null;
-      let suggestedRefund = dto.refundAmount;
+      // Non-negative on BOTH paths. The DTO bound covers what the caller sends;
+      // the waybill fallback below reads codAmount/totalAmount straight out of
+      // the database, where a historic bad row could still be negative. A refund
+      // is a summand of openRefundExposure, so a negative one hides liability.
+      let suggestedRefund = nonNegMoney(dto.refundAmount);
 
       if (!waybillId && trackingNumber) {
         const wb = await tx.waybill.findFirst({
@@ -259,7 +285,7 @@ export class ReturnsService {
         });
         if (wb) {
           waybillId = wb.id;
-          if (suggestedRefund == null) suggestedRefund = wb.codAmount ?? wb.totalAmount ?? undefined;
+          if (suggestedRefund == null) suggestedRefund = nonNegMoney(wb.codAmount ?? wb.totalAmount);
         }
       } else if (waybillId) {
         const wb = await tx.waybill.findFirst({
@@ -268,7 +294,7 @@ export class ReturnsService {
         });
         if (!wb) throw new BadRequestException('Linked waybill not found for this company');
         trackingNumber = wb.trackingNumber;
-        if (suggestedRefund == null) suggestedRefund = wb.codAmount ?? wb.totalAmount ?? undefined;
+        if (suggestedRefund == null) suggestedRefund = nonNegMoney(wb.codAmount ?? wb.totalAmount);
       }
 
       const rmaNumber = await this.allocateRmaNumber(tx, companyId, new Date());
@@ -391,7 +417,9 @@ export class ReturnsService {
         if (body.condition) data.condition = body.condition;
         if (body.note) data.inspectionNotes = body.note;
         break;
-      case 'resolve':
+      // Braced block: `no-case-declarations` rejects lexical declarations in a
+      // bare case, and the clamp below needs two of them.
+      case 'resolve': {
         allowed = ['INSPECTING', 'RECEIVED'];
         if (!body.resolution || body.resolution === 'PENDING') {
           throw new BadRequestException('A concrete resolution is required to complete a return');
@@ -399,12 +427,18 @@ export class ReturnsService {
         data.status = 'COMPLETED';
         data.resolution = body.resolution;
         data.resolvedAt = new Date();
-        if (body.refundAmount != null) data.refundAmount = body.refundAmount;
-        if (body.restockFee != null) data.restockFee = body.restockFee;
+        // Clamped here for the same reason `create` clamps: a refund is a summand
+        // of openRefundExposure, so a negative one hides liability. The DTO bound
+        // covers what a caller sends; this covers the path as a whole.
+        const refund = nonNegMoney(body.refundAmount);
+        const restock = nonNegMoney(body.restockFee);
+        if (refund != null) data.refundAmount = refund;
+        if (restock != null) data.restockFee = restock;
         if (body.condition) data.condition = body.condition;
         if (body.restocked != null) data.restocked = body.restocked;
         else if (body.resolution === 'RESTOCK') data.restocked = true;
         break;
+      }
       case 'cancel':
         allowed = [
           'REQUESTED', 'APPROVED', 'SCHEDULED', 'IN_TRANSIT', 'RECEIVED', 'INSPECTING',

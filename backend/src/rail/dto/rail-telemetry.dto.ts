@@ -29,7 +29,7 @@ export class CreateTelemetryDeviceDto {
   @IsOptional() @IsNumber()
   speedLimitKph?: number;
 
-  @IsOptional() @IsNumber()
+  @IsOptional() @IsNumber() @Min(0) @Max(100)
   batteryThresholdPct?: number;
 
   @RawString() @IsOptional() @IsString() @MaxLength(2000)
@@ -55,7 +55,7 @@ export class UpdateTelemetryDeviceDto {
   @IsOptional() @IsNumber()
   speedLimitKph?: number;
 
-  @IsOptional() @IsNumber()
+  @IsOptional() @IsNumber() @Min(0) @Max(100)
   batteryThresholdPct?: number;
 
   @RawString() @IsOptional() @IsString() @MaxLength(2000)
@@ -81,7 +81,7 @@ export class TelemetryPointDto {
   @IsOptional() @IsNumber()
   odometerKm?: number;
 
-  @IsOptional() @IsNumber()
+  @IsOptional() @IsNumber() @Min(0) @Max(100)
   batteryPct?: number;
 
   @IsOptional() @IsNumber()

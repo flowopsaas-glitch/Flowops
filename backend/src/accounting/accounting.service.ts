@@ -497,8 +497,14 @@ export class AccountingService {
     if (!sp) throw new NotFoundException('Salesperson not found');
 
     const ratePct = dto.ratePct ?? sp.defaultCommissionPct;
-    if (!ratePct || ratePct <= 0) {
-      throw new BadRequestException('No commission rate set for this salesperson — pass ratePct or set a default');
+    // Ceiling as well as floor, and in the SERVICE rather than only the DTO: the
+    // rate can arrive from the salesperson ROW (defaultCommissionPct), which no
+    // request validated. A historic bad row or a seed would otherwise pay 10x the
+    // invoice with the DTO bounds untouched.
+    if (!Number.isFinite(ratePct) || !ratePct || ratePct <= 0 || ratePct > 100) {
+      throw new BadRequestException(
+        'No commission rate set for this salesperson — pass ratePct or set a default (0-100)',
+      );
     }
 
     const [yy, mm] = dto.periodMonth.split('-').map(Number);

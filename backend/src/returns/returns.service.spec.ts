@@ -559,3 +559,62 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
     expect(prisma.__finished).toEqual([['return.findFirst'], ['return.update']]);
   });
 });
+
+/**
+ * RETURNS — cents must survive the refund path.
+ *
+ * FAILED BEFORE: `nonNeg` (the guard added to stop a negative refund hiding
+ * liability) used `Math.round`, which takes rands and returns a whole rand. A
+ * refund of R1,499.99 was stored as R1,500 and R100.49 as R100 — so the rounding
+ * introduced to make the guard "correct" silently moved money on every refund
+ * that had cents. The platform already has `Money.round`, which works in integer
+ * cents precisely because `Math.round` is wrong for money.
+ *
+ * These assert the STORED value, not the helper, because the helper is not the
+ * contract — the row is.
+ */
+describe('ReturnsService — refunds keep their cents', () => {
+  const resolve = async (refundAmount: any, restockFee?: any) => {
+    const prisma = makePrisma();
+    const row = seed(prisma, { status: 'INSPECTING' });
+    await build(prisma).transition('ret-1', COMPANY, 'resolve', {
+      resolution: 'REFUND',
+      ...(refundAmount === undefined ? {} : { refundAmount }),
+      ...(restockFee === undefined ? {} : { restockFee }),
+    });
+    return row;
+  };
+
+  it('stores R1,499.99 as 1499.99, not 1500', async () => {
+    const row = await resolve(1499.99);
+    expect(row.refundAmount).toBe(1499.99);
+  });
+
+  it('stores R100.49 as 100.49, not 100', async () => {
+    // The obvious "round the refund" bug: 100.49 -> 100 loses 49c to the customer.
+    const row = await resolve(100.49);
+    expect(row.refundAmount).toBe(100.49);
+  });
+
+  it('stores a restocking fee of R50.55 as 50.55', async () => {
+    const row = await resolve(1499, 50.55);
+    expect(row.restockFee).toBe(50.55);
+  });
+
+  it('clamps a negative refund to zero rather than storing it', async () => {
+    // The guard's actual purpose: a negative refund is a summand of
+    // openRefundExposure and would hide liability.
+    const row = await resolve(-100000);
+    expect(row.refundAmount).toBe(0);
+  });
+
+  it('leaves the refund untouched when the caller sends none', async () => {
+    const row = await resolve(undefined);
+    expect(row.refundAmount).toBeUndefined();
+  });
+
+  it('still accepts a whole-rand refund unchanged', async () => {
+    const row = await resolve(250);
+    expect(row.refundAmount).toBe(250);
+  });
+});

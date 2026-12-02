@@ -102,7 +102,7 @@ export class CreateClaimDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
+  @Min(0) @Max(1_000_000_000)
   liabilityCap?: number;
 
   @ApiPropertyOptional({ description: 'When a response is owed by, e.g. the client’s SLA.' })
@@ -131,7 +131,7 @@ export class AssessClaimDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
+  @Min(0) @Max(1_000_000_000)
   liabilityCap?: number;
 }
 

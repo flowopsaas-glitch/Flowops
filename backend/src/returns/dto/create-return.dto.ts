@@ -1,5 +1,5 @@
 import {
-  IsArray, IsEmail, IsEnum, IsNumber, IsOptional, IsString, Min,
+  IsArray, IsEmail, IsEnum, IsNumber, IsOptional, IsString, Max, Min,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -27,6 +27,7 @@ export class ReturnItemDto {
   @ApiPropertyOptional({ example: 1499.99 })
   @IsOptional()
   @IsNumber()
+  @Min(0) @Max(1_000_000_000)
   unitValue?: number;
 
   @ApiPropertyOptional({ enum: ReturnCondition })
@@ -86,11 +87,16 @@ export class CreateReturnDto {
   @ApiPropertyOptional({ example: 1499.99, description: 'Refund owed to the customer' })
   @IsOptional()
   @IsNumber()
+  // Non-negative. `resolve` writes this straight through, and the dashboard's
+  // `openRefundExposure` is a SUM over it — so a negative refund silently
+  // REDUCES reported exposure, hiding money the customer is owed.
+  @Min(0) @Max(1_000_000_000)
   refundAmount?: number;
 
   @ApiPropertyOptional({ example: 50, description: 'Restocking fee withheld' })
   @IsOptional()
   @IsNumber()
+  @Min(0) @Max(1_000_000_000)
   restockFee?: number;
 
   @ApiPropertyOptional({ enum: ReturnStatus, description: 'Defaults to REQUESTED' })

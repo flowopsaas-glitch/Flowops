@@ -125,8 +125,8 @@ export class CreateWaybillDto {
   @IsOptional() @IsString() @MaxLength(200) dimensions?: string;
   @IsOptional() @IsString() @MaxLength(2000) description?: string;
 
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) totalAmount?: number;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) codAmount?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(1_000_000_000) totalAmount?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(1_000_000_000) codAmount?: number;
 
   @IsOptional() @IsIn([...WAYBILL_CREATE_STATUSES]) status?: string;
 
@@ -172,8 +172,8 @@ export class UpdateWaybillDto {
   @IsOptional() @IsString() @MaxLength(200) dimensions?: string;
   @IsOptional() @IsString() @MaxLength(2000) description?: string;
 
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) totalAmount?: number;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) codAmount?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(1_000_000_000) totalAmount?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(1_000_000_000) codAmount?: number;
 
   @IsOptional() @IsString() @MaxLength(40) riskLevel?: string;
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(100) riskScore?: number;
@@ -241,7 +241,7 @@ export class CommitInboxDto {
   @IsOptional() @Type(() => Number) @IsNumber() @Min(0) weight?: number;
   @IsOptional() @IsString() @MaxLength(200) dimensions?: string;
   @IsOptional() @IsString() @MaxLength(2000) description?: string;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) totalAmount?: number;
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) codAmount?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(1_000_000_000) totalAmount?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) @Max(1_000_000_000) codAmount?: number;
   @IsOptional() @IsIn([...WAYBILL_CREATE_STATUSES]) status?: string;
 }

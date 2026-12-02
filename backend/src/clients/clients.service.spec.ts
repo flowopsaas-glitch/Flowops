@@ -180,12 +180,16 @@ describe('ClientsService — what an update is allowed to write', () => {
 
     await h.svc.update('cli-1', COMPANY, {
       contractStart: '2026-01-01T00:00:00.000Z',
-      contractEnd: '2027-01-01T00:00:00.000Z',
+      // 2099, not 2027: this asserts PARSING, not expiry, so the date only has to
+      // stay in the future. A near-future literal here starts failing the moment
+      // the calendar catches up — the same way nextServiceDate: 2026-12-01 did in
+      // driver-compliance (see audit-trail.service.spec.ts, which hit this first).
+      contractEnd: '2099-01-01T00:00:00.000Z',
     } as any);
 
     expect(h.prisma.__clients[0].contractStart).toBeInstanceOf(Date);
     expect(h.prisma.__clients[0].contractEnd).toBeInstanceOf(Date);
-    expect(h.prisma.__clients[0].contractEnd.getUTCFullYear()).toEqual(2027);
+    expect(h.prisma.__clients[0].contractEnd.getUTCFullYear()).toEqual(2099);
   });
 
   it('cannot update another tenant’s client', async () => {

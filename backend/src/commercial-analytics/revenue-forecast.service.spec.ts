@@ -252,7 +252,9 @@ describe('RevenueForecastService', () => {
 
     it('excludes accepted quotes that have expired', async () => {
       const { service } = makeHarness(series('2026-05', [100, 200, 300]), [
-        { price: 99999, accepted: true, expiresAt: new Date('2026-01-01T00:00:00Z') },
+        // 2020 is unambiguously the past; 2026-01-01 became the past mid-2026 and the
+        // assertion below silently depended on the run date.
+        { price: 99999, accepted: true, expiresAt: new Date('2020-01-01T00:00:00Z') },
       ]);
       const result = await service.generate('company-1', '2026-05');
       expect(result.pipeline.value).toBe(0);
@@ -260,7 +262,9 @@ describe('RevenueForecastService', () => {
 
     it('includes accepted quotes that expire in the future', async () => {
       const { service } = makeHarness(series('2026-05', [100, 200, 300]), [
-        { price: 7000, accepted: true, expiresAt: new Date('2026-12-01T00:00:00Z') },
+        // 2099 is unambiguously the future. This was 2026-12-01, which the suite would
+        // have started failing on the next day — the filter is `expiresAt > now`.
+        { price: 7000, accepted: true, expiresAt: new Date('2099-01-01T00:00:00Z') },
       ]);
       const result = await service.generate('company-1', '2026-05');
       expect(result.pipeline.value).toBe(7000);

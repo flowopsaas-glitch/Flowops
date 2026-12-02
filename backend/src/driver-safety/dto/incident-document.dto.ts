@@ -54,9 +54,9 @@ export class CreateTripDocumentDto {
 
   @IsOptional() @IsEnum(ORIGIN_STATUSES as unknown as string[]) originStatus?: string;
 
-  @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) dutyEstimated?: number;
+  @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(1_000_000_000) dutyEstimated?: number;
 
-  @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) dutyActual?: number;
+  @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(1_000_000_000) dutyActual?: number;
 
   @IsOptional() @IsString() @MaxLength(120) declarationRef?: string;
 }

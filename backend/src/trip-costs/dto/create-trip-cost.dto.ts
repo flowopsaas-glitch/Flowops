@@ -1,6 +1,6 @@
 import { TripCostType } from '@prisma/client';
 import {
-  IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, MaxLength, Min,
+  IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min,
 } from 'class-validator';
 
 /**
@@ -14,6 +14,7 @@ export class CreateTripCostDto {
 
   @IsNumber()
   @Min(0.01)
+  @Max(1_000_000_000)
   amount: number;
 
   @IsString()
