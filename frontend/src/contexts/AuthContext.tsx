@@ -12,8 +12,10 @@ import api, {
   setLoginMode,
   setRefreshToken,
   setToken,
+  scheduleProactiveRefresh,
 } from "../api/client";
 import { getRefreshToken } from "../lib/session";
+import { isFatalAuthFailure } from "../lib/tokenLifecycle";
 
 /** Login modes the backend distinguishes between. */
 export type LoginMode = "tenant" | "owner";
@@ -128,9 +130,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .then((res) => {
         setUser(res.data);
       })
-      .catch(() => {
-        clearClientSession();
-        setUser(null);
+      .catch((err) => {
+        // Only a rejected credential ends the session. The old handler cleared
+        // on ANY failure, so a flaky connection at boot logged the user out and
+        // made them sign in again. The api client already retries transient
+        // failures; anything that reaches here and is not a 401/403 should
+        // leave the stored session intact and let a later request decide.
+        if (isFatalAuthFailure(err)) {
+          clearClientSession();
+          setUser(null);
+        }
       })
       .finally(() => {
         setBooting(false);
@@ -138,6 +147,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // A reload restores the token from storage but arms no timer, so the first
+    // expiry would fall back to the reactive path. Re-arm on hydration.
+    scheduleProactiveRefresh();
     void refreshMe();
   }, [refreshMe]);
 
@@ -157,6 +169,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setToken(token);
     setRefreshToken(data.refresh_token ?? data.refreshToken ?? null);
     setLoginMode(mode);
+    // Arm proactive refresh now that a token exists. Without this the app
+    // relies entirely on the 401 path, which at a 15-minute lifetime means a
+    // doomed request every quarter hour instead of a quiet refresh.
+    scheduleProactiveRefresh(token);
 
     // The backend sometimes returns `{ user }`, sometimes the user fields are
     // flattened on the response root. Accept both.

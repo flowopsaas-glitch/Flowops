@@ -22,6 +22,7 @@ import { LoginDto } from './dto/login.dto';
 import { RegisterDto } from './dto/register.dto';
 import { RefreshDto } from './dto/refresh.dto';
 import { JwtPayload, OwnerJwtPayload } from './types/jwt-payload';
+import { resolveAccessTokenTtl } from './access-token-ttl';
 
 /**
  * MILITARY-GRADE: bcrypt cost factor 14.
@@ -55,6 +56,25 @@ type LoginCtx = { ip?: string; userAgent?: string };
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
+
+  /**
+   * Resolved once and reused. `JWT_EXPIRES_IN` is read at most once per
+   * instance, so a malformed value produces ONE warning in the log rather than
+   * one per login — a warning repeated thousands of times is indistinguishable
+   * from noise.
+   */
+  private cachedAccessTtl: ReturnType<typeof resolveAccessTokenTtl> | null = null;
+
+  /** The access-token lifetime. Single source of truth; see access-token-ttl.ts. */
+  private accessTokenTtl(): ReturnType<typeof resolveAccessTokenTtl> {
+    if (this.cachedAccessTtl === null) {
+      this.cachedAccessTtl = resolveAccessTokenTtl(
+        this.config.get<string>('JWT_EXPIRES_IN'),
+        (message) => this.logger.warn(message),
+      );
+    }
+    return this.cachedAccessTtl;
+  }
 
   constructor(
     private prisma: PrismaService,
@@ -525,7 +545,7 @@ export class AuthService {
 
     const accessToken = this.jwt.sign(payload, {
       secret: this.config.get('JWT_SECRET'),
-      expiresIn: this.config.get('JWT_EXPIRES_IN', '4h') as '4h',
+      expiresIn: this.accessTokenTtl(),
     });
 
     const refreshToken = await this.issueOwnerRefreshToken(owner.id);
@@ -559,7 +579,7 @@ export class AuthService {
 
     const accessToken = this.jwt.sign(payload, {
       secret: this.config.get('JWT_SECRET'),
-      expiresIn: this.config.get('JWT_EXPIRES_IN', '4h') as '4h',
+      expiresIn: this.accessTokenTtl(),
     });
 
     const refreshToken = await this.issueOwnerRefreshToken(stored.owner.id);
@@ -812,7 +832,7 @@ export class AuthService {
 
     const accessToken = this.jwt.sign(payload, {
       secret: this.config.get('JWT_SECRET'),
-      expiresIn: this.config.get('JWT_EXPIRES_IN', '4h') as '4h',
+      expiresIn: this.accessTokenTtl(),
     });
 
     const refreshToken = uuid();

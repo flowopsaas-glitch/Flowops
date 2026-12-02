@@ -1,0 +1,114 @@
+import { JwtService } from '@nestjs/jwt';
+import { ConfigService } from '@nestjs/config';
+import * as bcrypt from 'bcryptjs';
+import { AuthService } from './auth.service';
+
+/**
+ * Proof that the lifetime reaches the SIGNED TOKEN, not just the resolver.
+ *
+ * The unit tests in access-token-ttl.spec.ts prove the arithmetic. They cannot
+ * prove the wiring — and the bug this guards against is a wiring bug: the value
+ * was a literal `'4h'` at three call sites, so "the resolver returns 15m" and
+ * "the token expires in 15 minutes" were independent facts that could silently
+ * disagree.
+ *
+ * This decodes a token the service actually signs.
+ */
+function buildService(jwtExpiresIn: string | undefined) {
+  const platform = {
+    refreshToken: {
+      create: jest.fn().mockResolvedValue({}),
+      deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
+    $transaction: jest.fn(async (cb: (tx: any) => unknown) => cb(platform)),
+    user: { update: jest.fn().mockResolvedValue({}) },
+  };
+  const prisma = {
+    user: { update: jest.fn().mockResolvedValue({}) },
+    refreshToken: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    withTenant: jest.fn(async (_c: string, fn: (tx: any) => unknown) => fn(prisma)),
+    $transaction: jest.fn(async (cb: (tx: any) => unknown) => cb(prisma)),
+  };
+  const config = {
+    get: jest.fn((key: string) => {
+      if (key === 'JWT_SECRET') return 'test-secret-for-signing-only';
+      if (key === 'JWT_EXPIRES_IN') return jwtExpiresIn;
+      return undefined;
+    }),
+  } as unknown as ConfigService;
+
+  const jwt = new JwtService({ secret: 'test-secret-for-signing-only' });
+  const email = { sendPasswordResetEmail: jest.fn(), sendVerificationEmail: jest.fn() };
+  const service = new AuthService(
+    prisma as any,
+    jwt,
+    config,
+    email as any,
+    {} as any,
+    platform as any,
+  );
+  return { service, jwt };
+}
+
+/** `exp - iat` from a signed token, in seconds. */
+function lifetimeSeconds(jwt: JwtService, token: string): number {
+  const decoded = jwt.decode(token) as { exp: number; iat: number } | null;
+  expect(decoded).not.toBeNull();
+  return decoded!.exp - decoded!.iat;
+}
+
+const USER = {
+  id: 'u-1',
+  email: 'ops@example.co.za',
+  companyId: 'co-1',
+  role: 'ADMIN',
+  isActive: true,
+  emailVerified: true,
+  company: { id: 'co-1', isActive: true, name: 'Vervoer' },
+};
+
+describe('access token lifetime reaches the signed token', () => {
+  it('signs a 15-minute token when JWT_EXPIRES_IN is unset', async () => {
+    const { service, jwt } = buildService(undefined);
+    const tokens = await (service as any).issueTokenPair(USER, 'sid-1');
+    expect(lifetimeSeconds(jwt, tokens.accessToken)).toBe(15 * 60);
+  });
+
+  it('honours JWT_EXPIRES_IN when a deployment sets one', async () => {
+    const { service, jwt } = buildService('30m');
+    const tokens = await (service as any).issueTokenPair(USER, 'sid-1');
+    expect(lifetimeSeconds(jwt, tokens.accessToken)).toBe(30 * 60);
+  });
+
+  it('falls back to 15 minutes rather than failing when the value is nonsense', async () => {
+    // The failure mode this prevents: an operator typos JWT_EXPIRES_IN and
+    // authentication stops working entirely, at login, in production.
+    const { service, jwt } = buildService('15minutes');
+    const tokens = await (service as any).issueTokenPair(USER, 'sid-1');
+    expect(lifetimeSeconds(jwt, tokens.accessToken)).toBe(15 * 60);
+  });
+
+  it('applies the same lifetime on the owner login path', async () => {
+    // The three original call sites signed tenant, owner-login and owner-refresh
+    // tokens. They were separate literals; this asserts they cannot drift.
+    const { service, jwt } = buildService(undefined);
+    const platform = (service as any).platformPrisma;
+    // A real hash at the minimum cost: the point is to get past the credential
+    // check honestly rather than to stub it away, so the test exercises the same
+    // code path a login does.
+    const passwordHash = await bcrypt.hash('correct horse', 4);
+    platform.ownerUser = {
+      findUnique: jest
+        .fn()
+        .mockResolvedValue({ id: 'o-1', email: 'owner@example.co.za', passwordHash }),
+    };
+    platform.refreshToken.create = jest.fn().mockResolvedValue({});
+    platform.ownerRefreshToken = { create: jest.fn().mockResolvedValue({}) };
+
+    const tokens = await (service as any).ownerLogin({
+      email: 'owner@example.co.za',
+      password: 'correct horse',
+    });
+    expect(lifetimeSeconds(jwt, tokens.access_token)).toBe(15 * 60);
+  });
+});

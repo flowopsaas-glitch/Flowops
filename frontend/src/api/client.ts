@@ -18,6 +18,7 @@ import {
 // source of truth (27 modules already import it). Split-brain resolution
 // (this file vs lib/env) meant the same app could hit two different hosts.
 import { FLOWOPS_API_URL as API_BASE } from '../lib/env';
+import { isFatalAuthFailure, refreshDelayMs } from '../lib/tokenLifecycle';
 
 // ── Token storage (delegates to lib/session.ts; aliases preserved for callers) ─
 export const getToken = (): string | null => getAccessToken();
@@ -46,6 +47,83 @@ export const clearClientSession = clearAuth;
 export const isOwnerMode = (): boolean => sessionIsOwnerMode();
 export const isTenantMode = (): boolean => sessionIsTenantMode();
 export const isDriverMode = (): boolean => sessionIsDriverMode();
+
+// ── Proactive refresh ─────────────────────────────────────────────────────
+//
+// WHY: the 401-then-replay path below works well when an access token lives for
+// four hours. P0 #13 shortens it to fifteen minutes, at which point reactive
+// refresh means a doomed request, an extra round trip and a visible stall every
+// quarter hour for every active user. Refreshing shortly BEFORE expiry means the
+// 401 path becomes the rare fallback it was designed to be rather than the
+// primary mechanism.
+//
+// The scheduler is a single timer keyed to the current token, re-armed whenever
+// a new token is installed. It never runs in driver mode (the driver bundle has
+// its own refresh flow) and never schedules from a token it cannot read — in
+// that case the reactive path still covers us.
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelProactiveRefresh(): void {
+  if (refreshTimer !== null) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+}
+
+/**
+ * Arm (or re-arm) the proactive refresh for the token now in memory.
+ *
+ * Called on login, on every successful refresh, and after hydration. Safe to
+ * call repeatedly: it always clears the previous timer first, so a rotation
+ * cannot leave two timers racing to refresh with the same soon-to-be-consumed
+ * token — which would look like refresh-token theft to the rotation logic and
+ * kill the session.
+ */
+export function scheduleProactiveRefresh(
+  token: string | null = getToken(),
+  nowMs: number = Date.now(),
+): void {
+  cancelProactiveRefresh();
+  if (!token) return;
+  if (sessionIsDriverMode()) return;
+
+  const delay = refreshDelayMs(token, nowMs);
+  if (delay === null) return; // unreadable/implausible expiry: rely on 401s
+
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    void performProactiveRefresh();
+  }, delay);
+  // Do not hold a Node process open for a browser timer during tests/SSR.
+  (refreshTimer as { unref?: () => void }).unref?.();
+}
+
+/** Test seam: is a refresh armed, and for when. */
+export function __proactiveRefreshState(): { armed: boolean } {
+  return { armed: refreshTimer !== null };
+}
+
+export function __cancelProactiveRefreshForTests(): void {
+  cancelProactiveRefresh();
+}
+
+/**
+ * Refresh ahead of expiry. Shares the in-flight guard with the 401 path so a
+ * proactive refresh and a 401 replay can never run simultaneously.
+ */
+async function performProactiveRefresh(): Promise<void> {
+  if (isRefreshing) return;
+  const storedRefresh = sessionGetRefreshToken();
+  if (!storedRefresh) return;
+  try {
+    await refreshSessionTokens(storedRefresh);
+  } catch {
+    // Deliberately swallowed. Proactive refresh is an optimisation; if it fails
+    // the token is still valid for at least the skew window, and the reactive
+    // 401 path will handle the real expiry with proper user-visible handling.
+    // Ending the session here would log people out for a wifi hiccup.
+  }
+}
 
 // ── Error class (matches old api/axios.ts signature) ──────────
 export class ApiError extends Error {
@@ -109,6 +187,37 @@ const flushRefreshQueue = (token: string | null, err?: unknown): void => {
     else sub.onError(err);
   }
 };
+
+// ── Shared refresh routine ────────────────────────────────────────────────
+//
+// One implementation, used by the 401 replay path AND the proactive scheduler.
+// Two copies would eventually disagree — most likely on whether to persist the
+// rotated refresh token, and half-persisting a rotated pair is an unrecoverable
+// session.
+//
+// Persists BOTH tokens before returning, then re-arms the scheduler from the
+// new token. Returns the new access token so the caller can replay its request.
+async function refreshSessionTokens(storedRefresh: string): Promise<string> {
+  const refreshPath = sessionIsOwnerMode() ? '/auth/owner-refresh' : '/auth/refresh';
+  const resp = await axios.post(
+    `${API_BASE}${refreshPath}`,
+    { refreshToken: storedRefresh },
+    { withCredentials: true, timeout: REQUEST_TIMEOUT_MS },
+  );
+  // Unwrap the TransformInterceptor envelope: { data: { access_token, refresh_token }, ... }
+  const body = resp.data?.data ?? resp.data ?? {};
+  const newAccess = body.access_token ?? body.accessToken;
+  const newRefresh = body.refresh_token ?? body.refreshToken;
+  if (!newAccess) throw new Error('No access token in refresh response');
+  // Refresh token first: if the new access token were persisted and the page
+  // reloaded before the refresh token landed, the stored pair would be
+  // inconsistent and the next refresh would present a consumed token.
+  if (newRefresh) sessionSetRefreshToken(newRefresh);
+  setMemoryToken(newAccess);
+  setToken(newAccess);
+  scheduleProactiveRefresh(newAccess);
+  return newAccess as string;
+}
 
 // ── Axios instance ────────────────────────────────────────
 const api = axios.create({
@@ -183,28 +292,21 @@ api.interceptors.response.use(
         });
       }
       isRefreshing = true;
-      const refreshPath = sessionIsOwnerMode() ? '/auth/owner-refresh' : '/auth/refresh';
       try {
-        const resp = await axios.post(
-          `${API_BASE}${refreshPath}`,
-          { refreshToken: storedRefresh },
-          { withCredentials: true, timeout: REQUEST_TIMEOUT_MS },
-        );
-        // Unwrap the TransformInterceptor envelope: { data: { access_token, refresh_token }, ... }
-        const body = resp.data?.data ?? resp.data ?? {};
-        const newAccess = body.access_token ?? body.accessToken;
-        const newRefresh = body.refresh_token ?? body.refreshToken;
-        if (!newAccess) throw new Error('No access token in refresh response');
-        if (newRefresh) sessionSetRefreshToken(newRefresh);
-        setMemoryToken(newAccess);
-        setToken(newAccess);
+        const newAccess = await refreshSessionTokens(storedRefresh);
         flushRefreshQueue(newAccess);
         originalRequest.headers = originalRequest.headers || {};
         originalRequest.headers.Authorization = `Bearer ${newAccess}`;
         return api(originalRequest);
-      } catch {
+      } catch (refreshError) {
         flushRefreshQueue(null, new ApiError('Session expired. Please log in again.', 401));
-        clearAuth();
+        // Only end the session when the server actually rejected the credential.
+        // The old code cleared unconditionally, so a dropped signal on a moving
+        // truck logged the driver out and demanded a password again. A token
+        // that is merely unverified on a bad connection is not a revoked token.
+        if (isFatalAuthFailure(refreshError)) {
+          clearAuth();
+        }
         return Promise.reject(new ApiError('Session expired. Please log in again.', 401));
       }
     }
