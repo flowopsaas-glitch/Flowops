@@ -20,8 +20,14 @@ function makeHarness(overrides: { drivers?: Row[]; companyId?: string } = {}) {
   const drivers = overrides.drivers ?? [
     {
       id: 'drv-1', name: 'Sipho', companyId: 'co-1', isActive: true, status: 'AVAILABLE',
-      licenseExpiry: new Date('2027-01-01'), insuranceExpiry: new Date('2027-01-01'),
-      backgroundCheckExpiry: new Date('2027-01-01'), nextServiceDate: new Date('2026-12-01'),
+      // Dates in the FUTURE, not "in the future as of whenever this was written".
+      // FAILED BEFORE: nextServiceDate was 2026-12-01, which was in the future for
+      // every run up to 30 November 2026 and overdue from 1 December — so the
+      // "compliant driver" fixture started blocking itself and four assertions
+      // failed, with no code change involved. A fixture that asserts compliance
+      // must be date-proof, or it turns into a calendar bomb.
+      licenseExpiry: new Date('2099-01-01'), insuranceExpiry: new Date('2099-01-01'),
+      backgroundCheckExpiry: new Date('2099-01-01'), nextServiceDate: new Date('2099-01-01'),
       currentKm: 100_000, nextServiceKm: 130_000, complianceHold: false, complianceHoldReason: null,
     },
     {
@@ -222,9 +228,9 @@ describe('DriverComplianceService.fleetReport', () => {
 
   it('says the fleet is ready for document enforcement only when every driver is documented', async () => {
     const { svc, drivers } = makeHarness();
-    drivers[1].licenseExpiry = new Date('2027-01-01');
-    drivers[1].insuranceExpiry = new Date('2027-01-01');
-    drivers[1].backgroundCheckExpiry = new Date('2027-01-01');
+    drivers[1].licenseExpiry = new Date('2099-01-01');
+    drivers[1].insuranceExpiry = new Date('2099-01-01');
+    drivers[1].backgroundCheckExpiry = new Date('2099-01-01');
     const report = await svc.fleetReport('co-1');
     expect(report.readyToRequireDocuments).toBe(true);
   });

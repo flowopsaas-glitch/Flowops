@@ -113,9 +113,29 @@ function makeHarness() {
 const seedDriver = (h: any, vehicleType: string, over: any = {}) =>
   h.prisma.__drivers.push({ id: `d-${h.prisma.__drivers.length + 1}`, companyId: COMPANY, vehicleType, isActive: true, ...over });
 
-const seedDelivered = (h: any, n: number, companyId = COMPANY) => {
+/**
+ * Deliveries must land INSIDE the period the test queries.
+ *
+ * FAILED BEFORE: this seeded `updatedAt: new Date()` — i.e. whenever the suite
+ * happened to run — while every assertion queried the hardcoded period
+ * '2026-11'. The service filters `updatedAt: { gte: start, lt: end }` for that
+ * period, so from 1 December 2026 onward the seeded rows fell outside the
+ * window, every count came back 0, and six assertions failed. The suite was
+ * green only because it had never been run in a month other than the one
+ * hardcoded in the test.
+ *
+ * Seeding from the period under test makes the data and the query agree by
+ * construction, so the clock cannot move them apart again.
+ */
+const PERIOD = '2026-11';
+const seedDelivered = (h: any, n: number, companyId = COMPANY, period = PERIOD) => {
+  const { y, m } = { y: Number(period.slice(0, 4)), m: Number(period.slice(5, 7)) };
+  // Mid-period, deliberately not the 1st or the last day: those are exactly the
+  // boundaries a broken range filter would get wrong, and a test that seeds on
+  // the edge cannot tell a good filter from an off-by-one.
+  const updatedAt = new Date(y, m - 1, 15, 12, 0, 0);
   for (let i = 0; i < n; i++) {
-    h.prisma.__waybills.push({ companyId, status: 'DELIVERED', updatedAt: new Date() });
+    h.prisma.__waybills.push({ companyId, status: 'DELIVERED', updatedAt });
   }
 };
 
@@ -128,7 +148,7 @@ describe('EsgService — the emission factor actually used', () => {
     seedDriver(h, 'Truck');
     seedDelivered(h, 10);
 
-    const out: any = await h.svc.computeForCompany(COMPANY, '2026-11');
+    const out: any = await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(out.co2PerKm).toBeCloseTo(0.29, 10);
     expect(out.totalCo2Kg).toBeCloseTo(10 * 15 * 0.29, 6);
@@ -139,7 +159,7 @@ describe('EsgService — the emission factor actually used', () => {
     seedDriver(h, 'Van');
     seedDelivered(h, 10);
 
-    const out: any = await h.svc.computeForCompany(COMPANY, '2026-11');
+    const out: any = await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(out.co2PerKm).toBeCloseTo(0.21, 10);
   });
@@ -150,7 +170,7 @@ describe('EsgService — the emission factor actually used', () => {
     seedDriver(h, 'Van');
     seedDelivered(h, 10);
 
-    const out: any = await h.svc.computeForCompany(COMPANY, '2026-11');
+    const out: any = await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(out.co2PerKm).toBeCloseTo((0.29 + 0.21) / 2, 10);
   });
@@ -162,7 +182,7 @@ describe('EsgService — the emission factor actually used', () => {
     seedDriver(h, 'Truck');
     seedDelivered(h, 1);
 
-    const out: any = await h.svc.computeForCompany(COMPANY, '2026-11');
+    const out: any = await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(out.dieselVehicles).toEqual(1);
   });
@@ -177,7 +197,7 @@ describe('EsgService — the zero fallback', () => {
     seedDriver(h, 'Electric');
     seedDelivered(h, 10);
 
-    const out: any = await h.svc.computeForCompany(COMPANY, '2026-11');
+    const out: any = await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(out.co2PerKm).toEqual(0);
     expect(out.totalCo2Kg).toEqual(0);
@@ -187,7 +207,7 @@ describe('EsgService — the zero fallback', () => {
     const h = makeHarness();
     seedDelivered(h, 10);
 
-    const out: any = await h.svc.computeForCompany(COMPANY, '2026-11');
+    const out: any = await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(out.co2PerKm).toEqual(0.18);
   });
@@ -199,7 +219,7 @@ describe('EsgService — tenant scoping', () => {
     seedDelivered(h, 3, COMPANY);
     seedDelivered(h, 50, VICTIM);
 
-    const out: any = await h.svc.computeForCompany(COMPANY, '2026-11');
+    const out: any = await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(out.totalDeliveries).toEqual(3);
   });
@@ -210,7 +230,7 @@ describe('EsgService — tenant scoping', () => {
     seedDriver(h, 'Truck', { companyId: VICTIM });
     seedDelivered(h, 10);
 
-    const out: any = await h.svc.computeForCompany(COMPANY, '2026-11');
+    const out: any = await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(out.co2PerKm).toBeCloseTo(0.21, 10);
   });
@@ -220,7 +240,7 @@ describe('EsgService — tenant scoping', () => {
     h.prisma.__reports.push({ companyId: COMPANY, period: '2026-10', totalCo2Kg: 100 });
     h.prisma.__reports.push({ companyId: VICTIM, period: '2026-10', totalCo2Kg: 1 });
 
-    const out: any = await h.svc.computeForCompany(COMPANY, '2026-11');
+    const out: any = await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(out.prevPeriodCo2Kg).toEqual(100);
   });
@@ -230,10 +250,10 @@ describe('EsgService — tenant scoping', () => {
     seedDriver(h, 'Van');
     seedDelivered(h, 2);
 
-    const out: any = await h.svc.getReport(COMPANY, '2026-11');
+    const out: any = await h.svc.getReport(COMPANY, PERIOD);
 
     expect(out).toBeTruthy();
-    expect(out.period).toEqual('2026-11');
+    expect(out.period).toEqual(PERIOD);
   });
 });
 
@@ -278,7 +298,7 @@ describe('EsgService — tenant-context isolation', () => {
     seedDriver(h, 'Van');
     seedDelivered(h, 2);
 
-    await h.svc.computeForCompany(COMPANY, '2026-11');
+    await h.svc.computeForCompany(COMPANY, PERIOD);
 
     expect(h.prisma.__opened).toEqual([COMPANY]);
     expect(h.prisma.__txLog).toEqual([
@@ -292,7 +312,7 @@ describe('EsgService — tenant-context isolation', () => {
     seedDriver(h, 'Van');
     seedDelivered(h, 2);
 
-    await h.prisma.withTenant(COMPANY, (tx: any) => h.svc.computeForCompany(COMPANY, '2026-11', tx));
+    await h.prisma.withTenant(COMPANY, (tx: any) => h.svc.computeForCompany(COMPANY, PERIOD, tx));
 
     expect(h.prisma.__opened).toEqual([COMPANY]);
     expect(h.prisma.__txLog).toHaveLength(1);
@@ -301,9 +321,9 @@ describe('EsgService — tenant-context isolation', () => {
 
   it('getReport reads cached reports inside ONE tenant context', async () => {
     const h = makeHarness();
-    h.prisma.__reports.push({ companyId: COMPANY, period: '2026-11', totalCo2Kg: 42 });
+    h.prisma.__reports.push({ companyId: COMPANY, period: PERIOD, totalCo2Kg: 42 });
 
-    const out: any = await h.svc.getReport(COMPANY, '2026-11');
+    const out: any = await h.svc.getReport(COMPANY, PERIOD);
 
     expect(out.totalCo2Kg).toBe(42);
     expect(h.prisma.__opened).toEqual([COMPANY]);
@@ -316,7 +336,7 @@ describe('EsgService — tenant-context isolation', () => {
     seedDriver(h, 'Van');
     seedDelivered(h, 2);
 
-    await h.svc.getReport(COMPANY, '2026-11');
+    await h.svc.getReport(COMPANY, PERIOD);
 
     expect(h.prisma.__opened).toEqual([COMPANY]);
     expect(h.prisma.__txLog).toEqual([
