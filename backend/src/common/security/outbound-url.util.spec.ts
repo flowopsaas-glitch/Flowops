@@ -563,17 +563,19 @@ describe('dispatcher lookup', () => {
     // Bounded twice over (timeout + resolver) makes a double callback easy, and
     // undici treats one as a protocol error on an unrelated request.
     nextAnswer = { kind: 'hang' };
-    const lookup = lookupWith({ dnsTimeoutMs: 20 });
+    const lookup = lookupWith({ dnsTimeoutMs: 40 });
     let calls = 0;
     await new Promise<void>((resolve) => {
       lookup('hooks.example.co.za', {}, () => {
         calls += 1;
-        setTimeout(resolve, 60);
+        // Wait well past the window in which a duplicate could arrive.
+        setTimeout(resolve, 250);
       });
     });
-    // The resolver answers late; a second callback must not fire.
+    // The resolver answers now — long after the timeout already fired. A second
+    // callback here is the failure undici reports as an unrelated protocol error.
     for (const answer of pendingLookups) answer();
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 60));
     expect(calls).toBe(1);
   });
 });
