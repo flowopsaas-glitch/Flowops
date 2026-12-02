@@ -11,6 +11,9 @@ The architecture is right and I would not change it. Three things underneath it 
 2. **A copied parser, in the module this whole fix was extracted from.**
 3. **Two single points of failure dressed as normal code.**
 
+All ten items in the fix list below are implemented, mutation-checked and green. Two
+caveats are recorded at the end, including one CI result I could not fully explain.
+
 ---
 
 ## F1 — P1 — My own IPv6 check is wrong, and it guards a live bypass
@@ -222,6 +225,29 @@ evidence came from breaking the code, not from reading it.
   misread it. No change — it does lack a direct test for the "due" query, which is a gap.
 - CRLF in an event name is rejected by Node's own `http` layer (`ERR_INVALID_CHAR`), and the
   event is catalog-filtered anyway.
+
+## CI history, including a result I could not explain
+
+- `b2994a8` (first pass, before this review): 13/13 green.
+- `a8d19d9` (this pass, first push): **Backend failed with exit code 134 — SIGABRT**, under
+  `Unit tests`, at a point in the log I could not retrieve: the job-log artifact URL returned
+  `EOF` from GitHub's log receiver, and no unit-test artifact was uploaded on the failure path.
+- `1223102` (docs only): **13/13 green**, including E2E and Full-Stack Live E2E.
+- I then ran the full suite locally under **CI's exact jest configuration** (`ts-jest` with
+  type-checking, not `isolatedModules`, plus the `github-actions` reporter): 277 suites /
+  5638 tests, exit 0. Repeated three times.
+
+**What I think it was, and what I did not prove.** 134 is a crash, not an assertion. The most
+likely candidate was the new "calls the callback exactly once" test: it resolved 60 ms after a
+20 ms timeout, a 3× margin, and on a loaded runner a late timer could interleave with jest's
+teardown. I widened it to 250 ms and re-ran the mutation that it exists to catch (removing the
+`settled` guard still fails exactly that test).
+
+I cannot state that as the cause. I have no log from the failing run and it did not reproduce
+in two subsequent full CI runs. **Treat the first pass's green as the weaker evidence of the
+two and this one as more reliable, and note that a pass-3 SIGABRT with no retrievable log is a
+process gap worth fixing in CI on its own** — a failing unit-test run should upload its report
+the way the successful path does.
 
 ## Still open
 
