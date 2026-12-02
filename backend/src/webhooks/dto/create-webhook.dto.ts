@@ -1,4 +1,11 @@
-import { ArrayMaxSize, IsArray, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import {
+  ArrayMaxSize,
+  ArrayNotEmpty,
+  IsArray,
+  IsString,
+  MaxLength,
+  MinLength,
+} from 'class-validator';
 
 /**
  * Request body for registering a webhook endpoint.
@@ -31,16 +38,25 @@ export class CreateWebhookDto {
   url!: string;
 
   /**
-   * Event names to subscribe to. Unknown names are filtered against the event
-   * catalog in the service rather than rejected here, so adding an event to the
-   * catalog does not require a DTO change. The cap is a denial-of-service bound:
-   * with no limit, a tenant could subscribe to thousands of names and multiply
-   * every delivery.
+   * Event names to subscribe to.
+   *
+   * Required, and required on purpose. This used to be `@IsOptional()` and the
+   * service quietly substituted `['waybill.status_changed']` when the array came
+   * through empty — so a client that sent `events: []`, or mistyped the field
+   * name (which `whitelist: true` strips), silently got a working endpoint
+   * subscribed to one event it never asked for. The endpoint returns 201, the
+   * Integrations page shows it as configured, and it never receives the events
+   * the integrator is waiting for. That is worse than an error, because there is
+   * nothing to notice.
+   *
+   * Unknown names are still filtered against the catalog in the service rather
+   * than rejected here, so adding an event does not require a DTO change. The cap
+   * is a denial-of-service bound: unsubscribed-tenants-multiplying-deliveries.
    */
-  @IsOptional()
   @IsArray()
+  @ArrayNotEmpty()
   @ArrayMaxSize(50)
   @IsString({ each: true })
   @MaxLength(100, { each: true })
-  events?: string[];
+  events!: string[];
 }

@@ -98,6 +98,7 @@ export default function Integrations() {
   const [hookUrl, setHookUrl]     = useState("");
   const [selectedEvents, setSelectedEvents] = useState<string[]>(() => EVENT_GROUPS.flatMap((g) => g.events));
   const [newSecret, setNewSecret] = useState<string | null>(null);
+  const [hookError, setHookError] = useState<string | null>(null);
   const [copied, setCopied]       = useState<string | null>(null);
   const [busy, setBusy]           = useState(false);
   const [loadingLog, setLoadingLog] = useState(false);
@@ -144,14 +145,30 @@ export default function Integrations() {
 
   const createHook = async () => {
     if (!hookUrl.trim()) return;
-    const events = selectedEvents.length ? selectedEvents : EVENT_OPTIONS;
+    // Previously an empty selection silently fell back to the whole catalogue,
+    // and the backend had a further fallback to one event. Both are gone: the
+    // server rejects an empty subscription, so the UI has to stop and say so
+    // rather than create an endpoint that receives something nobody chose.
+    if (selectedEvents.length === 0) {
+      setHookError("Choose at least one event to subscribe to.");
+      return;
+    }
     setBusy(true);
+    setHookError(null);
     try {
-      const r = await api.post("/integrations/webhooks", { url: hookUrl.trim(), events });
+      const r = await api.post("/integrations/webhooks", {
+        url: hookUrl.trim(),
+        events: selectedEvents,
+      });
       const payload = r?.data ?? r;
       setNewSecret(payload.secret);
       setHookUrl("");
       void loadHooks();
+    } catch (e: any) {
+      // The server's message is the useful one — "Webhook URL must use https",
+      // "must be a public hostname", "must use the default https port". Swallow
+      // it and the tenant is left guessing at a failure they cannot see.
+      setHookError(e?.message || "Could not register this webhook.");
     } finally { setBusy(false); }
   };
 
@@ -260,6 +277,13 @@ export default function Integrations() {
               <Plus size={16} /> Add
             </button>
           </div>
+
+          {hookError && (
+            <div role="alert" className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{hookError}</span>
+            </div>
+          )}
 
           <div className="space-y-3">
             <div className="text-[11px] uppercase tracking-[0.18em] text-white/40 font-black">Events to deliver</div>

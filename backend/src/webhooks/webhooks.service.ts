@@ -1,5 +1,11 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -9,10 +15,29 @@ import { isKnownEvent } from './event-catalog';
 import {
   assertSafeOutboundUrl,
   createOutboundDispatcher,
+  describeOutboundError,
+  OutboundRequestError,
   safeOutboundFetch,
 } from '../common/security/outbound-url.util';
 import type { Agent } from 'undici';
 import * as crypto from 'crypto';
+
+/** Drop duplicates while keeping the caller's order. */
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
+/**
+ * What gets persisted as the delivery's response body.
+ *
+ * A body cut at the ceiling is marked as such. Silently storing 256 KiB of a 4 MB
+ * error page looks like a corrupt response, and the tenant's next debugging
+ * session starts from a wrong premise.
+ */
+function renderResponseBody(res: { text: string; truncated: boolean }): string {
+  const suffix = res.truncated ? '\n…[truncated at the delivery size limit]' : '';
+  return `${res.text.slice(0, 1000)}${suffix}`;
+}
 
 @Injectable()
 export class WebhooksService {
@@ -28,7 +53,37 @@ export class WebhooksService {
    */
   private readonly deliveryDispatcher: Agent = createOutboundDispatcher({ connections: 8 });
 
+  /**
+   * Deliveries still in flight when the process is told to stop.
+   *
+   * `onModuleDestroy` used to close the dispatcher outright. Any delivery
+   * already running then failed with "closed" — recorded in the tenant's log as
+   * the reason their webhook broke — and the drain worker's `PROCESSED` marker
+   * never happened. Closing the pool is right; closing it while work is in
+   * flight is not.
+   */
+  private readonly inFlight = new Set<Promise<unknown>>();
+  private shuttingDown = false;
+
+  private track<T>(work: Promise<T>): Promise<T> {
+    this.inFlight.add(work);
+    void work.finally(() => this.inFlight.delete(work)).catch(() => undefined);
+    return work;
+  }
+
   async onModuleDestroy(): Promise<void> {
+    this.shuttingDown = true;
+    // Give in-flight deliveries a bounded chance to finish, then close. The
+    // bound matters: shutdown must not hang forever on a slow endpoint.
+    if (this.inFlight.size) {
+      let deadline: NodeJS.Timeout | undefined;
+      const timeout = new Promise<void>((resolve) => {
+        deadline = setTimeout(resolve, 5_000);
+        deadline.unref?.();
+      });
+      await Promise.race([Promise.allSettled([...this.inFlight]).then(() => undefined), timeout]);
+      clearTimeout(deadline);
+    }
     await this.deliveryDispatcher.close();
   }
 
@@ -58,18 +113,27 @@ export class WebhooksService {
     // is a capability, not a destination. Rejecting only at delivery time would
     // leave a poisoned row that fails every event silently.
     const safeUrl = assertSafeOutboundUrl(dto?.url, 'Webhook URL');
+    // Keep only events from the published catalog. No fallback: silently
+    // subscribing an endpoint to an event the integrator did not choose is how a
+    // "working" webhook never fires for the thing they are waiting on, with
+    // nothing in the UI to show for it. The DTO already rejects an empty array;
+    // this closes the hole where every supplied name is unknown.
+    const events = unique((dto.events ?? []).filter((e) => isKnownEvent(e)));
+    if (!events.length) {
+      throw new BadRequestException(
+        `Webhook needs at least one known event (received: ${
+          (dto.events ?? []).join(', ') || 'none'
+        })`,
+      );
+    }
+
     const secret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
-    // Keep only events from the published catalog; fall back to the pre-existing
-    // default when nothing valid is supplied.
-    const events = (dto.events ?? []).filter((e) => isKnownEvent(e));
+    // Build the row first, then write once. Previously the secret was generated
+    // and the insert attempted directly, so a failure after the provider accepted
+    // the request left the caller with nothing while the row may have existed.
     const endpoint = await this.prisma.withTenant(companyId, (tx) =>
       tx.webhookEndpoint.create({
-        data: {
-          companyId,
-          url: safeUrl.toString(),
-          events: events.length ? events : ['waybill.status_changed'],
-          secret,
-        },
+        data: { companyId, url: safeUrl.toString(), events, secret },
       }),
     );
     // Secret returned once so the integrator can verify signatures.
@@ -108,89 +172,122 @@ export class WebhooksService {
     const body = JSON.stringify({ event, data: payload, sentAt: new Date().toISOString() });
 
     await Promise.all(
-      endpoints.map(async (ep) => {
-        const signature = crypto.createHmac('sha256', ep.secret).update(body).digest('hex');
-        // Create a delivery record before attempting
-        let deliveryId: string | null = null;
-        try {
-          const delivery = await this.prisma.withTenant(companyId, (tx) =>
-            tx.webhookDelivery.create({
-              data: {
-                endpointId: ep.id, event, payload: body,
-                status: 'PENDING', attempts: 1,
-              },
-            }),
-          );
-          deliveryId = delivery.id;
-        } catch { /* non-critical, continue with delivery */ }
-
-        try {
-          // Re-validate at DELIVERY time, not only at registration.
-          //
-          // Rows registered before this guard existed are still in the database
-          // pointing at whatever the tenant typed. Validating only on write
-          // would leave every existing poisoned row live — the stored ones are
-          // the actual hazard. The dispatcher's DNS lookup is the second half of
-          // this; this call is the cheap rejection and the readable error.
-          assertSafeOutboundUrl(ep.url, 'Webhook URL');
-
-          const res = await safeOutboundFetch(ep.url, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-FlowOps-Event': event,
-              'X-FlowOps-Signature': `sha256=${signature}`,
-            },
-            body,
-            dispatcher: this.deliveryDispatcher,
-          });
-
-          if (deliveryId) {
-            const responseBody = res.text;
-            await this.prisma.withTenant(companyId, (tx) =>
-              tx.webhookDelivery.update({
-                where: { id: deliveryId },
-                data: {
-                  status: res.ok ? 'DELIVERED' : 'RETRYING',
-                  responseStatus: res.status,
-                  responseBody: responseBody.slice(0, 1000),
-                  // Schedule first retry in 1 minute on non-2xx
-                  nextRetryAt: !res.ok ? new Date(Date.now() + 60_000) : null,
-                },
-              }),
-            ).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
-          }
-        } catch (err: any) {
-          this.logger.warn(`Webhook delivery to ${ep.url} failed: ${err?.message ?? err}`);
-          if (deliveryId) {
-            await this.prisma.withTenant(companyId, (tx) =>
-              tx.webhookDelivery.update({
-                where: { id: deliveryId },
-                data: {
-                  status: 'RETRYING',
-                  responseBody: err?.message ?? 'Network error',
-                  // Schedule first retry in 1 minute
-                  nextRetryAt: new Date(Date.now() + 60_000),
-                },
-              }),
-            ).catch((e) => this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`));
-          }
-        }
-      }),
+      endpoints.map((ep) => this.track(this.deliverOne(companyId, ep, event, body))),
     );
+  }
+
+  /**
+   * One delivery attempt, including its bookkeeping.
+   *
+   * Split out of `dispatch` so the in-flight set can track it as a unit and so
+   * the guard/refusal/record decision lives in one readable place.
+   */
+  private async deliverOne(
+    companyId: string,
+    ep: { id: string; url: string; secret: string },
+    event: string,
+    body: string,
+  ): Promise<void> {
+    const signature = crypto.createHmac('sha256', ep.secret).update(body).digest('hex');
+
+    // A row created after shutdown began would never be delivered: the loop that
+    // would have retried it is gone with the process. Record nothing and let the
+    // outbox replay it, rather than leaving a PENDING row that never moves.
+    if (this.shuttingDown) {
+      this.logger.warn(`Skipping webhook delivery during shutdown (${event})`);
+      return;
+    }
+
+    // Create the delivery record before attempting: a delivery that fails in a
+    // way we never observe still has to be visible to the tenant.
+    let deliveryId: string | null = null;
+    try {
+      const delivery = await this.prisma.withTenant(companyId, (tx) =>
+        tx.webhookDelivery.create({
+          data: { endpointId: ep.id, event, payload: body, status: 'PENDING', attempts: 1 },
+        }),
+      );
+      deliveryId = delivery.id;
+    } catch {
+      /* non-critical, continue with delivery */
+    }
+
+    const record = (data: Record<string, unknown>) => {
+      if (!deliveryId) return Promise.resolve();
+      return this.prisma
+        .withTenant(companyId, (tx) =>
+          tx.webhookDelivery.update({ where: { id: deliveryId as string }, data: data as any }),
+        )
+        .catch((e) =>
+          this.logger.warn(`webhook delivery bookkeeping failed: ${(e as Error)?.message}`),
+        );
+    };
+
+    try {
+      // Re-validate at DELIVERY time, not only at registration.
+      //
+      // Rows registered before this guard existed are still in the database
+      // pointing at whatever the tenant typed. Validating only on write would
+      // leave every existing poisoned row live — the stored ones are the actual
+      // hazard. The dispatcher's DNS lookup is the second half of this; this call
+      // is the cheap rejection and the readable error.
+      assertSafeOutboundUrl(ep.url, 'Webhook URL');
+
+      const res = await safeOutboundFetch(ep.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-FlowOps-Event': event,
+          'X-FlowOps-Signature': `sha256=${signature}`,
+        },
+        body,
+        dispatcher: this.deliveryDispatcher,
+      });
+
+      await record({
+        status: res.ok ? 'DELIVERED' : 'RETRYING',
+        responseStatus: res.status,
+        // Truncation is stated in the log rather than silently cut: an operator
+        // comparing two runs needs to know the body was too big, not broken.
+        responseBody: renderResponseBody(res),
+        // Schedule first retry in 1 minute on non-2xx
+        nextRetryAt: !res.ok ? new Date(Date.now() + 60_000) : null,
+      });
+      if (!res.ok) {
+        this.logger.warn(`Webhook ${ep.id} returned ${res.status} for ${event}; scheduled retry`);
+      }
+    } catch (err) {
+      // `describeOutboundError` unwraps undici's `fetch failed` to the real
+      // cause, and `OutboundRequestError` already carries a sentence a tenant can
+      // act on. Previously this wrote `err.message`, which for every transport
+      // failure was literally the string "fetch failed".
+      const reason = describeOutboundError(err);
+      const kind = err instanceof OutboundRequestError ? err.reason : 'error';
+      this.logger.warn(`Webhook delivery to ${ep.url} failed (${kind}): ${reason}`);
+      await record({
+        status: 'RETRYING',
+        responseBody: reason.slice(0, 1000),
+        nextRetryAt: new Date(Date.now() + 60_000),
+      });
+    }
   }
 
   // ── Delivery log ───────────────────────────────────────────────────────────
 
   async listDeliveries(companyId: string, limit = 100) {
+    // `take` is clamped. It is a caller-supplied number on a tenant-scoped
+    // endpoint: one request asking for 10^9 is a memory spike, and the value was
+    // passed straight through.
+    const bounded = Math.max(1, Math.min(Number.isFinite(limit) ? limit : 100, 500));
     return this.prisma.withTenant(companyId, (tx) =>
       tx.webhookDelivery.findMany({
+        // Filtered through the endpoint's owner, not the delivery row's own
+        // scoping: RLS confines the query to the tenant, but the relation filter
+        // is what makes a delivery id from another tenant useless here.
         where: { endpoint: { companyId } },
         orderBy: { createdAt: 'desc' },
-        take: limit,
-        include: {
-          endpoint: { select: { id: true, url: true } },
-        },
+        take: bounded,
+        include: { endpoint: { select: { id: true, url: true } } },
       }),
     );
   }
@@ -209,6 +306,7 @@ export class WebhooksService {
    */
   @Cron(CronExpression.EVERY_MINUTE)
   async processRetries() {
+    if (this.shuttingDown) return; // do not start new work against a closing pool
     const __cronResult = await this.cronLock.run('webhooks:retries', 300 * 1000, async () => {
       if (!this.retryMutex.acquire()) return; // Skip if previous run still executing
       try {
@@ -328,22 +426,26 @@ export class WebhooksService {
         dispatcher: this.deliveryDispatcher,
       });
 
-      const responseBody = res.text;
       await write({
         attempts:       newAttempts,
         status:         res.ok ? 'DELIVERED' : (newAttempts >= 5 ? 'EXHAUSTED' : 'RETRYING'),
         responseStatus: res.status,
-        responseBody:   responseBody.slice(0, 1000),
+        responseBody:   renderResponseBody(res),
         nextRetryAt:    !res.ok && newAttempts < 5
           ? new Date(Date.now() + WebhooksService.retryDelay(newAttempts))
           : null,
       });
-    } catch (err: any) {
+    } catch (err) {
       const status = newAttempts >= 5 ? 'EXHAUSTED' : 'RETRYING';
+      const reason = describeOutboundError(err);
+      const kind = err instanceof OutboundRequestError ? err.reason : 'error';
+      this.logger.warn(
+        `Webhook retry ${delivery.id} (attempt ${newAttempts}) failed (${kind}): ${reason}`,
+      );
       await write({
         attempts:    newAttempts,
         status,
-        responseBody: err?.message ?? 'Network error',
+        responseBody: reason.slice(0, 1000),
         nextRetryAt: status === 'RETRYING'
           ? new Date(Date.now() + WebhooksService.retryDelay(newAttempts))
           : null,

@@ -13,11 +13,8 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { randomBytes, createHash, createCipheriv, createDecipheriv } from 'crypto';
 import { domainToASCII } from 'url';
-import { lookup as dnsLookupCallback } from 'dns';
-import { lookup as dnsLookup } from 'dns/promises';
-import { isIP } from 'net';
 import Redis from 'ioredis';
-import { Agent, fetch as undiciFetch, Response as UndiciResponse } from 'undici';
+import { Response as UndiciResponse } from 'undici';
 import * as bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -26,14 +23,20 @@ import { BillingService } from '../billing/billing.service';
 import { AuthService } from '../auth/auth.service';
 import { withCompanyId } from '../common/security/tenant.util';
 import { REDIS_CLIENT } from '../redis/redis.module';
+import {
+  assertResolvesPublic,
+  assertSafeOutboundUrl,
+  createOutboundDispatcher,
+  isPlausiblePublicHostname,
+  safeOutboundFetch,
+} from '../common/security/outbound-url.util';
 
 // JIT provisioning must never grant either platform- or tenant-administrator
 // privileges. Keep these roles aligned with the non-admin choices in SSO UI.
 const VALID_ROLES = ['MANAGER', 'DISPATCH', 'WAREHOUSE', 'AGENT', 'USER', 'VIEWER'];
 const STATE_TTL_SECONDS = 300;
 const EXCHANGE_TTL_SECONDS = 60;
-const MAX_IDP_RESPONSE_BYTES = 1_048_576;
-type OidcFetchResponse = Awaited<ReturnType<typeof undiciFetch>>;
+type OidcFetchResponse = InstanceType<typeof UndiciResponse>;
 const IMPORT_ESM = new Function('specifier', 'return import(specifier)') as (specifier: string) => Promise<any>;
 
 const CONSUME_BROWSER_BOUND_VALUE = `
@@ -53,18 +56,6 @@ function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-function isValidPublicDnsHostname(hostname: string): boolean {
-  const normalized = String(hostname ?? '').toLowerCase();
-  const labels = normalized.split('.');
-  return Boolean(
-    normalized.length <= 253 &&
-    !isIP(normalized) &&
-    labels.length >= 2 &&
-    labels.every((label) => label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) &&
-    !/(^|\.)(localhost|local|internal|test|example)$/.test(normalized),
-  );
-}
-
 function normalizeEmailAddress(raw: unknown): { email: string; domain: string } | null {
   const email = String(raw ?? '').trim().toLowerCase();
   if (!email || email.length > 254) return null;
@@ -73,52 +64,27 @@ function normalizeEmailAddress(raw: unknown): { email: string; domain: string } 
   const [localPart, rawDomain] = parts;
   if (/\s/.test(localPart) || localPart.startsWith('.') || localPart.endsWith('.') || localPart.includes('..')) return null;
   const domain = domainToASCII(rawDomain);
-  if (!isValidPublicDnsHostname(domain)) return null;
+  if (!isPlausiblePublicHostname(domain)) return null;
   return { email, domain };
-}
-
-function isPublicIpv4(address: string): boolean {
-  const octets = address.split('.').map(Number);
-  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  const [a, b, c] = octets;
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false; // carrier-grade NAT
-  if (a === 169 && b === 254) return false; // link-local
-  if (a === 172 && b >= 16 && b <= 31) return false; // private
-  if (a === 192 && (b === 0 || b === 168 || (b === 88 && c === 99))) return false;
-  if (a === 198 && (b === 18 || b === 19)) return false; // benchmarking
-  if (a === 198 && b === 51 && c === 100) return false; // documentation
-  if (a === 203 && b === 0 && c === 113) return false; // documentation
-  return true;
 }
 
 @Injectable()
 export class SsoService implements OnModuleDestroy {
   private readonly logger = new Logger('ENTERPRISE_SSO');
   private oidcModulePromise: Promise<any> | null = null;
-  private readonly oidcDispatcher = new Agent({
-    connections: 4,
-    pipelining: 1,
-    connect: {
-      lookup: (hostname: string, options: any, callback?: any) => {
-        const done = typeof options === 'function' ? options : callback;
-        const lookupOptions = typeof options === 'function' ? {} : options ?? {};
-        if (isIP(hostname)) {
-          done(new Error('OIDC endpoints must use a public DNS hostname'));
-          return;
-        }
-        dnsLookupCallback(hostname, { all: true, verbatim: true, family: 4 }, (error, addresses) => {
-          if (error) return done(error);
-          const publicAddresses = (addresses ?? []).filter((entry: any) => entry.family === 4);
-          if (!publicAddresses.length || publicAddresses.some((entry: any) => !isPublicIpv4(entry.address))) {
-            return done(new Error('OIDC endpoint resolved to a non-public IP address'));
-          }
-          if (lookupOptions.all) return done(null, publicAddresses);
-          return done(null, publicAddresses[0].address, 4);
-        });
-      },
-    },
-  });
+  /**
+   * Shared outbound agent with a connect-time DNS lookup that refuses private
+   * addresses, refuses redirects and bounds response bodies.
+   *
+   * This used to be a private copy — its own IPv4-only checker, its own lookup,
+   * its own redirect handling — which drifted from the copy in webhooks. Two
+   * implementations of one security control is how the control rots; this module
+   * now has none of its own.
+   *
+   * The old copy pinned `family: 4`, so an identity provider reachable only over
+   * IPv6 could not be configured at all, and the IPv6 judgement never ran here.
+   */
+  private readonly oidcDispatcher = createOutboundDispatcher({ connections: 4 });
 
   constructor(
     private readonly prisma: PrismaService,
@@ -278,7 +244,7 @@ export class SsoService implements OnModuleDestroy {
         allowedDomain = null;
       } else {
         const domain = domainToASCII(rawDomain);
-        if (!isValidPublicDnsHostname(domain)) {
+        if (!isPlausiblePublicHostname(domain)) {
           throw new BadRequestException('allowedDomain must be one public DNS domain without a wildcard');
         }
         allowedDomain = domain;
@@ -321,38 +287,24 @@ export class SsoService implements OnModuleDestroy {
     return scopes.join(' ');
   }
 
+  /**
+   * An OIDC endpoint has to be https on a public DNS hostname.
+   *
+   * Delegates to the shared guard and adds the two constraints that are specific
+   * to an identity provider: no query string and no fragment. OIDC discovery and
+   * JWKS URLs are plain paths; a query or fragment is either a mistake or an
+   * attempt to smuggle something past a check that only looked at the host.
+   */
   private parseSafeHttpsUrl(value: string): URL {
-    let url: URL;
-    try {
-      url = new URL(value);
-    } catch {
-      throw new BadRequestException('OIDC issuer must be a valid absolute URL');
-    }
-    if (
-      url.protocol !== 'https:' ||
-      !url.hostname ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      (url.port && url.port !== '443') ||
-      !isValidPublicDnsHostname(url.hostname)
-    ) {
-      throw new BadRequestException('OIDC endpoints must use HTTPS on a public DNS hostname');
+    const url = assertSafeOutboundUrl(value, 'OIDC endpoint');
+    if (url.search || url.hash) {
+      throw new BadRequestException('OIDC endpoints must not contain a query string or fragment');
     }
     return url;
   }
 
   private async assertPublicHostname(hostname: string): Promise<void> {
-    let records: Array<{ address: string; family: number }>;
-    try {
-      records = await dnsLookup(hostname, { all: true, verbatim: true, family: 4 });
-    } catch {
-      throw new BadRequestException('OIDC issuer hostname did not resolve to a public IPv4 address');
-    }
-    if (!records.length || records.some((record) => record.family !== 4 || !isPublicIpv4(record.address))) {
-      throw new BadRequestException('OIDC issuer hostname must resolve only to public IP addresses');
-    }
+    await assertResolvesPublic(hostname, 'OIDC issuer');
   }
 
   private isEncryptedSecret(secret: unknown): boolean {
@@ -406,48 +358,36 @@ export class SsoService implements OnModuleDestroy {
   }
 
   /**
-   * The agent pins each connection to a DNS-resolved public IPv4 address. The
-   * customFetch refuses redirects and bounds IdP response bodies, preventing
-   * discovery/JWKS metadata from turning tenant configuration into an SSRF path.
+   * The fetch handed to openid-client.
+   *
+   * Three properties, all of them load-bearing and none of them this module's
+   * own invention any more:
+   *
+   *  - the dispatcher pins each connection to a DNS-resolved public address,
+   *    judged against the address the socket is about to open, so a rebind
+   *    between the check and the connect is refused at connect time;
+   *  - redirects are not followed, so a discovery document cannot move the
+   *    request to a host the URL check never saw;
+   *  - response bodies are bounded, so a hostile JWKS endpoint cannot stream
+   *    until the process dies.
+   *
+   * openid-client wants a `Response` back, not a parsed body, so the bounded text
+   * is reassembled. The size ceiling is the shared one, which is stricter than
+   * the constant that used to live in this file.
    */
   private async safeOidcFetch(url: string, options: any): Promise<OidcFetchResponse> {
     const parsed = this.parseSafeHttpsUrl(url);
-    const response = await undiciFetch(parsed, {
-      ...options,
+    const result = await safeOutboundFetch(parsed, {
+      method: options?.method ?? 'GET',
+      headers: options?.headers,
+      body: typeof options?.body === 'string' ? options.body : undefined,
+      signal: options?.signal,
       dispatcher: this.oidcDispatcher,
-      redirect: 'manual',
-    } as any);
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel();
-      throw new Error('OIDC endpoint redirects are not allowed');
-    }
-    const contentLength = Number(response.headers.get('content-length') ?? 0);
-    if (Number.isFinite(contentLength) && contentLength > MAX_IDP_RESPONSE_BYTES) {
-      await response.body?.cancel();
-      throw new Error('OIDC response exceeds the size limit');
-    }
-    if (!response.body) return response;
-
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    let result = await reader.read();
-    while (!result.done) {
-      const { value } = result;
-      total += value.byteLength;
-      if (total > MAX_IDP_RESPONSE_BYTES) {
-        await reader.cancel();
-        throw new Error('OIDC response exceeds the size limit');
-      }
-      chunks.push(value);
-      result = await reader.read();
-    }
-    const bytes = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
-    return new UndiciResponse(bytes, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
     });
+    return new UndiciResponse(result.text, {
+      status: result.status,
+      headers: { 'content-type': 'application/json' },
+    }) as unknown as OidcFetchResponse;
   }
 
   private async discover(conn: any, oidc: any): Promise<any> {
