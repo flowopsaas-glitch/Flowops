@@ -19,6 +19,12 @@ import {
 // (this file vs lib/env) meant the same app could hit two different hosts.
 import { FLOWOPS_API_URL as API_BASE } from '../lib/env';
 import { isFatalAuthFailure, refreshDelayMs } from '../lib/tokenLifecycle';
+import {
+  cookieSessionHint,
+  csrfHeaderWithFallback,
+  isCookieOnlyResponse,
+  markCookieSession,
+} from '../lib/cookieAuth';
 
 // ── Token storage (delegates to lib/session.ts; aliases preserved for callers) ─
 export const getToken = (): string | null => getAccessToken();
@@ -195,6 +201,18 @@ const flushRefreshQueue = (token: string | null, err?: unknown): void => {
   }
 };
 
+/**
+ * Could this session be cookie-backed?
+ *
+ * True in `dual`/`on` deployments, where the browser holds an HttpOnly refresh
+ * cookie that JavaScript cannot see — so an empty storage slot proves nothing.
+ * The hint is only ever used to decide whether to ATTEMPT a refresh; the server
+ * remains the authority on whether the session is alive.
+ */
+function sessionIsCookiesPossible(): boolean {
+  return cookieSessionHint();
+}
+
 // ── Shared refresh routine ────────────────────────────────────────────────
 //
 // One implementation, used by the 401 replay path AND the proactive scheduler.
@@ -204,18 +222,39 @@ const flushRefreshQueue = (token: string | null, err?: unknown): void => {
 //
 // Persists BOTH tokens before returning, then re-arms the scheduler from the
 // new token. Returns the new access token so the caller can replay its request.
-async function refreshSessionTokens(storedRefresh: string): Promise<string> {
+async function refreshSessionTokens(storedRefresh: string | null): Promise<string | null> {
   const refreshPath = sessionIsOwnerMode() ? '/auth/owner-refresh' : '/auth/refresh';
   const resp = await axios.post(
     `${API_BASE}${refreshPath}`,
-    { refreshToken: storedRefresh },
+    // In cookie mode the refresh token is an HttpOnly cookie the browser attaches
+    // itself, so there is nothing to put in the body. Sending `{}` rather than no
+    // body keeps this a JSON POST, so the server's validation pipe sees an empty
+    // object instead of failing to parse.
+    storedRefresh ? { refreshToken: storedRefresh } : {},
     { withCredentials: true, timeout: REQUEST_TIMEOUT_MS },
   );
   // Unwrap the TransformInterceptor envelope: { data: { access_token, refresh_token }, ... }
   const body = resp.data?.data ?? resp.data ?? {};
   const newAccess = body.access_token ?? body.accessToken;
   const newRefresh = body.refresh_token ?? body.refreshToken;
-  if (!newAccess) throw new Error('No access token in refresh response');
+
+  if (!newAccess) {
+    // Cookie-only mode: the server rotated the cookies and returned no token,
+    // because a token in the body is exactly what this feature removes. That is
+    // SUCCESS, not a missing field — throwing here would turn every refresh into
+    // a logout, which is the specific bug this branch exists to avoid.
+    if (isCookieOnlyResponse(body)) {
+      markCookieSession();
+      setMemoryToken(null);
+      setToken(null);
+      // No proactive schedule: the client cannot read an HttpOnly cookie's
+      // expiry, and guessing one would be worse than reacting to the next 401.
+      cancelProactiveRefresh();
+      return null;
+    }
+    throw new Error('No access token in refresh response');
+  }
+
   // Refresh token first: if the new access token were persisted and the page
   // reloaded before the refresh token landed, the stored pair would be
   // inconsistent and the next refresh would present a consumed token.
@@ -240,6 +279,16 @@ const api = axios.create({
 api.interceptors.request.use((config) => {
   const token = getToken();
   if (token) config.headers.Authorization = `Bearer ${token}`;
+  // Double-submit CSRF: echo the readable `flowops_csrf` cookie in a header.
+  // The cookie is sent automatically by the browser; the header can only be set
+  // by code that could read the cookie, which is what makes the pair meaningful.
+  // Only unsafe methods need it, and adding it to a GET is harmless but noisy.
+  const method = String(config.method ?? 'get').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    for (const [name, value] of Object.entries(csrfHeaderWithFallback())) {
+      config.headers[name] = value;
+    }
+  }
   // Axios instance defaults include `'Content-Type': 'application/json'`.
   // When sending a FormData payload, leaving that default intact makes
   // transformRequest serialize FormData as JSON, and simply deleting the header
@@ -279,8 +328,12 @@ api.interceptors.response.use(
     ) {
       originalRequest._retry = true;
       const storedRefresh = sessionGetRefreshToken();
-      // No refresh token to present → can't silently refresh; end the session.
-      if (!storedRefresh) {
+      // No refresh token in storage is NOT a reason to give up any more: in
+      // cookie mode the refresh token is an HttpOnly cookie the browser holds,
+      // and JavaScript cannot see it. Attempting the refresh regardless lets the
+      // browser present the cookie; the server rejects it if it is genuinely gone.
+      // Bailing out here would log out every cookie-mode user on their first 401.
+      if (!storedRefresh && !sessionIsCookiesPossible()) {
         clearAuth();
         return Promise.reject(new ApiError('Session expired. Please log in again.', 401));
       }
@@ -291,7 +344,9 @@ api.interceptors.response.use(
           refreshSubscribers.push({
             onSuccess: (token) => {
               originalRequest.headers = originalRequest.headers || {};
-              originalRequest.headers.Authorization = `Bearer ${token}`;
+              // In cookie mode there is no token to replay with — the browser
+              // attaches the rotated cookie itself, so the replay is just a retry.
+              if (token) originalRequest.headers.Authorization = `Bearer ${token}`;
               resolve(api(originalRequest));
             },
             onError: (err) => reject(err),
@@ -300,10 +355,10 @@ api.interceptors.response.use(
       }
       isRefreshing = true;
       try {
-        const newAccess = await refreshSessionTokens(storedRefresh);
+        const newAccess = await refreshSessionTokens(storedRefresh ?? null);
         flushRefreshQueue(newAccess);
         originalRequest.headers = originalRequest.headers || {};
-        originalRequest.headers.Authorization = `Bearer ${newAccess}`;
+        if (newAccess) originalRequest.headers.Authorization = `Bearer ${newAccess}`;
         return api(originalRequest);
       } catch (refreshError) {
         flushRefreshQueue(null, new ApiError('Session expired. Please log in again.', 401));

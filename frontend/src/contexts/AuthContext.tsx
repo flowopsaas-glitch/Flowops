@@ -14,8 +14,20 @@ import api, {
   setToken,
   scheduleProactiveRefresh,
 } from "../api/client";
-import { getRefreshToken, getStoredUser, setStoredUser } from "../lib/session";
+import {
+  clearAccessToken,
+  clearRefreshToken,
+  getRefreshToken,
+  getStoredUser,
+  setStoredUser,
+} from "../lib/session";
 import { isFatalAuthFailure } from "../lib/tokenLifecycle";
+import {
+  cookieSessionHint,
+  isCookieOnlyResponse,
+  markCookieSession,
+  markCsrfToken,
+} from "../lib/cookieAuth";
 
 /** Login modes the backend distinguishes between. */
 export type LoginMode = "tenant" | "owner";
@@ -104,14 +116,40 @@ type LoginResponse = {
   refresh_token?: string;
   refreshToken?: string;
   user?: User;
+  /**
+   * Present from the server whenever cookies are enabled. In `on` mode this is
+   * the ONLY token-shaped value in the response — it is not a credential, it is
+   * the value the client must echo in `X-CSRF-Token`.
+   */
+  csrf_token?: string;
 } & Partial<User>;
 
+/**
+ * Should this boot ask the server who we are?
+ *
+ * Three reasons, in order of reliability:
+ *  - a token in memory/storage (the `off`/`dual` path — unchanged behaviour);
+ *  - the cookie hint, i.e. a previous session set cookies this tab cannot read;
+ *  - a cached profile, in case the hint write was blocked by private mode.
+ *
+ * Never treat these as authorisation. They decide only whether to ASK. The
+ * server's answer is the session.
+ *
+ * Defined at module scope, not inside the component, because `booting`'s initial
+ * value depends on it: computing it inline would either duplicate the condition
+ * or force a `setState` during the first render.
+ */
+function shouldHydrate(): boolean {
+  return (Boolean(getToken()) || cookieSessionHint() || Boolean(getStoredUser())) && isTenantMode();
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-  // Booting only means "tenant session hydration is in flight". With no
-  // token, or in owner/driver mode, there is nothing to hydrate, so the
-  // initial value is already false and refreshMe needs no synchronous
-  // setState on those paths.
-  const [booting, setBooting] = useState(() => Boolean(getToken()) && isTenantMode());
+  // Booting only means "tenant session hydration is in flight". When there is
+  // nothing to hydrate — no token, no cookie hint, owner/driver mode — the
+  // initial value is already false and `refreshMe` needs no synchronous
+  // `setState`. That matters: a setState inside the mount effect is a cascading
+  // render, and the linter is right to flag it.
+  const [booting, setBooting] = useState(shouldHydrate);
   // Seed from the cached profile, not null.
   //
   // WHY: `isAuthenticated` is `!!user` (below), and ProtectedRoute redirects when
@@ -125,11 +163,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // and a fatal 401 clears it. It only prevents a wrong redirect during the
   // window where the server has not answered.
   const [user, setUser] = useState<User | null>(() =>
-    Boolean(getToken()) && isTenantMode() ? getStoredUser<User>() : null,
+    (Boolean(getToken()) || cookieSessionHint()) && isTenantMode() ? getStoredUser<User>() : null,
   );
 
   const refreshMe = useCallback(() => {
-    if (!getToken()) {
+    // In cookie mode there is no token to check, and requiring one here was the
+    // bug that would have made the migration invisible-but-broken: the cookie is
+    // HttpOnly, `getToken()` returns null, and the app would never call /auth/me
+    // — so it would render the login page over a perfectly valid session.
+    if (!shouldHydrate()) {
+      // `booting`'s initial value already accounted for this case, so there is
+      // nothing to set here.
       return Promise.resolve();
     }
     // Only tenant users have a `/auth/me`. Owner and driver sessions are
@@ -181,16 +225,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
 
     const token = data.access_token ?? data.accessToken ?? data.token;
-    if (!token) {
+    const cookieOnly = isCookieOnlyResponse(data);
+    if (!token && !cookieOnly) {
+      // Neither a token nor the cookie-mode marker. Something is genuinely wrong
+      // with the response, and silently proceeding would show an authenticated
+      // UI backed by nothing.
       throw new Error("Login response did not contain an access token");
     }
-    setToken(token);
-    setRefreshToken(data.refresh_token ?? data.refreshToken ?? null);
+    if (cookieOnly) {
+      // Cookie mode: the credentials are in HttpOnly cookies the browser now
+      // holds. There is deliberately nothing to store — storing anything here
+      // would be the exact hole this feature closes.
+      clearAccessToken();
+      clearRefreshToken();
+      markCookieSession();
+      markCsrfToken(data.csrf_token);
+    } else {
+      setToken(token as string);
+      setRefreshToken(data.refresh_token ?? data.refreshToken ?? null);
+    }
     setLoginMode(mode);
     // Arm proactive refresh now that a token exists. Without this the app
     // relies entirely on the 401 path, which at a 15-minute lifetime means a
     // doomed request every quarter hour instead of a quiet refresh.
-    scheduleProactiveRefresh(token);
+    // Only schedulable when the client can read an expiry. In cookie mode it
+    // cannot, and the 401 replay path is the correct (and cheap) mechanism.
+    if (!cookieOnly) scheduleProactiveRefresh(token as string);
 
     // The backend sometimes returns `{ user }`, sometimes the user fields are
     // flattened on the response root. Accept both.
@@ -215,6 +275,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // navigation to /login never races with a lingering in-memory token.
     clearClientSession();
     setUser(null);
+    // The request must go out even with no token in storage: in cookie mode the
+    // credentials are HttpOnly cookies, and this POST is what tells the server to
+    // revoke the refresh token and clear them. Skipping it would leave a live
+    // refresh token in the browser after a "logout".
     void api
       .post(
         "/auth/logout",

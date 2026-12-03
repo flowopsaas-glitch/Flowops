@@ -179,3 +179,77 @@ New coverage:
 5. `dual` → `on` after the browser flows are exercised by a human.
 
 Steps 1 and 2 are the ones that matter. Step 5 is a decision, not code.
+
+---
+
+## Implementation status (2026-12-03)
+
+Steps 1–4 are implemented on this branch. Step 5 (`dual` → `on`) remains a human
+decision, as designed.
+
+**What landed:**
+
+| Layer | File | Notes |
+|---|---|---|
+| Cookie policy | `backend/src/auth/cookies/auth-cookie.policy.ts` | Names, flags, mode resolution, set/clear, impersonation backup |
+| CSRF | `backend/src/auth/cookies/csrf.util.ts` | Mint, constant-time compare, verify, per-response ensure |
+| CSRF guard | `backend/src/auth/cookies/csrf.guard.ts` | Global; no-ops unless `dual`/`on`, honours `@Public()` |
+| Extractor | `backend/src/auth/cookies/jwt-extractors.ts` | Header wins; cookie is the fallback |
+| Wiring | `auth.controller.ts`, `owner.controller.ts`, `main.ts`, `app.module.ts` | Every token-issuing route, plus CORS |
+| Client | `frontend/src/lib/cookieAuth.ts`, `api/client.ts`, `AuthContext.tsx`, `lib/impersonation.ts` | Hint + `/auth/me`, CSRF echo, server-backed impersonation |
+
+**Decisions made during implementation, and why:**
+
+1. **The CSRF cookie is the only one without `HttpOnly`.** It has to be echoed in
+   a header, so it must be readable — the opposite of the session cookies, on
+   purpose. It is not a credential.
+2. **`X-CSRF-Token` was added to the CORS `allowedHeaders`.** Without it the
+   browser blocks the request at preflight, so a missing entry appears as a CORS
+   failure rather than a 403, and only in a real browser.
+3. **The impersonation backup moved into an HttpOnly cookie** (`flowops_owner_backup`,
+   `Path=/api/v1/owner`, `SameSite=Strict`). The old flow kept the owner's token in
+   `localStorage`; an owner token can act on every tenant, so leaving it JS-readable
+   would have been a worse exposure than the one this feature removes.
+4. **Exit re-validates and re-issues.** The backup JWT is verified *and* the owner
+   is re-read from the database before a new session is minted. A parked token
+   seconds from expiry is not reused — that turns "exit" into a surprise logout.
+5. **A non-secret hint (`flowops.auth_hint`) replaces the "am I logged in" check.**
+   It decides whether to *ask* `/auth/me`, never whether the caller is authorised.
+   Without it, a cookie-mode boot renders the login page over a live session.
+6. **`AUTH_COOKIE_MODE` defaults to `off`.** Unknown or misspelled values also
+   resolve to `off`: a typo in an env file must never switch an auth mechanism on.
+
+**Test coverage added (127 tests):**
+
+- `auth-cookie.policy.spec.ts` (25) — flags, paths, `SameSite`, `Secure` by
+  environment, owner/tenant separation, clearing with matching paths.
+- `csrf.util.spec.ts` (27) — mint, constant-time compare with unequal lengths,
+  exempt paths, lookalike-path rejection, cookie reuse across tabs.
+- `csrf.guard.spec.ts` (13) — inert in `off`, enforcing in `dual`/`on`, `@Public()`
+  bypass, no leakage of which half failed.
+- `jwt-extractors.spec.ts` (17) — header-wins precedence, tenant/owner cookies are
+  not cross-readable, malformed headers fall through, no cookie parser.
+- `auth.controller.cookies.spec.ts` (17) — `on` mode omits both tokens from the
+  body *and* from the serialised response; `dual` keeps both paths working;
+  refresh from cookie; logout clears every cookie in every mode.
+- `owner/impersonation-cookies.spec.ts` (15) — a tenant JWT cannot restore an owner
+  session; the backup is `HttpOnly`; owner cookies survive the switch.
+- `frontend/src/lib/cookieAuth.test.ts` (21) — cookie-only detection, hint
+  behaviour with storage blocked, CSRF precedence cookie-over-cache.
+- `frontend/src/api/client.cookies.spec.ts` (10) — cookie-only refresh is success
+  not failure; CSRF attached only to unsafe methods; bearer path preserved.
+- `frontend/src/lib/impersonation.test.ts` (12) — no owner token in storage, and
+  the legacy backup is read before it is cleared.
+
+**Mutation-verified.** Each protection was removed in turn and the suite re-run:
+dropping `HttpOnly` from `baseOptions` fails 4 tests; returning the token in `on`
+mode fails 4; un-scoping the refresh cookie fails 1; disabling the CSRF check
+fails 4; removing the refresh-cookie fallback fails 3; making the impersonation
+backup readable fails 1; accepting a tenant token on restore fails 1; enforcing
+CSRF in `off` fails 1; ignoring `@Public()` fails 2.
+
+**Known gap, stated plainly:** the sandbox has no browser and no HTTPS origin, so
+cookie round-trips (attachment, `Secure` over TLS, path scoping on a real XHR) are
+not exercised here. The unit tests assert the *options*; only a staging deploy can
+confirm the browser honours them. That is the one claim in this document not backed
+by a passing probe.

@@ -1,10 +1,14 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
+import {
+  Injectable, Logger, NotFoundException, BadRequestException, ConflictException, Optional,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { Prisma, PrismaClient, ShipmentStatus } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { OnboardingService } from '../onboarding/onboarding.service';
@@ -376,6 +380,96 @@ export class OwnerService {
       expiresInMinutes: IMPERSONATION_TTL_MINUTES,
       tenant: { id: company.id, name: company.name },
       impersonatedUser: { id: target.id, email: target.email, role: target.role },
+    };
+  }
+
+  /**
+   * Re-validate an impersonation backup cookie and mint a fresh owner session.
+   *
+   * WHY THIS IS IN THE SERVICE AND NOT THE CONTROLLER
+   * ------------------------------------------------
+   * It has to verify the owner against the database and issue a token. Those are
+   * service concerns, and putting them in a controller would mean a second place
+   * that mints owner credentials — the kind of duplicate that drifts until one
+   * copy forgets a check.
+   *
+   * WHY THE COOKIE IS REVALIDATED RATHER THAN TRUSTED
+   * ------------------------------------------------
+   * The cookie holds a JWT that was valid when impersonation started. By the time
+   * the operator exits it may have expired, the owner may have been deactivated,
+   * or the cookie may have been replayed from somewhere else. Verifying the
+   * signature, the payload type, and the owner's current `isActive` state before
+   * issuing anything means the backup can only ever shorten the trip back to a
+   * session the owner could still have obtained by logging in.
+   *
+   * It deliberately does NOT restore the exact parked token: that token may be
+   * seconds from expiry, and returning a nearly-dead credential turns the end of
+   * an impersonation into a surprise logout.
+   */
+  async restoreOwnerSession(backupToken: string | undefined | null) {
+    if (!backupToken) {
+      throw new UnauthorizedException(
+        'No impersonation session to exit. Sign in again if you were logged out.',
+      );
+    }
+
+    let payload: { sub?: string; type?: string };
+    try {
+      payload = this.jwt.verify(backupToken, {
+        secret: this.config.get<string>('JWT_SECRET'),
+      }) as { sub?: string; type?: string };
+    } catch {
+      // Expired or forged. Neither is recoverable by retrying.
+      throw new UnauthorizedException('Impersonation session expired. Sign in again.');
+    }
+
+    // A tenant token must never restore an owner session — that is a privilege
+    // escalation dressed as a UI convenience.
+    if (payload.type !== 'owner' || !payload.sub) {
+      throw new UnauthorizedException('Impersonation session is not an owner session.');
+    }
+
+    // `OwnerUser` has no `isActive` column — existence IS the check. Asserting
+    // one that does not exist was the first draft's mistake; a deleted owner
+    // must not be able to restore a session from a cookie that outlived them.
+    const owner = await this.platform.ownerUser.findUnique({
+      where: { id: payload.sub },
+      select: { id: true, email: true, name: true },
+    });
+    if (!owner) {
+      throw new UnauthorizedException('Owner account no longer exists.');
+    }
+
+    const accessToken = this.jwt.sign(
+      { sub: owner.id, email: owner.email, type: 'owner' },
+      {
+        secret: this.config.get<string>('JWT_SECRET'),
+        expiresIn: IMPERSONATION_TTL,
+      },
+    );
+
+    // A fresh refresh token too: the one from the original login was likely
+    // rotated away during the impersonation, and returning a dead one would make
+    // the restored session fail at its first refresh.
+    const refreshToken = randomUUID();
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 7);
+    await this.platform.ownerRefreshToken.create({
+      data: { token: refreshToken, ownerId: owner.id, expiresAt },
+    });
+
+    await this.audit.record({
+      action: 'tenant.impersonation.exit',
+      actorId: owner.id,
+      actorEmail: owner.email,
+      targetType: 'owner',
+      targetId: owner.id,
+    });
+
+    return {
+      access_token: accessToken,
+      refresh_token: refreshToken,
+      user: { id: owner.id, email: owner.email, name: owner.name, role: 'OWNER' },
     };
   }
 

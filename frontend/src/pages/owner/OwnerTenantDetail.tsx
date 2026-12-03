@@ -130,8 +130,7 @@ export default function OwnerTenantDetail() {
     doAction("view", async () => {
       const res = await api.post(`/owner/impersonate/${d.tenant.id}`, {});
       const token = (res?.data ?? res)?.access_token;
-      if (!token) throw new Error("No impersonation token");
-      startImpersonation(token, d.tenant.name);
+      startImpersonation(token ?? null, d.tenant.name);
       window.location.href = "/dashboard";
     }, "");
   }

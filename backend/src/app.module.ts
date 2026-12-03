@@ -11,6 +11,7 @@ import { LoggerModule } from 'nestjs-pino';
 import { buildLoggerParams } from './observability/logging';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { APP_GUARD } from '@nestjs/core';
+import { CsrfGuard } from './auth/cookies/csrf.guard';
 import { AppController } from './app.controller';
 import { PublicHealthController } from './common/health/public-health.controller';
 import { PrismaModule } from './prisma/prisma.module';
@@ -309,6 +310,12 @@ import { AfcftaComplianceModule } from './afcfta-compliance/afcfta-compliance.mo
 
     // Rate limiting runs last so authenticated requests are tracked per-user
     { provide: APP_GUARD, useClass: ThrottlerProxyGuard },
+
+    // CSRF for cookie-authenticated state changes. No-ops unless
+    // AUTH_COOKIE_MODE is `dual` or `on`, because with no cookies issued there
+    // is no cookie-authenticated request to protect — and enforcing it earlier
+    // would break every existing header-based client.
+    { provide: APP_GUARD, useClass: CsrfGuard },
 
     // Health Sentinel — background health monitoring (not a guard, but a service)
     HealthSentinelService,

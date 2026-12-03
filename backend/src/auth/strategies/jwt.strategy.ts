@@ -1,10 +1,11 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
-import { ExtractJwt, Strategy } from 'passport-jwt';
+import { Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
 import { JwtPayload } from '../types/jwt-payload';
 import { requireJwtSecret } from './jwt-secret.util';
+import { tenantJwtFromRequest } from '../cookies/jwt-extractors';
 
 /** Validates bearer tokens on tenant routes. */
 @Injectable()
@@ -14,7 +15,11 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     private prisma: PrismaService,
   ) {
     super({
-      jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
+      // Header first, then the `flowops_at` cookie. The rule and the reason the
+      // precedence is explicit (rather than "whichever is found first") live in
+      // cookies/jwt-extractors.ts — the short version is that a request carrying
+      // both must resolve the same way it does today.
+      jwtFromRequest: (req: any) => tenantJwtFromRequest(req),
       ignoreExpiration: false,
       secretOrKey: requireJwtSecret(config),
     });

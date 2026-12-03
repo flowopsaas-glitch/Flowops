@@ -588,8 +588,23 @@ export default function AppLayout() {
               Viewing as <span className="underline">{impersonatedTenantName() || "tenant"}</span> — actions affect this tenant's data.
             </div>
             <button
-              onClick={() => {
-                exitImpersonation();
+              onClick={async () => {
+                // In cookie mode the owner session is restored by the server:
+                // it holds the backup cookie and issues a fresh owner token. The
+                // navigation must wait for that call, or the app would reload as
+                // a tenant with the impersonation banner gone — the worst of both.
+                const { requiresServerRestore } = exitImpersonation();
+                if (requiresServerRestore) {
+                  try {
+                    await api.post("/owner/exit-impersonation", {});
+                  } catch {
+                    // The backup expired or was rejected. Nothing to restore, so
+                    // send the operator to the owner login rather than into a
+                    // half-authenticated tenant view.
+                    window.location.href = "/owner/login";
+                    return;
+                  }
+                }
                 window.location.href = "/owner/dashboard";
               }}
               className="rounded-xl border border-amber-400/30 bg-amber-500/20 px-3 py-1 text-xs font-bold text-amber-50 hover:bg-amber-500/30"

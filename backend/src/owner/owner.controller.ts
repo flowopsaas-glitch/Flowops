@@ -1,4 +1,7 @@
-import { Controller, Get, Post, Patch, Delete, Body, Param, Query, UseGuards } from '@nestjs/common';
+import {
+  Controller, Get, Post, Patch, Delete, Body, Param, Query, UseGuards, Req, Res,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { OwnerService } from './owner.service';
 import { AlertingService } from '../alerting/alerting.service';
@@ -9,6 +12,16 @@ import { ObservabilityService } from '../observability/observability.service';
 import { OwnerAuthGuard } from '../common/guards/owner-auth.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { OwnerOnly } from '../common/decorators/owner-only.decorator';
+import {
+  clearImpersonationBackupCookie,
+  clearTenantAccessCookie,
+  cookieEnvironment,
+  cookiesEnabled,
+  IMPERSONATION_BACKUP_COOKIE,
+  resolveCookieMode,
+  setImpersonationBackupCookie,
+  setSessionCookies,
+} from '../auth/cookies/auth-cookie.policy';
 import {
   CreateTenantAdminDto,
   CreateTenantInvoiceDto,
@@ -37,7 +50,16 @@ export class OwnerController {
     private readonly devops: AiDevOpsService,
     private readonly sentinel: IntegrationSentinelService,
     private readonly observatory: ObservabilityService,
+    private readonly config: ConfigService,
   ) {}
+
+  private env() {
+    return cookieEnvironment(this.config.get<string>('NODE_ENV'));
+  }
+
+  private cookieModeOn() {
+    return cookiesEnabled(resolveCookieMode(this.config.get<string>('AUTH_COOKIE_MODE')));
+  }
 
   @Get('tenants')
   listTenants(@Query() q: any) {
@@ -83,9 +105,104 @@ export class OwnerController {
     return this.svc.tenantAction(id, body.action, { reason: body.reason }, owner);
   }
 
+  /**
+   * Start viewing a tenant as that tenant's admin.
+   *
+   * In cookie mode the switch happens entirely server-side:
+   *   - the owner's own access token is parked in an HttpOnly backup cookie;
+   *   - the response replaces `flowops_at` with the tenant token, so the browser
+   *     starts acting as the tenant on its very next request;
+   *   - the owner token is NOT returned in the body.
+   *
+   * That last point is the reason this endpoint had to change at all. The old
+   * flow returned the tenant token and the client wrote it into local storage.
+   * Keeping the owner token in a JS-readable backup for the duration of the
+   * session would leave a more privileged credential exposed than the one the
+   * migration removes — so the backup lives in the cookie and the browser never
+   * sees either token.
+   *
+   * With cookies off, the response is byte-identical to before: the tenant token
+   * in the body, the client's existing backup logic untouched.
+   */
   @Post('impersonate/:tenantId')
-  impersonate(@Param('tenantId') tenantId: string, @CurrentUser() owner: any) {
-    return this.svc.impersonate(tenantId, owner);
+  async impersonate(
+    @Param('tenantId') tenantId: string,
+    @CurrentUser() owner: any,
+    @Req() req: any,
+    @Res({ passthrough: true }) res: any,
+  ) {
+    const result = await this.svc.impersonate(tenantId, owner);
+    if (!this.cookieModeOn()) return result;
+
+    // Park the owner's own credential. In `dual` the request may carry it in
+    // either place; the header wins, matching the extractor's rule.
+    const ownerToken =
+      (typeof req?.headers?.authorization === 'string'
+        ? /^Bearer\s+(.+)$/i.exec(req.headers.authorization)?.[1]
+        : null) ?? req?.cookies?.['flowops_owner_at'];
+    if (ownerToken) {
+      setImpersonationBackupCookie(res, this.env(), ownerToken, 15 * 60 * 1000);
+    }
+
+    // Drop the owner's tenant-facing cookies so nothing stale is presented
+    // alongside the impersonation token, then install the tenant session.
+    clearTenantAccessCookie(res, this.env());
+    setSessionCookies(
+      res,
+      this.env(),
+      { accessToken: result.access_token },
+      { accessMs: 15 * 60_000, refreshMs: 7 * 24 * 60 * 60_000 },
+    );
+
+    return {
+      ...result,
+      // The tenant token must not be readable by JavaScript either — the cookie
+      // now carries it, and returning it would hand back the hole we just closed.
+      access_token: undefined,
+      impersonation: {
+        active: true,
+        tenant: result.tenant,
+        expiresInMinutes: result.expiresInMinutes,
+      },
+    };
+  }
+
+  /**
+   * Stop impersonating and return to the owner's own session.
+   *
+   * The backup cookie is *revalidated*, not trusted: `restoreOwnerSession`
+   * verifies the owner still exists and is still active before minting a fresh
+   * token. A stolen or replayed backup cookie therefore cannot become a session
+   * on its own — it only lets the server shorten the trip back.
+   *
+   * A fresh token is issued rather than reusing the parked one: the parked token
+   * may be minutes from expiry, and handing back a nearly-dead credential at the
+   * end of an impersonation is a logout disguised as a restore.
+   */
+  @Post('exit-impersonation')
+  async exitImpersonation(@Req() req: any, @Res({ passthrough: true }) res: any) {
+    if (!this.cookieModeOn()) {
+      return { restored: false, reason: 'cookies_disabled' };
+    }
+
+    const backupToken = req?.cookies?.[IMPERSONATION_BACKUP_COOKIE];
+    const session = await this.svc.restoreOwnerSession(backupToken);
+
+    // Clear the tenant session that impersonation installed.
+    clearTenantAccessCookie(res, this.env());
+    clearImpersonationBackupCookie(res, this.env());
+    setSessionCookies(
+      res,
+      this.env(),
+      { accessToken: session.access_token, refreshToken: session.refresh_token },
+      { accessMs: 15 * 60_000, refreshMs: 7 * 24 * 60 * 60_000 },
+    );
+
+    return {
+      restored: true,
+      user: session.user,
+      // Token stays in the cookie; the client only needs to know it worked.
+    };
   }
 
   @Get('tenants/:id/users')
