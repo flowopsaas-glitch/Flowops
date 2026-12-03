@@ -92,19 +92,28 @@ describe("TrackingPage", () => {
   it("keeps the last successful record visible and labels it stale when auto-refresh fails", async () => {
     fetchMock.mockResolvedValueOnce(okResponse({ ...trackingRecord, etaMinutes: null, remainingKm: null }));
     let refresh: (() => void) | undefined;
-    vi.spyOn(globalThis, "setInterval").mockImplementation(((handler: TimerHandler, delay?: number) => {
-      if (delay === 60000 && typeof handler === "function") refresh = handler as () => void;
-      return 1 as unknown as ReturnType<typeof setInterval>;
+    // Capture ONLY the component's 60s auto-refresh timer; every other interval
+    // must reach the real implementation. testing-library's `waitFor` polls
+    // through `setInterval` (every 50ms), so stubbing all intervals silently
+    // turns that polling off and leaves `waitFor` re-checking only when the DOM
+    // changes. Registering the refresh timer changes no DOM, so whenever the
+    // refresh effect ran after `waitFor`'s first check (React flushes passive
+    // effects in a later task, which a loaded CI runner can delay), nothing
+    // re-checked and the wait timed out with "expected undefined to be defined".
+    const realSetInterval = globalThis.setInterval;
+    vi.spyOn(globalThis, "setInterval").mockImplementation(((handler: TimerHandler, delay?: number, ...args: unknown[]) => {
+      if (delay === 60000 && typeof handler === "function") {
+        refresh = handler as () => void;
+        return 1 as unknown as ReturnType<typeof setInterval>;
+      }
+      return Reflect.apply(realSetInterval, globalThis, [handler, delay, ...args]);
     }) as typeof setInterval);
 
     renderTracking();
     expect(await screen.findByText("FO-12345")).toBeInTheDocument();
-    // The 60s auto-refresh interval is registered by an effect that depends on
-    // `data`, so it is NOT guaranteed to have run by the time the record is on
-    // screen: `findByText` resolves from the commit that rendered the data, and
-    // under CPU contention (CI) the assertion could win the race. That made this
-    // test fail intermittently on `main` with `refresh` undefined — a flake in
-    // the assertion, not in the component. Waiting for the effect is the fix.
+    // The refresh effect depends on `data`, so it may register after the commit
+    // that rendered the record. This wait can absorb that delay only because the
+    // polling timer is left alone above.
     await waitFor(() => expect(refresh).toBeDefined());
 
     fetchMock.mockRejectedValueOnce(new Error("Network Error"));
