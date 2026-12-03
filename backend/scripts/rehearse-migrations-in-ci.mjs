@@ -137,6 +137,38 @@ function run(command, args, options = {}) {
 }
 
 /** Create the clone database, replacing any previous run. */
+/**
+ * Count rows across the public schema.
+ *
+ * `reltuples` is the planner's estimate: -1 before the first ANALYZE, and stale
+ * afterwards. It would report "no data" on a freshly seeded clone — the exact
+ * false negative that matters here — so count exactly instead. A round trip per
+ * table is affordable on a throwaway clone, and being wrong is not.
+ */
+async function countRows(url) {
+  const pg = await import('pg');
+  const Client = pg.Client ?? pg.default?.Client;
+  if (!Client) throw new Error('The `pg` package is not installed or does not export Client');
+  const client = new Client({ connectionString: url, connectionTimeoutMillis: 15000 });
+  await client.connect();
+  try {
+    const { rows } = await client.query(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
+    );
+    let total = 0;
+    for (const { table_name: table } of rows) {
+      const counted = await client.query(
+        `SELECT count(*)::int AS n FROM public."${String(table).replace(/"/g, '""')}"`,
+      );
+      total += counted.rows[0].n;
+    }
+    return total;
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
 async function recreateClone(adminUrl, rehearsalDatabase) {
   const pg = await import('pg');
   const Client = pg.Client ?? pg.default?.Client;
@@ -241,12 +273,18 @@ async function main() {
   console.log('\n── Seeding the clone at the released schema ───────────────────');
   console.log('RLS context: no tenant set, app.rls_strict off (matches production).');
   const seeder = path.join(BACKEND_ROOT, 'scripts', 'seed-fullstack-e2e.mjs');
-  let seeded = false;
+  // Three states, not two. "The clone is empty" and "I could not count the clone"
+  // are different facts, and collapsing them is how a harness ends up making a
+  // confident claim it has no evidence for. Only `seeded` lets the run pass.
+  //   seeded     — measured rows, the rehearsal means something
+  //   empty      — measured zero rows, the rehearsal is vacuous
+  //   unmeasured — the count itself failed; that is a bug in US, said loudly
+  let dataState = 'unmeasured';
+  let seededRows = 0;
+  const seeded = () => dataState === 'seeded';
   if (existsSync(seeder)) {
     try {
       run('node', [seeder], { env: { ...process.env, DATABASE_URL: url }, quiet: true });
-      seeded = true;
-      console.log('Seed applied: the clone now holds rows.');
     } catch (error) {
       console.log('::warning::The application seed could not run against the released schema.');
       console.log('This usually means the migrations under review add a column the seed writes to.');
@@ -262,9 +300,32 @@ async function main() {
       for (const stream of ['stdout', 'stderr']) {
         if (error?.[stream]) console.log(String(error[stream]).slice(-2000));
       }
+      dataState = 'empty';
+    }
+
+    // Exit 0 from the seeder does not mean rows exist: it can succeed against an
+    // empty schema, or write only to tables the migration under review has not
+    // reached. Both leave the rehearsal vacuous while the log says "Seed applied",
+    // so measure the postcondition instead of trusting the status. Deliberately
+    // outside the catch above: a failure here is ours, not the seed's.
+    try {
+      const rows = await countRows(url);
+      seededRows = rows;
+      dataState = rows > 0 ? 'seeded' : 'empty';
+      console.log(
+        rows > 0
+          ? `Seed applied: the clone holds ${rows.toLocaleString('en-US')} rows.`
+          : '::warning::The clone holds NO rows after seeding.',
+      );
+    } catch (error) {
+      dataState = 'unmeasured';
+      console.log('::error::The clone was seeded but its row count could not be read.');
+      console.log(`${error?.message ?? error}`);
+      console.log('This is a defect in the rehearsal harness, not in the migration under test.');
     }
   } else {
     console.log('::warning::No seed script found; tables will be empty.');
+    dataState = 'unmeasured';
   }
 
   // 3. Rehearse the migrations under review against those rows. The tool compares
@@ -287,10 +348,13 @@ async function main() {
   // A rehearsal against empty tables cannot prove safety, so it must not report
   // as a pass. This is the same rule the tool itself applies to `unknown`
   // findings: unverified is not the same as safe.
-  if (code === 0 && !seeded) {
+  if (code === 0 && !seeded()) {
     console.error(
-      '::error::The rehearsal passed, but the clone held no data, so it proved nothing. ' +
-        'Provide a seed that runs at the released schema, or rehearse by hand.',
+      dataState === 'unmeasured'
+        ? '::error::The rehearsal passed, but the clone\'s row count could not be read, so there ' +
+            'is no evidence it held any data. Fix the harness before trusting this verdict.'
+        : '::error::The rehearsal passed, but the clone held no data, so it proved nothing. ' +
+            'Provide a seed that runs at the released schema, or rehearse by hand.',
     );
     code = 1;
   }
@@ -322,7 +386,14 @@ async function main() {
   const { verdict, count } = parseVerdict(report);
   const lines = [
     `Rehearsal of ${underReview.length} migration(s) under review against a ` +
-      `${seeded ? 'seeded' : 'EMPTY (unproven)'} clone of the released schema.`,
+      `${
+        dataState === 'seeded'
+          ? `clone holding ${seededRows.toLocaleString('en-US')} rows`
+          : dataState === 'empty'
+            ? 'clone holding NO ROWS (unproven)'
+            : 'clone of unmeasured row count (unproven)'
+      } ` +
+      'of the released schema.',
     `Verdict: ${verdict}. Blocking findings: ${count}.`,
     `Released through ${baseline.lastReleasedMigration}.`,
   ];
