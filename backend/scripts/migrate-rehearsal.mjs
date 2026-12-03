@@ -29,6 +29,7 @@
  * or `--fail-on-blocking` and a blocking or unverifiable finding exists.
  */
 
+import { canonicalExpression, canonicalIdentifier } from './rehearsal-expression.mjs';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
@@ -226,27 +227,16 @@ export function normalizeForeignKeyActions(raw = '') {
 }
 
 /**
- * Reduce a partial-index predicate to a comparable string.
- *
- * `pg_indexes` renders the stored expression, so `WHERE "status" = 'SUCCESS'`
- * comes out as `WHERE ((status = 'SUCCESS'::text) AND ...)`. Compared as written,
- * every partial index would look like drift.
- *
- * DOCUMENTED LIMIT: parentheses are dropped, so a predicate differing only in
- * redundant brackets is treated as the same predicate. That direction is chosen
- * on purpose (a false alarm would block a deploy), at the cost of equating
- * `a AND (b OR c)` with `a AND b OR c`. Nothing in this schema mixes AND and OR
- * in one predicate; revisit this if that ever changes.
+ * The comparable form of a partial-index predicate or policy expression. The
+ * predicate is parsed into a tree and printed, so the database's deparsed text and
+ * the migration's spelling of the same predicate compare equal, while a difference
+ * in precedence or in a literal does not. A predicate outside the grammar keeps its
+ * raw text, which can only match an identical raw text; the caller also reports it
+ * as unsupported.
  */
 export function normalizePredicate(predicate) {
   if (!predicate) return null;
-  return predicate
-    .trim()
-    .replace(/::\s*[\w"]+(\s*\[\])?/g, '') // explicit casts Postgres renders
-    .replace(/"([^"]+)"/g, '$1') // quoted identifiers vs unquoted
-    .replace(/[()]/g, ' ')
-    .replace(/\s+/g, '')
-    .trim();
+  return canonicalExpression(predicate) ?? `UNPARSEABLE:${String(predicate).replace(/\s+/g, ' ').trim()}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -330,19 +320,6 @@ const INDEX_STATEMENT =
 const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 /**
- * Parse the history into the objects it declares.
- *
- * Every statement is either understood, or recorded in `unsupported`. Nothing is
- * skipped silently: a VIEW, a partial index, a policy, a function, a data-changing
- * statement or a default the tool cannot evaluate each make the verdict unknown.
- * `DROP INDEX` is modelled (the index leaves the history), so an index the history
- * drops is not reported as work to do.
- *
- * `ALTER TABLE` against a table the history never creates is kept as an external
- * table holding only the columns the history touches. The rest of that table is
- * unknown from here, so it is not reported as "only in the database".
- */
-/**
  * `ALTER TABLE "t" ADD COLUMN a ..., ADD COLUMN b ...` is one statement with several
  * clauses. Split it at its top-level commas (outside parentheses and quotes) and
  * return one `ALTER TABLE "t" <clause>` statement per clause, so none is lost.
@@ -398,185 +375,514 @@ export function expandAlterClauses(statement) {
   return clauses.map((clause) => `${head[1]} ${clause}`);
 }
 
-export function parseMigration(sql) {
-  const enums = [];
-  const tables = [];
-  const indexes = [];
-  const foreignKeys = [];
-  const unsupported = [];
+// ─────────────────────────────────────────────────────────────────────────────
+// Statement model
+// ─────────────────────────────────────────────────────────────────────────────
 
-  const findTable = (name) => tables.find((table) => table.name === name);
+/**
+ * Data-modifying keywords. `ON UPDATE CASCADE` and `ON DELETE SET NULL` are
+ * referential actions, not statements, so an UPDATE or DELETE directly after ON
+ * does not count.
+ */
+const DML_WORD = /(?<!\bON\s)\b(?:UPDATE|INSERT|DELETE)\b/i;
+const STATEMENT_DML = /^(?:UPDATE|INSERT|DELETE)\b/i;
+const DDL_WORD = /\b(?:ALTER|CREATE|DROP|TRUNCATE|GRANT|REVOKE|COMMENT)\b/i;
+/**
+ * Anything here can change the database in a way this model does not follow, so
+ * a DO block that uses it is unsupported, even when it contains no DDL.
+ */
+const OPAQUE_WORD =
+  /\b(?:PERFORM|CALL|EXECUTE|LOCK|COPY|VACUUM|REFRESH|REINDEX|CLUSTER|ANALYZE|SET|RESET|COMMIT|ROLLBACK|SAVEPOINT)\b/i;
+
+/** Remove string literals and quoted identifiers so keywords inside them are not read as SQL. */
+const withoutQuoted = (text) => text.replace(/'(?:[^']|'')*'/g, "''").replace(/"(?:[^"]|"")*"/g, '""');
+
+/** A stored name (already unquoted) as the canonical form used for comparison. */
+const canonicalName = (name) =>
+  canonicalIdentifier({ type: 'qid', value: `"${String(name).replace(/"/g, '""')}"` });
+
+/**
+ * Column list of an index as plain names, or `null` when any column is an
+ * expression, carries DESC / NULLS / COLLATE / an operator class, or cannot be
+ * read. Each of those changes the index, so none may be silently reduced to a name.
+ */
+export function plainIndexColumns(list) {
+  const names = [];
+  for (const part of String(list).split(',').map((item) => item.trim())) {
+    const quoted = /^"([^"]+)"$/.exec(part);
+    if (quoted) names.push(quoted[1]);
+    else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(part)) names.push(part);
+    else return null;
+  }
+  return names.length > 0 ? names : null;
+}
+
+/** Split a `TO a, "B"` role list into canonical names; `null` if an item is not a plain name. */
+function parseRoleList(text) {
+  const roles = [];
+  for (const item of text.split(',').map((part) => part.trim())) {
+    if (/^"[^"]+"$/.test(item)) roles.push(canonicalIdentifier({ type: 'qid', value: item }));
+    else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(item)) roles.push(canonicalIdentifier({ type: 'id', value: item }));
+    else return null;
+  }
+  return roles.length > 0 ? roles.sort() : null;
+}
+
+/** `CREATE POLICY "n" ON "t" [AS ..] [FOR ..] [TO ..] [USING (..)] [WITH CHECK (..)]`, or `null`. */
+function parsePolicy(text) {
+  const head = /^CREATE\s+POLICY\s+"([^"]+)"\s+ON\s+"([^"]+)"([\s\S]*)$/i.exec(text);
+  if (!head) return null;
+  let rest = head[3].trim();
+  const policy = {
+    name: head[1],
+    table: head[2],
+    permissive: 'PERMISSIVE',
+    command: 'ALL',
+    roles: ['public'],
+    using: null,
+    check: null,
+  };
+  let match;
+  if ((match = /^AS\s+(PERMISSIVE|RESTRICTIVE)\b/i.exec(rest))) {
+    policy.permissive = match[1].toUpperCase();
+    rest = rest.slice(match[0].length).trim();
+  }
+  if ((match = /^FOR\s+(ALL|SELECT|INSERT|UPDATE|DELETE)\b/i.exec(rest))) {
+    policy.command = match[1].toUpperCase();
+    rest = rest.slice(match[0].length).trim();
+  }
+  if (/^TO\b/i.test(rest)) {
+    const cut = rest.search(/\s+(?:USING|WITH\s+CHECK)\b/i);
+    const roles = parseRoleList(rest.slice(2, cut === -1 ? undefined : cut).trim());
+    if (!roles) return null;
+    policy.roles = roles;
+    rest = cut === -1 ? '' : rest.slice(cut).trim();
+  }
+  if ((match = /^USING\s*\(/i.exec(rest))) {
+    const open = match[0].length - 1;
+    const close = closingIndex(rest, open);
+    if (close === -1) return null;
+    policy.using = rest.slice(open + 1, close);
+    rest = rest.slice(close + 1).trim();
+  }
+  if ((match = /^WITH\s+CHECK\s*\(/i.exec(rest))) {
+    const open = match[0].length - 1;
+    const close = closingIndex(rest, open);
+    if (close === -1) return null;
+    policy.check = rest.slice(open + 1, close);
+    rest = rest.slice(close + 1).trim();
+  }
+  if (rest !== '') return null;
+  return policy;
+}
+
+/**
+ * The statement engine. Every statement is applied to one sequential state, in
+ * application order, so ALTER TYPE RENAME and DROP TYPE mean what they do in the
+ * database. Each statement is either understood, or recorded in `unsupported`.
+ * Nothing is skipped silently.
+ *
+ * `ctx.guarded` is set while a statement runs inside a guard that makes it apply
+ * only when the database lacks the object (`IF NOT EXISTS ... THEN`).
+ */
+function applyStatement(state, ctx, rawText) {
+  const text = rawText.trim();
+  const unsupported = (message) => state.unsupported.push(message);
+  const findTable = (name) => state.tables.find((table) => table.name === name);
   const ensureTable = (name) => {
     let table = findTable(name);
     if (!table) {
       table = { name, columns: [], primaryKey: undefined, external: true };
-      tables.push(table);
+      state.tables.push(table);
     }
     return table;
   };
-
-  for (const statement of splitStatements(sql).flatMap(expandAlterClauses)) {
-    const text = statement.trim();
-    let match;
-
-    if ((match = /^CREATE\s+TYPE\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s+AS\s+ENUM\s*\(([\s\S]*)\)$/i.exec(text))) {
-      const entry = { name: match[1], values: splitLabels(match[2]) };
-      const existing = enums.find((candidate) => candidate.name === entry.name);
-      if (!existing) enums.push(entry);
-      else if (!sameJson(existing, entry)) {
-        unsupported.push(`Duplicate enum "${entry.name}" is declared more than once with different values`);
-      }
-      continue;
+  const rowSecurityOf = (table) => {
+    if (!state.rowSecurity.has(table)) state.rowSecurity.set(table, { enabled: false, forced: false });
+    return state.rowSecurity.get(table);
+  };
+  const addForeignKey = (foreignKey) => {
+    const existing = state.foreignKeys.find((candidate) => candidate.name === foreignKey.name);
+    if (!existing) state.foreignKeys.push(foreignKey);
+    else if (!sameJson(existing, foreignKey)) {
+      unsupported(`Duplicate foreign key "${foreignKey.name}" is declared more than once with different definitions`);
     }
+  };
+  let match;
 
-    if ((match = /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s*\(([\s\S]*)\)$/i.exec(text))) {
-      const name = match[1];
-      const table = { name, columns: [], primaryKey: undefined };
-      // Elements are split at top-level commas, so a foreign key wrapped over two lines is one element.
-      for (const element of splitTopLevelCommas(match[2]).map((part) => collapseWhitespace(part).trim())) {
-        const line = element;
-        if (!line) continue;
-        const primaryKey = /^CONSTRAINT\s+"([^"]+)"\s+PRIMARY KEY\s+\(([^)]*)\)$/i.exec(line);
-        if (primaryKey) {
-          table.primaryKey = splitColumns(primaryKey[2]);
-          table.primaryKeyName = primaryKey[1];
-          continue;
-        }
-        const inlineForeignKey = /^CONSTRAINT\s+"([^"]+)"\s+FOREIGN\s+KEY\s*\(([^)]*)\)\s+REFERENCES\s+"([^"]+)"\s*\(([^)]*)\)([\s\S]*)$/i.exec(
-          line,
-        );
-        if (inlineForeignKey) {
-          // Same shape as the ALTER TABLE ... ADD CONSTRAINT form, so both spellings compare equal.
-          const foreignKey = {
-            name: inlineForeignKey[1],
-            table: name,
-            columns: splitColumns(inlineForeignKey[2]),
-            refTable: inlineForeignKey[3],
-            refColumns: splitColumns(inlineForeignKey[4]),
-          };
-          const actions = inlineForeignKey[5].trim();
-          if (actions) foreignKey.actions = actions;
-          const existing = foreignKeys.find((candidate) => candidate.name === foreignKey.name);
-          if (!existing) foreignKeys.push(foreignKey);
-          else if (!sameJson(existing, foreignKey)) {
-            unsupported.push(`Duplicate foreign key "${foreignKey.name}" is declared more than once with different definitions`);
-          }
-          continue;
-        }
-        const column = /^"([^"]+)"\s+(.+)$/.exec(line);
-        if (column) {
-          table.columns.push(parseColumnDefinition(column[1], column[2]));
-          continue;
-        }
-        unsupported.push(`Unsupported element in CREATE TABLE "${name}": ${line.slice(0, 100)}`);
-      }
-      for (const column of table.columns) {
-        if (!isSupportedDefault(column.default)) {
-          unsupported.push(`Unsupported default for "${name}"."${column.name}": ${column.default}`);
-        }
-      }
-      const existing = findTable(name);
-      if (existing && !existing.external) {
-        if (!sameJson({ c: existing.columns, p: existing.primaryKey }, { c: table.columns, p: table.primaryKey })) {
-          unsupported.push(`Duplicate table "${name}" is declared more than once with different columns`);
-        }
-      } else {
-        if (existing) tables.splice(tables.indexOf(existing), 1);
-        tables.push(table);
-      }
-      continue;
+  if ((match = /^CREATE\s+TYPE\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s+AS\s+ENUM\s*\(([\s\S]*)\)$/i.exec(text))) {
+    const entry = { name: match[1], values: splitLabels(match[2]) };
+    const existing = state.enums.find((candidate) => candidate.name === entry.name);
+    if (!existing) state.enums.push(entry);
+    else if (!sameJson(existing, entry)) {
+      unsupported(`Duplicate enum "${entry.name}" is declared more than once with different values`);
     }
-
-    if ((match = INDEX_STATEMENT.exec(text))) {
-      const trailing = match[6] ?? '';
-      const where = /\bWHERE\s+([\s\S]*)$/i.exec(trailing);
-      const index = {
-        name: match[2],
-        table: match[3],
-        columns: splitColumns(match[5] ?? ''),
-        unique: Boolean(match[1]),
-        predicate: where ? where[1].trim() : null,
-      };
-      if (match[4]) index.method = match[4].toLowerCase();
-      if (/\bNULLS\s+NOT\s+DISTINCT\b/i.test(trailing)) index.nullsNotDistinct = true;
-      if (index.predicate) {
-        unsupported.push(`Unsupported partial index "${index.name}" on "${index.table}": the predicate is not modelled`);
-      }
-      const existing = indexes.find((candidate) => candidate.name === index.name);
-      if (!existing) indexes.push(index);
-      else if (!sameJson(existing, index)) {
-        unsupported.push(`Duplicate index "${index.name}" is declared more than once with different definitions`);
-      }
-      continue;
-    }
-
-    if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s+([\s\S]+)$/i.exec(text))) {
-      const column = parseColumnDefinition(match[2], match[3]);
-      if (column.default !== null && !isSupportedDefault(column.default)) {
-        unsupported.push(`Unsupported default for "${match[1]}"."${column.name}": ${column.default}`);
-      }
-      const table = ensureTable(match[1]);
-      const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
-      if (existing === -1) table.columns.push(column);
-      else table.columns[existing] = column;
-      continue;
-    }
-
-    if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+ALTER\s+COLUMN\s+"([^"]+)"\s+([\s\S]+)$/i.exec(text))) {
-      const table = ensureTable(match[1]);
-      let column = table.columns.find((candidate) => candidate.name === match[2]);
-      if (!column && table.external) {
-        // The column's other attributes live in the database, not in this history.
-        column = { name: match[2], type: undefined, notNull: undefined, default: undefined };
-        table.columns.push(column);
-      }
-      const clause = match[3].trim();
-      if (!column) {
-        unsupported.push(`ALTER COLUMN on unknown column "${match[1]}"."${match[2]}"`);
-      } else if (/^SET NOT NULL$/i.test(clause)) column.notNull = true;
-      else if (/^DROP NOT NULL$/i.test(clause)) column.notNull = false;
-      else if (/^DROP DEFAULT$/i.test(clause)) column.default = null;
-      else if ((match = /^SET DEFAULT ([\s\S]+)$/i.exec(clause))) {
-        column.default = normalizeDefault(match[1]);
-        if (!isSupportedDefault(column.default)) {
-          unsupported.push(`Unsupported default for "${table.name}"."${column.name}": ${column.default}`);
-        }
-      } else if ((match = /^TYPE ([\s\S]+?)(?: USING [\s\S]*)?$/i.exec(clause))) {
-        column.type = normalizeType(match[1]);
-      } else {
-        unsupported.push(`Unsupported ALTER COLUMN clause on "${table.name}"."${column.name}": ${clause.slice(0, 80)}`);
-      }
-      continue;
-    }
-
-    if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+ADD\s+CONSTRAINT\s+"([^"]+)"\s+FOREIGN\s+KEY\s*\(([^)]*)\)\s+REFERENCES\s+"([^"]+)"\s*\(([^)]*)\)([\s\S]*)$/i.exec(text))) {
-      const foreignKey = {
-        name: match[2],
-        table: match[1],
-        columns: splitColumns(match[3]),
-        refTable: match[4],
-        refColumns: splitColumns(match[5]),
-      };
-      const actions = match[6].trim();
-      if (actions) foreignKey.actions = actions;
-      const existing = foreignKeys.find((candidate) => candidate.name === foreignKey.name);
-      if (!existing) foreignKeys.push(foreignKey);
-      else if (!sameJson(existing, foreignKey)) {
-        unsupported.push(`Duplicate foreign key "${foreignKey.name}" is declared more than once with different definitions`);
-      }
-      continue;
-    }
-
-    if ((match = /^DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?"([^"]+)"$/i.exec(text))) {
-      const position = indexes.findIndex((candidate) => pgIdentifier(candidate.name) === pgIdentifier(match[1]));
-      if (position !== -1) indexes.splice(position, 1);
-      continue;
-    }
-
-    unsupported.push(`Unsupported statement: ${text.replace(/\s+/g, ' ').slice(0, 120)}`);
+    return;
   }
 
-  return truncateIdentifiers({ enums, tables, indexes, foreignKeys, unsupported });
+  if ((match = /^ALTER\s+TYPE\s+"([^"]+)"\s+ADD\s+VALUE\s+(IF\s+NOT\s+EXISTS\s+)?'((?:[^']|'')*)'(?:\s+(BEFORE|AFTER)\s+'((?:[^']|'')*)')?$/i.exec(text))) {
+    const enumEntry = state.enums.find((candidate) => candidate.name === match[1]);
+    const value = match[3].replace(/''/g, "'");
+    if (!enumEntry) {
+      unsupported(`ALTER TYPE on an enum the history does not declare: "${match[1]}"`);
+      return;
+    }
+    if (enumEntry.values.includes(value)) {
+      // IF NOT EXISTS, or a guard that the database already satisfied.
+      if (!match[2] && !ctx.guarded) unsupported(`ALTER TYPE adds "${value}", which "${match[1]}" already holds`);
+      return;
+    }
+    if (match[4]) {
+      const anchor = match[5].replace(/''/g, "'");
+      const position = enumEntry.values.indexOf(anchor);
+      if (position === -1) {
+        unsupported(`ALTER TYPE "${match[1]}" positions a value relative to "${anchor}", which it does not hold`);
+        return;
+      }
+      enumEntry.values.splice(match[4].toUpperCase() === 'BEFORE' ? position : position + 1, 0, value);
+    } else {
+      enumEntry.values.push(value);
+    }
+    return;
+  }
+
+  if ((match = /^ALTER\s+TYPE\s+"([^"]+)"\s+RENAME\s+TO\s+"([^"]+)"$/i.exec(text))) {
+    const enumEntry = state.enums.find((candidate) => candidate.name === match[1]);
+    if (!enumEntry || state.enums.some((candidate) => candidate.name === match[2])) {
+      unsupported(`ALTER TYPE RENAME "${match[1]}" TO "${match[2]}" cannot be applied to the modelled enums`);
+      return;
+    }
+    enumEntry.name = match[2];
+    return;
+  }
+
+  if ((match = /^DROP\s+TYPE\s+(IF\s+EXISTS\s+)?"([^"]+)"$/i.exec(text))) {
+    const position = state.enums.findIndex((candidate) => candidate.name === match[2]);
+    if (position !== -1) state.enums.splice(position, 1);
+    else if (!match[1]) unsupported(`DROP TYPE "${match[2]}" names an enum the history does not hold`);
+    return;
+  }
+
+  if ((match = /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s*\(([\s\S]*)\)$/i.exec(text))) {
+    const name = match[1];
+    const table = { name, columns: [], primaryKey: undefined };
+    // Elements are split at top-level commas, so a foreign key wrapped over two lines is one element.
+    for (const element of splitTopLevelCommas(match[2]).map((part) => collapseWhitespace(part).trim())) {
+      const line = element;
+      if (!line) continue;
+      const primaryKey = /^CONSTRAINT\s+"([^"]+)"\s+PRIMARY KEY\s+\(([^)]*)\)$/i.exec(line);
+      if (primaryKey) {
+        table.primaryKey = splitColumns(primaryKey[2]);
+        table.primaryKeyName = primaryKey[1];
+        continue;
+      }
+      const inlineForeignKey = /^CONSTRAINT\s+"([^"]+)"\s+FOREIGN\s+KEY\s*\(([^)]*)\)\s+REFERENCES\s+"([^"]+)"\s*\(([^)]*)\)([\s\S]*)$/i.exec(line);
+      if (inlineForeignKey) {
+        // Same shape as the ALTER TABLE ... ADD CONSTRAINT form, so both spellings compare equal.
+        const foreignKey = {
+          name: inlineForeignKey[1],
+          table: name,
+          columns: splitColumns(inlineForeignKey[2]),
+          refTable: inlineForeignKey[3],
+          refColumns: splitColumns(inlineForeignKey[4]),
+        };
+        const actions = inlineForeignKey[5].trim();
+        if (actions) foreignKey.actions = actions;
+        addForeignKey(foreignKey);
+        continue;
+      }
+      const column = /^"([^"]+)"\s+(.+)$/.exec(line);
+      if (column) {
+        table.columns.push(parseColumnDefinition(column[1], column[2]));
+        continue;
+      }
+      unsupported(`Unsupported element in CREATE TABLE "${name}": ${line.slice(0, 100)}`);
+    }
+    for (const column of table.columns) {
+      if (!isSupportedDefault(column.default)) {
+        unsupported(`Unsupported default for "${name}"."${column.name}": ${column.default}`);
+      }
+    }
+    const existing = findTable(name);
+    if (existing && !existing.external) {
+      if (!sameJson({ c: existing.columns, p: existing.primaryKey }, { c: table.columns, p: table.primaryKey })) {
+        unsupported(`Duplicate table "${name}" is declared more than once with different columns`);
+      }
+    } else {
+      if (existing) state.tables.splice(state.tables.indexOf(existing), 1);
+      state.tables.push(table);
+    }
+    return;
+  }
+
+  if ((match = INDEX_STATEMENT.exec(text))) {
+    let trailing = (match[6] ?? '').trim();
+    const columns = plainIndexColumns(match[5] ?? '');
+    if (!columns) {
+      unsupported(`Unsupported index "${match[2]}" on "${match[3]}": an expression, ordering or collation is not modelled`);
+      return;
+    }
+    const index = { name: match[2], table: match[3], columns, unique: Boolean(match[1]), predicate: null };
+    if (match[4]) index.method = match[4].toLowerCase();
+    if (/^NULLS\s+NOT\s+DISTINCT\b/i.test(trailing)) {
+      index.nullsNotDistinct = true;
+      trailing = trailing.replace(/^NULLS\s+NOT\s+DISTINCT\b/i, '').trim();
+    }
+    if (trailing !== '') {
+      const where = /^WHERE\s+([\s\S]+)$/i.exec(trailing);
+      if (!where) {
+        unsupported(`Unsupported clause on index "${index.name}": ${trailing.slice(0, 80)}`);
+        return;
+      }
+      index.predicate = where[1].trim();
+      if (canonicalExpression(index.predicate) === null) {
+        unsupported(`Unsupported partial index "${index.name}" on "${index.table}": the predicate is outside the modelled expression grammar`);
+        return;
+      }
+    }
+    const existing = state.indexes.find((candidate) => candidate.name === index.name);
+    if (!existing) state.indexes.push(index);
+    else if (!sameJson(existing, index)) {
+      unsupported(`Duplicate index "${index.name}" is declared more than once with different definitions`);
+    }
+    return;
+  }
+
+  if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s+([\s\S]+)$/i.exec(text))) {
+    const column = parseColumnDefinition(match[2], match[3]);
+    if (column.default !== null && !isSupportedDefault(column.default)) {
+      unsupported(`Unsupported default for "${match[1]}"."${column.name}": ${column.default}`);
+    }
+    const table = ensureTable(match[1]);
+    const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
+    if (existing === -1) table.columns.push(column);
+    else table.columns[existing] = column;
+    return;
+  }
+
+  if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+ALTER\s+COLUMN\s+"([^"]+)"\s+([\s\S]+)$/i.exec(text))) {
+    const table = ensureTable(match[1]);
+    let column = table.columns.find((candidate) => candidate.name === match[2]);
+    if (!column && table.external) {
+      // The column's other attributes live in the database, not in this history.
+      column = { name: match[2], type: undefined, notNull: undefined, default: undefined };
+      table.columns.push(column);
+    }
+    const clause = match[3].trim();
+    if (!column) {
+      unsupported(`ALTER COLUMN on unknown column "${match[1]}"."${match[2]}"`);
+    } else if (/^SET NOT NULL$/i.test(clause)) column.notNull = true;
+    else if (/^DROP NOT NULL$/i.test(clause)) column.notNull = false;
+    else if (/^DROP DEFAULT$/i.test(clause)) column.default = null;
+    else if ((match = /^SET DEFAULT ([\s\S]+)$/i.exec(clause))) {
+      column.default = normalizeDefault(match[1]);
+      if (!isSupportedDefault(column.default)) {
+        unsupported(`Unsupported default for "${table.name}"."${column.name}": ${column.default}`);
+      }
+    } else if ((match = /^TYPE ([\s\S]+?)(?: USING [\s\S]*)?$/i.exec(clause))) {
+      column.type = normalizeType(match[1]);
+    } else {
+      unsupported(`Unsupported ALTER COLUMN clause on "${table.name}"."${column.name}": ${clause.slice(0, 80)}`);
+    }
+    return;
+  }
+
+  if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+ADD\s+CONSTRAINT\s+"([^"]+)"\s+FOREIGN\s+KEY\s*\(([^)]*)\)\s+REFERENCES\s+"([^"]+)"\s*\(([^)]*)\)([\s\S]*)$/i.exec(text))) {
+    const foreignKey = {
+      name: match[2],
+      table: match[1],
+      columns: splitColumns(match[3]),
+      refTable: match[4],
+      refColumns: splitColumns(match[5]),
+    };
+    const actions = match[6].trim();
+    if (actions) foreignKey.actions = actions;
+    addForeignKey(foreignKey);
+    return;
+  }
+
+  if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+(ENABLE|DISABLE)\s+ROW\s+LEVEL\s+SECURITY$/i.exec(text))) {
+    rowSecurityOf(match[1]).enabled = match[2].toUpperCase() === 'ENABLE';
+    return;
+  }
+
+  if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+(FORCE|NO\s+FORCE)\s+ROW\s+LEVEL\s+SECURITY$/i.exec(text))) {
+    rowSecurityOf(match[1]).forced = match[2].toUpperCase() === 'FORCE';
+    return;
+  }
+
+  if ((match = /^CREATE\s+POLICY\b/i.exec(text))) {
+    const policy = parsePolicy(text);
+    if (!policy) {
+      unsupported(`Unsupported policy: ${text.replace(/\s+/g, ' ').slice(0, 120)}`);
+      return;
+    }
+    for (const clause of ['using', 'check']) {
+      if (policy[clause] === null) continue;
+      const canonical = canonicalExpression(policy[clause]);
+      if (canonical === null) {
+        unsupported(`Unsupported policy expression in "${policy.name}" on "${policy.table}" (${clause}): outside the modelled grammar`);
+        return;
+      }
+      policy[clause] = canonical;
+    }
+    if (state.policies.some((candidate) => candidate.table === policy.table && candidate.name === policy.name)) {
+      unsupported(`Policy "${policy.name}" on "${policy.table}" is created more than once`);
+      return;
+    }
+    state.policies.push(policy);
+    return;
+  }
+
+  if ((match = /^DROP\s+POLICY\s+(IF\s+EXISTS\s+)?"([^"]+)"\s+ON\s+"([^"]+)"$/i.exec(text))) {
+    const position = state.policies.findIndex((candidate) => candidate.table === match[3] && candidate.name === match[2]);
+    if (position !== -1) state.policies.splice(position, 1);
+    else if (!match[1]) unsupported(`DROP POLICY "${match[2]}" on "${match[3]}" names a policy the history does not hold`);
+    return;
+  }
+
+  if ((match = /^DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?"([^"]+)"$/i.exec(text))) {
+    const position = state.indexes.findIndex((candidate) => candidate.name === match[1]);
+    if (position !== -1) state.indexes.splice(position, 1);
+    return;
+  }
+
+  if ((match = /^DO\s+\$\$([\s\S]*)\$\$$/i.exec(text))) {
+    applyDoBlock(state, match[1].trim(), text);
+    return;
+  }
+
+  if (STATEMENT_DML.test(text) || (/^WITH\b/i.test(text) && DML_WORD.test(withoutQuoted(text)))) {
+    unsupported(`Data statement, which the schema check cannot verify: ${text.replace(/\s+/g, ' ').slice(0, 160)}`);
+    return;
+  }
+
+  if (/^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/i.test(text)) {
+    // Functions are outside the modelled scope. The statement is recorded, not parsed.
+    unsupported(`Function definition, which is not modelled: ${text.replace(/\s+/g, ' ').slice(0, 120)}`);
+    return;
+  }
+
+  unsupported(`Unsupported statement: ${text.replace(/\s+/g, ' ').slice(0, 120)}`);
+}
+
+const GUARD_CONSTRAINT_HEAD =
+  /^IF\s+NOT\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+pg_constraint\s+WHERE\s+conname\s*=\s*'((?:[^']|'')+)'\s*\)\s+THEN\s+/i;
+const GUARD_ENUM_HEAD =
+  /^IF\s+NOT\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+pg_enum\s+e\s+JOIN\s+pg_type\s+t\s+ON\s+t\.oid\s*=\s*e\.enumtypid\s+WHERE\s+t\.typname\s*=\s*'((?:[^']|'')+)'\s+AND\s+e\.enumlabel\s*=\s*'((?:[^']|'')+)'\s*\)\s+THEN\s+/i;
+const GUARD_END = /;\s*END\s+IF\s*;\s*/i;
+
+/**
+ * A guard block: `BEGIN` followed by one or more `IF NOT EXISTS (<catalog check>)
+ * THEN <one statement>; END IF;`, then `END`. Returns the guarded statements with
+ * the object each guard names, or `null` if the body is not that shape.
+ */
+function parseGuardBlock(body) {
+  let rest = body.trim();
+  if (!/^BEGIN\b/i.test(rest) || !/\bEND$/i.test(rest)) return null;
+  rest = rest.replace(/^BEGIN\b/i, '').replace(/\bEND$/i, '').trim();
+  const guarded = [];
+  while (rest !== '') {
+    const constraint = GUARD_CONSTRAINT_HEAD.exec(rest);
+    const enumValue = constraint ? null : GUARD_ENUM_HEAD.exec(rest);
+    const head = constraint ?? enumValue;
+    if (!head) return null;
+    const after = rest.slice(head[0].length);
+    const end = GUARD_END.exec(after);
+    if (!end) return null;
+    const inner = after.slice(0, end.index).trim();
+    if (splitStatements(inner).length !== 1) return null;
+    guarded.push({
+      inner,
+      guard: constraint
+        ? { kind: 'constraint', name: constraint[1].replace(/''/g, "'") }
+        : { kind: 'enum', type: enumValue[1].replace(/''/g, "'"), label: enumValue[2].replace(/''/g, "'") },
+    });
+    rest = after.slice(end.index + end[0].length).trim();
+  }
+  return guarded.length > 0 ? guarded : null;
+}
+
+/** Does the guarded statement create the object its guard names? A mismatch is unsupported. */
+function guardNamesStatement(guard, inner) {
+  if (guard.kind === 'constraint') {
+    return /^ALTER\s+TABLE\b/i.test(inner) && inner.includes(`CONSTRAINT "${guard.name}"`);
+  }
+  const add = /^ALTER\s+TYPE\s+"([^"]+)"\s+ADD\s+VALUE\s+(?:IF\s+NOT\s+EXISTS\s+)?'((?:[^']|'')*)'\s*$/i.exec(inner);
+  return Boolean(add && add[1] === guard.type && add[2].replace(/''/g, "'") === guard.label);
+}
+
+/**
+ * A DO block is one of three things, and anything else is unsupported:
+ *  - a guard block (see parseGuardBlock): the guarded DDL is applied as declared,
+ *    because the migration's intent is that the object exists afterwards;
+ *  - a check block: no DDL, no data change and no opaque call, only RAISE and
+ *    SELECT. It cannot change the schema, so it contributes nothing to the model;
+ *  - anything else (DDL outside a guard, data change, EXECUTE, PERFORM, ...).
+ */
+function applyDoBlock(state, body, text) {
+  const unsupported = (message) => state.unsupported.push(message);
+  const short = text.replace(/\s+/g, ' ').slice(0, 120);
+  const guarded = parseGuardBlock(body);
+  if (guarded) {
+    for (const { inner, guard } of guarded) {
+      if (!guardNamesStatement(guard, inner)) {
+        unsupported(`Unsupported DO block: the guard does not name the object it creates: ${short}`);
+        return;
+      }
+      applyStatement(state, { guarded: true }, inner);
+    }
+    return;
+  }
+  const stripped = withoutQuoted(body);
+  if (DML_WORD.test(stripped)) {
+    unsupported(`Data change inside a DO block, which the schema check cannot verify: ${short}`);
+    return;
+  }
+  if (DDL_WORD.test(stripped) || OPAQUE_WORD.test(stripped)) {
+    unsupported(`Unsupported DO block: ${short}`);
+    return;
+  }
+  // A check block: it can only raise or read, so it adds nothing to the model.
+}
+
+/**
+ * Parse a migration history into the objects it declares. `entries` is an ordered
+ * list of `{ name, sql }`. Returns the declared objects, plus `unsupported`: every
+ * statement the model cannot follow. Any entry in `unsupported` makes the verdict
+ * `unknown`.
+ */
+export function parseHistory(entries) {
+  const state = {
+    enums: [],
+    tables: [],
+    indexes: [],
+    foreignKeys: [],
+    rowSecurity: new Map(),
+    policies: [],
+    unsupported: [],
+  };
+  for (const entry of entries) {
+    for (const statement of splitStatements(entry.sql).flatMap(expandAlterClauses)) {
+      applyStatement(state, { guarded: false }, statement);
+    }
+  }
+  return truncateIdentifiers({
+    enums: state.enums,
+    tables: state.tables,
+    indexes: state.indexes,
+    foreignKeys: state.foreignKeys,
+    rowSecurity: [...state.rowSecurity.entries()]
+      .filter(([, value]) => value.enabled || value.forced)
+      .map(([table, value]) => ({ table, enabled: value.enabled, forced: value.forced })),
+    policies: state.policies,
+    unsupported: state.unsupported,
+  });
+}
+
+/** One migration's SQL, parsed as a single file. */
+export function parseMigration(sql) {
+  return parseHistory([{ name: '', sql }]);
 }
 
 /**
@@ -615,6 +921,11 @@ function truncateIdentifiers(parsed) {
     foreignKey.refColumns = list(foreignKey.refColumns);
   }
   for (const entry of parsed.enums) entry.name = id(entry.name);
+  for (const entry of parsed.rowSecurity) entry.table = id(entry.table);
+  for (const policy of parsed.policies) {
+    policy.table = id(policy.table);
+    policy.name = id(policy.name);
+  }
   return parsed;
 }
 
@@ -717,11 +1028,20 @@ export const QUERIES = {
             JOIN pg_namespace n ON n.oid = c.relnamespace
            WHERE n.nspname = 'public' AND c.relkind IN ('v', 'm')
            ORDER BY c.relname`,
-  rowSecurity: `SELECT c.relname AS name
+  rowSecurity: `SELECT c.relname AS name, c.relrowsecurity AS enabled, c.relforcerowsecurity AS forced
                   FROM pg_class c
                   JOIN pg_namespace n ON n.oid = c.relnamespace
-                 WHERE n.nspname = 'public' AND c.relrowsecurity
+                 WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+                   AND (c.relrowsecurity OR c.relforcerowsecurity)
                  ORDER BY c.relname`,
+  // Read from the catalog, not from the flag alone: a table can have a policy that
+  // is not visible through the flag, and the policy text is what must match.
+  policies: `SELECT tablename, policyname, permissive, cmd,
+                    ARRAY(SELECT r::text FROM unnest(roles) AS r) AS roles,
+                    qual, with_check
+               FROM pg_policies
+              WHERE schemaname = 'public'
+              ORDER BY tablename, policyname`,
   migrationBookkeeping: `SELECT to_regclass('public._prisma_migrations') IS NOT NULL AS present`,
   appliedMigrations: `SELECT migration_name, checksum, finished_at, rolled_back_at, applied_steps_count
                         FROM _prisma_migrations
@@ -763,12 +1083,30 @@ export async function readInventory(client) {
   const estimates = await rows(QUERIES.rowEstimates);
   const views = await rows(QUERIES.views);
   const secured = await rows(QUERIES.rowSecurity);
+  const policyRows = await rows(QUERIES.policies);
   const bookkeeping = await rows(QUERIES.migrationBookkeeping);
 
-  const unsupported = [
-    ...views.map((row) => ({ kind: 'view', name: row.name })),
-    ...secured.map((row) => ({ kind: 'row-security', name: row.name })),
-  ];
+  const unsupported = views.map((row) => ({ kind: 'view', name: row.name }));
+
+  // A policy whose expression the grammar cannot read cannot be compared, so it is
+  // unsupported rather than matched by its raw text.
+  const policies = [];
+  for (const row of policyRows) {
+    const using = row.qual === null ? null : canonicalExpression(row.qual);
+    const check = row.with_check === null ? null : canonicalExpression(row.with_check);
+    if ((row.qual !== null && using === null) || (row.with_check !== null && check === null)) {
+      unsupported.push({ kind: 'policy-expression', name: `${row.tablename}.${row.policyname}`, reason: 'expression is outside the modelled grammar' });
+    }
+    policies.push({
+      table: row.tablename,
+      name: row.policyname,
+      permissive: String(row.permissive).toUpperCase(),
+      command: String(row.cmd).toUpperCase(),
+      roles: [...row.roles].map(canonicalName).sort(),
+      using,
+      check,
+    });
+  }
 
   const estimateByName = new Map(
     estimates.map((row) => [row.name, Number(row.rows) < 0 ? null : Number(row.rows)]),
@@ -788,8 +1126,8 @@ export async function readInventory(client) {
       unsupported.push({ kind: 'index-definition', name: row.indexname, reason: 'could not be parsed' });
       continue;
     }
-    if (parsed.predicate) {
-      unsupported.push({ kind: 'index-definition', name: parsed.name, reason: 'partial index: predicate not modelled' });
+    if (parsed.predicate && canonicalExpression(parsed.predicate) === null) {
+      unsupported.push({ kind: 'index-definition', name: parsed.name, reason: 'partial index: predicate outside the modelled grammar' });
     }
     indexes.push(parsed);
   }
@@ -838,6 +1176,12 @@ export async function readInventory(client) {
     })),
     enums: [...enumMap.entries()].map(([name, values]) => ({ name, values })),
     indexes,
+    rowSecurity: secured.map((row) => ({
+      table: row.name,
+      enabled: row.enabled === true,
+      forced: row.forced === true,
+    })),
+    policies,
     foreignKeys: constraints
       .filter((row) => row.type === 'f')
       .map((row) => ({ name: row.name, table: row.table_name, ...parseConstraintDef(row.definition) }))
@@ -993,6 +1337,46 @@ export function compareInventory(migration, inventory) {
     }
   }
 
+  // Row-level security: the enable and force flags per table.
+  const rlsOf = (list) => new Map((list ?? []).filter((entry) => !isLedger(entry.table)).map((entry) => [entry.table, entry]));
+  const migrationRls = rlsOf(migration.rowSecurity);
+  const dbRls = rlsOf(inventory.rowSecurity);
+  const rowSecurityDiffs = [];
+  for (const table of new Set([...migrationRls.keys(), ...dbRls.keys()])) {
+    const want = migrationRls.get(table) ?? { enabled: false, forced: false };
+    const have = dbRls.get(table) ?? { enabled: false, forced: false };
+    if (want.enabled !== have.enabled || want.forced !== have.forced) {
+      rowSecurityDiffs.push({
+        table,
+        migration: { enabled: want.enabled, forced: want.forced },
+        db: { enabled: have.enabled, forced: have.forced },
+      });
+    }
+  }
+
+  // Policies are identified by table and name. The signature is everything that
+  // changes what the policy admits: the mode, the command, the roles and both
+  // expressions. Expressions are compared in canonical form.
+  const policyKey = (policy) => `${policy.table}|${policy.name}`;
+  const policySignature = (policy) =>
+    `${policy.permissive}|${policy.command}|${policy.roles.join(',')}|USING ${policy.using ?? '-'}|CHECK ${policy.check ?? '-'}`;
+  const migrationPolicies = new Map((migration.policies ?? []).map((policy) => [policyKey(policy), policy]));
+  const dbPolicies = new Map(
+    (inventory.policies ?? []).filter((policy) => !isLedger(policy.table)).map((policy) => [policyKey(policy), policy]),
+  );
+  const policiesOnlyInMigration = [...migrationPolicies.entries()]
+    .filter(([key]) => !dbPolicies.has(key))
+    .map(([, policy]) => policy);
+  const policiesOnlyInDb = [...dbPolicies.entries()].filter(([key]) => !migrationPolicies.has(key)).map(([, policy]) => policy);
+  const policyDiffs = [...migrationPolicies.entries()]
+    .filter(([key, policy]) => dbPolicies.has(key) && policySignature(policy) !== policySignature(dbPolicies.get(key)))
+    .map(([key, policy]) => ({
+      table: policy.table,
+      name: policy.name,
+      migration: policySignature(policy),
+      db: policySignature(dbPolicies.get(key)),
+    }));
+
   // The access method, uniqueness, NULL semantics and predicate are part of an
   // index's identity. The name is compared separately, so a rename is reported as
   // a rename rather than as two unrelated indexes.
@@ -1061,10 +1445,18 @@ export function compareInventory(migration, inventory) {
     foreignKeysOnlyInMigration.length === 0 &&
     foreignKeysOnlyInDb.length === 0 &&
     primaryKeysOnlyInMigration.length === 0 &&
-    primaryKeysOnlyInDb.length === 0;
+    primaryKeysOnlyInDb.length === 0 &&
+    rowSecurityDiffs.length === 0 &&
+    policiesOnlyInMigration.length === 0 &&
+    policiesOnlyInDb.length === 0 &&
+    policyDiffs.length === 0;
 
   return {
     identical,
+    rowSecurityDiffs,
+    policiesOnlyInMigration,
+    policiesOnlyInDb,
+    policyDiffs,
     tablesOnlyInMigration,
     tablesOnlyInDb,
     columnsOnlyInMigration,
@@ -1187,7 +1579,10 @@ export function decide(migration, inventory, comparison) {
     comparison.columnNullabilityDiffs.length === 0 &&
     comparison.columnDefaultDiffs.length === 0 &&
     comparison.enumValueDiffs.length === 0 &&
-    comparison.indexNameDiffs.length === 0;
+    comparison.indexNameDiffs.length === 0 &&
+    comparison.rowSecurityDiffs.length === 0 &&
+    comparison.policiesOnlyInDb.length === 0 &&
+    comparison.policyDiffs.length === 0;
 
   return {
     verdict: 'drift',
@@ -1560,6 +1955,8 @@ export async function inspectDatabase(client, migration, options) {
         indexes: inventory.indexes.length,
         foreignKeys: inventory.foreignKeys.length,
         primaryKeys: inventory.primaryKeys.length,
+        policies: inventory.policies?.length ?? 0,
+        rowSecurityTables: inventory.rowSecurity?.length ?? 0,
         ledger: {
           present: inventory.migrationBookkeeping.present,
           readable: inventory.migrationBookkeeping.readable,
@@ -1603,6 +2000,7 @@ export function renderReport(report) {
     ),
     ...comparison.foreignKeysOnlyInMigration.map((fk) => `foreign key \`${fk.name}\` on \`${fk.table}\``),
     ...comparison.primaryKeysOnlyInMigration.map((pk) => `primary key \`${pk.name}\` on \`${pk.table}(${pk.columns.join(', ')})\``),
+    ...comparison.policiesOnlyInMigration.map((p) => `policy \`${p.name}\` on \`${p.table}\``),
   ];
   const onlyInDb = [
     ...comparison.tablesOnlyInDb.map((name) => `table \`${name}\``),
@@ -1613,6 +2011,7 @@ export function renderReport(report) {
     ),
     ...comparison.foreignKeysOnlyInDb.map((fk) => `foreign key \`${fk.name}\` on \`${fk.table}\``),
     ...comparison.primaryKeysOnlyInDb.map((pk) => `primary key \`${pk.name}\` on \`${pk.table}(${pk.columns.join(', ')})\``),
+    ...comparison.policiesOnlyInDb.map((p) => `policy \`${p.name}\` on \`${p.table}\``),
   ];
   const changed = [
     ...comparison.columnTypeDiffs.map((d) => `\`${d.table}."${d.column}"\`: type ${d.db} → ${d.migration}`),
@@ -1626,6 +2025,13 @@ export function renderReport(report) {
       d.orderDiffers && d.onlyInDb.length === 0 && d.onlyInMigration.length === 0
         ? `enum \`${d.name}\`: same values in a different order`
         : `enum \`${d.name}\`: only in database ${JSON.stringify(d.onlyInDb)}, only in migration ${JSON.stringify(d.onlyInMigration)}`,
+    ),
+    ...comparison.rowSecurityDiffs.map(
+      (d) =>
+        `row-level security on \`${d.table}\`: database enable=${d.db.enabled}, force=${d.db.forced} → migration enable=${d.migration.enabled}, force=${d.migration.forced}`,
+    ),
+    ...comparison.policyDiffs.map(
+      (d) => `policy \`${d.name}\` on \`${d.table}\`: database [${d.db}] → migration [${d.migration}]`,
     ),
     ...comparison.indexNameDiffs.map(
       (d) => `index on \`${d.table}(${d.columns.join(', ')})\`: named \`${d.db}\` in the database but \`${d.migration}\` in the migration`,
@@ -1641,7 +2047,7 @@ export function renderReport(report) {
 - **History under review:** \`${migration.path ?? 'unknown'}\` · sha256 \`${migration.sha256 ?? 'unknown'}\`${migration.names ? ` · ${migration.names.length} migration(s) in order, history sha256 \`${migration.historySha256 ?? 'unknown'}\`` : ''}
 - **Source revision:** \`${migration.sourceRevision ?? 'unknown'}\` · **Migration revision:** \`${migration.migrationRevision ?? 'unknown'}\`
 - **Checks run:** ${report.checksRun ?? 0}
-- **Tables:** ${inventory.tables} · **enums:** ${inventory.enums} · **indexes:** ${inventory.indexes} · **foreign keys:** ${inventory.foreignKeys} · **primary keys:** ${inventory.primaryKeys}
+- **Tables:** ${inventory.tables} · **enums:** ${inventory.enums} · **indexes:** ${inventory.indexes} · **foreign keys:** ${inventory.foreignKeys} · **primary keys:** ${inventory.primaryKeys} · **policies:** ${inventory.policies ?? 0} · **row-level security tables:** ${inventory.rowSecurityTables ?? 0}
 - **Ledger:** ${inventory.ledger.present ? `present, ${inventory.ledger.readable ? 'readable' : 'NOT readable'}, ${inventory.ledger.records} record(s)` : 'absent'}
 
 ## Verdict: ${decision.verdict}
