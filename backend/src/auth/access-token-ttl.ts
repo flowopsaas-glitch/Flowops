@@ -82,3 +82,48 @@ export function resolveAccessTokenTtl(
   warn(`JWT_EXPIRES_IN="${trimmed}" is not a valid duration; using ${DEFAULT_ACCESS_TOKEN_TTL}`);
   return DEFAULT_ACCESS_TOKEN_TTL;
 }
+
+/**
+ * The same lifetime, in milliseconds.
+ *
+ * WHY THIS EXISTS
+ * ---------------
+ * Cookies need a `maxAge` in milliseconds; `jsonwebtoken` wants an `expiresIn`
+ * string. The first version of the controller hand-rolled the conversion
+ * (`endsWith('m') ? ×60_000 : endsWith('h') ? …`) with a silent 15-minute
+ * fallback. That fallback is the problem: a deployment setting `JWT_EXPIRES_IN=2d`
+ * would get a cookie that expires in 15 minutes while the token lived two days —
+ * the browser stops sending a credential the server still accepts, and the
+ * symptom (random 401s) points nowhere near the config.
+ *
+ * One conversion, exhaustive over the units `jsonwebtoken` accepts, and it
+ * returns `null` rather than a guess when it cannot be sure. A caller that gets
+ * `null` must decide explicitly; nothing silently becomes 15 minutes.
+ */
+const UNIT_MS: Record<string, number> = {
+  ms: 1,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+  w: 604_800_000,
+  y: 31_536_000_000,
+};
+
+export function accessTokenTtlMs(ttl: AccessTokenTtl | string): number | null {
+  if (typeof ttl === 'number') {
+    // `jsonwebtoken` treats a bare number as SECONDS.
+    return ttl > 0 ? ttl * 1_000 : null;
+  }
+  const trimmed = String(ttl ?? '').trim();
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return seconds > 0 ? seconds * 1_000 : null;
+  }
+  const match = /^(\d+)(ms|s|m|h|d|w|y)$/.exec(trimmed);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unit = UNIT_MS[match[2]];
+  return unit ? amount * unit : null;
+}

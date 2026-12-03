@@ -24,9 +24,9 @@ import {
 import { isFatalAuthFailure } from "../lib/tokenLifecycle";
 import {
   cookieSessionHint,
-  isCookieOnlyResponse,
   markCookieSession,
   markCsrfToken,
+  shouldPreferCookieSession,
 } from "../lib/cookieAuth";
 
 /** Login modes the backend distinguishes between. */
@@ -225,17 +225,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
 
     const token = data.access_token ?? data.accessToken ?? data.token;
-    const cookieOnly = isCookieOnlyResponse(data);
-    if (!token && !cookieOnly) {
-      // Neither a token nor the cookie-mode marker. Something is genuinely wrong
-      // with the response, and silently proceeding would show an authenticated
-      // UI backed by nothing.
+    // Cookies win whenever the server issued them — which is `dual` AND `on`.
+    // In `dual` the body still carries a token for API clients; storing it here
+    // would take the browser down the bearer path and leave the cookie path
+    // unexercised, which made `dual` a soak of nothing. See cookieAuth.ts.
+    const useCookies = shouldPreferCookieSession(data);
+    if (!token && !useCookies) {
+      // Neither a token nor the cookie marker. Something is genuinely wrong with
+      // the response, and silently proceeding would show an authenticated UI
+      // backed by nothing.
       throw new Error("Login response did not contain an access token");
     }
-    if (cookieOnly) {
-      // Cookie mode: the credentials are in HttpOnly cookies the browser now
-      // holds. There is deliberately nothing to store — storing anything here
-      // would be the exact hole this feature closes.
+    if (useCookies) {
+      // The credentials are in HttpOnly cookies the browser now holds. There is
+      // deliberately nothing to store — storing the body token would be the exact
+      // hole this feature closes.
       clearAccessToken();
       clearRefreshToken();
       markCookieSession();
@@ -250,7 +254,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // doomed request every quarter hour instead of a quiet refresh.
     // Only schedulable when the client can read an expiry. In cookie mode it
     // cannot, and the 401 replay path is the correct (and cheap) mechanism.
-    if (!cookieOnly) scheduleProactiveRefresh(token as string);
+    if (!useCookies) scheduleProactiveRefresh(token as string);
 
     // The backend sometimes returns `{ user }`, sometimes the user fields are
     // flattened on the response root. Accept both.

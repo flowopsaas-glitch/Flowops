@@ -69,6 +69,48 @@ export function isCookieOnlyResponse(body: unknown): boolean {
   return !hasAccess && hasCsrf;
 }
 
+/**
+ * Did the server set session cookies on this response?
+ *
+ * WHY THIS EXISTS, AND WHY IT IS THE MOST IMPORTANT FUNCTION IN THIS FILE
+ * ---------------------------------------------------------------------
+ * The server enables cookies when `AUTH_COOKIE_MODE` is `dual` OR `on`. The first
+ * version of this module inferred the mode from the BODY alone: a response with
+ * no token meant cookie-only, a response with one meant bearer. That is wrong for
+ * `dual`, which returns BOTH — and the consequence was not cosmetic:
+ *
+ *   - in `dual` the client saw a token, stored it, and used the bearer path, so
+ *     the cookies were never exercised;
+ *   - `dual` was therefore not a soak at all, and `dual -> on` would have been
+ *     the FIRST time cookies were used in production.
+ *
+ * The fix is to treat the cookie as authoritative whenever the server issued one.
+ * `csrf_token` in the body is the server saying "cookies are live" — it sends
+ * that value precisely so the client can echo it, and it sends it in `dual` too.
+ * So: cookies present → the cookie is the session, and any token in the body is
+ * for non-browser clients and must be discarded here.
+ *
+ * Result: `dual` exercises exactly the path `on` will use, with a one-value
+ * rollback. That is what makes the rollout safe instead of theatrical.
+ */
+export function serverIssuedCookies(body: unknown): boolean {
+  if (!body || typeof body !== "object") return false;
+  const record = body as Record<string, unknown>;
+  return typeof record.csrf_token === "string";
+}
+
+/**
+ * Should the client use cookies and discard any body token?
+ *
+ * True in both `dual` and `on`. The browser is never the client that needs the
+ * body token — API clients, the driver bundle and E2E have no cookie jar, and
+ * they are unaffected because this decision only ever drops a token the client
+ * could otherwise have stored.
+ */
+export function shouldPreferCookieSession(body: unknown): boolean {
+  return serverIssuedCookies(body) || isCookieOnlyResponse(body);
+}
+
 /** Record that a cookie session may exist. Contains no credential. */
 export function markCookieSession(): void {
   try {

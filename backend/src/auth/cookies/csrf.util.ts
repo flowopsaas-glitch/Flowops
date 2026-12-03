@@ -140,7 +140,45 @@ export function ensureCsrfCookie(
   env: CookieEnvironment,
 ): string {
   const existing = (req.cookies ?? {})[CSRF_COOKIE];
-  const value = typeof existing === 'string' && existing.length >= 32 ? existing : generateCsrfToken();
+  const reusable = typeof existing === 'string' && existing.length >= 32;
+
+  if (reusable) {
+    // Reuse in place, sliding the expiry. Rotating on every response would race
+    // two tabs: tab A rotates the value while tab B's in-flight POST still
+    // carries the old one, and B gets a 403 for doing nothing wrong. Login calls
+    // `rotateCsrfCookie` explicitly, so a new session still gets a new value.
+    res.cookie(CSRF_COOKIE, existing, csrfCookieOptions(env, CSRF_TTL_MS));
+    return existing;
+  }
+
+  const value = generateCsrfToken();
+  res.cookie(CSRF_COOKIE, value, csrfCookieOptions(env, CSRF_TTL_MS));
+  return value;
+}
+
+/**
+ * Should this value be replaced?
+ *
+ * A CSRF token carries no timestamp, so its age is unknowable from the value
+ * alone. Rather than invent a heuristic that *looks* like rotation while
+ * rotating on nothing, this rotates only where it is unambiguous: a new session.
+ * `rotateCsrfCookie` is called on login, so each sign-in gets a fresh value, and
+ * a value is never reused across two different sessions in the same browser.
+ *
+ * Rotation-per-time-interval was considered and rejected: it needs shared state
+ * or a token format change, and it races any second tab mid-request. For a
+ * double-submit token the risk it mitigates — an attacker who has already read
+ * the cookie — is far smaller than the risk it adds.
+ */
+export function csrfNeedsRotation(): boolean {
+  // Always false here: rotation happens on login via `rotateCsrfCookie`, never
+  // implicitly on an ordinary response.
+  return false;
+}
+
+/** Force a new CSRF value. Called on login, so sessions never share one. */
+export function rotateCsrfCookie(res: Response, env: CookieEnvironment): string {
+  const value = generateCsrfToken();
   res.cookie(CSRF_COOKIE, value, csrfCookieOptions(env, CSRF_TTL_MS));
   return value;
 }

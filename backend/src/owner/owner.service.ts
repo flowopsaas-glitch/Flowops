@@ -384,92 +384,85 @@ export class OwnerService {
   }
 
   /**
-   * Re-validate an impersonation backup cookie and mint a fresh owner session.
+   * Restore an owner session from the refresh token this owner already holds.
    *
-   * WHY THIS IS IN THE SERVICE AND NOT THE CONTROLLER
-   * ------------------------------------------------
-   * It has to verify the owner against the database and issue a token. Those are
-   * service concerns, and putting them in a controller would mean a second place
-   * that mints owner credentials — the kind of duplicate that drifts until one
-   * copy forgets a check.
+   * WHY THIS IS NOT A JWT ANY MORE
+   * ------------------------------
+   * The first version parked the owner's ACCESS token in a dedicated HttpOnly
+   * cookie and re-verified it on exit. Three problems, and the third is decisive:
    *
-   * WHY THE COOKIE IS REVALIDATED RATHER THAN TRUSTED
-   * ------------------------------------------------
-   * The cookie holds a JWT that was valid when impersonation started. By the time
-   * the operator exits it may have expired, the owner may have been deactivated,
-   * or the cookie may have been replayed from somewhere else. Verifying the
-   * signature, the payload type, and the owner's current `isActive` state before
-   * issuing anything means the backup can only ever shorten the trip back to a
-   * session the owner could still have obtained by logging in.
+   *  1. it duplicated a credential the browser was already holding
+   *     (`flowops_owner_at` carries the same token with the same lifetime);
+   *  2. whether the browser attaches a cookie scoped to `Path=/api/v1/owner`
+   *     while the request goes to an absolute cross-origin API base cannot be
+   *     verified without a real browser — an untestable restore path;
+   *  3. **a JWT cannot be revoked.** Parking one extends its usefulness beyond
+   *     the point the user could have ended their session, and nothing can cut
+   *     it short.
    *
-   * It deliberately does NOT restore the exact parked token: that token may be
-   * seconds from expiry, and returning a nearly-dead credential turns the end of
-   * an impersonation into a surprise logout.
+   * The owner's REFRESH token is strictly better here: it lives in a row, so it
+   * can be revoked; it is already rotated on every use, so this consumes it; and
+   * it is already budgeted to travel to `/api/v1/auth`. Nothing new is minted to
+   * hold state — the exit reads a credential the session already had.
+   *
+   * It is still revalidated rather than trusted: existence, expiry, and the
+   * owner's current existence are all checked before a new session is issued.
    */
-  async restoreOwnerSession(backupToken: string | undefined | null) {
-    if (!backupToken) {
+  async restoreOwnerSession(refreshToken: string | undefined | null) {
+    if (!refreshToken) {
       throw new UnauthorizedException(
         'No impersonation session to exit. Sign in again if you were logged out.',
       );
     }
 
-    let payload: { sub?: string; type?: string };
-    try {
-      payload = this.jwt.verify(backupToken, {
-        secret: this.config.get<string>('JWT_SECRET'),
-      }) as { sub?: string; type?: string };
-    } catch {
-      // Expired or forged. Neither is recoverable by retrying.
+    const stored = await this.platform.ownerRefreshToken.findUnique({
+      where: { token: refreshToken },
+      include: { owner: true },
+    });
+
+    // Expired is not "try again": the credential is gone and only a login
+    // restores it.
+    if (!stored || stored.expiresAt < new Date()) {
       throw new UnauthorizedException('Impersonation session expired. Sign in again.');
     }
-
-    // A tenant token must never restore an owner session — that is a privilege
-    // escalation dressed as a UI convenience.
-    if (payload.type !== 'owner' || !payload.sub) {
-      throw new UnauthorizedException('Impersonation session is not an owner session.');
-    }
-
-    // `OwnerUser` has no `isActive` column — existence IS the check. Asserting
-    // one that does not exist was the first draft's mistake; a deleted owner
-    // must not be able to restore a session from a cookie that outlived them.
-    const owner = await this.platform.ownerUser.findUnique({
-      where: { id: payload.sub },
-      select: { id: true, email: true, name: true },
-    });
-    if (!owner) {
+    if (!stored.owner) {
       throw new UnauthorizedException('Owner account no longer exists.');
     }
 
+    // Consume it, exactly as `/auth/owner-refresh` does. Reuse of a consumed
+    // refresh token is the signal that something is wrong, so the exit path must
+    // not be the one place that leaves one valid.
+    await this.platform.ownerRefreshToken.delete({ where: { id: stored.id } });
+
     const accessToken = this.jwt.sign(
-      { sub: owner.id, email: owner.email, type: 'owner' },
-      {
-        secret: this.config.get<string>('JWT_SECRET'),
-        expiresIn: IMPERSONATION_TTL,
-      },
+      { sub: stored.owner.id, email: stored.owner.email, type: 'owner' },
+      { secret: this.config.get<string>('JWT_SECRET'), expiresIn: IMPERSONATION_TTL },
     );
 
-    // A fresh refresh token too: the one from the original login was likely
-    // rotated away during the impersonation, and returning a dead one would make
-    // the restored session fail at its first refresh.
-    const refreshToken = randomUUID();
+    const rotatedRefreshToken = randomUUID();
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
     await this.platform.ownerRefreshToken.create({
-      data: { token: refreshToken, ownerId: owner.id, expiresAt },
+      data: { token: rotatedRefreshToken, ownerId: stored.owner.id, expiresAt },
     });
 
     await this.audit.record({
       action: 'tenant.impersonation.exit',
-      actorId: owner.id,
-      actorEmail: owner.email,
+      actorId: stored.owner.id,
+      actorEmail: stored.owner.email,
       targetType: 'owner',
-      targetId: owner.id,
+      targetId: stored.owner.id,
     });
 
     return {
       access_token: accessToken,
-      refresh_token: refreshToken,
-      user: { id: owner.id, email: owner.email, name: owner.name, role: 'OWNER' },
+      refresh_token: rotatedRefreshToken,
+      user: {
+        id: stored.owner.id,
+        email: stored.owner.email,
+        name: stored.owner.name,
+        role: 'OWNER',
+      },
     };
   }
 

@@ -16,14 +16,19 @@ import { cn } from "../../lib/utils";
 import logo from "../../assets/logo.png";
 import { useTenant } from "../../contexts/tenant-context";
 import { useAuth } from "../../contexts/auth-context";
-import { isImpersonating, impersonatedTenantName, exitImpersonation } from "../../lib/impersonation";
+import {
+  clearImpersonationState,
+  exitImpersonation,
+  impersonatedTenantName,
+  isImpersonating,
+} from "../../lib/impersonation";
 import { useTheme } from "../../contexts/theme-context";
 import {
   normalizeTenantNavPermissions,
   type TenantNavPermissionKey,
 } from "../../lib/tenantUserPermissions";
 import { getEntitlements, type Entitlements } from "../../api/billingApi";
-import { api } from "../../api/client";
+import { api, postWithoutSessionRecovery } from "../../api/client";
 import { featureTier } from "../../lib/planMeta";
 
 type NavItem = {
@@ -596,11 +601,16 @@ export default function AppLayout() {
                 const { requiresServerRestore } = exitImpersonation();
                 if (requiresServerRestore) {
                   try {
-                    await api.post("/owner/exit-impersonation", {});
+                    // Deliberately NOT `api.post`: the session interceptors
+                    // treat a 401 here as a dead session and wipe the login mode
+                    // before the retry, which logged the operator out instead of
+                    // restoring them. See postWithoutSessionRecovery.
+                    await postWithoutSessionRecovery("/owner/exit-impersonation");
                   } catch {
-                    // The backup expired or was rejected. Nothing to restore, so
-                    // send the operator to the owner login rather than into a
-                    // half-authenticated tenant view.
+                    // The restore credential expired or was rejected. Nothing to
+                    // recover, so send the operator to the owner login rather
+                    // than into a half-authenticated tenant view.
+                    clearImpersonationState();
                     window.location.href = "/owner/login";
                     return;
                   }

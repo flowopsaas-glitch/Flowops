@@ -2,7 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import axios from 'axios';
 import api, {
   clearAuth,
+  getLoginMode,
   getToken,
+  postWithoutSessionRecovery,
   setLoginMode,
   setToken,
   __cancelProactiveRefreshForTests,
@@ -152,6 +154,66 @@ describe('refresh in cookie-only mode', () => {
 
     await api.get('/waybills').catch(() => undefined);
     expect(urls.some((u) => u.includes('/auth/refresh'))).toBe(true);
+  });
+});
+
+describe('postWithoutSessionRecovery — the exit-impersonation path', () => {
+  it('does NOT trigger a session refresh on 401', async () => {
+    // The bug this function exists for: exit runs while holding a TENANT session.
+    // A 401 there means "the restore credential expired", not "the session died".
+    // Routing it through the interceptor ran clearAuth() first, which cleared the
+    // login mode, so the retry found canSilentRefresh false and the operator was
+    // logged out instead of restored.
+    setLoginMode('tenant');
+    const urls: string[] = [];
+    restore = stubAdapter(async (cfg: never) => {
+      const url = String((cfg as unknown as { url: string }).url ?? '');
+      urls.push(url);
+      const err: any = new Error('Unauthorized');
+      err.response = { status: 401, data: {} };
+      err.config = cfg;
+      throw err;
+    });
+
+    await expect(postWithoutSessionRecovery('/owner/exit-impersonation')).rejects.toBeDefined();
+
+    // No refresh attempt at all — that is the assertion.
+    expect(urls.some((u) => u.includes('/auth/refresh'))).toBe(false);
+    expect(urls.filter((u) => u.includes('exit-impersonation'))).toHaveLength(1);
+  });
+
+  it('leaves the session untouched when it fails', async () => {
+    setLoginMode('tenant');
+    setToken('tenant-token');
+    restore = stubAdapter(async (cfg: never) => {
+      const err: any = new Error('Unauthorized');
+      err.response = { status: 401, data: {} };
+      err.config = cfg;
+      throw err;
+    });
+
+    await postWithoutSessionRecovery('/owner/exit-impersonation').catch(() => undefined);
+
+    // Nothing was wiped: the operator is still in the tenant session they were
+    // viewing, and the caller decides where to send them.
+    expect(getToken()).toBe('tenant-token');
+    expect(getLoginMode()).toBe('tenant');
+  });
+
+  it('sends credentials and the CSRF header', async () => {
+    document.cookie = 'flowops_csrf=csrf-exit; path=/';
+    let seen: any = {};
+    restore = stubAdapter(async (cfg: never) => {
+      seen = cfg;
+      return { data: { data: { restored: true } }, status: 200, statusText: 'OK', headers: {}, config: {} };
+    });
+
+    const out = await postWithoutSessionRecovery('/owner/exit-impersonation');
+    expect(seen.withCredentials).toBe(true);
+    expect(seen.headers['X-CSRF-Token']).toBe('csrf-exit');
+    // The envelope is unwrapped like every other call in this client.
+    expect(out).toEqual({ restored: true });
+    document.cookie = 'flowops_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
   });
 });
 

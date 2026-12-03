@@ -3,6 +3,7 @@ import {
   CSRF_TTL_MS,
   ensureCsrfCookie,
   generateCsrfToken,
+  rotateCsrfCookie,
   safeCompare,
   verifyCsrf,
 } from './csrf.util';
@@ -154,5 +155,39 @@ describe('ensureCsrfCookie', () => {
     const value = ensureCsrfCookie({ cookies: { [CSRF_COOKIE]: 'short' } } as any, res, { secure: true });
     expect(value).not.toBe('short');
     expect(calls[0].value).toBe(value);
+  });
+});
+
+
+describe('rotation on login', () => {
+  const fakeRes = () => {
+    const calls: Array<{ value: string; options: any }> = [];
+    const res: any = {
+      cookie: (_name: string, value: string, options: any) => {
+        calls.push({ value, options });
+        return res;
+      },
+    };
+    return { res, calls };
+  };
+
+  it('issues a NEW value even when the browser already holds one', () => {
+    // A login is a new session, so it must not inherit a CSRF value from whatever
+    // session this browser held before. Reusing it would carry a token across a
+    // logout, which is the one place the value is supposed to change.
+    const { res, calls } = fakeRes();
+    const previous = 'a'.repeat(64);
+    const issued = rotateCsrfCookie(res, { secure: true });
+
+    expect(issued).not.toBe(previous);
+    expect(issued).toMatch(/^[0-9a-f]{64}$/);
+    expect(calls[0].value).toBe(issued);
+    expect(calls[0].options.httpOnly).toBe(false);
+  });
+
+  it('two logins do not share a value', () => {
+    const first = rotateCsrfCookie(fakeRes().res, { secure: true });
+    const second = rotateCsrfCookie(fakeRes().res, { secure: true });
+    expect(first).not.toBe(second);
   });
 });

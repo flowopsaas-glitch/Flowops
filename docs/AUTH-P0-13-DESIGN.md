@@ -206,13 +206,22 @@ decision, as designed.
 2. **`X-CSRF-Token` was added to the CORS `allowedHeaders`.** Without it the
    browser blocks the request at preflight, so a missing entry appears as a CORS
    failure rather than a 403, and only in a real browser.
-3. **The impersonation backup moved into an HttpOnly cookie** (`flowops_owner_backup`,
-   `Path=/api/v1/owner`, `SameSite=Strict`). The old flow kept the owner's token in
-   `localStorage`; an owner token can act on every tenant, so leaving it JS-readable
-   would have been a worse exposure than the one this feature removes.
-4. **Exit re-validates and re-issues.** The backup JWT is verified *and* the owner
-   is re-read from the database before a new session is minted. A parked token
-   seconds from expiry is not reused — that turns "exit" into a surprise logout.
+3. **The impersonation backup lives in the owner's refresh token, not a new
+   cookie.** An earlier design parked the owner's access token in a dedicated
+   HttpOnly cookie. It was removed: it duplicated `flowops_owner_at`, a JWT cannot
+   be revoked, and whether a browser attaches a `Path=/api/v1/owner` cookie to a
+   request with an absolute cross-origin base URL is not something a test can
+   answer. The refresh token lives in a row (revocable), is consumed on use, and
+   already travels to `/api/v1/auth` on the same site.
+4. **Exit re-validates, consumes, and re-issues.** Existence, expiry and the owner
+   row are all checked; the presented refresh token is deleted and a rotated one
+   issued. A parked credential seconds from expiry is never reused — that turns
+   "exit" into a surprise logout.
+7. **`dual` uses the cookie path in the browser.** The server returns a body token
+   as well, but `csrf_token` in the body tells the client cookies are live, so the
+   client discards the token. This is what makes `dual` a genuine soak: it
+   exercises the exact path `on` will use, so `dual -> on` is not the first
+   production use of cookies.
 5. **A non-secret hint (`flowops.auth_hint`) replaces the "am I logged in" check.**
    It decides whether to *ask* `/auth/me`, never whether the caller is authorised.
    Without it, a cookie-mode boot renders the login page over a live session.

@@ -12,7 +12,7 @@ import { Public } from '../common/decorators/public.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { AnyAuthenticated } from '../common/decorators/any-authenticated.decorator';
 import { ConfigService } from '@nestjs/config';
-import { UnauthorizedException } from '@nestjs/common';
+import { Logger, UnauthorizedException } from '@nestjs/common';
 import {
   bodyTokensEnabled,
   clearSessionCookies,
@@ -22,9 +22,9 @@ import {
   setOwnerSessionCookies,
   setSessionCookies,
 } from './cookies/auth-cookie.policy';
-import { ensureCsrfCookie } from './cookies/csrf.util';
+import { ensureCsrfCookie, rotateCsrfCookie } from './cookies/csrf.util';
 import { refreshTokenFromRequest, ownerRefreshTokenFromRequest } from './cookies/jwt-extractors';
-import { resolveAccessTokenTtl } from './access-token-ttl';
+import { accessTokenTtlMs, resolveAccessTokenTtl } from './access-token-ttl';
 
 /**
  * Resolve the real client IP behind our proxy chain (Cloudflare -> nginx ->
@@ -42,9 +42,18 @@ function clientIp(req: any): string | undefined {
 /** Refresh tokens are issued with a 7-day life (auth.service.ts); match it. */
 const REFRESH_COOKIE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * Used only when the configured lifetime cannot be converted (finding 8).
+ * Matches `DEFAULT_ACCESS_TOKEN_TTL`, so the fallback is the documented default
+ * rather than a magic number.
+ */
+const FALLBACK_ACCESS_COOKIE_MS = 15 * 60 * 1000;
+
 @ApiTags('Auth')
 @Controller('auth')
 export class AuthController {
+  private readonly logger = new Logger(AuthController.name);
+
   constructor(
     private readonly authService: AuthService,
     private readonly config: ConfigService,
@@ -66,19 +75,26 @@ export class AuthController {
     return resolveCookieMode(this.config.get<string>('AUTH_COOKIE_MODE'));
   }
 
-  /** Cookie TTLs. Kept in step with the token lifetimes they mirror. */
+  /**
+   * Cookie TTLs, derived from the token lifetimes they mirror.
+   *
+   * `accessTokenTtlMs` returns `null` rather than guessing. When it does, the
+   * JWT's own lifetime is unknown, so the cookie is given an explicit, safe
+   * value and the divergence is logged once — because a cookie that expires
+   * before its token (or long after it) produces 401s that point nowhere near
+   * the config.
+   */
   private ttl() {
-    const access = resolveAccessTokenTtl(this.config.get<string>('JWT_EXPIRES_IN'));
-    // `resolveAccessTokenTtl` returns a jsonwebtoken `expiresIn` string ('15m').
-    const accessMs = String(access).endsWith('m')
-      ? Number.parseInt(String(access), 10) * 60_000
-      : String(access).endsWith('h')
-        ? Number.parseInt(String(access), 10) * 3_600_000
-        : String(access).endsWith('s')
-          ? Number.parseInt(String(access), 10) * 1_000
-          : 15 * 60_000;
+    const configured = resolveAccessTokenTtl(this.config.get<string>('JWT_EXPIRES_IN'));
+    const accessMs = accessTokenTtlMs(configured);
+    if (accessMs === null) {
+      this.logger.warn(
+        `AUTH_COOKIE_MODE is on but JWT_EXPIRES_IN="${configured}" has no computable ` +
+          `millisecond equivalent; the access cookie will use ${FALLBACK_ACCESS_COOKIE_MS}ms.`,
+      );
+    }
     return {
-      accessMs: Number.isFinite(accessMs) && accessMs > 0 ? accessMs : 15 * 60_000,
+      accessMs: accessMs ?? FALLBACK_ACCESS_COOKIE_MS,
       refreshMs: REFRESH_COOKIE_TTL_MS,
     };
   }
@@ -107,7 +123,12 @@ export class AuthController {
     );
     // The client needs something to echo in `X-CSRF-Token`. In `on` mode this is
     // the only token-shaped value in the response, and it is not a credential.
-    const csrf = ensureCsrfCookie(req, res, this.env());
+    //
+    // A LOGIN always issues a fresh value: it is a new session, so it must not
+    // inherit a CSRF token from whatever session this browser held before. An
+    // ordinary response reuses the existing value instead, because rotating per
+    // response races a second tab mid-request.
+    const csrf = rotateCsrfCookie(res, this.env());
 
     if (bodyTokensEnabled(mode)) {
       return { ...payload, csrf_token: csrf };

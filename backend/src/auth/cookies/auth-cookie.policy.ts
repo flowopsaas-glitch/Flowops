@@ -58,12 +58,6 @@ export const REFRESH_COOKIE = 'flowops_rt';
 export const OWNER_ACCESS_COOKIE = 'flowops_owner_at';
 export const OWNER_REFRESH_COOKIE = 'flowops_owner_rt';
 export const CSRF_COOKIE = 'flowops_csrf';
-
-/**
- * The owner's own access token, parked while they are viewing a tenant.
- * HttpOnly, scoped to the owner API, and only ever read by the exit endpoint.
- */
-export const IMPERSONATION_BACKUP_COOKIE = 'flowops_owner_backup';
 export const CSRF_HEADER = 'x-csrf-token';
 
 /** Everything we may ever set. Logout clears all of them. */
@@ -72,7 +66,6 @@ export const ALL_SESSION_COOKIES = [
   REFRESH_COOKIE,
   OWNER_ACCESS_COOKIE,
   OWNER_REFRESH_COOKIE,
-  IMPERSONATION_BACKUP_COOKIE,
 ] as const;
 
 const REFRESH_PATH = '/api/v1/auth';
@@ -245,9 +238,6 @@ export function clearSessionCookies(res: Response, env: CookieEnvironment): void
     ...clearCookieOptions(env, REFRESH_PATH_OWNER),
     sameSite: 'strict',
   });
-  // The impersonation backup is an owner credential; a logout that left it
-  // behind would keep a live token in the browser after the user asked to leave.
-  clearImpersonationBackupCookie(res, env);
   res.clearCookie(CSRF_COOKIE, {
     httpOnly: false,
     secure: env.secure,
@@ -257,62 +247,31 @@ export function clearSessionCookies(res: Response, env: CookieEnvironment): void
   });
 }
 
-/** Options for the owner-session backup taken while impersonating a tenant. */
-export function impersonationBackupOptions(env: CookieEnvironment, maxAgeMs: number): CookieOptions {
-  return {
-    httpOnly: true,
-    secure: env.secure,
-    // Strict, not Lax: this cookie is only ever read by a same-site POST to
-    // /owner/exit-impersonation. Nothing else needs it, and a cookie that
-    // restores an owner session should not travel on a cross-site navigation.
-    sameSite: 'strict',
-    // Scoped to the owner API, so it is not attached to tenant traffic where it
-    // has no meaning — that is the same reasoning as the refresh cookie's path.
-    path: '/api/v1/owner',
-    maxAge: maxAgeMs,
-    signed: false,
-  };
-}
-
-/**
- * Stash the owner's access token in an HttpOnly cookie for the duration of an
- * impersonation.
- *
- * WHY THE SERVER AND NOT THE CLIENT
- * ---------------------------------
- * The old flow kept the owner's token in `localStorage` under
- * `flowops.impersonation`. That is precisely the credential this feature is
- * trying to get out of JavaScript's reach: an owner token sitting in local
- * storage for as long as the operator browses is a worse secret than the one
- * being replaced. Moving the backup into an HttpOnly cookie means a compromised
- * script cannot lift the owner's identity out of an impersonation session.
- *
- * It is a *backup*, not an authorisation: every restore is revalidated
- * server-side (token still valid, owner still active) before a new session is
- * issued, so a stolen or replayed backup cookie is not enough on its own.
- */
-export function setImpersonationBackupCookie(
-  res: Response,
-  env: CookieEnvironment,
-  ownerToken: string,
-  maxAgeMs: number,
-): void {
-  res.cookie(IMPERSONATION_BACKUP_COOKIE, ownerToken, impersonationBackupOptions(env, maxAgeMs));
-}
-
-/** Remove the impersonation backup. Called on exit, and on logout. */
-export function clearImpersonationBackupCookie(res: Response, env: CookieEnvironment): void {
-  res.clearCookie(IMPERSONATION_BACKUP_COOKIE, {
-    httpOnly: true,
-    secure: env.secure,
-    sameSite: 'strict',
-    path: '/api/v1/owner',
-    signed: false,
-  });
-}
-
 /**
  * Remove only the tenant cookies, leaving the owner ones alone.
+ *
+ * WHY THERE IS NO SEPARATE IMPERSONATION-BACKUP COOKIE
+ * ---------------------------------------------------
+ * The first design parked the owner's access token in its own HttpOnly cookie
+ * and re-verified it on exit. It was removed for three reasons:
+ *
+ *  1. it duplicated `flowops_owner_at`, which holds the same token with the same
+ *     lifetime;
+ *  2. whether a browser attaches a `Path=/api/v1/owner` cookie to a request whose
+ *     base URL is an absolute cross-origin API base is not something a unit test
+ *     can answer — an untestable restore path;
+ *  3. a JWT cannot be revoked, so parking one only extends how long a stolen copy
+ *     stays useful.
+ *
+ * Exit now restores from the owner's REFRESH token (`flowops_owner_rt`), which
+ * already travels to `/api/v1/auth` on the same site, is already rotated on every
+ * use, and lives in a row that can be deleted. Nothing extra is minted to carry
+ * state, and the restore path became one that can actually be tested.
+ *
+ * Note that this function deliberately does NOT clear `flowops_owner_at` or
+ * `flowops_owner_rt`: `OwnerAuthGuard` on the impersonate route needs the owner's
+ * own credential to survive the switch, and the exit route needs the refresh
+ * cookie to restore from.
  *
  * Used when an owner enters impersonation: the owner session must survive the
  * switch, so a blanket `clearSessionCookies` — which clears the owner cookies

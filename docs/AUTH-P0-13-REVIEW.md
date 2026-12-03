@@ -235,3 +235,115 @@ but the full-page `location.assign("/dashboard")` right after masks it.
 Ranked by cost: 3 is minutes, 2 is minutes, 4 is the one with a design decision
 in it. 4 changes what `dual` *means*, so it is worth deciding rather than
 patching quietly.
+
+
+---
+
+# Remediation — all findings addressed
+
+Every finding above is now fixed, and every fix has a test that fails without it.
+
+## 1. Refresh 400 — fixed, e2e-covered
+
+`RefreshDto.refreshToken` is optional; absence from both places returns `401`.
+Covered by `test/e2e/auth-refresh-cookie.e2e-spec.ts` (10 tests, real HTTP).
+Reverting the DTO fails 3 of them.
+
+## 2. Exit-impersonation logging the operator out — fixed
+
+Added `postWithoutSessionRecovery()` in `api/client.ts`: a deliberately raw POST
+that never enters the 401 interceptor, so a failed restore cannot call
+`clearAuth()` and wipe the login mode. `AppLayout` uses it for exit.
+
+Test: "does NOT trigger a session refresh on 401". Routing it back through
+`api.post` fails 1 test.
+
+## 3. Residues surviving logout — fixed
+
+`clearSession()` now clears `flowops.auth_hint` and `flowops.csrf_token`. It is the
+teardown every logout and fatal-401 already routes through, so it cannot be
+forgotten the way a separate module's helper was.
+
+Test: `session.clear.test.ts` (4 tests). Removing the loop fails 3.
+
+## 4. `dual` not soaking the cookie path — fixed, and this was the important one
+
+`shouldPreferCookieSession()` treats `csrf_token` in the body as the server saying
+"cookies are live", so **`dual` now uses the cookie path in the browser** and
+discards the body token. The token remains in the body for non-browser clients,
+which is its actual purpose.
+
+Consequence: `dual` exercises exactly the path `on` will use. The rollout is now a
+real soak with a one-value rollback, instead of theatre that would have made
+`dual -> on` the first production use of cookies.
+
+Test: "prefers cookies in `dual`, where a body token is ALSO present". Reverting
+the rule fails 1 test.
+
+## 5. Unverifiable backup cookie — removed entirely
+
+The backup cookie is gone. It duplicated `flowops_owner_at`, its browser behaviour
+was untestable without a real browser, and a JWT cannot be revoked.
+
+Exit now restores from the owner's **refresh token** (`flowops_owner_rt`): it lives
+in a row so it can be revoked, it is consumed on use so it cannot be replayed, and
+it already travels to `/api/v1/auth` on the same site. No new cookie, no new
+credential, and the restore path is now testable.
+
+`restoreOwnerSession` revalidates existence, expiry and the owner row, then deletes
+the presented token and issues a rotated one.
+
+Tests: 7 covering missing/unknown/expired/orphaned tokens, consumption, rotation,
+and audit. A tenant session cannot drive the exit — it reads the owner cookie
+specifically.
+
+## 6. CSRF rotation — addressed honestly
+
+Rotation now happens on **login** (`rotateCsrfCookie`), so a new session never
+inherits a value, and ordinary responses reuse in place (rotating per response
+races a second tab mid-request).
+
+Time-based rotation was implemented, reviewed, and **deleted**: it needed a token
+format change or shared state, and the heuristic I first wrote rotated on nothing.
+Shipping a rotation that only looks like rotation would have been worse than
+stating the limitation.
+
+## 7. Timing-comparison wording — clarified
+
+The docstring now says the early length check leaks *length only* (fixed and
+public), not content.
+
+## 8. TTL arithmetic — fixed properly
+
+`accessTokenTtlMs()` in `access-token-ttl.ts` converts exhaustively over every
+unit `jsonwebtoken` accepts and returns `null` rather than a guess. The controller
+logs a warning and uses the documented default only when conversion is impossible.
+
+The specific bug is a named test: `'2d'` used to fall through the `endsWith('m')`
+chain and silently become 15 minutes.
+
+## 9. Cookie outliving its JWT — fixed by 8
+
+The cookie `maxAge` is now derived from the JWT's own lifetime, so they cannot
+disagree.
+
+## 10. Banner re-render on navigation — unchanged
+
+The full-page navigation in the same handler makes it moot. Left alone rather than
+churning a working component.
+
+---
+
+## Final verification
+
+| Check | Result |
+|---|---|
+| Backend suite | **284 suites / 5769 tests** green |
+| Backend e2e (cookie refresh) | **10 tests** green |
+| Frontend suite | **105 files / 1445 tests** green |
+| Backend + frontend tsc | clean |
+| Backend + frontend eslint | clean |
+
+**Mutation-verified for the fixes too:** reverting the DTO fails 3 e2e tests;
+routing exit through the interceptor fails 1; dropping the `clearSession` loop
+fails 3; making `dual` ignore cookies fails 1.

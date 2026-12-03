@@ -22,8 +22,8 @@ import { isFatalAuthFailure, refreshDelayMs } from '../lib/tokenLifecycle';
 import {
   cookieSessionHint,
   csrfHeaderWithFallback,
-  isCookieOnlyResponse,
   markCookieSession,
+  shouldPreferCookieSession,
 } from '../lib/cookieAuth';
 
 // ── Token storage (delegates to lib/session.ts; aliases preserved for callers) ─
@@ -238,20 +238,26 @@ async function refreshSessionTokens(storedRefresh: string | null): Promise<strin
   const newAccess = body.access_token ?? body.accessToken;
   const newRefresh = body.refresh_token ?? body.refreshToken;
 
+  // Cookies win whenever the server issued them — `dual` AND `on` — matching the
+  // login path. In `dual` the body still carries a rotated token for API clients;
+  // storing it here would put the browser back on the bearer path and leave the
+  // cookie session unexercised, which is exactly what made `dual` a soak of
+  // nothing. If login is cookie-mode, refresh must be too.
+  const useCookies = shouldPreferCookieSession(body);
+
+  if (useCookies) {
+    // Success: the cookies were rotated. Any token in the body is for clients
+    // without a cookie jar and must not be persisted here.
+    markCookieSession();
+    setMemoryToken(null);
+    setToken(null);
+    // No proactive schedule: the client cannot read an HttpOnly cookie's expiry,
+    // and guessing would be worse than reacting to the next 401.
+    cancelProactiveRefresh();
+    return null;
+  }
+
   if (!newAccess) {
-    // Cookie-only mode: the server rotated the cookies and returned no token,
-    // because a token in the body is exactly what this feature removes. That is
-    // SUCCESS, not a missing field — throwing here would turn every refresh into
-    // a logout, which is the specific bug this branch exists to avoid.
-    if (isCookieOnlyResponse(body)) {
-      markCookieSession();
-      setMemoryToken(null);
-      setToken(null);
-      // No proactive schedule: the client cannot read an HttpOnly cookie's
-      // expiry, and guessing one would be worse than reacting to the next 401.
-      cancelProactiveRefresh();
-      return null;
-    }
     throw new Error('No access token in refresh response');
   }
 
@@ -263,6 +269,37 @@ async function refreshSessionTokens(storedRefresh: string | null): Promise<strin
   setToken(newAccess);
   scheduleProactiveRefresh(newAccess);
   return newAccess as string;
+}
+
+/**
+ * A POST that must NOT go through the session interceptors.
+ *
+ * WHY THIS EXISTS
+ * ---------------
+ * `POST /owner/exit-impersonation` runs while the browser is holding a TENANT
+ * session. If it answers 401 (the owner's refresh token expired during a long
+ * impersonation), the response interceptor treats that as a dead session:
+ * `clearAuth()` wipes the login mode, the retry then finds `canSilentRefresh`
+ * false, the request is never replayed, and the operator is silently logged out
+ * *and* left holding stale cookies.
+ *
+ * A 401 from this endpoint does not mean "the session died". It means "this
+ * restore is no longer possible", and the caller handles it by sending the
+ * operator to the owner login. So the request is deliberately raw — it uses the
+ * bare `axios` (as `refreshSessionTokens` already does) and the global adapter,
+ * which keeps it assertable in a test.
+ */
+export async function postWithoutSessionRecovery<T = unknown>(
+  path: string,
+  body: unknown = {},
+): Promise<T> {
+  const resp = await axios.post(`${API_BASE}${path}`, body, {
+    withCredentials: true,
+    timeout: REQUEST_TIMEOUT_MS,
+    headers: { 'Content-Type': 'application/json', ...csrfHeaderWithFallback() },
+  });
+  // Match the rest of the client: unwrap the TransformInterceptor envelope.
+  return (resp.data?.data ?? resp.data) as T;
 }
 
 // ── Axios instance ────────────────────────────────────────

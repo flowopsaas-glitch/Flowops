@@ -205,6 +205,36 @@ describe('POST /api/v1/auth/refresh over real HTTP', () => {
     });
   });
 
+  describe('dual — cookies win, so `dual` really is a soak', () => {
+    beforeEach(async () => {
+      app = await boot('dual');
+    });
+
+    it('sets the cookies AND returns the token for non-browser clients', async () => {
+      // Both channels exist on purpose: the browser must use cookies, the API
+      // client has no cookie jar and needs the body.
+      const res = await post('/api/v1/auth/refresh', { refreshToken: 'RT-from-body' });
+      const setCookie = String(res.headers.getSetCookie?.() ?? '');
+      expect(setCookie).toContain(ACCESS_COOKIE);
+
+      const body: any = await res.json();
+      expect(body.data?.access_token).toBe('AT-rotated');
+      expect(typeof body.data?.csrf_token).toBe('string');
+    });
+
+    it('still rotates correctly when the token arrives by cookie', async () => {
+      const res = await post('/api/v1/auth/refresh', {}, `${REFRESH_COOKIE}=RT-cookie`);
+      expect(res.status).toBe(200);
+      expect(service.refresh).toHaveBeenCalledWith(
+        expect.objectContaining({ refreshToken: 'RT-cookie' }),
+      );
+      // The csrf_token in the body is what tells the CLIENT to prefer cookies —
+      // which is the mechanism that makes this mode a genuine soak.
+      const body: any = await res.json();
+      expect(typeof body.data?.csrf_token).toBe('string');
+    });
+  });
+
   describe('input validation still holds', () => {
     beforeEach(async () => {
       app = await boot('dual');

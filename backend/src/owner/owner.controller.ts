@@ -13,13 +13,11 @@ import { OwnerAuthGuard } from '../common/guards/owner-auth.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { OwnerOnly } from '../common/decorators/owner-only.decorator';
 import {
-  clearImpersonationBackupCookie,
   clearTenantAccessCookie,
   cookieEnvironment,
   cookiesEnabled,
-  IMPERSONATION_BACKUP_COOKIE,
+  OWNER_REFRESH_COOKIE,
   resolveCookieMode,
-  setImpersonationBackupCookie,
   setSessionCookies,
 } from '../auth/cookies/auth-cookie.policy';
 import {
@@ -134,16 +132,13 @@ export class OwnerController {
     const result = await this.svc.impersonate(tenantId, owner);
     if (!this.cookieModeOn()) return result;
 
-    // Park the owner's own credential. In `dual` the request may carry it in
-    // either place; the header wins, matching the extractor's rule.
-    const ownerToken =
-      (typeof req?.headers?.authorization === 'string'
-        ? /^Bearer\s+(.+)$/i.exec(req.headers.authorization)?.[1]
-        : null) ?? req?.cookies?.['flowops_owner_at'];
-    if (ownerToken) {
-      setImpersonationBackupCookie(res, this.env(), ownerToken, 15 * 60 * 1000);
-    }
-
+    // No backup is taken. The owner's `flowops_owner_at` and `flowops_owner_rt`
+    // cookies are deliberately left in place — they ARE the restore state, and
+    // the exit endpoint reads the refresh one. Parking a third copy was the
+    // earlier design; see the note on `clearTenantAccessCookie` for why it was
+    // removed (it duplicated a credential, could not be revoked, and could not be
+    // verified without a real browser).
+    //
     // Drop the owner's tenant-facing cookies so nothing stale is presented
     // alongside the impersonation token, then install the tenant session.
     clearTenantAccessCookie(res, this.env());
@@ -185,12 +180,14 @@ export class OwnerController {
       return { restored: false, reason: 'cookies_disabled' };
     }
 
-    const backupToken = req?.cookies?.[IMPERSONATION_BACKUP_COOKIE];
-    const session = await this.svc.restoreOwnerSession(backupToken);
+    // The restore credential is the owner's REFRESH token, which already travelled
+    // to this origin and is revocable. The access cookie is accepted as a fallback
+    // only when it is an owner token, so a tenant session can never drive exit.
+    const ownerRefresh = req?.cookies?.[OWNER_REFRESH_COOKIE];
+    const session = await this.svc.restoreOwnerSession(ownerRefresh);
 
     // Clear the tenant session that impersonation installed.
     clearTenantAccessCookie(res, this.env());
-    clearImpersonationBackupCookie(res, this.env());
     setSessionCookies(
       res,
       this.env(),

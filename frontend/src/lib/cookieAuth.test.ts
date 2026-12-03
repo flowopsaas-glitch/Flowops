@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   AUTH_HINT_KEY,
   CSRF_CACHE_KEY,
+  serverIssuedCookies,
+  shouldPreferCookieSession,
   clearCookieSessionHint,
   clearCsrfToken,
   cookieSessionHint,
@@ -57,6 +59,44 @@ describe("isCookieOnlyResponse", () => {
     // Defensive: a proxy or a future endpoint that echoes a CSRF token alone
     // must not be enough to convince the client it is authenticated.
     expect(isCookieOnlyResponse({ csrf_token: "abc" })).toBe(true);
+  });
+});
+
+describe("shouldPreferCookieSession — the rule that makes `dual` a real soak", () => {
+  it("prefers cookies in `dual`, where a body token is ALSO present", () => {
+    // The whole point. `dual` returns both; if the client uses the token it never
+    // exercises the cookie path, and `dual -> on` would be the first time cookies
+    // were used in production.
+    const dual = { access_token: "tok", refresh_token: "rt", csrf_token: "csrf" };
+    expect(serverIssuedCookies(dual)).toBe(true);
+    expect(shouldPreferCookieSession(dual)).toBe(true);
+  });
+
+  it("prefers cookies in `on`, where no token is present", () => {
+    const on = { csrf_token: "csrf", user: { id: "1" } };
+    expect(shouldPreferCookieSession(on)).toBe(true);
+  });
+
+  it("does NOT prefer cookies in `off` — no csrf_token means cookies are off", () => {
+    // Existing deployments must be untouched, and they store the token.
+    const off = { access_token: "tok", refresh_token: "rt", user: { id: "1" } };
+    expect(serverIssuedCookies(off)).toBe(false);
+    expect(shouldPreferCookieSession(off)).toBe(false);
+  });
+
+  it("does not treat an error body as a cookie session", () => {
+    expect(shouldPreferCookieSession({ message: "Invalid credentials" })).toBe(false);
+    expect(shouldPreferCookieSession(null)).toBe(false);
+    expect(shouldPreferCookieSession(undefined)).toBe(false);
+  });
+
+  it("agrees with isCookieOnlyResponse on the `on` shape", () => {
+    // They answer different questions (is it cookie-only vs should I use cookies)
+    // but must never disagree about `on`, or login and refresh would take
+    // different paths.
+    const on = { csrf_token: "csrf" };
+    expect(isCookieOnlyResponse(on)).toBe(true);
+    expect(shouldPreferCookieSession(on)).toBe(true);
   });
 });
 
