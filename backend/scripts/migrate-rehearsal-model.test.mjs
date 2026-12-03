@@ -1,6 +1,7 @@
 /**
  * Regression tests for the statements the migration rehearsal now models:
- * row-level security and policies, DO blocks, ALTER TYPE, and partial indexes.
+ * row-level security and policies, DO blocks, ALTER TYPE, partial indexes, and
+ * plain function definitions (CREATE [OR REPLACE] FUNCTION, compared through pg_proc).
  *
  * Each behaviour is tested in both directions. A difference must be reported,
  * and a statement the model cannot follow must stay unknown rather than match.
@@ -17,7 +18,10 @@ import { fileURLToPath } from 'node:url';
 import {
   compareInventory,
   decide,
+  functionKey,
+  normalizeFormattedType,
   normalizePredicate,
+  normalizeType,
   parseHistory,
   parseIndexDef,
   parseMigration,
@@ -38,6 +42,7 @@ const emptyInventory = (overrides = {}) => ({
   primaryKeys: [],
   rowSecurity: [],
   policies: [],
+  functions: [],
   unsupported: [],
   migrationBookkeeping: { present: false, readable: true, records: [], applied: [] },
   ...overrides,
@@ -358,7 +363,7 @@ describe('DO blocks', () => {
   });
 });
 
-describe('data statements and functions stay unsupported (outside option 1)', () => {
+describe('data statements stay unsupported; plain function definitions are modelled', () => {
   test('an UPDATE or INSERT is unsupported, including in a migration that is already released', () => {
     const parsed = parseHistory([
       { name: 'released_2026', sql: `CREATE TABLE "t" ("x" INTEGER);\nUPDATE "t" SET "x" = 1;` },
@@ -372,10 +377,226 @@ describe('data statements and functions stay unsupported (outside option 1)', ()
     assert.equal(parsed.unsupported.length, 1);
   });
 
-  test('CREATE OR REPLACE FUNCTION is unsupported', () => {
+  test('CREATE OR REPLACE FUNCTION with a modelled header is modelled, not unsupported', () => {
     const parsed = parseMigration(`CREATE OR REPLACE FUNCTION app_tenant() RETURNS TEXT STABLE LANGUAGE sql AS $$ SELECT 1 $$;`);
+    assert.deepEqual(parsed.unsupported, []);
+    assert.equal(parsed.functions.length, 1);
+    assert.equal(parsed.functions[0].name, 'app_tenant');
+    assert.equal(parsed.functions[0].returns, 'text');
+    assert.equal(parsed.functions[0].volatility, 's');
+    assert.equal(parsed.functions[0].body, 'SELECT 1');
+  });
+
+  test('a function header the model does not follow stays unsupported (SET clause)', () => {
+    const parsed = parseMigration(`CREATE FUNCTION f() RETURNS INT LANGUAGE sql SET search_path = public AS $$ SELECT 1 $$;`);
     assert.equal(parsed.unsupported.length, 1);
-    assert.match(parsed.unsupported[0], /Function definition/);
+    assert.match(parsed.unsupported[0], /Function definition not modelled/);
+  });
+
+  test('argument modes, defaults and unnamed arguments stay unsupported', () => {
+    for (const header of [
+      'f(OUT x INT)',
+      'f(x INT DEFAULT 1)',
+      'f(INT)',
+    ]) {
+      const parsed = parseMigration(`CREATE FUNCTION ${header} RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;`);
+      assert.equal(parsed.unsupported.length, 1, header);
+    }
+  });
+
+  test('a function declared twice without OR REPLACE is unsupported', () => {
+    const parsed = parseHistory([
+      { name: 'a', sql: `CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;` },
+      { name: 'b', sql: `CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE sql AS $$ SELECT 2 $$;` },
+    ]);
+    assert.equal(parsed.unsupported.length, 1);
+    assert.match(parsed.unsupported[0], /declared more than once/);
+  });
+
+  test('a set-returning function (SETOF or TABLE) stays unsupported on both sides', async () => {
+    for (const returns of ['SETOF TEXT', 'TABLE(a INT)']) {
+      const parsed = parseMigration(`CREATE FUNCTION f(x INT) RETURNS ${returns} LANGUAGE sql AS $$ SELECT 1 $$;`);
+      assert.equal(parsed.unsupported.length, 1, returns);
+    }
+    const client = catalogClient(
+      new Map([[QUERIES.functions, [{ name: 'f', kind: 'f', argument_types: ['integer'], return_type: 'text', language: 'sql', volatility: 'v', strict: false, security_definer: false, leakproof: false, parallel: 'u', config: null, body: 'SELECT 1', returns_set: true }]]]),
+    );
+    const inventory = await readInventory(client);
+    assert.equal(inventory.functions.length, 0);
+    assert.equal(inventory.unsupported[0].kind, 'routine');
+  });
+
+  test('DROP FUNCTION is unsupported, not silently ignored', () => {
+    const parsed = parseHistory([
+      { name: 'a', sql: `CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;` },
+      { name: 'b', sql: `DROP FUNCTION f(INT);` },
+    ]);
+    assert.equal(parsed.unsupported.length, 1);
+    assert.match(parsed.unsupported[0], /DROP FUNCTION/);
+  });
+});
+
+describe('functions compare by identity and signature', () => {
+  const MIGRATION = `CREATE OR REPLACE FUNCTION app_tenant_guard(\"companyId\" TEXT) RETURNS BOOLEAN
+    STABLE LANGUAGE sql AS $$
+      SELECT \"companyId\" = app_tenant()
+    $$;`;
+
+  /** An inventory that is exactly what the migration declares. */
+  const mirror = (migration) =>
+    emptyInventory({
+      functions: JSON.parse(JSON.stringify(migration.functions)),
+      tables: migration.tables,
+      enums: migration.enums ?? [],
+      indexes: migration.indexes,
+      foreignKeys: migration.foreignKeys,
+      rowSecurity: migration.rowSecurity,
+      policies: migration.policies,
+    });
+
+  test('an identical function is identical', () => {
+    const migration = parseMigration(MIGRATION);
+    const comparison = compareInventory(migration, mirror(migration));
+    assert.equal(comparison.identical, true);
+    assert.deepEqual(comparison.functionDiffs, []);
+  });
+
+  test('a changed body is a difference, not a match', () => {
+    const migration = parseMigration(MIGRATION);
+    const inventory = mirror(migration);
+    inventory.functions[0].body = 'SELECT true';
+    const comparison = compareInventory(migration, inventory);
+    assert.equal(comparison.identical, false);
+    assert.deepEqual(comparison.functionDiffs[0].fields, ['body']);
+  });
+
+  test('a changed volatility is a difference', () => {
+    const migration = parseMigration(MIGRATION);
+    const inventory = mirror(migration);
+    inventory.functions[0].volatility = 'v';
+    const comparison = compareInventory(migration, inventory);
+    assert.deepEqual(comparison.functionDiffs[0].fields, ['volatility']);
+  });
+
+  test('a function that exists only in the database is drift and blocks additive', () => {
+    const migration = parseMigration(MIGRATION);
+    const inventory = mirror(migration);
+    inventory.functions.push({ ...inventory.functions[0], name: 'stray', argumentTypes: [] });
+    const comparison = compareInventory(migration, inventory);
+    assert.equal(comparison.identical, false);
+    assert.equal(comparison.functionsOnlyInDb.length, 1);
+    assert.equal(decide(migration, inventory, comparison).additive, false);
+  });
+
+  test('a function keyed by its argument types: an overload is a separate function', () => {
+    const migration = parseMigration(MIGRATION);
+    const inventory = mirror(migration);
+    inventory.functions.push({ ...inventory.functions[0], argumentTypes: ['integer'] });
+    const comparison = compareInventory(migration, inventory);
+    assert.equal(comparison.functionsOnlyInDb.length, 1);
+    assert.equal(comparison.functionDiffs.length, 0);
+  });
+
+  test('readInventory reads pg_proc rows, normalising types and the body', async () => {
+    const client = catalogClient(
+      new Map([
+        [
+          QUERIES.functions,
+          [
+            {
+              name: 'app_tenant_guard',
+              kind: 'f',
+              argument_types: ['text'],
+              return_type: 'boolean',
+              language: 'sql',
+              volatility: 's',
+              strict: false,
+              security_definer: false,
+              leakproof: false,
+              parallel: 'u',
+              config: null,
+              body: '\n  SELECT   "companyId" = app_tenant()\n',
+            },
+          ],
+        ],
+      ]),
+    );
+    const inventory = await readInventory(client);
+    assert.deepEqual(inventory.unsupported, []);
+    assert.equal(inventory.functions[0].body, 'SELECT "companyId" = app_tenant()');
+    assert.equal(inventory.functions[0].returns, 'boolean');
+    assert.equal(functionKey(inventory.functions[0]), 'app_tenant_guard(text)');
+    const comparison = compareInventory(parseMigration(MIGRATION), inventory);
+    assert.deepEqual(comparison.functionDiffs, []);
+  });
+
+  test('a procedure, aggregate or window function in the database is unsupported, not matched', async () => {
+    const client = catalogClient(
+      new Map([[QUERIES.functions, [{ name: 'agg', kind: 'a', argument_types: [], return_type: 'integer', language: 'internal', volatility: 'i', strict: false, security_definer: false, leakproof: false, parallel: 's', config: null, body: '' }]]]),
+    );
+    const inventory = await readInventory(client);
+    assert.equal(inventory.functions.length, 0);
+    assert.equal(inventory.unsupported.length, 1);
+    assert.equal(inventory.unsupported[0].kind, 'routine');
+  });
+});
+
+describe('a target holding only functions or policies is not empty', () => {
+  test('a database with only a function is not reported as an empty target (clean)', () => {
+    const migration = parseMigration(`CREATE OR REPLACE FUNCTION f(x INT) RETURNS INT LANGUAGE sql AS $$ SELECT 1 $$;`);
+    const inventory = emptyInventory({
+      functions: [{ ...migration.functions[0], body: 'SELECT 2' }],
+    });
+    const verdict = decide(migration, inventory, compareInventory(migration, inventory));
+    assert.notEqual(verdict.verdict, 'clean');
+  });
+});
+
+describe('DO check blocks cannot call functions that might write', () => {
+  test('a check block that only raises and reads is still a check block', () => {
+    const parsed = parseHistory([
+      { name: 'a', sql: `DO $$ BEGIN IF EXISTS (SELECT 1 FROM "t" WHERE "x" IS NULL) THEN RAISE EXCEPTION 'bad %', (SELECT count(*) FROM "t"); END IF; END $$;` },
+    ]);
+    assert.deepEqual(parsed.unsupported, []);
+  });
+
+  test('a check block that calls a function outside the pure list is unsupported', () => {
+    const parsed = parseHistory([
+      { name: 'a', sql: `DO $$ BEGIN IF bump_counter() > 0 THEN RAISE NOTICE 'x'; END IF; END $$;` },
+    ]);
+    assert.equal(parsed.unsupported.length, 1);
+    assert.match(parsed.unsupported[0], /calls bump_counter/);
+  });
+});
+
+describe('precedence and types in the canonicaliser (review fixes)', () => {
+  test('a || b || c keeps every operand: it is not the same as a || b', () => {
+    const three = canonicalExpression('a || b || c');
+    assert.notEqual(three, null);
+    assert.notEqual(three, canonicalExpression('a || b'));
+    assert.equal(three, canonicalExpression('a||b||c'));
+  });
+
+  test('timestamp(3) with time zone parses and differs from without time zone', () => {
+    const withZone = canonicalExpression('x = now()::timestamp(3) with time zone');
+    assert.notEqual(withZone, null);
+    assert.notEqual(withZone, canonicalExpression('x = now()::timestamp(3) without time zone'));
+  });
+
+  test('the history and PostgreSQL spell timestamps the same way, with or without a precision', () => {
+    const pairs = [
+      ['TIMESTAMP WITH TIME ZONE', 'timestamp with time zone'],
+      ['TIMESTAMP', 'timestamp without time zone'],
+      ['TIMESTAMPTZ', 'timestamp with time zone'],
+      ['TIMESTAMP(3) WITH TIME ZONE', 'timestamp(3) with time zone'],
+    ];
+    for (const [history, database] of pairs) {
+      assert.equal(normalizeType(history), normalizeFormattedType(database), history);
+    }
+  });
+
+  test('a trailing statement terminator is rejected, not swallowed', () => {
+    assert.equal(canonicalExpression('a = 1; DROP TABLE x'), null);
   });
 });
 

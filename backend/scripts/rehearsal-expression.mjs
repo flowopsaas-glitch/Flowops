@@ -42,11 +42,14 @@ const TOKEN =
 /** Split text into tokens. Returns null on anything the grammar cannot read (comments, `$$`, E'', ...). */
 function tokenize(text) {
   const tokens = [];
-  TOKEN.lastIndex = 0;
-  let index = 0;
   const source = String(text);
-  while (index < source.length) {
-    if (/^\s*$/.test(source.slice(index))) break;
+  const space = /\s*/y;
+  let index = 0;
+  for (;;) {
+    space.lastIndex = index;
+    space.exec(source);
+    index = space.lastIndex;
+    if (index >= source.length) break;
     TOKEN.lastIndex = index;
     const match = TOKEN.exec(source);
     if (!match) return null;
@@ -193,11 +196,13 @@ class Parser {
   parseTypeName() {
     const first = this.take();
     if (!first || (first.type !== 'id' && first.type !== 'qid')) throw new Error('expected a type name');
-    const words = [canonicalIdentifier(first)];
-    if (first.type === 'id' && MULTI_WORD_TYPES.has(first.value.toLowerCase())) {
-      while (this.peek()?.type === 'id' && !RESERVED.has(this.peek().value.toLowerCase())) {
-        words.push(this.take().value.toLowerCase());
-      }
+    const base = canonicalIdentifier(first);
+    const words = [base];
+    // Two-word names PostgreSQL spells in casts: double precision, character varying, bit varying.
+    const second = { double: 'precision', character: 'varying', bit: 'varying' }[base];
+    if (second && this.isKeyword(second)) {
+      this.take();
+      words[0] = `${base} ${second}`;
     }
     if (this.isOp('(')) {
       this.take();
@@ -209,6 +214,13 @@ class Parser {
       }
       this.take();
       words.push(`(${sizes.join('')})`);
+    }
+    // timestamp(3) with time zone, time without time zone, and the like.
+    if ((this.isKeyword('with') || this.isKeyword('without')) && this.isKeyword('time', 1) && this.isKeyword('zone', 2)) {
+      const zone = this.take().value.toLowerCase();
+      this.take();
+      this.take();
+      words.push(`${zone} time zone`);
     }
     if (this.isOp('[') && this.isOp(']', 1)) {
       this.take();
@@ -369,6 +381,18 @@ function printNode(node) {
       return `(${printSelect(node.select)})`;
     case 'ARRAY':
       return `ARRAY[${node.items.map(printNode).join(', ')}]`;
+    case '||':
+      // Concatenation is associative and n-ary: every operand is significant, and a
+      // parenthesised inner chain is the same chain, so it is flattened like AND and OR.
+      {
+        const operands = [];
+        const gather = (child) => {
+          if (child.op === '||') child.args.forEach(gather);
+          else operands.push(printNode(child));
+        };
+        node.args.forEach(gather);
+        return `(${operands.join(' || ')})`;
+      }
     default:
       return `(${printNode(node.args[0])} ${node.op} ${printNode(node.args[1])})`;
   }

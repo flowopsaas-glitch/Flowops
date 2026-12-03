@@ -86,6 +86,11 @@ export function normalizeType(raw) {
   if ((match = /^NUMERIC\((\d+),(\d+)\)$/.exec(upper))) return `decimal(${match[1]},${match[2]})`;
   if ((match = /^TIMESTAMP\((\d)\)$/.exec(upper))) return `timestamp(${match[1]})`;
   if ((match = /^TIMESTAMPTZ\((\d)\)$/.exec(upper))) return `timestamptz(${match[1]})`;
+  // PostgreSQL omits a default precision of 6 and the zone words in format_type, so
+  // the bare and the spelled-out forms must meet the same canonical text.
+  if ((match = /^TIMESTAMP(?:\((\d)\))? WITH TIME ZONE$/.exec(upper))) return `timestamptz(${match[1] ?? 6})`;
+  if ((match = /^TIMESTAMP(?:\((\d)\))?(?: WITHOUT TIME ZONE)?$/.exec(upper))) return `timestamp(${match[1] ?? 6})`;
+  if (upper === 'TIMESTAMPTZ') return 'timestamptz(6)';
   if (upper === 'TEXT') return 'text';
   if (upper === 'DOUBLE PRECISION') return 'double precision';
   if (upper === 'INTEGER' || upper === 'INT' || upper === 'INT4') return 'integer';
@@ -394,6 +399,11 @@ const DDL_WORD = /\b(?:ALTER|CREATE|DROP|TRUNCATE|GRANT|REVOKE|COMMENT)\b/i;
 const OPAQUE_WORD =
   /\b(?:PERFORM|CALL|EXECUTE|LOCK|COPY|VACUUM|REFRESH|REINDEX|CLUSTER|ANALYZE|SET|RESET|COMMIT|ROLLBACK|SAVEPOINT)\b/i;
 
+/** Functions a DO check block may call: aggregates and pure scalar functions, none of which write. */
+const PURE_CHECK_CALLS = new Set(['count', 'sum', 'min', 'max', 'avg', 'coalesce', 'nullif', 'length', 'lower', 'upper', 'format', 'now', 'to_char', 'bool_or', 'exists']);
+/** Keywords followed by a parenthesis, which are not calls. */
+const CHECK_KEYWORDS = new Set(['if', 'in', 'and', 'or', 'not', 'then', 'when', 'on', 'from', 'where', 'select', 'values', 'as', 'using', 'elsif', 'end', 'case', 'having', 'over', 'partition', 'by', 'order', 'group', 'declare', 'begin']);
+
 /** Remove string literals and quoted identifiers so keywords inside them are not read as SQL. */
 const withoutQuoted = (text) => text.replace(/'(?:[^']|'')*'/g, "''").replace(/"(?:[^"]|"")*"/g, '""');
 
@@ -474,6 +484,117 @@ function parsePolicy(text) {
   }
   if (rest !== '') return null;
   return policy;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Functions
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Attributes the model follows. Anything else in a function header is unsupported. */
+const FUNCTION_ATTRIBUTE =
+  /^(STABLE|IMMUTABLE|VOLATILE|STRICT|CALLED\s+ON\s+NULL\s+INPUT|RETURNS\s+NULL\s+ON\s+NULL\s+INPUT|SECURITY\s+(?:DEFINER|INVOKER)|LANGUAGE\s+[A-Za-z_][A-Za-z0-9_]*|PARALLEL\s+(?:SAFE|UNSAFE|RESTRICTED)|NOT\s+LEAKPROOF|LEAKPROOF)(?=\s|$)/i;
+
+/** Where the attribute list begins after the return type. */
+const FUNCTION_ATTRIBUTE_BOUNDARY =
+  /\s(?:STABLE|IMMUTABLE|VOLATILE|STRICT|CALLED|RETURNS\s+NULL|SECURITY|LANGUAGE|PARALLEL|NOT\s+LEAKPROOF|LEAKPROOF|COST|ROWS|SET|WINDOW|SUPPORT|TRANSFORM)\b/i;
+
+/** Each attribute belongs to one family; a family given twice is a definition error. */
+function functionAttributeFamily(word) {
+  if (/^(STABLE|IMMUTABLE|VOLATILE)$/.test(word)) return 'volatility';
+  if (/^(STRICT|CALLED|RETURNS)\b/.test(word)) return 'strict';
+  if (word.startsWith('SECURITY')) return 'security';
+  if (word.startsWith('LANGUAGE')) return 'language';
+  if (word.startsWith('PARALLEL')) return 'parallel';
+  return 'leakproof';
+}
+
+/** The identity of a function for comparison: its name and the types of its arguments. */
+export const functionKey = (fn) => `${fn.name}(${fn.argumentTypes.join(', ')})`;
+
+/**
+ * Parse `CREATE [OR REPLACE] FUNCTION` with named arguments, a RETURNS type, the
+ * modelled attributes, and an `AS $$ ... $$` body. Returns `{ fn }` or `{ error }`.
+ *
+ * The body is compared as text with whitespace collapsed outside literals. That
+ * is exactly what PostgreSQL stores in pg_proc.prosrc, so an unchanged body
+ * matches and any textual change is drift. Anything the header model does not
+ * follow (argument modes, defaults, SET, COST, string bodies) is an error, never
+ * a silent omission.
+ */
+export function parseFunctionStatement(text) {
+  const head = /^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\s*\(([^()]*)\)\s+RETURNS\s+([\s\S]*)$/i.exec(
+    text.trim(),
+  );
+  if (!head) return { error: 'the header is not one of the modelled forms' };
+  const body = /\s+AS\s+\$\$([\s\S]*)\$\$\s*$/i.exec(head[3]);
+  if (!body) return { error: 'only the AS $$ ... $$ body form is modelled' };
+
+  const middle = head[3].slice(0, body.index).trim();
+  const boundary = FUNCTION_ATTRIBUTE_BOUNDARY.exec(middle);
+  const returns = boundary ? middle.slice(0, boundary.index).trim() : middle;
+  let attributes = boundary ? middle.slice(boundary.index).trim() : '';
+  if (returns === '') return { error: 'RETURNS has no type' };
+  // pg_proc keeps only the element type for a set, so SETOF and TABLE cannot be compared as written.
+  if (/^(SETOF|TABLE)\b/i.test(returns)) return { error: 'set-returning functions are not modelled' };
+
+  const argumentTypes = [];
+  if (head[2].trim() !== '') {
+    for (const raw of head[2].split(',')) {
+      const arg = raw.trim();
+      if (/^(IN|OUT|INOUT|VARIADIC)\b/i.test(arg)) return { error: 'argument modes are not modelled' };
+      if (/\bDEFAULT\b/i.test(arg)) return { error: 'argument defaults are not modelled' };
+      const named = /^("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)\s+(\S[\s\S]*)$/.exec(arg);
+      if (!named) return { error: 'every argument must be named' };
+      argumentTypes.push(normalizeType(named[2]));
+    }
+  }
+
+  const fn = { volatility: 'v', strict: false, securityDefiner: false, leakproof: false, parallel: 'u' };
+  const seen = new Set();
+  let language = null;
+  while (attributes !== '') {
+    const match = FUNCTION_ATTRIBUTE.exec(attributes);
+    if (!match) return { error: `attribute not modelled: ${attributes.slice(0, 40)}` };
+    const word = match[1].replace(/\s+/g, ' ').toUpperCase();
+    const family = functionAttributeFamily(word);
+    if (seen.has(family)) return { error: `${family} is given more than once` };
+    seen.add(family);
+    switch (family) {
+      case 'volatility':
+        fn.volatility = { STABLE: 's', IMMUTABLE: 'i', VOLATILE: 'v' }[word];
+        break;
+      case 'strict':
+        fn.strict = word !== 'CALLED ON NULL INPUT';
+        break;
+      case 'security':
+        fn.securityDefiner = word === 'SECURITY DEFINER';
+        break;
+      case 'language':
+        language = word.slice('LANGUAGE '.length).toLowerCase();
+        break;
+      case 'parallel':
+        fn.parallel = { SAFE: 's', UNSAFE: 'u', RESTRICTED: 'r' }[word.split(' ')[1]];
+        break;
+      default:
+        fn.leakproof = word === 'LEAKPROOF';
+    }
+    attributes = attributes.slice(match[0].length).trim();
+  }
+  if (!language) return { error: 'LANGUAGE is required' };
+
+  const rawName = head[1];
+  const name = rawName.startsWith('"') ? rawName.slice(1, -1).replace(/""/g, '"') : rawName.toLowerCase();
+  return {
+    fn: {
+      name,
+      argumentTypes,
+      returns: normalizeType(returns),
+      language,
+      ...fn,
+      config: null,
+      body: collapseWhitespace(body[1]).trim(),
+    },
+  };
 }
 
 /**
@@ -757,9 +878,24 @@ function applyStatement(state, ctx, rawText) {
     return;
   }
 
+  if (/^DROP\s+FUNCTION\b/i.test(text)) {
+    unsupported(`DROP FUNCTION is not modelled: ${text.replace(/\s+/g, ' ').slice(0, 120)}`);
+    return;
+  }
+
   if (/^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/i.test(text)) {
-    // Functions are outside the modelled scope. The statement is recorded, not parsed.
-    unsupported(`Function definition, which is not modelled: ${text.replace(/\s+/g, ' ').slice(0, 120)}`);
+    const parsedFunction = parseFunctionStatement(text);
+    if (parsedFunction.error) {
+      unsupported(`Function definition not modelled (${parsedFunction.error}): ${text.replace(/\s+/g, ' ').slice(0, 120)}`);
+      return;
+    }
+    const fn = parsedFunction.fn;
+    const key = functionKey(fn);
+    if (state.functions.has(key) && !/^CREATE\s+OR\s+REPLACE\b/i.test(text)) {
+      unsupported(`Function ${key} is declared more than once without OR REPLACE`);
+      return;
+    }
+    state.functions.set(key, fn);
     return;
   }
 
@@ -843,7 +979,15 @@ function applyDoBlock(state, body, text) {
     unsupported(`Unsupported DO block: ${short}`);
     return;
   }
-  // A check block: it can only raise or read, so it adds nothing to the model.
+  // A check block may only raise or read. A SELECT can still call a function that
+  // writes, so every call must be on the pure list; any other call is unsupported.
+  const calls = [...stripped.matchAll(/\b([A-Za-z_][A-Za-z0-9_$]*)\s*\(/g)].map((m) => m[1].toLowerCase());
+  const impure = [...new Set(calls.filter((name) => !PURE_CHECK_CALLS.has(name) && !CHECK_KEYWORDS.has(name)))];
+  if (impure.length > 0) {
+    unsupported(`Unsupported DO block: calls ${impure.join(', ')}, which the check cannot verify: ${short}`);
+    return;
+  }
+  // Otherwise it is a check block: it can only raise or read, so it adds nothing to the model.
 }
 
 /**
@@ -860,6 +1004,7 @@ export function parseHistory(entries) {
     foreignKeys: [],
     rowSecurity: new Map(),
     policies: [],
+    functions: new Map(),
     unsupported: [],
   };
   for (const entry of entries) {
@@ -876,6 +1021,7 @@ export function parseHistory(entries) {
       .filter(([, value]) => value.enabled || value.forced)
       .map(([table, value]) => ({ table, enabled: value.enabled, forced: value.forced })),
     policies: state.policies,
+    functions: [...state.functions.values()],
     unsupported: state.unsupported,
   });
 }
@@ -926,6 +1072,7 @@ function truncateIdentifiers(parsed) {
     policy.table = id(policy.table);
     policy.name = id(policy.name);
   }
+  for (const fn of parsed.functions) fn.name = id(fn.name);
   return parsed;
 }
 
@@ -1042,6 +1189,31 @@ export const QUERIES = {
                FROM pg_policies
               WHERE schemaname = 'public'
               ORDER BY tablename, policyname`,
+  // Functions in public, excluding those an extension owns (they are not part of
+  // the history). The argument types are read with format_type, the same
+  // spelling a column type uses, so both sides normalise together.
+  functions: `SELECT p.proname AS name,
+                   p.prokind::text AS kind,
+                   ARRAY(SELECT format_type(a.t, NULL)
+                           FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS a(t, n)
+                          ORDER BY a.n) AS argument_types,
+                   format_type(p.prorettype, NULL) AS return_type,
+                   l.lanname AS language,
+                   p.provolatile::text AS volatility,
+                   p.proisstrict AS strict,
+                   p.prosecdef AS security_definer,
+                   p.proleakproof AS leakproof,
+                   p.proparallel::text AS parallel,
+                   p.proconfig::text AS config,
+                   p.proretset AS returns_set,
+                   p.prosrc AS body
+              FROM pg_proc p
+              JOIN pg_namespace n ON n.oid = p.pronamespace
+              JOIN pg_language l ON l.oid = p.prolang
+             WHERE n.nspname = 'public'
+               AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                                WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+             ORDER BY p.proname, p.oid`,
   migrationBookkeeping: `SELECT to_regclass('public._prisma_migrations') IS NOT NULL AS present`,
   appliedMigrations: `SELECT migration_name, checksum, finished_at, rolled_back_at, applied_steps_count
                         FROM _prisma_migrations
@@ -1084,6 +1256,7 @@ export async function readInventory(client) {
   const views = await rows(QUERIES.views);
   const secured = await rows(QUERIES.rowSecurity);
   const policyRows = await rows(QUERIES.policies);
+  const routineRows = await rows(QUERIES.functions);
   const bookkeeping = await rows(QUERIES.migrationBookkeeping);
 
   const unsupported = views.map((row) => ({ kind: 'view', name: row.name }));
@@ -1105,6 +1278,33 @@ export async function readInventory(client) {
       roles: [...row.roles].map(canonicalName).sort(),
       using,
       check,
+    });
+  }
+
+  // Only plain functions are modelled. Procedures, aggregates and window functions
+  // are unsupported, so they cannot read as matching.
+  const functions = [];
+  for (const row of routineRows) {
+    if (row.kind !== 'f') {
+      unsupported.push({ kind: 'routine', name: row.name, reason: `prokind ${row.kind} is not modelled` });
+      continue;
+    }
+    if (row.returns_set === true) {
+      unsupported.push({ kind: 'routine', name: row.name, reason: 'set-returning function is not modelled' });
+      continue;
+    }
+    functions.push({
+      name: row.name,
+      argumentTypes: [...row.argument_types].map(normalizeFormattedType),
+      returns: normalizeFormattedType(row.return_type),
+      language: row.language,
+      volatility: row.volatility,
+      strict: row.strict === true,
+      securityDefiner: row.security_definer === true,
+      leakproof: row.leakproof === true,
+      parallel: row.parallel,
+      config: row.config ?? null,
+      body: collapseWhitespace(row.body ?? '').trim(),
     });
   }
 
@@ -1182,6 +1382,7 @@ export async function readInventory(client) {
       forced: row.forced === true,
     })),
     policies,
+    functions,
     foreignKeys: constraints
       .filter((row) => row.type === 'f')
       .map((row) => ({ name: row.name, table: row.table_name, ...parseConstraintDef(row.definition) }))
@@ -1428,6 +1629,34 @@ export function compareInventory(migration, inventory) {
     .map(([, pk]) => pk);
   const primaryKeysOnlyInDb = [...dbPkKeys.entries()].filter(([key]) => !migrationPkKeys.has(key)).map(([, pk]) => pk);
 
+  // Functions: identity is the name and the argument types, as PostgreSQL overloads
+  // them. The signature is everything that changes what a call does or admits.
+  const functionFields = (fn) => ({
+    returns: fn.returns,
+    language: fn.language,
+    volatility: fn.volatility,
+    strict: String(fn.strict),
+    securityDefiner: String(fn.securityDefiner),
+    leakproof: String(fn.leakproof),
+    parallel: fn.parallel,
+    config: fn.config ?? '-',
+    body: fn.body,
+  });
+  const migrationFunctions = new Map((migration.functions ?? []).map((fn) => [functionKey(fn), fn]));
+  const dbFunctions = new Map((inventory.functions ?? []).map((fn) => [functionKey(fn), fn]));
+  const functionsOnlyInMigration = [...migrationFunctions.entries()]
+    .filter(([key]) => !dbFunctions.has(key))
+    .map(([, fn]) => fn);
+  const functionsOnlyInDb = [...dbFunctions.entries()].filter(([key]) => !migrationFunctions.has(key)).map(([, fn]) => fn);
+  const functionDiffs = [];
+  for (const [key, fn] of migrationFunctions) {
+    if (!dbFunctions.has(key)) continue;
+    const want = functionFields(fn);
+    const have = functionFields(dbFunctions.get(key));
+    const fields = Object.keys(want).filter((field) => want[field] !== have[field]);
+    if (fields.length > 0) functionDiffs.push({ name: key, fields });
+  }
+
   const identical =
     tablesOnlyInMigration.length === 0 &&
     tablesOnlyInDb.length === 0 &&
@@ -1449,10 +1678,16 @@ export function compareInventory(migration, inventory) {
     rowSecurityDiffs.length === 0 &&
     policiesOnlyInMigration.length === 0 &&
     policiesOnlyInDb.length === 0 &&
-    policyDiffs.length === 0;
+    policyDiffs.length === 0 &&
+    functionsOnlyInMigration.length === 0 &&
+    functionsOnlyInDb.length === 0 &&
+    functionDiffs.length === 0;
 
   return {
     identical,
+    functionsOnlyInMigration,
+    functionsOnlyInDb,
+    functionDiffs,
     rowSecurityDiffs,
     policiesOnlyInMigration,
     policiesOnlyInDb,
@@ -1495,7 +1730,17 @@ export function unsupportedItems(migration, inventory) {
  * action follows is a reviewed decision, not something the report recommends.
  */
 export function decide(migration, inventory, comparison) {
-  const hasObjects = inventory.tables.length > 0 || inventory.enums.length > 0;
+  // Any object the model compares makes the target non-empty. A target with only a
+  // function or a policy is not "empty", so it cannot read as clean.
+  const hasObjects =
+    inventory.tables.length > 0 ||
+    inventory.enums.length > 0 ||
+    (inventory.functions ?? []).length > 0 ||
+    (inventory.policies ?? []).length > 0 ||
+    (inventory.rowSecurity ?? []).length > 0 ||
+    inventory.indexes.length > 0 ||
+    inventory.foreignKeys.length > 0 ||
+    inventory.primaryKeys.length > 0;
   const names = migration.appliedNames ?? [path.basename(path.dirname(migration.path ?? ''))];
   const unsupported = unsupportedItems(migration, inventory);
   const ledger = ledgerFindings(migration, inventory);
@@ -1582,7 +1827,9 @@ export function decide(migration, inventory, comparison) {
     comparison.indexNameDiffs.length === 0 &&
     comparison.rowSecurityDiffs.length === 0 &&
     comparison.policiesOnlyInDb.length === 0 &&
-    comparison.policyDiffs.length === 0;
+    comparison.policyDiffs.length === 0 &&
+    comparison.functionsOnlyInDb.length === 0 &&
+    comparison.functionDiffs.length === 0;
 
   return {
     verdict: 'drift',
@@ -1956,6 +2203,7 @@ export async function inspectDatabase(client, migration, options) {
         foreignKeys: inventory.foreignKeys.length,
         primaryKeys: inventory.primaryKeys.length,
         policies: inventory.policies?.length ?? 0,
+        functions: inventory.functions?.length ?? 0,
         rowSecurityTables: inventory.rowSecurity?.length ?? 0,
         ledger: {
           present: inventory.migrationBookkeeping.present,
@@ -2001,6 +2249,7 @@ export function renderReport(report) {
     ...comparison.foreignKeysOnlyInMigration.map((fk) => `foreign key \`${fk.name}\` on \`${fk.table}\``),
     ...comparison.primaryKeysOnlyInMigration.map((pk) => `primary key \`${pk.name}\` on \`${pk.table}(${pk.columns.join(', ')})\``),
     ...comparison.policiesOnlyInMigration.map((p) => `policy \`${p.name}\` on \`${p.table}\``),
+    ...comparison.functionsOnlyInMigration.map((fn) => `function \`${functionKey(fn)}\``),
   ];
   const onlyInDb = [
     ...comparison.tablesOnlyInDb.map((name) => `table \`${name}\``),
@@ -2012,6 +2261,7 @@ export function renderReport(report) {
     ...comparison.foreignKeysOnlyInDb.map((fk) => `foreign key \`${fk.name}\` on \`${fk.table}\``),
     ...comparison.primaryKeysOnlyInDb.map((pk) => `primary key \`${pk.name}\` on \`${pk.table}(${pk.columns.join(', ')})\``),
     ...comparison.policiesOnlyInDb.map((p) => `policy \`${p.name}\` on \`${p.table}\``),
+    ...comparison.functionsOnlyInDb.map((fn) => `function \`${functionKey(fn)}\``),
   ];
   const changed = [
     ...comparison.columnTypeDiffs.map((d) => `\`${d.table}."${d.column}"\`: type ${d.db} → ${d.migration}`),
@@ -2032,6 +2282,9 @@ export function renderReport(report) {
     ),
     ...comparison.policyDiffs.map(
       (d) => `policy \`${d.name}\` on \`${d.table}\`: database [${d.db}] → migration [${d.migration}]`,
+    ),
+    ...comparison.functionDiffs.map(
+      (d) => `function \`${d.name}\`: differs in ${d.fields.join(', ')}`,
     ),
     ...comparison.indexNameDiffs.map(
       (d) => `index on \`${d.table}(${d.columns.join(', ')})\`: named \`${d.db}\` in the database but \`${d.migration}\` in the migration`,
