@@ -10,6 +10,11 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 import {
   applyRefusal,
@@ -681,5 +686,67 @@ describe('--fail-on-blocking decides on findings, not on the verdict', () => {
     // as "checked and fine".
     const findings = [{ severity: 'unknown', kind: 'foreign-key', target: 't(c)' }];
     assert.equal(gates(findings), true);
+  });
+});
+
+/**
+ * Parsing regression: `IF NOT EXISTS` forms.
+ *
+ * Four migrations in this repo write `CREATE TABLE IF NOT EXISTS`. The stricter
+ * pattern skipped every one, so those tables were reported as "objects only in
+ * the database", `identical` could never be true, and a correctly migrated
+ * database was always verdicted `drift`. A parser that cannot see a statement the
+ * repo actually writes reports the repo as broken.
+ */
+describe('parseMigration accepts IF NOT EXISTS forms', () => {
+  test('CREATE TABLE IF NOT EXISTS is parsed as a table the migration creates', () => {
+    const parsed = parseMigration(
+      'CREATE TABLE IF NOT EXISTS "rail_networks" (\n  "id" TEXT NOT NULL,\n  PRIMARY KEY ("id")\n);\n',
+    );
+    assert.deepEqual(parsed.tables.map((t) => t.name), ['rail_networks']);
+  });
+
+  test('CREATE TYPE IF NOT EXISTS is parsed as an enum the migration creates', () => {
+    const parsed = parseMigration('CREATE TYPE IF NOT EXISTS "Foo" AS ENUM (\'A\', \'B\');\n');
+    assert.deepEqual(parsed.enums.map((e) => e.name), ['Foo']);
+  });
+
+  test('the plain forms still parse — the widening did not break them', () => {
+    const parsed = parseMigration(
+      'CREATE TABLE "plain" (\n  "id" TEXT NOT NULL\n);\nCREATE TYPE "Bar" AS ENUM (\'A\');\n',
+    );
+    assert.deepEqual(parsed.tables.map((t) => t.name), ['plain']);
+    assert.deepEqual(parsed.enums.map((e) => e.name), ['Bar']);
+  });
+});
+
+/**
+ * The two disposable-suffix lists must agree.
+ *
+ * `seed-fullstack-e2e.mjs` truncates and rewrites whatever database it is given,
+ * so it keeps its own allow-list; `migrate-rehearsal.mjs` creates the clone. They
+ * disagreed: the rehearsal creates `<db>_rehearsal`, the seed refused it, and the
+ * failure surfaced as "the seed could not run" — which reads like a broken
+ * fixture rather than a list that had drifted from its consumer's.
+ */
+describe('the disposable-database allow-lists agree', () => {
+  test('seed and rehearsal accept the same suffixes', () => {
+    const read = (file) => readFileSync(path.join(HERE, file), 'utf8');
+    const extract = (source, name) => {
+      const match = new RegExp(`${name}\\s*=\\s*\\[([^\\]]*)\\]`).exec(source);
+      assert.ok(match, `${name} not found`);
+      return [...match[1].matchAll(/'([^']+)'/g)].map((m) => m[1]).sort();
+    };
+
+    const seed = extract(read('seed-fullstack-e2e.mjs'), 'ALLOWED_SUFFIXES');
+    const rehearsal = extract(read('migrate-rehearsal.mjs'), 'DISPOSABLE_SUFFIXES');
+
+    assert.deepEqual(
+      seed,
+      rehearsal,
+      'These two lists gate the same act — truncating a database — for two scripts that ' +
+        'must agree. The rehearsal creates names the seed must accept; when they drifted, ' +
+        'the rehearsal silently ran against empty tables.',
+    );
   });
 });

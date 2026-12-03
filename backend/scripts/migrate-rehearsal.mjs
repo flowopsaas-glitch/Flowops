@@ -213,13 +213,22 @@ export function parseMigration(sql) {
       continue;
     }
 
-    const createTable = /^CREATE TABLE "([^"]+)"\s*\($/.exec(line);
+    // `IF NOT EXISTS` is accepted here, not merely tolerated.
+    //
+    // Four migrations in this repo use `CREATE TABLE IF NOT EXISTS`, and the
+    // stricter pattern silently skipped every one. The consequence was not
+    // cosmetic: those four tables were then reported as "objects only in the
+    // database", so `identical` could never be true, `decide()` could never
+    // return `already-applied`, and a correctly migrated database was always
+    // verdicted `drift`. A parser that cannot see a statement the repo actually
+    // writes reports the repo as broken.
+    const createTable = /^CREATE TABLE (?:IF NOT EXISTS )?"([^"]+)"\s*\($/.exec(line);
     if (createTable) {
       block = { name: createTable[1], columns: [], primaryKey: undefined };
       continue;
     }
 
-    const createEnum = /^CREATE TYPE "([^"]+)" AS ENUM \((.*)\);?$/i.exec(line);
+    const createEnum = /^CREATE TYPE (?:IF NOT EXISTS )?"([^"]+)" AS ENUM \((.*)\);?$/i.exec(line);
     if (createEnum) {
       enums.push({ name: createEnum[1], values: splitLabels(createEnum[2]) });
       continue;
@@ -713,6 +722,16 @@ export function decide(migration, inventory, comparison) {
         '(typical of an environment that was maintained with `prisma db push`). Applying the SQL ' +
         'would fail on existing objects; record the migration(s) as applied instead, then deploy ' +
         'onward.' +
+        // A rehearsal clone can reach `identical` for a completely different and
+        // innocent reason: it was brought to the released state and the migrations
+        // under review changed nothing structural (an index swap, a data-only
+        // migration). `migrate resolve --applied` would then be actively wrong —
+        // it would mark unreleased migrations as released. Name that possibility
+        // rather than letting the operator follow the commands into a bad state.
+        ' NOTE: if you are rehearsing against a clone, `identical` can also mean the ' +
+        'migrations under review change nothing structural. Do NOT run `migrate resolve ' +
+        '--applied` in that case — it records unreleased migrations as released. Confirm ' +
+        'why the histories match before acting on these commands.' +
         ledgerUnknown,
       commands: [
         ...appliedNames.map((name) => `npx prisma migrate resolve --applied ${name}`),

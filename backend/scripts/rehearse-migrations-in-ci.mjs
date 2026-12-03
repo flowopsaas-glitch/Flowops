@@ -254,7 +254,14 @@ async function main() {
       console.log('detect a NOT NULL / unique / foreign-key conflict. Treat a "clean" verdict as');
       console.log('unproven for this change rather than as evidence, and rehearse by hand against');
       console.log('a real clone per docs/MIGRATION-REHEARSAL-RUNBOOK-2026-09-26.md.');
-      if (error?.stdout) console.log(String(error.stdout).slice(-2000));
+      // Print BOTH streams. The first version printed only `error.stdout`, and the
+      // seeder writes its refusal ("Refusing to truncate/seed non-disposable
+      // database …") to STDERR — so the run showed an empty gap and the actual
+      // cause had to be reconstructed from the logs. An error path that drops the
+      // error message is worse than no error path: it looks like it reported.
+      for (const stream of ['stdout', 'stderr']) {
+        if (error?.[stream]) console.log(String(error[stream]).slice(-2000));
+      }
     }
   } else {
     console.log('::warning::No seed script found; tables will be empty.');
