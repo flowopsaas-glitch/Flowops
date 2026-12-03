@@ -12,6 +12,7 @@ import { Public } from '../common/decorators/public.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { AnyAuthenticated } from '../common/decorators/any-authenticated.decorator';
 import { ConfigService } from '@nestjs/config';
+import { UnauthorizedException } from '@nestjs/common';
 import {
   bodyTokensEnabled,
   clearSessionCookies,
@@ -185,7 +186,13 @@ export class AuthController {
     // The refresh token may arrive in the body (existing clients) or in the
     // `flowops_rt` cookie (browsers, where it is httpOnly and path-scoped).
     const token = refreshTokenFromRequest(req, dto?.refreshToken);
-    const session = await this.authService.refresh({ ...dto, refreshToken: token as string });
+    // No token in either place is an authentication failure, not a validation
+    // failure: 401 says "present a credential", 400 would say "your request is
+    // malformed" and send a client looking in the wrong place.
+    if (!token) {
+      throw new UnauthorizedException('Refresh token missing. Sign in again.');
+    }
+    const session = await this.authService.refresh({ ...dto, refreshToken: token });
     return this.issueTenantSession(res, req, session);
   }
 
@@ -277,9 +284,12 @@ export class AuthController {
     @Res({ passthrough: true }) res: any,
   ) {
     const token = ownerRefreshTokenFromRequest(req, dto?.refreshToken);
+    if (!token) {
+      throw new UnauthorizedException('Owner refresh token missing. Sign in again.');
+    }
     const session = await this.authService.ownerRefresh({
       ...dto,
-      refreshToken: token as string,
+      refreshToken: token,
     });
     return this.issueOwnerSession(res, req, session);
   }
