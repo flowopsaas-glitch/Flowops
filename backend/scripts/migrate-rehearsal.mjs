@@ -874,6 +874,12 @@ function applyStatement(state, ctx, rawText) {
   }
 
   if (STATEMENT_DML.test(text) || (/^WITH\b/i.test(text) && DML_WORD.test(withoutQuoted(text)))) {
+    if (ctx.recordedData) {
+      // A released migration's data already ran wherever it was applied. It is recorded
+      // as history, not replayed, and its checksum pin is what makes that safe.
+      state.recordedData.push({ migration: ctx.migration, statement: text.replace(/\s+/g, ' ').slice(0, 160) });
+      return;
+    }
     unsupported(`Data statement, which the schema check cannot verify: ${text.replace(/\s+/g, ' ').slice(0, 160)}`);
     return;
   }
@@ -996,8 +1002,10 @@ function applyDoBlock(state, body, text) {
  * statement the model cannot follow. Any entry in `unsupported` makes the verdict
  * `unknown`.
  */
-export function parseHistory(entries) {
+export function parseHistory(entries, options = {}) {
+  const recordData = options.recordData ?? new Set();
   const state = {
+    recordedData: [],
     enums: [],
     tables: [],
     indexes: [],
@@ -1008,8 +1016,11 @@ export function parseHistory(entries) {
     unsupported: [],
   };
   for (const entry of entries) {
+    // Only a released, pinned migration may have its data statements recorded. The
+    // migration under review never may, even if it is named in the set.
+    const recorded = recordData.has(entry.name) && entry.name !== options.pendingName;
     for (const statement of splitStatements(entry.sql).flatMap(expandAlterClauses)) {
-      applyStatement(state, { guarded: false }, statement);
+      applyStatement(state, { guarded: false, migration: entry.name, recordedData: recorded }, statement);
     }
   }
   return truncateIdentifiers({
@@ -1022,6 +1033,7 @@ export function parseHistory(entries) {
       .map(([table, value]) => ({ table, enabled: value.enabled, forced: value.forced })),
     policies: state.policies,
     functions: [...state.functions.values()],
+    recordedData: state.recordedData,
     unsupported: state.unsupported,
   });
 }
@@ -2184,6 +2196,7 @@ export async function inspectDatabase(client, migration, options) {
       },
       server: { version: identity.server_version ?? null, address: identity.server_address ?? null },
       migration: {
+        recordedData: (migration.recordedData ?? []).map((item) => ({ migration: item.migration, statement: item.statement })),
         path: options.migrationPath ?? migration.path ?? null,
         sha256: migration.sha256 ?? null,
         statements: migration.statementCount ?? null,
@@ -2291,6 +2304,10 @@ export function renderReport(report) {
     ),
   ];
   const unsupportedLines = unsupported.map((item) => `${item.source}: ${item.text}`);
+  const recordedData = migration.recordedData ?? [];
+  const recordedLine = recordedData.length === 0
+    ? ''
+    : `- **Released data statements recorded (pinned by SHA-256, not replayed):** ${recordedData.length} in ${new Set(recordedData.map((item) => item.migration)).size} migration(s)\n`;
 
   return `# Migration rehearsal report
 
@@ -2300,7 +2317,7 @@ export function renderReport(report) {
 - **History under review:** \`${migration.path ?? 'unknown'}\` · sha256 \`${migration.sha256 ?? 'unknown'}\`${migration.names ? ` · ${migration.names.length} migration(s) in order, history sha256 \`${migration.historySha256 ?? 'unknown'}\`` : ''}
 - **Source revision:** \`${migration.sourceRevision ?? 'unknown'}\` · **Migration revision:** \`${migration.migrationRevision ?? 'unknown'}\`
 - **Checks run:** ${report.checksRun ?? 0}
-- **Tables:** ${inventory.tables} · **enums:** ${inventory.enums} · **indexes:** ${inventory.indexes} · **foreign keys:** ${inventory.foreignKeys} · **primary keys:** ${inventory.primaryKeys} · **policies:** ${inventory.policies ?? 0} · **row-level security tables:** ${inventory.rowSecurityTables ?? 0}
+${recordedLine}- **Tables:** ${inventory.tables} · **enums:** ${inventory.enums} · **indexes:** ${inventory.indexes} · **foreign keys:** ${inventory.foreignKeys} · **primary keys:** ${inventory.primaryKeys} · **policies:** ${inventory.policies ?? 0} · **row-level security tables:** ${inventory.rowSecurityTables ?? 0}
 - **Ledger:** ${inventory.ledger.present ? `present, ${inventory.ledger.readable ? 'readable' : 'NOT readable'}, ${inventory.ledger.records} record(s)` : 'absent'}
 
 ## Verdict: ${decision.verdict}
@@ -2451,6 +2468,7 @@ export function assertDisposableTarget(url, { allowRemote = false, expected } = 
 
 const VALUE_FLAGS = new Set([
   '--mode',
+  '--baseline',
   '--migration',
   '--migration-sha256',
   '--migrations-dir',
@@ -2475,7 +2493,7 @@ Usage:
     --expected-host <host> --expected-database <name> --expected-role <role> \\
     --clone-source "<where the clone came from>" [--migrations-dir <dir>] [--fail-on-blocking]
 
-With --migrations-dir the whole history up to the pending migration is compared, so
+With --baseline (with --migrations-dir) the data statements of pinned, released migrations\nare recorded rather than replayed; every other data statement stays unsupported.\n\nWith --migrations-dir the whole history up to the pending migration is compared, so
 objects the released migrations created are not reported as missing.
 
 The connection string comes only from REHEARSAL_DATABASE_URL. It is never a
@@ -2557,6 +2575,7 @@ export function parseOptions(argv, env = {}) {
     failOnBlocking: flags.has('--fail-on-blocking'),
     // Optional: the whole history, so the comparison sees every released object.
     migrationsDir: values.has('--migrations-dir') ? path.resolve(values.get('--migrations-dir')) : null,
+    baselinePath: values.has('--baseline') ? path.resolve(values.get('--baseline')) : null,
   };
 }
 
@@ -2598,6 +2617,49 @@ export function loadHistory(migrationsDir, pendingPath, pendingBytes) {
     );
   }
   return history;
+}
+
+/**
+ * The baseline file says which migrations are live (`lastReleasedMigration`) and
+ * pins the SHA-256 of each live migration whose data statements are recorded.
+ */
+export function readBaseline(file) {
+  const baseline = JSON.parse(readFileSync(file, 'utf8'));
+  if (typeof baseline.lastReleasedMigration !== 'string' || !baseline.lastReleasedMigration) {
+    throw new Error(`${file} has no "lastReleasedMigration".`);
+  }
+  if (
+    baseline.releasedDataSha256 !== undefined &&
+    (baseline.releasedDataSha256 === null || typeof baseline.releasedDataSha256 !== 'object' || Array.isArray(baseline.releasedDataSha256))
+  ) {
+    throw new Error(`${file}: "releasedDataSha256" must be an object of migration name to SHA-256.`);
+  }
+  return baseline;
+}
+
+/**
+ * The released migrations whose data statements may be recorded: at or before
+ * `lastReleasedMigration`, not the migration under review, and pinned to exactly
+ * the bytes the history holds. Anything else keeps its data statements unsupported.
+ */
+export function releasedDataNames(history, baseline) {
+  const releasedThrough = baseline.lastReleasedMigration;
+  if (!history.some((entry) => entry.name === releasedThrough)) {
+    throw new Error(
+      `The baseline names "${releasedThrough}", which is not in the history. The baseline is stale or the migration was renamed.`,
+    );
+  }
+  const pendingName = history[history.length - 1].name;
+  const pins = baseline.releasedDataSha256 ?? {};
+  const names = new Set();
+  for (const entry of history) {
+    if (entry.name === pendingName || entry.name > releasedThrough) continue;
+    const pin = pins[entry.name];
+    if (typeof pin === 'string' && pin.toLowerCase() === createHash('sha256').update(entry.bytes).digest('hex')) {
+      names.add(entry.name);
+    }
+  }
+  return names;
 }
 
 /** The markdown report and its JSON sibling: `report.md` pairs with `report.json`. */
@@ -2654,7 +2716,20 @@ export async function main(argv, env = process.env) {
   // without it, the single file is all there is (the older, narrower behaviour).
   const history = options.migrationsDir ? loadHistory(options.migrationsDir, options.migrationPath, bytes) : null;
   const sql = history ? composeHistory(history) : bytes.toString('utf8');
-  const parsed = parseMigration(sql);
+  if (options.baselinePath && !history) {
+    throw new Error('--baseline needs --migrations-dir: without the history there is no released migration to record.');
+  }
+  const baseline = options.baselinePath ? readBaseline(options.baselinePath) : null;
+  // Each migration is parsed on its own, so the engine knows which file a statement is in.
+  const parsed = history
+    ? parseHistory(
+        history.map((entry) => ({ name: entry.name, sql: entry.bytes.toString('utf8') })),
+        {
+          recordData: baseline ? releasedDataNames(history, baseline) : new Set(),
+          pendingName: history[history.length - 1].name,
+        },
+      )
+    : parseMigration(sql);
   const migration = {
     ...parsed,
     path: options.migrationPath,

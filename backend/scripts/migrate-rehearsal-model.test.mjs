@@ -12,6 +12,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,13 +27,16 @@ import {
   parseIndexDef,
   parseMigration,
   QUERIES,
+  readBaseline,
   readInventory,
+  releasedDataNames,
   renderReport,
 } from './migrate-rehearsal.mjs';
 import { canonicalExpression } from './rehearsal-expression.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS = path.join(HERE, '..', 'prisma', 'migrations');
+const BASELINE = path.join(HERE, '..', 'prisma', 'rehearsal-baseline.json');
 
 const emptyInventory = (overrides = {}) => ({
   tables: [],
@@ -364,7 +368,7 @@ describe('DO blocks', () => {
 });
 
 describe('data statements stay unsupported; plain function definitions are modelled', () => {
-  test('an UPDATE or INSERT is unsupported, including in a migration that is already released', () => {
+  test('without a pin, an UPDATE in a released migration stays unsupported', () => {
     const parsed = parseHistory([
       { name: 'released_2026', sql: `CREATE TABLE "t" ("x" INTEGER);\nUPDATE "t" SET "x" = 1;` },
     ]);
@@ -636,16 +640,29 @@ describe('partial indexes', () => {
 });
 
 describe('the released history, as a whole', () => {
-  test('every remaining unsupported item is an out-of-scope category (functions or data statements)', () => {
-    const entries = fs
+  const realEntries = () =>
+    fs
       .readdirSync(MIGRATIONS)
       .sort()
       .filter((dir) => fs.existsSync(path.join(MIGRATIONS, dir, 'migration.sql')))
-      .map((dir) => ({ name: dir, sql: fs.readFileSync(path.join(MIGRATIONS, dir, 'migration.sql'), 'utf8') }));
-    const parsed = parseHistory(entries);
-    const outOfScope = /^(Function definition, which is not modelled|Data statement|Data change inside a DO block)/;
-    const unexpected = parsed.unsupported.filter((message) => !outOfScope.test(message));
-    assert.deepEqual(unexpected, [], 'a new unsupported category must be reviewed, not absorbed');
+      .map((dir) => ({ name: dir, bytes: fs.readFileSync(path.join(MIGRATIONS, dir, 'migration.sql')) }));
+
+  test('the released history, with its pins, has no unsupported item at all', () => {
+    const entries = realEntries();
+    const recordData = releasedDataNames(entries, readBaseline(BASELINE));
+    const parsed = parseHistory(
+      entries.map((entry) => ({ name: entry.name, sql: entry.bytes.toString('utf8') })),
+      { recordData, pendingName: entries[entries.length - 1].name },
+    );
+    assert.deepEqual(parsed.unsupported, [], 'a new unsupported category must be reviewed, not absorbed');
+    assert.equal(parsed.recordedData.length, 11, 'the eleven released data statements are recorded, not replayed');
+  });
+
+  test('without the pins, the same history keeps its released data statements unsupported', () => {
+    const entries = realEntries();
+    const parsed = parseHistory(entries.map((entry) => ({ name: entry.name, sql: entry.bytes.toString('utf8') })));
+    const dataItems = parsed.unsupported.filter((message) => /^Data statement/.test(message));
+    assert.equal(dataItems.length, 11);
   });
 
   test('the modelled objects the history declares are all present', () => {
@@ -700,3 +717,101 @@ describe('the report names every difference it finds', () => {
     assert.match(text, /policies:\*\* 1/);
   });
 });
+
+describe('recording released data statements (pinned, not replayed)', () => {
+  const RELEASED = '20260101000000_released';
+  const PENDING = '20260201000000_pending';
+  const RELEASED_SQL = 'CREATE TABLE "t" ("x" INTEGER);\nUPDATE "t" SET "x" = 1;';
+
+  test('a pinned released UPDATE is recorded, not unsupported', () => {
+    const parsed = parseHistory(
+      [{ name: RELEASED, sql: RELEASED_SQL }, { name: PENDING, sql: 'ALTER TABLE "t" ADD COLUMN "y" INTEGER;' }],
+      { recordData: new Set([RELEASED]), pendingName: PENDING },
+    );
+    assert.deepEqual(parsed.unsupported, []);
+    assert.equal(parsed.recordedData.length, 1);
+    assert.equal(parsed.recordedData[0].migration, RELEASED);
+    assert.match(parsed.recordedData[0].statement, /^UPDATE "t"/);
+  });
+
+  test('the migration under review is never recorded, even when it is named', () => {
+    const parsed = parseHistory([{ name: PENDING, sql: 'UPDATE "t" SET "x" = 1;' }], {
+      recordData: new Set([PENDING]),
+      pendingName: PENDING,
+    });
+    assert.equal(parsed.recordedData.length, 0);
+    assert.equal(parsed.unsupported.length, 1);
+  });
+
+  test('a released data statement not in the set stays unsupported', () => {
+    const parsed = parseHistory([{ name: RELEASED, sql: RELEASED_SQL }], {
+      recordData: new Set(),
+      pendingName: PENDING,
+    });
+    assert.equal(parsed.unsupported.length, 1);
+    assert.match(parsed.unsupported[0], /^Data statement/);
+  });
+
+  test('a WITH ... DML statement is recorded when the migration is pinned', () => {
+    const parsed = parseHistory([{ name: RELEASED, sql: 'WITH r AS (SELECT 1) UPDATE "t" SET "x" = 1;' }], {
+      recordData: new Set([RELEASED]),
+      pendingName: PENDING,
+    });
+    assert.deepEqual(parsed.unsupported, []);
+    assert.equal(parsed.recordedData.length, 1);
+  });
+
+  test('a data change inside a DO block is never recorded, even when pinned', () => {
+    const parsed = parseHistory(
+      [{ name: RELEASED, sql: 'DO $$ BEGIN UPDATE "t" SET "x" = 1; END $$;' }],
+      { recordData: new Set([RELEASED]), pendingName: PENDING },
+    );
+    assert.equal(parsed.recordedData.length, 0);
+    assert.equal(parsed.unsupported.length, 1);
+  });
+
+  test('releasedDataNames: a pin must match the exact bytes', () => {
+    const bytes = Buffer.from(RELEASED_SQL);
+    const entries = [{ name: RELEASED, bytes }, { name: PENDING, bytes: Buffer.from('SELECT 1;') }];
+    const good = sha256Hex(bytes);
+    assert.deepEqual([...releasedDataNames(entries, { lastReleasedMigration: RELEASED, releasedDataSha256: { [RELEASED]: good } })], [RELEASED]);
+    assert.deepEqual([...releasedDataNames(entries, { lastReleasedMigration: RELEASED, releasedDataSha256: { [RELEASED]: '0'.repeat(64) } })], []);
+  });
+
+  test('releasedDataNames: a migration after the released boundary is never recorded', () => {
+    const bytes = Buffer.from(RELEASED_SQL);
+    const entries = [{ name: RELEASED, bytes }, { name: PENDING, bytes }];
+    const pin = sha256Hex(bytes);
+    const names = releasedDataNames(entries, { lastReleasedMigration: RELEASED, releasedDataSha256: { [RELEASED]: pin, [PENDING]: pin } });
+    assert.deepEqual([...names], [RELEASED]);
+  });
+
+  test('releasedDataNames: a stale boundary is an error, not a silent empty set', () => {
+    const entries = [{ name: RELEASED, bytes: Buffer.from('SELECT 1;') }];
+    assert.throws(() => releasedDataNames(entries, { lastReleasedMigration: 'gone' }), /not in the history/);
+  });
+
+  test('readBaseline rejects a malformed pin map', () => {
+    const file = path.join(fs.mkdtempSync(path.join(HERE, '.baseline-test-')), 'baseline.json');
+    try {
+      fs.writeFileSync(file, JSON.stringify({ lastReleasedMigration: RELEASED, releasedDataSha256: ['x'] }));
+      assert.throws(() => readBaseline(file), /releasedDataSha256/);
+    } finally {
+      fs.rmSync(path.dirname(file), { recursive: true, force: true });
+    }
+  });
+
+  test('the committed pins match the committed files, and name only released migrations', () => {
+    const baseline = readBaseline(BASELINE);
+    const pins = baseline.releasedDataSha256 ?? {};
+    for (const [name, sha] of Object.entries(pins)) {
+      assert.ok(name <= baseline.lastReleasedMigration, `${name} is after the released boundary`);
+      const actual = sha256Hex(fs.readFileSync(path.join(MIGRATIONS, name, 'migration.sql')));
+      assert.equal(actual, sha, `${name}: the file changed since it was pinned`);
+    }
+  });
+});
+
+function sha256Hex(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}

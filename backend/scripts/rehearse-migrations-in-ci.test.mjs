@@ -144,11 +144,13 @@ test('the inspector is called with the URL in the environment, never on the comm
     pendingFile: '/repo/backend/prisma/migrations/20261203120000_x/migration.sql',
     pendingSha256: 'a'.repeat(64),
     migrationsDir: '/repo/backend/prisma/migrations',
+    baselinePath: '/repo/backend/prisma/rehearsal-baseline.json',
     reportPath: '/tmp/report.md.123.tmp',
     revision: 'b'.repeat(40),
   });
 
   assert.ok(!args.includes('--url'));
+  assert.equal(args[args.indexOf('--baseline') + 1], '/repo/backend/prisma/rehearsal-baseline.json');
   assert.ok(!JSON.stringify(args).includes('synthetic-pw'));
   assert.equal(args[args.indexOf('--migrations-dir') + 1], '/repo/backend/prisma/migrations');
   assert.equal(args[args.indexOf('--expected-role') + 1], 'inspector');

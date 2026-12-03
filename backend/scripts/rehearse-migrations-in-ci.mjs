@@ -214,7 +214,7 @@ export function releasedBoundary(allNames, baseline) {
  * Expected host, database and role are read from the same URL the clone uses, so the
  * inspector refuses if the URL it receives names a different target.
  */
-export function inspectArgs({ url, rehearsalDatabase, pendingFile, pendingSha256, migrationsDir, reportPath, revision }) {
+export function inspectArgs({ url, rehearsalDatabase, pendingFile, pendingSha256, migrationsDir, baselinePath, reportPath, revision }) {
   const target = describeTarget(url);
   return [
     path.join(BACKEND_ROOT, 'scripts', 'migrate-rehearsal.mjs'),
@@ -223,6 +223,8 @@ export function inspectArgs({ url, rehearsalDatabase, pendingFile, pendingSha256
     '--migration', pendingFile,
     '--migration-sha256', pendingSha256,
     '--migrations-dir', migrationsDir,
+    // The released baseline and its pins decide which data statements are recorded.
+    '--baseline', baselinePath,
     '--report', reportPath,
     '--source-revision', revision,
     '--migration-revision', revision,
@@ -494,6 +496,7 @@ async function main() {
         pendingFile,
         pendingSha256: createHash('sha256').update(readFileSync(pendingFile)).digest('hex'),
         migrationsDir: MIGRATIONS_DIR,
+        baselinePath: BASELINE_FILE,
         reportPath: childReportPath,
         revision: gitRevision(),
       }), { env: { ...process.env, REHEARSAL_DATABASE_URL: url } });
