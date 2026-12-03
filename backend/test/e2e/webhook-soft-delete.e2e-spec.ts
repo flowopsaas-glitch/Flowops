@@ -266,6 +266,53 @@ describe('webhook endpoint lifecycle over real HTTP', () => {
     expect(res.status).toBe(400);
   });
 
+  it('rejects `active: null` instead of storing it', async () => {
+    // `@IsOptional()` skips validators for `null` as well as `undefined`, so this
+    // reached Prisma and wrote a null into `active` — a column the schema treats
+    // as a boolean. Measured through a real app, not a unit stub.
+    const id = await seed();
+    const res = await request('PATCH', `/api/v1/integrations/webhooks/${id}`, { active: null });
+    expect(res.status).toBe(400);
+    expect(store.endpoints.get(id).active).toBe(true);
+  });
+
+  it('rejects `events: null` as a 400, not a 500', async () => {
+    // This one used to throw `dto.events.filter is not a function` and surface as
+    // "Internal server error" — a caller's mistake reported as our fault.
+    const id = await seed();
+    const res = await request('PATCH', `/api/v1/integrations/webhooks/${id}`, { events: null });
+    expect(res.status).toBe(400);
+    expect(store.endpoints.get(id).events).toEqual([KNOWN_EVENT]);
+  });
+
+  it('rejects `url: null` at the DTO', async () => {
+    const id = await seed();
+    const res = await request('PATCH', `/api/v1/integrations/webhooks/${id}`, { url: null });
+    expect(res.status).toBe(400);
+    expect(store.endpoints.get(id).url).toBe('https://example.com/hook');
+  });
+
+  it('an empty body is a no-op that reports the real current state', async () => {
+    // Not `active: null` — the response must describe the endpoint as it is.
+    const id = await seed();
+    const res = await request('PATCH', `/api/v1/integrations/webhooks/${id}`, {});
+    expect(res.status).toBe(200);
+    const body: any = await res.json();
+    expect(body.data).toMatchObject({ id, active: true });
+    expect(body.data.active).not.toBeNull();
+  });
+
+  it('a body-less PATCH is a no-op, not a crash', async () => {
+    // No `content-type`/body at all: the DTO is absent rather than `{}`, and the
+    // service used to dereference it directly.
+    const id = await seed();
+    const res = await undiciFetch(`${base}/api/v1/integrations/webhooks/${id}`, {
+      method: 'PATCH',
+    });
+    expect(res.status).toBe(200);
+    expect(store.endpoints.get(id).active).toBe(true);
+  });
+
   it('PATCH on another tenant’s endpoint is a 404, not a 403 that confirms it exists', async () => {
     const id = await seed();
     store.endpoints.get(id).companyId = 'co-other';

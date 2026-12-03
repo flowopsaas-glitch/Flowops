@@ -336,6 +336,43 @@ describe('update()', () => {
     expect(endpoints.get('ep-1').removedAt).toBeInstanceOf(Date);
   });
 
+  it('refuses a null `active` at the service, not only at the DTO', async () => {
+    // Defence in depth, and the only layer a direct service caller passes
+    // through. `!== undefined` would let a null through to a non-nullable column;
+    // the e2e cannot prove this because the DTO rejects the request first.
+    const { svc, endpoints, endpoint } = makeService();
+    endpoints.set('ep-1', endpoint({ active: true }));
+
+    const out = await svc.update('ep-1', 'co-1', { active: null } as any);
+
+    expect(endpoints.get('ep-1').active).toBe(true);
+    expect(out.active).toBe(true);
+  });
+
+  it('treats a non-array `events` as no change instead of throwing', async () => {
+    // `{ events: null }` used to reach `.filter` and throw, turning a malformed
+    // request into a 500.
+    const { svc, endpoints, endpoint } = makeService();
+    endpoints.set('ep-1', endpoint({ events: ['waybill.status_changed'] }));
+
+    await expect(
+      svc.update('ep-1', 'co-1', { events: null } as any),
+    ).resolves.toBeDefined();
+    expect(endpoints.get('ep-1').events).toEqual(['waybill.status_changed']);
+  });
+
+  it('survives a completely absent body', async () => {
+    // A PATCH with no body arrives as `undefined`, not `{}`. Dereferencing it
+    // directly is a 500 waiting for the first caller that skips the DTO.
+    const { svc, endpoints, endpoint } = makeService();
+    endpoints.set('ep-1', endpoint({ active: true }));
+
+    await expect(svc.update('ep-1', 'co-1', undefined as any)).resolves.toMatchObject({
+      id: 'ep-1',
+      active: true,
+    });
+  });
+
   it('cannot edit another tenant’s endpoint', async () => {
     const { svc, endpoints, endpoint } = makeService();
     endpoints.set('ep-1', endpoint({ companyId: 'co-other' }));

@@ -210,8 +210,14 @@ export class WebhooksService {
   async update(
     id: string,
     companyId: string,
-    dto: { url?: string; events?: string[]; active?: boolean },
+    body: { url?: string; events?: string[]; active?: boolean } | undefined,
   ) {
+    // The DTO cannot be relied on to be present: a PATCH with no body at all, or
+    // a direct service call, arrives here as `undefined`, and the DTO's own
+    // guarantees are a property of the HTTP layer rather than of this method.
+    // Defaulting once here is what keeps `dto.url !== undefined` below from being
+    // a TypeError waiting for the first caller that skips validation.
+    const dto = body ?? {};
     return this.prisma.withTenant(companyId, async (tx) => {
       const ep = await tx.webhookEndpoint.findFirst({ where: { id, companyId } });
       if (!ep) throw new NotFoundException('Webhook endpoint not found');
@@ -230,7 +236,11 @@ export class WebhooksService {
         data.url = assertSafeOutboundUrl(dto.url, 'Webhook URL').toString();
       }
 
-      if (dto.events !== undefined) {
+      // `Array.isArray`, not `!== undefined`. `{ events: null }` used to reach
+      // `.filter` and throw, turning a malformed request into a 500 that read in
+      // the logs like an application fault. The DTO rejects it now; this keeps the
+      // service from depending on that.
+      if (Array.isArray(dto.events)) {
         const events = unique(dto.events.filter((e) => isKnownEvent(e)));
         if (!events.length) {
           throw new BadRequestException(
@@ -242,7 +252,11 @@ export class WebhooksService {
         data.events = events;
       }
 
-      if (dto.active !== undefined) data.active = dto.active;
+      // `typeof` guard, not `!== undefined`: this is the path that let
+      // `{ active: null }` be written. The DTO now rejects a null, but the write
+      // is the last line of defence and the cheapest place to be certain — a
+      // non-boolean must never reach a non-nullable column.
+      if (typeof dto.active === 'boolean') data.active = dto.active;
 
       // Nothing to change is not an error, but it must not write an empty update.
       if (Object.keys(data).length === 0) {

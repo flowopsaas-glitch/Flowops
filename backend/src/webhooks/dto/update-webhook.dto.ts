@@ -3,26 +3,48 @@ import {
   ArrayNotEmpty,
   IsArray,
   IsBoolean,
-  IsOptional,
   IsString,
   MaxLength,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 
 /**
  * Request body for editing a webhook endpoint.
  *
  * Every field is optional: this is a PATCH, so a request may pause an endpoint,
- * repoint it, re-subscribe it, or any combination. An empty body is accepted and
- * performs no write (see `WebhooksService.update`).
+ * repoint it, re-subscribe it, or any combination.
+ *
+ * WHY `@ValidateIf` INSTEAD OF `@IsOptional()`
+ * --------------------------------------------
+ * `@IsOptional()` skips every validator when the value is `null` *or* `undefined`.
+ * That is not what an absent field means here — for these three fields `null` is
+ * not a legal value at all, and letting it through produced three distinct bugs:
+ *
+ *   { "active": null }  → passed straight to Prisma. The column is non-nullable
+ *                         in intent but a mixed `{active: null}` write succeeded
+ *                         against the request, and the empty-body path then
+ *                         returned `active: null` to the client.
+ *   { "events": null }  → `dto.events.filter` threw a TypeError → HTTP 500. A
+ *                         caller error surfaced as a server fault.
+ *   { "url": null }     → 400, but by accident: `assertSafeOutboundUrl` rejects
+ *                         a non-string. The DTO should have caught it first.
+ *
+ * `@ValidateIf((_o, v) => v !== undefined)` runs the validators whenever the key
+ * is present, `null` included, so a null is rejected as a 400 by the type check
+ * rather than crashing somewhere downstream. An absent key still passes.
+ *
+ * The alternative — normalising `null` to `undefined` somewhere — was rejected:
+ * it turns "you sent something illegal" into "we silently did nothing", which is
+ * the failure mode this endpoint was added to remove.
  *
  * WHY `url` IS VALIDATED TWICE
  * ----------------------------
- * The same reason as `CreateWebhookDto`: `@IsString`/`@MaxLength` bound the input,
- * and `assertSafeOutboundUrl` in the service decides whether the destination is
- * safe. Repointing an endpoint is exactly as dangerous as creating one — a tenant
- * could otherwise create a safe URL and then PATCH it to `http://169.254.169.254/`,
- * which would defeat the create-time check entirely.
+ * `@IsString`/`@MaxLength` bound the input; `assertSafeOutboundUrl` in the
+ * service decides whether the destination is safe. Repointing an endpoint is
+ * exactly as dangerous as creating one — a tenant could otherwise create a safe
+ * URL and then PATCH it to `http://169.254.169.254/`, defeating the create-time
+ * check entirely.
  *
  * `secret` is deliberately absent. Rotating a signing secret is a security action
  * with its own blast radius (every receiver must be updated in lockstep) and does
@@ -30,7 +52,7 @@ import {
  */
 export class UpdateWebhookDto {
   /** New destination. Must be an absolute https URL on a public hostname. */
-  @IsOptional()
+  @ValidateIf((_o, value) => value !== undefined)
   @IsString()
   @MinLength(1)
   @MaxLength(2048)
@@ -45,7 +67,7 @@ export class UpdateWebhookDto {
    * PATCH onto and illegal to create. The longest real catalog event is 36
    * characters (`rail.telemetry.device_status_changed`).
    */
-  @IsOptional()
+  @ValidateIf((_o, value) => value !== undefined)
   @IsArray()
   @ArrayNotEmpty()
   @ArrayMaxSize(50)
@@ -54,7 +76,7 @@ export class UpdateWebhookDto {
   events?: string[];
 
   /** `false` pauses delivery without deleting anything. */
-  @IsOptional()
+  @ValidateIf((_o, value) => value !== undefined)
   @IsBoolean()
   active?: boolean;
 }
