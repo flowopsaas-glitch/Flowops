@@ -62,6 +62,22 @@ function makeService() {
         endpoints.set(args.where.id, next);
         return next;
       },
+      // Atomic compare-and-set. The predicates in `where` are what make
+      // remove()/update() race-safe, so the double must honour all of them —
+      // a permissive stub would pass the very test meant to catch a lost guard.
+      updateMany: async (args: any) => {
+        const w = args?.where ?? {};
+        const matches = [...endpoints.values()].filter((r) => {
+          if (w.id !== undefined && r.id !== w.id) return false;
+          if (w.companyId !== undefined && r.companyId !== w.companyId) return false;
+          if ('removedAt' in w) {
+            if (w.removedAt === null ? r.removedAt != null : r.removedAt == null) return false;
+          }
+          return true;
+        });
+        for (const r of matches) endpoints.set(r.id, { ...r, ...args.data });
+        return { count: matches.length };
+      },
       create: async (args: any) => {
         const row = { ...endpoint(), ...args.data, id: args.data.id ?? 'ep-new' };
         endpoints.set(row.id, row);
@@ -275,6 +291,36 @@ describe('update()', () => {
     await expect(svc.update('ep-1', 'co-1', { active: true })).rejects.toBeInstanceOf(
       NotFoundException,
     );
+  });
+
+  it('cannot land an edit on an endpoint removed mid-flight', async () => {
+    // The race the guarded write exists for. Between update()'s read and its
+    // write, a concurrent DELETE commits. Without `removedAt: null` in the UPDATE
+    // predicate, this PATCH would resurrect delivery to a destination the tenant
+    // had just deleted.
+    const { svc, endpoints, endpoint } = makeService();
+    endpoints.set('ep-1', endpoint({ active: true }));
+
+    // Simulate the interleaving: the row is removed after update()'s read.
+    const original = svc.prisma.withTenant;
+    svc.prisma.withTenant = async (companyId: string, fn: any) =>
+      original(companyId, async (tx: any) => {
+        const findFirst = tx.webhookEndpoint.findFirst;
+        tx.webhookEndpoint.findFirst = async (args: any) => {
+          const found = await findFirst(args);
+          // The concurrent DELETE lands here, after the read, before the write.
+          endpoints.set('ep-1', { ...endpoints.get('ep-1'), removedAt: new Date(), active: false });
+          return found;
+        };
+        return fn(tx);
+      });
+
+    await expect(svc.update('ep-1', 'co-1', { active: true })).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    // And it really did not resurrect delivery.
+    expect(endpoints.get('ep-1').active).toBe(false);
+    expect(endpoints.get('ep-1').removedAt).toBeInstanceOf(Date);
   });
 
   it('cannot edit another tenant’s endpoint', async () => {

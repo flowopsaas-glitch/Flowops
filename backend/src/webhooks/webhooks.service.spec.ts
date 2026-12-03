@@ -162,6 +162,23 @@ describe('WebhooksService', () => {
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
+    it('stops retrying on removedAt alone, even if active was left true', async () => {
+      // The sweep must be correct on its own terms, not by trusting that some
+      // other code path remembered to clear `active`. A future remove path that
+      // sets only `removedAt` would otherwise keep POSTing to a deleted endpoint.
+      (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue({
+        url: 'https://x.com/hook', secret: 'sec', active: true,
+        removedAt: new Date(), companyId: 'co1',
+      });
+      mockFetch(200);
+
+      await (svc as any).retryDelivery(delivery);
+
+      expect(global.fetch).not.toHaveBeenCalled();
+      const upd = (prisma.webhookDelivery.update as jest.Mock).mock.calls[0][0];
+      expect(upd.data.status).toBe('EXHAUSTED');
+    });
+
     it('stops retrying an endpoint that was soft-deleted, keeping the history row', async () => {
       // `remove()` clears `active`, so the sweep treats a removed endpoint like a
       // paused one: the delivery is marked EXHAUSTED rather than POSTed to a

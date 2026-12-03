@@ -475,9 +475,13 @@ model WebhookEndpoint {
 
     // predicate on every row access. Without a leading index both are seq scans.
 
-    @@index([companyId])
-    // Pairs with the tenant predicate on every list: `companyId` alone would still
-    // scan the removed rows a tenant accumulates over time.
+    // One index, not two. Every tenant-facing read is
+    // `where: { companyId, removedAt: null }`, and this composite serves it as a
+    // prefix scan on `companyId` alone as well — so the plain `@@index([companyId])`
+    // this replaced would have been a second B-tree over the same leading column,
+    // paid for on every insert, update and delete for no read benefit. The repo
+    // already made this exact call for journey_stages
+    // (20261119090100_drop_redundant_journey_stage_index).
     @@index([companyId, removedAt])
 
   @@map("webhook_endpoints")

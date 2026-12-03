@@ -10,11 +10,21 @@
 -- rewrite of the table.
 ALTER TABLE "webhook_endpoints" ADD COLUMN "removedAt" TIMESTAMP(3);
 
--- Every tenant-scoped read gains `removedAt IS NULL`. `companyId` alone would
--- still scan past the removed rows a tenant accumulates, and this index keeps the
--- existing `companyId` lookups working as a prefix.
-CREATE INDEX "webhook_endpoints_companyId_removedAt_idx"
+-- Every tenant-scoped read becomes `WHERE "companyId" = … AND "removedAt" IS NULL`.
+--
+-- The composite replaces `webhook_endpoints_companyId_idx` rather than sitting
+-- beside it. A btree on (companyId, removedAt) answers every query that the
+-- (companyId) index answered — it is a prefix scan — so keeping both would be a
+-- second B-tree over the same leading column: an extra index to descend, an extra
+-- set of WAL records, an extra entry for the planner to weigh, on every insert,
+-- update and delete, for zero read benefit. The repo already dropped a redundant
+-- index for exactly this reason (20261119090100_drop_redundant_journey_stage_index).
+--
+-- Dropped after the composite exists, so no window has the table unindexed.
+CREATE INDEX IF NOT EXISTS "webhook_endpoints_companyId_removedAt_idx"
   ON "webhook_endpoints"("companyId", "removedAt");
+
+DROP INDEX IF EXISTS "webhook_endpoints_companyId_idx";
 
 -- Deliberately NOT revoked, and no RLS change:
 --

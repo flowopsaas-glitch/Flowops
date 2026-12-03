@@ -36,13 +36,21 @@ export class UpdateWebhookDto {
   @MaxLength(2048)
   url?: string;
 
-  /** Replacement event subscription. Must contain at least one known event. */
+  /**
+   * Replacement event subscription. Must contain at least one known event.
+   *
+   * Caps match `CreateWebhookDto` exactly: 50 entries and 100 characters each.
+   * Diverging — this DTO briefly allowed 120 — would mean a value the create path
+   * rejects could be stored by an edit, so the same endpoint would be legal to
+   * PATCH onto and illegal to create. The longest real catalog event is 36
+   * characters (`rail.telemetry.device_status_changed`).
+   */
   @IsOptional()
   @IsArray()
   @ArrayNotEmpty()
   @ArrayMaxSize(50)
   @IsString({ each: true })
-  @MaxLength(120, { each: true })
+  @MaxLength(100, { each: true })
   events?: string[];
 
   /** `false` pauses delivery without deleting anything. */

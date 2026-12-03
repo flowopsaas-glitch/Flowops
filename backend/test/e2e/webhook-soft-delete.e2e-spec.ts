@@ -78,6 +78,20 @@ function makeStore() {
         endpoints.set(args.where.id, next);
         return next;
       },
+      // Compare-and-set, honouring every predicate — see the unit double.
+      updateMany: async (args: any) => {
+        const w = args?.where ?? {};
+        const matches = [...endpoints.values()].filter((r) => {
+          if (w.id !== undefined && r.id !== w.id) return false;
+          if (w.companyId !== undefined && r.companyId !== w.companyId) return false;
+          if ('removedAt' in w) {
+            if (w.removedAt === null ? r.removedAt != null : r.removedAt == null) return false;
+          }
+          return true;
+        });
+        for (const r of matches) endpoints.set(r.id, { ...r, ...args.data });
+        return { count: matches.length };
+      },
       delete: jest.fn(async (args: any) => {
         endpoints.delete(args.where.id);
         return {};
