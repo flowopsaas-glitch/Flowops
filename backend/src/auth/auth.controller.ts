@@ -1,5 +1,5 @@
 import {
-  Controller, Post, Get, Body, Req, HttpCode, HttpStatus, Query,
+  Controller, Post, Get, Body, Req, Res, HttpCode, HttpStatus, Query,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
@@ -11,6 +11,20 @@ import { ResetPasswordDto } from './dto/reset-password.dto';
 import { Public } from '../common/decorators/public.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { AnyAuthenticated } from '../common/decorators/any-authenticated.decorator';
+import { ConfigService } from '@nestjs/config';
+import { Logger, UnauthorizedException } from '@nestjs/common';
+import {
+  bodyTokensEnabled,
+  clearSessionCookies,
+  cookieEnvironment,
+  cookiesEnabled,
+  resolveCookieMode,
+  setOwnerSessionCookies,
+  setSessionCookies,
+} from './cookies/auth-cookie.policy';
+import { ensureCsrfCookie, rotateCsrfCookie } from './cookies/csrf.util';
+import { refreshTokenFromRequest, ownerRefreshTokenFromRequest } from './cookies/jwt-extractors';
+import { accessTokenTtlMs, resolveAccessTokenTtl } from './access-token-ttl';
 
 /**
  * Resolve the real client IP behind our proxy chain (Cloudflare -> nginx ->
@@ -25,10 +39,127 @@ function clientIp(req: any): string | undefined {
   return req?.ip;
 }
 
+/** Refresh tokens are issued with a 7-day life (auth.service.ts); match it. */
+const REFRESH_COOKIE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Used only when the configured lifetime cannot be converted (finding 8).
+ * Matches `DEFAULT_ACCESS_TOKEN_TTL`, so the fallback is the documented default
+ * rather than a magic number.
+ */
+const FALLBACK_ACCESS_COOKIE_MS = 15 * 60 * 1000;
+
 @ApiTags('Auth')
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  private readonly logger = new Logger(AuthController.name);
+
+  constructor(
+    private readonly authService: AuthService,
+    private readonly config: ConfigService,
+  ) {}
+
+  // ── Cookie plumbing ────────────────────────────────────────────────────
+  //
+  // Every token-issuing endpoint runs through `issueTenantSession` /
+  // `issueOwnerSession` so the mode logic exists in exactly one place. Three
+  // copies of "should I also set a cookie" is three chances for one of them to
+  // forget — and the one that forgets still returns a perfectly good token, so
+  // nothing looks broken until a browser tries to use it.
+
+  private env() {
+    return cookieEnvironment(this.config.get<string>('NODE_ENV'));
+  }
+
+  private mode() {
+    return resolveCookieMode(this.config.get<string>('AUTH_COOKIE_MODE'));
+  }
+
+  /**
+   * Cookie TTLs, derived from the token lifetimes they mirror.
+   *
+   * `accessTokenTtlMs` returns `null` rather than guessing. When it does, the
+   * JWT's own lifetime is unknown, so the cookie is given an explicit, safe
+   * value and the divergence is logged once — because a cookie that expires
+   * before its token (or long after it) produces 401s that point nowhere near
+   * the config.
+   */
+  private ttl() {
+    const configured = resolveAccessTokenTtl(this.config.get<string>('JWT_EXPIRES_IN'));
+    const accessMs = accessTokenTtlMs(configured);
+    if (accessMs === null) {
+      this.logger.warn(
+        `AUTH_COOKIE_MODE is on but JWT_EXPIRES_IN="${configured}" has no computable ` +
+          `millisecond equivalent; the access cookie will use ${FALLBACK_ACCESS_COOKIE_MS}ms.`,
+      );
+    }
+    return {
+      accessMs: accessMs ?? FALLBACK_ACCESS_COOKIE_MS,
+      refreshMs: REFRESH_COOKIE_TTL_MS,
+    };
+  }
+
+  /**
+   * Return a tenant session, putting the tokens where the mode says.
+   *
+   * In `on` mode the body carries no token at all. That is the whole point: if
+   * the body still carried it, the client could store it and the httpOnly
+   * cookie would be decoration.
+   */
+  private issueTenantSession<T extends { access_token?: string; refresh_token?: string }>(
+    res: any,
+    req: any,
+    payload: T,
+  ): Omit<T, 'access_token' | 'refresh_token'> & { access_token?: string; refresh_token?: string; csrf_token?: string } {
+    const mode = this.mode();
+    if (!cookiesEnabled(mode)) return payload;
+
+    const ttl = this.ttl();
+    setSessionCookies(
+      res,
+      this.env(),
+      { accessToken: payload.access_token as string, refreshToken: payload.refresh_token },
+      ttl,
+    );
+    // The client needs something to echo in `X-CSRF-Token`. In `on` mode this is
+    // the only token-shaped value in the response, and it is not a credential.
+    //
+    // A LOGIN always issues a fresh value: it is a new session, so it must not
+    // inherit a CSRF token from whatever session this browser held before. An
+    // ordinary response reuses the existing value instead, because rotating per
+    // response races a second tab mid-request.
+    const csrf = rotateCsrfCookie(res, this.env());
+
+    if (bodyTokensEnabled(mode)) {
+      return { ...payload, csrf_token: csrf };
+    }
+    const { access_token: _a, refresh_token: _r, ...rest } = payload;
+    return { ...rest, csrf_token: csrf };
+  }
+
+  /** As above, for the platform-owner cookies. */
+  private issueOwnerSession<T extends { access_token?: string; refresh_token?: string }>(
+    res: any,
+    req: any,
+    payload: T,
+  ): Omit<T, 'access_token' | 'refresh_token'> & { access_token?: string; refresh_token?: string; csrf_token?: string } {
+    const mode = this.mode();
+    if (!cookiesEnabled(mode)) return payload;
+
+    const ttl = this.ttl();
+    setOwnerSessionCookies(
+      res,
+      this.env(),
+      { accessToken: payload.access_token as string, refreshToken: payload.refresh_token },
+      ttl,
+    );
+    const csrf = ensureCsrfCookie(req, res, this.env());
+    if (bodyTokensEnabled(mode)) {
+      return { ...payload, csrf_token: csrf };
+    }
+    const { access_token: _a, refresh_token: _r, ...rest } = payload;
+    return { ...rest, csrf_token: csrf };
+  }
 
   /** POST /api/v1/auth/login  — tenant user login */
   @Public()
@@ -36,11 +167,12 @@ export class AuthController {
   @Post('login')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Tenant login' })
-  login(@Body() dto: LoginDto, @Req() req: any) {
-    return this.authService.login(dto, {
+  async login(@Body() dto: LoginDto, @Req() req: any, @Res({ passthrough: true }) res: any) {
+    const session = await this.authService.login(dto, {
       ip: clientIp(req),
       userAgent: req?.headers?.['user-agent'],
     });
+    return this.issueTenantSession(res, req, session);
   }
 
   /** POST /api/v1/auth/register  — request a new tenant workspace */
@@ -67,8 +199,22 @@ export class AuthController {
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Rotate token pair using refresh token' })
-  refresh(@Body() dto: RefreshDto) {
-    return this.authService.refresh(dto);
+  async refresh(
+    @Body() dto: RefreshDto,
+    @Req() req: any,
+    @Res({ passthrough: true }) res: any,
+  ) {
+    // The refresh token may arrive in the body (existing clients) or in the
+    // `flowops_rt` cookie (browsers, where it is httpOnly and path-scoped).
+    const token = refreshTokenFromRequest(req, dto?.refreshToken);
+    // No token in either place is an authentication failure, not a validation
+    // failure: 401 says "present a credential", 400 would say "your request is
+    // malformed" and send a client looking in the wrong place.
+    if (!token) {
+      throw new UnauthorizedException('Refresh token missing. Sign in again.');
+    }
+    const session = await this.authService.refresh({ ...dto, refreshToken: token });
+    return this.issueTenantSession(res, req, session);
   }
 
   /** POST /api/v1/auth/logout */
@@ -77,8 +223,19 @@ export class AuthController {
   @Post('logout')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Logout (revoke refresh tokens)' })
-  logout(@CurrentUser() user: any, @Body() body: { refreshToken?: string }) {
-    return this.authService.logout(user.id, body?.refreshToken);
+  async logout(
+    @CurrentUser() user: any,
+    @Body() body: { refreshToken?: string },
+    @Req() req: any,
+    @Res({ passthrough: true }) res: any,
+  ) {
+    const token = refreshTokenFromRequest(req, body?.refreshToken);
+    const result = await this.authService.logout(user.id, token ?? undefined);
+    // Clear unconditionally, even in `off` mode: a browser may still be holding
+    // cookies from a previous deployment that ran with the flag on. Leaving them
+    // behind would be a credential the user cannot see or remove.
+    clearSessionCookies(res, this.env());
+    return result;
   }
 
   /**
@@ -89,11 +246,16 @@ export class AuthController {
   @Public()
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('driver-portal/login')
-  driverPortalLogin(@Body() body: { phone: string; pin: string }, @Req() req: any) {
-    return this.authService.driverLogin(body.phone, body.pin, {
+  async driverPortalLogin(
+    @Body() body: { phone: string; pin: string },
+    @Req() req: any,
+    @Res({ passthrough: true }) res: any,
+  ) {
+    const session = await this.authService.driverLogin(body.phone, body.pin, {
       ip: clientIp(req),
       userAgent: req?.headers?.['user-agent'],
     });
+    return this.issueTenantSession(res, req, session);
   }
 
   /**
@@ -102,11 +264,16 @@ export class AuthController {
   @Public()
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('driver-login')
-  driverLogin(@Body() dto: { phone: string; pin: string }, @Req() req: any) {
-    return this.authService.driverLogin(dto.phone, dto.pin, {
+  async driverLogin(
+    @Body() dto: { phone: string; pin: string },
+    @Req() req: any,
+    @Res({ passthrough: true }) res: any,
+  ) {
+    const session = await this.authService.driverLogin(dto.phone, dto.pin, {
       ip: clientIp(req),
       userAgent: req?.headers?.['user-agent'],
     });
+    return this.issueTenantSession(res, req, session);
   }
 
   /**
@@ -121,8 +288,9 @@ export class AuthController {
   @Post('owner-login')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Platform owner login' })
-  ownerLogin(@Body() dto: LoginDto) {
-    return this.authService.ownerLogin(dto);
+  async ownerLogin(@Body() dto: LoginDto, @Req() req: any, @Res({ passthrough: true }) res: any) {
+    const session = await this.authService.ownerLogin(dto);
+    return this.issueOwnerSession(res, req, session);
   }
 
   /** POST /api/v1/auth/owner-refresh */
@@ -131,8 +299,20 @@ export class AuthController {
   @Post('owner-refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Rotate owner token pair' })
-  ownerRefresh(@Body() dto: RefreshDto) {
-    return this.authService.ownerRefresh(dto);
+  async ownerRefresh(
+    @Body() dto: RefreshDto,
+    @Req() req: any,
+    @Res({ passthrough: true }) res: any,
+  ) {
+    const token = ownerRefreshTokenFromRequest(req, dto?.refreshToken);
+    if (!token) {
+      throw new UnauthorizedException('Owner refresh token missing. Sign in again.');
+    }
+    const session = await this.authService.ownerRefresh({
+      ...dto,
+      refreshToken: token,
+    });
+    return this.issueOwnerSession(res, req, session);
   }
 
   // ── Email verification ────────────────────────────────────────────────

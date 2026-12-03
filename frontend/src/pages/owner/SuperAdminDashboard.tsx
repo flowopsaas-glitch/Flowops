@@ -277,9 +277,7 @@ export default function SuperAdminDashboard() {
     try {
       const res = await api.post(`/owner/impersonate/${tenantId}`, {});
       const payload = res?.data ?? res;
-      const token = payload?.access_token;
-      if (!token) throw new Error("No impersonation token returned");
-      startImpersonation(token, tenantName);
+      startImpersonation(payload?.access_token ?? null, tenantName);
       // Full navigation so the whole app re-initialises as the tenant.
       window.location.assign("/dashboard");
     } catch (err) {

@@ -1,10 +1,14 @@
 import { CronLockService } from '../common/cron-lock/cron-lock.service';
-import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
+import {
+  Injectable, Logger, NotFoundException, BadRequestException, ConflictException, Optional,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { Prisma, PrismaClient, ShipmentStatus } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { OnboardingService } from '../onboarding/onboarding.service';
@@ -376,6 +380,89 @@ export class OwnerService {
       expiresInMinutes: IMPERSONATION_TTL_MINUTES,
       tenant: { id: company.id, name: company.name },
       impersonatedUser: { id: target.id, email: target.email, role: target.role },
+    };
+  }
+
+  /**
+   * Restore an owner session from the refresh token this owner already holds.
+   *
+   * WHY THIS IS NOT A JWT ANY MORE
+   * ------------------------------
+   * The first version parked the owner's ACCESS token in a dedicated HttpOnly
+   * cookie and re-verified it on exit. Three problems, and the third is decisive:
+   *
+   *  1. it duplicated a credential the browser was already holding
+   *     (`flowops_owner_at` carries the same token with the same lifetime);
+   *  2. whether the browser attaches a cookie scoped to `Path=/api/v1/owner`
+   *     while the request goes to an absolute cross-origin API base cannot be
+   *     verified without a real browser — an untestable restore path;
+   *  3. **a JWT cannot be revoked.** Parking one extends its usefulness beyond
+   *     the point the user could have ended their session, and nothing can cut
+   *     it short.
+   *
+   * The owner's REFRESH token is strictly better here: it lives in a row, so it
+   * can be revoked; it is already rotated on every use, so this consumes it; and
+   * it is already budgeted to travel to `/api/v1/auth`. Nothing new is minted to
+   * hold state — the exit reads a credential the session already had.
+   *
+   * It is still revalidated rather than trusted: existence, expiry, and the
+   * owner's current existence are all checked before a new session is issued.
+   */
+  async restoreOwnerSession(refreshToken: string | undefined | null) {
+    if (!refreshToken) {
+      throw new UnauthorizedException(
+        'No impersonation session to exit. Sign in again if you were logged out.',
+      );
+    }
+
+    const stored = await this.platform.ownerRefreshToken.findUnique({
+      where: { token: refreshToken },
+      include: { owner: true },
+    });
+
+    // Expired is not "try again": the credential is gone and only a login
+    // restores it.
+    if (!stored || stored.expiresAt < new Date()) {
+      throw new UnauthorizedException('Impersonation session expired. Sign in again.');
+    }
+    if (!stored.owner) {
+      throw new UnauthorizedException('Owner account no longer exists.');
+    }
+
+    // Consume it, exactly as `/auth/owner-refresh` does. Reuse of a consumed
+    // refresh token is the signal that something is wrong, so the exit path must
+    // not be the one place that leaves one valid.
+    await this.platform.ownerRefreshToken.delete({ where: { id: stored.id } });
+
+    const accessToken = this.jwt.sign(
+      { sub: stored.owner.id, email: stored.owner.email, type: 'owner' },
+      { secret: this.config.get<string>('JWT_SECRET'), expiresIn: IMPERSONATION_TTL },
+    );
+
+    const rotatedRefreshToken = randomUUID();
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 7);
+    await this.platform.ownerRefreshToken.create({
+      data: { token: rotatedRefreshToken, ownerId: stored.owner.id, expiresAt },
+    });
+
+    await this.audit.record({
+      action: 'tenant.impersonation.exit',
+      actorId: stored.owner.id,
+      actorEmail: stored.owner.email,
+      targetType: 'owner',
+      targetId: stored.owner.id,
+    });
+
+    return {
+      access_token: accessToken,
+      refresh_token: rotatedRefreshToken,
+      user: {
+        id: stored.owner.id,
+        email: stored.owner.email,
+        name: stored.owner.name,
+        role: 'OWNER',
+      },
     };
   }
 

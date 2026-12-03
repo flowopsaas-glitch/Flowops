@@ -16,14 +16,19 @@ import { cn } from "../../lib/utils";
 import logo from "../../assets/logo.png";
 import { useTenant } from "../../contexts/tenant-context";
 import { useAuth } from "../../contexts/auth-context";
-import { isImpersonating, impersonatedTenantName, exitImpersonation } from "../../lib/impersonation";
+import {
+  clearImpersonationState,
+  exitImpersonation,
+  impersonatedTenantName,
+  isImpersonating,
+} from "../../lib/impersonation";
 import { useTheme } from "../../contexts/theme-context";
 import {
   normalizeTenantNavPermissions,
   type TenantNavPermissionKey,
 } from "../../lib/tenantUserPermissions";
 import { getEntitlements, type Entitlements } from "../../api/billingApi";
-import { api } from "../../api/client";
+import { api, postWithoutSessionRecovery } from "../../api/client";
 import { featureTier } from "../../lib/planMeta";
 
 type NavItem = {
@@ -588,8 +593,28 @@ export default function AppLayout() {
               Viewing as <span className="underline">{impersonatedTenantName() || "tenant"}</span> — actions affect this tenant's data.
             </div>
             <button
-              onClick={() => {
-                exitImpersonation();
+              onClick={async () => {
+                // In cookie mode the owner session is restored by the server:
+                // it holds the backup cookie and issues a fresh owner token. The
+                // navigation must wait for that call, or the app would reload as
+                // a tenant with the impersonation banner gone — the worst of both.
+                const { requiresServerRestore } = exitImpersonation();
+                if (requiresServerRestore) {
+                  try {
+                    // Deliberately NOT `api.post`: the session interceptors
+                    // treat a 401 here as a dead session and wipe the login mode
+                    // before the retry, which logged the operator out instead of
+                    // restoring them. See postWithoutSessionRecovery.
+                    await postWithoutSessionRecovery("/owner/exit-impersonation");
+                  } catch {
+                    // The restore credential expired or was rejected. Nothing to
+                    // recover, so send the operator to the owner login rather
+                    // than into a half-authenticated tenant view.
+                    clearImpersonationState();
+                    window.location.href = "/owner/login";
+                    return;
+                  }
+                }
                 window.location.href = "/owner/dashboard";
               }}
               className="rounded-xl border border-amber-400/30 bg-amber-500/20 px-3 py-1 text-xs font-bold text-amber-50 hover:bg-amber-500/30"

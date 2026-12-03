@@ -234,9 +234,11 @@ export default function OwnerAccessManager() {
   async function viewAs(tenant: TenantRow) {
     try {
       const res = await api.post(`/owner/impersonate/${tenant.id}`, {});
-      const token = unwrap<{ access_token?: string }>(res)?.access_token;
-      if (!token) throw new Error("No impersonation token");
-      startImpersonation(token, tenant.name);
+      const payload = unwrap<{ access_token?: string }>(res);
+      // In cookie mode the server returns no token — it installed the tenant
+      // session cookie instead. Absence of a token is the cookie-mode signal; an
+      // error here would make impersonation look broken on the safer path.
+      startImpersonation(payload?.access_token ?? null, tenant.name);
       window.location.href = "/dashboard";
     } catch (err) {
       setError(errorMessageOf(err) || "Impersonation failed.");

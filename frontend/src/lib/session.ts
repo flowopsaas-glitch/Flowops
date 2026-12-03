@@ -272,6 +272,28 @@ export function clearStoredUser(): void {
 // ─────────────────────────────────────────────────────────────────────────
 
 /** Atomic logout: clear the access token, login mode, cached user, outbox, and any leftover legacy aux keys. */
+/**
+ * Keys owned by the cookie migration that must not outlive a session.
+ *
+ * WHY THEY ARE LISTED HERE RATHER THAN CLEARED BY THEIR OWN MODULES
+ * ----------------------------------------------------------------
+ * `clearSession()` is what every logout, fatal-401 and impersonation teardown
+ * already routes through. Adding the new keys to their own modules instead meant
+ * nobody called them, and both survived logout:
+ *
+ *  - `flowops.auth_hint` is the "a cookie session may exist" flag. Left behind, the
+ *    next boot on a shared machine asks `/auth/me`, gets 401, and flashes the
+ *    login page at a signed-out user.
+ *  - `flowops.csrf_token` is the CSRF fallback cache. It is not a credential, but
+ *    it is the value that proves origin — leaving it lets a stale header satisfy
+ *    a double-submit check that should have failed.
+ *
+ * The cookie module's `clearCookieSessionHint()` / `clearCsrfToken()` remain for
+ * callers that only want one of them; this is the belt-and-braces path that
+ * cannot be forgotten, because the session teardown is already mandatory.
+ */
+const COOKIE_MIGRATION_KEYS = ["flowops.auth_hint", "flowops.csrf_token"] as const;
+
 export function clearSession(): void {
   clearAccessToken();
   clearRefreshToken();
@@ -280,6 +302,7 @@ export function clearSession(): void {
   clearChatOutbox();
   clearAfcftaResilienceQueue();
   for (const key of LEGACY_AUX_KEYS) safeRemove(key);
+  for (const key of COOKIE_MIGRATION_KEYS) safeRemove(key);
 }
 
 /** Cheap predicate the route guards / boot logic can use without round-tripping JSON. */

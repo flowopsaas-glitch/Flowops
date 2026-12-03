@@ -173,9 +173,8 @@ export default function OwnerTenants() {
     setError("");
     try {
       const res = await api.post(`/owner/impersonate/${id}`, {});
-      const token = unwrap<{ access_token?: string }>(res)?.access_token;
-      if (!token) throw new Error("No impersonation token returned");
-      startImpersonation(token, name);
+      const payload = unwrap<{ access_token?: string }>(res);
+      startImpersonation(payload?.access_token ?? null, name);
       window.location.assign("/dashboard");
     } catch (err) {
       setError(errorMessageOf(err) || "Impersonation failed.");

@@ -189,6 +189,16 @@ services:
       OTP_HMAC_SECRET: ${OTP_HMAC_SECRET:-}
       JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-15m}
       JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+      # Session-cookie rollout switch (P0 #13). off | dual | on; anything else
+      # resolves to off inside the app.
+      #
+      # THIS LINE IS THE ONLY WAY THE VARIABLE REACHES THE CONTAINER. The api
+      # service uses an explicit `environment:` allowlist with no `env_file:`, so
+      # setting AUTH_COOKIE_MODE in the host .env WITHOUT this line is silently
+      # ignored — it would look like the flag was enabled and behave exactly as
+      # `off`. The default is `off`, so merging this changes nothing until an
+      # operator deliberately sets it.
+      AUTH_COOKIE_MODE: ${AUTH_COOKIE_MODE:-off}
       # 32-byte base64/hex key used only for AES-256-GCM encryption of OIDC client secrets.
       SSO_SECRET_ENCRYPTION_KEY: ${SSO_SECRET_ENCRYPTION_KEY:-}
       # 32-byte base64 key for per-tenant integration secrets at rest

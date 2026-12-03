@@ -232,7 +232,10 @@ async function bootstrap() {
     origin: corsOrigins,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    // `X-CSRF-Token` must be listed or the browser blocks the request at
+    // preflight — the request never reaches the CSRF guard, so the symptom is a
+    // CORS failure rather than a 403, and it only appears in a real browser.
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token'],
   });
 
   // ── Middleware ────────────────────────────────────────────────────────

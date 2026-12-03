@@ -1,10 +1,11 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
-import { ExtractJwt, Strategy } from 'passport-jwt';
+import { Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
 import { OwnerJwtPayload } from '../types/jwt-payload';
 import { requireJwtSecret } from './jwt-secret.util';
+import { ownerJwtFromRequest } from '../cookies/jwt-extractors';
 
 /** Validates bearer tokens on owner-only routes. */
 @Injectable()
@@ -14,7 +15,10 @@ export class JwtOwnerStrategy extends PassportStrategy(Strategy, 'jwt-owner') {
     private prisma: PrismaService,
   ) {
     super({
-      jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
+      // Header first, then the `flowops_owner_at` cookie. A separate cookie
+      // name on purpose: sharing one between tenant and owner would let a tenant
+      // login silently overwrite an owner session in the same browser.
+      jwtFromRequest: (req: any) => ownerJwtFromRequest(req),
       ignoreExpiration: false,
       secretOrKey: requireJwtSecret(config),
     });
