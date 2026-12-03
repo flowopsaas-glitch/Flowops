@@ -271,6 +271,19 @@ describe('update()', () => {
     expect(endpoints.get('ep-1').events).toEqual(['waybill.status_changed']);
   });
 
+  it('returns the written value for `active: false`, not the previous one', async () => {
+    // `data.active ?? ep.active` — `??` not `||`. With `||`, the falsy `false`
+    // would fall back to the old value and the response would claim the endpoint
+    // is still active after it had just been paused.
+    const { svc, endpoints, endpoint } = makeService();
+    endpoints.set('ep-1', endpoint({ active: true }));
+
+    const out = await svc.update('ep-1', 'co-1', { active: false });
+
+    expect(out.active).toBe(false);
+    expect(endpoints.get('ep-1').active).toBe(false);
+  });
+
   it('does not write when given an empty body', async () => {
     const { svc, endpoints, endpoint, tx } = makeService();
     endpoints.set('ep-1', endpoint());

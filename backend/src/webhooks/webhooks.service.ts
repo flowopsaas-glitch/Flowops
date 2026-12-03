@@ -187,7 +187,8 @@ export class WebhooksService {
         select: { removedAt: true },
       });
       if (!existing) throw new NotFoundException('Webhook endpoint not found');
-      // Present and already removed: fall through, idempotent success.
+      // Present and already removed — the desired end state, so a retried DELETE
+      // succeeds rather than reporting a failure for work that is already done.
     });
     return { deleted: true };
   }
@@ -260,12 +261,17 @@ export class WebhooksService {
       });
       if (written.count === 0) throw new NotFoundException('Webhook endpoint not found');
 
-      const updated = await tx.webhookEndpoint.findFirst({ where: { id, companyId } });
+      // Built from the row we already read plus the fields we just wrote, rather
+      // than re-reading it. A third query would return exactly this, and would
+      // need a non-null assertion to satisfy the type checker — an assertion that
+      // is only true because of the line above, which is how a null slips through
+      // after a future refactor. `??` rather than `||`: `active: false` is a real
+      // value and must not fall back to the old one.
       return {
-        id: updated!.id,
-        url: updated!.url,
-        events: updated!.events,
-        active: updated!.active,
+        id: ep.id,
+        url: data.url ?? ep.url,
+        events: data.events ?? ep.events,
+        active: data.active ?? ep.active,
       };
     });
   }
