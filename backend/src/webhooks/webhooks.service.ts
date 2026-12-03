@@ -100,7 +100,10 @@ export class WebhooksService {
   list(companyId: string) {
     return this.prisma.withTenant(companyId, (tx) =>
       tx.webhookEndpoint.findMany({
-        where: { companyId },
+        // `removedAt: null` is the soft-delete predicate. Every tenant-facing read
+        // carries it; a removed endpoint must look gone even though its deliveries
+        // are deliberately still there.
+        where: { companyId, removedAt: null },
         select: { id: true, url: true, events: true, active: true, createdAt: true },
         orderBy: { createdAt: 'desc' },
       }),
@@ -140,13 +143,151 @@ export class WebhooksService {
     return { id: endpoint.id, url: endpoint.url, events: endpoint.events, secret };
   }
 
+  /**
+   * Stop delivering to an endpoint and hide it, WITHOUT destroying its history.
+   *
+   * This used to be `tx.webhookEndpoint.delete(...)`. `WebhookDelivery.endpoint`
+   * is `onDelete: Cascade`, so that deleted every delivery the endpoint had ever
+   * produced — the integration audit trail, and the record of what failed and why.
+   * It was also the tenant's only off-switch, since there was no way to edit or
+   * deactivate an endpoint, so a mistyped URL cost them the history.
+   *
+   * Soft delete keeps the row so the deliveries stay justified, marks it removed
+   * so it disappears from every tenant-facing read, and clears `active` so even a
+   * query that forgets the predicate will not deliver to it.
+   *
+   * Idempotent: removing an already-removed endpoint is a no-op returning
+   * `{ deleted: true }`. A retry after a dropped connection must not 404.
+   */
   async remove(id: string, companyId: string) {
     await this.prisma.withTenant(companyId, async (tx) => {
-      const ep = await tx.webhookEndpoint.findFirst({ where: { id, companyId } });
-      if (!ep) throw new NotFoundException('Webhook endpoint not found');
-      await tx.webhookEndpoint.delete({ where: { id } });
+      // Compare-and-set, not read-then-write.
+      //
+      // The obvious version — `findFirst` to check the row exists, then `update`
+      // — is a time-of-check/time-of-use race under Read Committed, which is what
+      // `withTenant` opens. Two concurrent removes both read `removedAt: null`,
+      // both proceed, and the second overwrites `removedAt` with a later
+      // timestamp. Harmless here, but the same shape in `update()` is not: it
+      // would let a genuine edit land on an endpoint that had just been removed,
+      // resurrecting delivery to a destination the tenant believed was gone.
+      //
+      // Folding the predicate into the UPDATE's WHERE makes the database decide,
+      // atomically. `count === 0` then means "nothing matched": either the row
+      // never existed, belongs to another tenant, or was already removed.
+      const claimed = await tx.webhookEndpoint.updateMany({
+        where: { id, companyId, removedAt: null },
+        data: { removedAt: new Date(), active: false },
+      });
+      if (claimed.count > 0) return;
+
+      // Nothing matched. Distinguish "already gone" (success — a retried DELETE
+      // must not 404) from "never existed / not yours" (404).
+      const existing = await tx.webhookEndpoint.findFirst({
+        where: { id, companyId },
+        select: { removedAt: true },
+      });
+      if (!existing) throw new NotFoundException('Webhook endpoint not found');
+      // Present and already removed — the desired end state, so a retried DELETE
+      // succeeds rather than reporting a failure for work that is already done.
     });
     return { deleted: true };
+  }
+
+  /**
+   * Edit an endpoint: pause it, resume it, repoint it, or re-subscribe it.
+   *
+   * WHY THIS EXISTS
+   * ---------------
+   * There was no update route at all. The only way to change anything about an
+   * endpoint was to delete it and create a new one — which, before the soft-delete
+   * change above, also destroyed its history and minted a new signing secret,
+   * silently breaking every receiver the tenant had already configured.
+   *
+   * The secret is deliberately NOT rotatable here: rotation is a security action
+   * with its own blast radius (every receiver must be updated in lockstep) and
+   * belongs in a dedicated flow, not a generic PATCH.
+   */
+  async update(
+    id: string,
+    companyId: string,
+    body: { url?: string; events?: string[]; active?: boolean } | undefined,
+  ) {
+    // The DTO cannot be relied on to be present: a PATCH with no body at all, or
+    // a direct service call, arrives here as `undefined`, and the DTO's own
+    // guarantees are a property of the HTTP layer rather than of this method.
+    // Defaulting once here is what keeps `dto.url !== undefined` below from being
+    // a TypeError waiting for the first caller that skips validation.
+    const dto = body ?? {};
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const ep = await tx.webhookEndpoint.findFirst({ where: { id, companyId } });
+      if (!ep) throw new NotFoundException('Webhook endpoint not found');
+      // A removed endpoint is not editable. Restoring one is a separate decision,
+      // and silently un-deleting it because someone PATCHed `active: true` would
+      // resurrect delivery to a destination the tenant believed was gone.
+      if (ep.removedAt) throw new NotFoundException('Webhook endpoint not found');
+
+      const data: { url?: string; events?: string[]; active?: boolean } = {};
+
+      if (dto.url !== undefined) {
+        // Same validation as create, for the same reason: a tenant-supplied URL is
+        // an instruction to make a request from inside the network. Repointing an
+        // endpoint is exactly as dangerous as creating one, and skipping the check
+        // here would leave a path to a poisoned row.
+        data.url = assertSafeOutboundUrl(dto.url, 'Webhook URL').toString();
+      }
+
+      // `Array.isArray`, not `!== undefined`. `{ events: null }` used to reach
+      // `.filter` and throw, turning a malformed request into a 500 that read in
+      // the logs like an application fault. The DTO rejects it now; this keeps the
+      // service from depending on that.
+      if (Array.isArray(dto.events)) {
+        const events = unique(dto.events.filter((e) => isKnownEvent(e)));
+        if (!events.length) {
+          throw new BadRequestException(
+            `Webhook needs at least one known event (received: ${
+              dto.events.join(', ') || 'none'
+            })`,
+          );
+        }
+        data.events = events;
+      }
+
+      // `typeof` guard, not `!== undefined`: this is the path that let
+      // `{ active: null }` be written. The DTO now rejects a null, but the write
+      // is the last line of defence and the cheapest place to be certain — a
+      // non-boolean must never reach a non-nullable column.
+      if (typeof dto.active === 'boolean') data.active = dto.active;
+
+      // Nothing to change is not an error, but it must not write an empty update.
+      if (Object.keys(data).length === 0) {
+        return { id: ep.id, url: ep.url, events: ep.events, active: ep.active };
+      }
+
+      // Guarded write, for the same reason as `remove()`: the `removedAt` check
+      // above is a read, and a concurrent DELETE can commit between it and this
+      // write. Folding `removedAt: null` into the WHERE stops an edit from
+      // landing on — and thereby resurrecting — an endpoint removed a millisecond
+      // earlier. `count === 0` proves that happened, and is reported as 404 to
+      // match the check above rather than as a silent success.
+      const written = await tx.webhookEndpoint.updateMany({
+        where: { id, companyId, removedAt: null },
+        data,
+      });
+      if (written.count === 0) throw new NotFoundException('Webhook endpoint not found');
+
+      // Built from the row we already read plus the fields we just wrote, rather
+      // than re-reading it. A third query would return exactly this, and would
+      // need a non-null assertion to satisfy the type checker — an assertion that
+      // is only true because of the line above, which is how a null slips through
+      // after a future refactor. `??` rather than `||`: `active: false` is a real
+      // value and must not fall back to the old one.
+      return {
+        id: ep.id,
+        url: data.url ?? ep.url,
+        events: data.events ?? ep.events,
+        active: data.active ?? ep.active,
+      };
+    });
   }
 
   /**
@@ -160,7 +301,10 @@ export class WebhooksService {
     try {
       endpoints = await this.prisma.withTenant(companyId, (tx) =>
         tx.webhookEndpoint.findMany({
-          where: { companyId, active: true, events: { has: event } },
+          // `removedAt: null` as well as `active`: soft delete clears `active`,
+          // but stating both means a future change to the remove path cannot
+          // quietly start delivering to a deleted endpoint.
+          where: { companyId, active: true, removedAt: null, events: { has: event } },
           select: { id: true, url: true, secret: true },
         }),
       );
@@ -284,6 +428,11 @@ export class WebhooksService {
         // Filtered through the endpoint's owner, not the delivery row's own
         // scoping: RLS confines the query to the tenant, but the relation filter
         // is what makes a delivery id from another tenant useless here.
+        //
+        // Deliberately NOT filtered by `endpoint.removedAt: null`. The point of
+        // keeping removed endpoints is that their history stays readable — "what
+        // did the endpoint I just deleted actually deliver?" is the question this
+        // log exists to answer.
         where: { endpoint: { companyId } },
         orderBy: { createdAt: 'desc' },
         take: bounded,
@@ -357,7 +506,13 @@ export class WebhooksService {
     // create/update path in `dispatch()` follows.
     const endpoint = await this.platform.webhookEndpoint.findUnique({
       where: { id: delivery.endpointId },
-      select: { url: true, secret: true, active: true, companyId: true },
+      // `removedAt` is selected and checked, not just `active`. Soft delete
+      // clears `active` today, but relying on that couples the retry sweep to an
+      // invariant enforced somewhere else: any future path that removes an
+      // endpoint without also clearing `active` would quietly keep POSTing to a
+      // destination the tenant deleted. Checked here, the sweep is correct on its
+      // own terms.
+      select: { url: true, secret: true, active: true, removedAt: true, companyId: true },
     }).catch(() => null);
 
     const companyId = endpoint?.companyId;
@@ -380,7 +535,7 @@ export class WebhooksService {
         );
     };
 
-    if (!endpoint?.active) {
+    if (!endpoint?.active || endpoint.removedAt) {
       await write({ status: 'EXHAUSTED' });
       return;
     }

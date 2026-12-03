@@ -448,6 +448,22 @@ model WebhookEndpoint {
   events    String[] // e.g. ["waybill.status_changed", "waybill.delivered"]
   active    Boolean  @default(true)
 
+  /// Soft delete. A deleted endpoint keeps its delivery history.
+  ///
+  /// WHY THIS EXISTS
+  /// ---------------
+  /// Removing an endpoint used to be a hard DELETE, and
+  /// `WebhookDelivery.endpoint` declares `onDelete: Cascade` — so deleting an
+  /// endpoint destroyed every delivery record it ever produced. That is the
+  /// tenant's integration audit trail: the history you need *after* something
+  /// breaks. It was also the only off-switch, because there was no way to edit or
+  /// deactivate an endpoint, so a tenant who mistyped a URL and re-created it lost
+  /// the evidence of what had been delivered in the meantime.
+  ///
+  /// Now the endpoint row survives, `removedAt` is set, and the query predicates
+  /// exclude it. The deliveries stay attached, so the log still explains the past.
+  removedAt DateTime?
+
   companyId String
   company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
@@ -459,7 +475,14 @@ model WebhookEndpoint {
 
     // predicate on every row access. Without a leading index both are seq scans.
 
-    @@index([companyId])
+    // One index, not two. Every tenant-facing read is
+    // `where: { companyId, removedAt: null }`, and this composite serves it as a
+    // prefix scan on `companyId` alone as well — so the plain `@@index([companyId])`
+    // this replaced would have been a second B-tree over the same leading column,
+    // paid for on every insert, update and delete for no read benefit. The repo
+    // already made this exact call for journey_stages
+    // (20261119090100_drop_redundant_journey_stage_index).
+    @@index([companyId, removedAt])
 
   @@map("webhook_endpoints")
 }

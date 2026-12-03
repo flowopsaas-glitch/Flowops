@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   Activity, Check, CheckCircle2, Copy, Loader2, Plus, RefreshCw,
-  Trash2, Webhook, KeyRound, AlertTriangle, Clock, XCircle, ShoppingBag,
+  Trash2, Webhook, KeyRound, AlertTriangle, Clock, XCircle, ShoppingBag, Pause, Play,
   MessageCircle, ShieldCheck, Save,
 } from "lucide-react";
 import { api } from "../../api/client";
@@ -101,6 +101,11 @@ export default function Integrations() {
   const [hookError, setHookError] = useState<string | null>(null);
   const [copied, setCopied]       = useState<string | null>(null);
   const [busy, setBusy]           = useState(false);
+  // Per-endpoint in-flight ids. A single shared flag would disable every row
+  // while one request is in flight, and — worse — a double-click would race two
+  // PATCHes for the same row: both read the same `active`, both PATCH its
+  // negation, and the row ends up in whichever state the slower response left.
+  const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
   const [loadingLog, setLoadingLog] = useState(false);
 
   const loadKeys  = () => api.get("/integrations/api-keys").then((r)  => setKeys(unwrapList<ApiKey>(r)));
@@ -172,9 +177,58 @@ export default function Integrations() {
     } finally { setBusy(false); }
   };
 
+  /**
+   * Pause or resume delivery without deleting the endpoint.
+   *
+   * Before the PATCH route existed there was no way to do this, so the only
+   * off-switch was delete — which also discarded the delivery history and minted
+   * a new signing secret, breaking every receiver the tenant had configured.
+   */
+  const toggleHook = async (h: WebhookEndpoint) => {
+    // Ignore a second click while the first is still in flight for this row.
+    if (pendingIds.has(h.id)) return;
+    setHookError(null);
+
+    // Read the current state from the list, not from the closure's `h` — `h` is
+    // the object captured at render time, and an optimistic update from a
+    // previous click may already have moved it on.
+    const current = hooks.find((x) => x.id === h.id);
+    const previous = current ? current.active : h.active;
+
+    setPendingIds((cur) => new Set(cur).add(h.id));
+    // Optimistic: the switch should feel instant. Reverted below if the server
+    // disagrees, so the UI never claims a state the backend is not in.
+    setHooks((cur) => cur.map((x) => (x.id === h.id ? { ...x, active: !previous } : x)));
+    try {
+      await api.patch(`/integrations/webhooks/${h.id}`, { active: !previous });
+    } catch (e: any) {
+      setHooks((cur) => cur.map((x) => (x.id === h.id ? { ...x, active: previous } : x)));
+      setHookError(e?.message || "Could not update this webhook.");
+    } finally {
+      setPendingIds((cur) => {
+        const next = new Set(cur);
+        next.delete(h.id);
+        return next;
+      });
+    }
+  };
+
   const deleteHook = async (id: string) => {
-    await api.delete(`/integrations/webhooks/${id}`);
-    void loadHooks();
+    // The server keeps the delivery history (soft delete), so say so rather than
+    // implying the log is about to be wiped.
+    setHookError(null);
+    try {
+      await api.delete(`/integrations/webhooks/${id}`);
+      void loadHooks();
+      // Refresh the log too: the endpoint is gone from the list but its history
+      // is deliberately still here, and that is the thing worth showing.
+      void loadLog();
+    } catch (e: any) {
+      // Without this the click did nothing and the row stayed put with no
+      // explanation — the failure was a floating promise that rejected into
+      // nowhere.
+      setHookError(e?.message || "Could not remove this webhook.");
+    }
   };
 
   // Delivery log stats
@@ -336,11 +390,34 @@ export default function Integrations() {
               <div key={h.id} className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/[0.02] p-3">
                 <div className="min-w-0">
                   <div className="text-sm font-mono truncate">{h.url}</div>
-                  <div className="text-[11px] text-white/40">{h.events.join(", ")}</div>
+                  <div className="text-[11px] text-white/40">
+                    {h.active ? h.events.join(", ") : "Paused — " + h.events.join(", ")}
+                  </div>
                 </div>
-                <button onClick={() => deleteHook(h.id)} className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-rose-300 ml-3 shrink-0">
-                  <Trash2 size={14} />
-                </button>
+                <div className="flex items-center gap-2 ml-3 shrink-0">
+                  <button
+                    onClick={() => void toggleHook(h)}
+                    disabled={pendingIds.has(h.id)}
+                    title={h.active ? "Pause delivery — history is kept" : "Resume delivery"}
+                    aria-label={h.active ? "Pause delivery" : "Resume delivery"}
+                    className={`rounded-lg border p-2 disabled:opacity-50 ${
+                      h.active
+                        ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-300"
+                        : "border-white/15 bg-white/5 text-white/40"
+                    }`}
+                  >
+                    {h.active ? <Pause size={14} /> : <Play size={14} />}
+                  </button>
+                  <button
+                    onClick={() => void deleteHook(h.id)}
+                    disabled={pendingIds.has(h.id)}
+                    title="Remove endpoint — its delivery history is kept"
+                    aria-label="Remove endpoint"
+                    className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-rose-300 disabled:opacity-50"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
