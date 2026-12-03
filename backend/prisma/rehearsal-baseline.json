@@ -18,7 +18,12 @@
     "(UPDATE, INSERT, WITH ... DML) the rehearsal records as history instead of replaying,",
     "because they already ran wherever the migration was applied. If a pinned file changes,",
     "or a live migration with data is not pinned, its data statements are unsupported again",
-    "and the verdict is unknown. Editing a live migration is therefore visible, not silent."
+    "and the verdict is unknown. Editing a live migration is therefore visible, not silent.",
+    "",
+    "When you advance lastReleasedMigration, run: npm run migrations:rehearsal:pins",
+    "It lists any live migration with recorded data that has no pin. Add the missing pins",
+    "with: npm run migrations:rehearsal:pins -- --write. --write only adds; a changed file",
+    "or a stale pin is reported for a reviewed edit by hand."
   ],
   "lastReleasedMigration": "20261123090000_afcfta_compliance_outage_resilience",
   "releasedDataSha256": {

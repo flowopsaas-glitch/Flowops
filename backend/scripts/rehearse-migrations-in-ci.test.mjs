@@ -9,6 +9,7 @@ import {
   quoteIdentifier,
   releasedBoundary,
   rehearsalUrl,
+  resolveRevision,
 } from './rehearse-migrations-in-ci.mjs';
 
 describe('rehearsal database target is a distinct disposable database', () => {
@@ -161,4 +162,36 @@ test('the inspector is called with the URL in the environment, never on the comm
   assert.equal(parsed.mode, 'inspect');
   assert.equal(parsed.migrationsDir, '/repo/backend/prisma/migrations');
   assert.equal(parsed.target.database, 'flowops_clone_rehearsal');
+});
+
+describe('the revision under test (PR head, not the merge commit)', () => {
+  const HEAD = 'a'.repeat(40);
+  const MERGE = 'b'.repeat(40);
+  const local = () => HEAD;
+
+  test('REHEARSAL_REVISION wins, on a pull request and elsewhere', () => {
+    assert.equal(resolveRevision({ REHEARSAL_REVISION: HEAD, GITHUB_SHA: MERGE, GITHUB_EVENT_NAME: 'pull_request' }, local), HEAD);
+    assert.equal(resolveRevision({ REHEARSAL_REVISION: HEAD.toUpperCase() }, local), HEAD);
+  });
+
+  test('on a pull request, GITHUB_SHA (the merge commit) is refused, never used', () => {
+    assert.throws(
+      () => resolveRevision({ GITHUB_SHA: MERGE, GITHUB_EVENT_NAME: 'pull_request' }, local),
+      /merge commit, not the reviewed head/,
+    );
+  });
+
+  test('on a push, GITHUB_SHA is the pushed commit and is used', () => {
+    assert.equal(resolveRevision({ GITHUB_SHA: MERGE, GITHUB_EVENT_NAME: 'push' }, local), MERGE);
+  });
+
+  test('locally, HEAD is used', () => {
+    assert.equal(resolveRevision({}, local), HEAD);
+  });
+
+  test('a malformed value is an error, never a silent fallback', () => {
+    assert.throws(() => resolveRevision({ REHEARSAL_REVISION: 'not-a-sha' }, local), /40-character/);
+    assert.throws(() => resolveRevision({ GITHUB_SHA: 'short', GITHUB_EVENT_NAME: 'push' }, local), /40-character/);
+    assert.throws(() => resolveRevision({}, () => ''), /full SHA/);
+  });
 });

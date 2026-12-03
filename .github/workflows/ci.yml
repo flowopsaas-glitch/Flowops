@@ -634,6 +634,8 @@ jobs:
         run: node scripts/rehearse-migrations-in-ci.mjs --report rehearsal-report.md
         env:
           DATABASE_URL: postgresql://flowops_test:test_password@localhost:5432/flowops_test
+          # The reviewed commit. On pull_request, GITHUB_SHA is GitHub's merge commit.
+          REHEARSAL_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Upload rehearsal report
         if: always()

@@ -33,6 +33,7 @@ import {
   renderReport,
 } from './migrate-rehearsal.mjs';
 import { canonicalExpression } from './rehearsal-expression.mjs';
+import { main as pinsMain, planReleasedPins, readHistory } from './rehearsal-release-pins.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS = path.join(HERE, '..', 'prisma', 'migrations');
@@ -801,13 +802,100 @@ describe('recording released data statements (pinned, not replayed)', () => {
     }
   });
 
-  test('the committed pins match the committed files, and name only released migrations', () => {
+  test('the committed pins are complete and exact (planReleasedPins finds no problem)', () => {
+    const plan = planReleasedPins(readHistory(MIGRATIONS), readBaseline(BASELINE));
+    assert.deepEqual(plan.missing, []);
+    assert.deepEqual(plan.mismatched, []);
+    assert.deepEqual(plan.stale, []);
+    assert.deepEqual(plan.beyondBoundary, []);
+    assert.equal(plan.required.length, 5);
+  });
+
+  test('a live migration with recorded data and no pin is reported as missing', () => {
+    const history = readHistory(MIGRATIONS);
     const baseline = readBaseline(BASELINE);
-    const pins = baseline.releasedDataSha256 ?? {};
-    for (const [name, sha] of Object.entries(pins)) {
-      assert.ok(name <= baseline.lastReleasedMigration, `${name} is after the released boundary`);
-      const actual = sha256Hex(fs.readFileSync(path.join(MIGRATIONS, name, 'migration.sql')));
-      assert.equal(actual, sha, `${name}: the file changed since it was pinned`);
+    const pins = { ...baseline.releasedDataSha256 };
+    const dropped = Object.keys(pins)[0];
+    delete pins[dropped];
+    const plan = planReleasedPins(history, { ...baseline, releasedDataSha256: pins });
+    assert.deepEqual(plan.missing, [dropped]);
+  });
+
+  test('a pin that does not match the file is a mismatch, never a silent re-pin', () => {
+    const history = readHistory(MIGRATIONS);
+    const baseline = readBaseline(BASELINE);
+    const pins = { ...baseline.releasedDataSha256, [Object.keys(baseline.releasedDataSha256)[0]]: '0'.repeat(64) };
+    const plan = planReleasedPins(history, { ...baseline, releasedDataSha256: pins });
+    assert.equal(plan.mismatched.length, 1);
+  });
+
+  test('a pin for a migration with no recorded data is stale', () => {
+    const history = readHistory(MIGRATIONS);
+    const baseline = readBaseline(BASELINE);
+    const plainReleased = history.find((entry) => entry.name < baseline.lastReleasedMigration && !(entry.name in baseline.releasedDataSha256));
+    const pins = { ...baseline.releasedDataSha256, [plainReleased.name]: sha256Hex(plainReleased.bytes) };
+    const plan = planReleasedPins(history, { ...baseline, releasedDataSha256: pins });
+    assert.deepEqual(plan.stale, [plainReleased.name]);
+  });
+
+  test('a pin after the released boundary is reported', () => {
+    const history = readHistory(MIGRATIONS);
+    const baseline = readBaseline(BASELINE);
+    const pending = history[history.length - 1];
+    const pins = { ...baseline.releasedDataSha256, [pending.name]: sha256Hex(pending.bytes) };
+    const plan = planReleasedPins(history, { ...baseline, releasedDataSha256: pins });
+    assert.deepEqual(plan.beyondBoundary, [pending.name]);
+  });
+
+  test('the CLI check exits 1 on a missing pin; --write adds it back, byte-identical to the committed file', () => {
+    const dir = fs.mkdtempSync(path.join(HERE, '.pins-test-'));
+    try {
+      const baseline = readBaseline(BASELINE);
+      const pins = { ...baseline.releasedDataSha256 };
+      delete pins[Object.keys(pins)[0]];
+      const baselineFile = path.join(dir, 'baseline.json');
+      fs.writeFileSync(baselineFile, JSON.stringify({ ...baseline, releasedDataSha256: pins }, null, 2) + '\n');
+      const before = fs.readFileSync(baselineFile, 'utf8');
+      const silence = console.log;
+      const silenceErr = console.error;
+      console.log = () => {};
+      console.error = () => {};
+      try {
+        assert.equal(pinsMain([], { migrationsDir: MIGRATIONS, baselineFile }), 1);
+        assert.equal(pinsMain(['--write'], { migrationsDir: MIGRATIONS, baselineFile }), 0);
+      } finally {
+        console.log = silence;
+        console.error = silenceErr;
+      }
+      // --write added the missing pin, and the file is byte-identical to the committed one.
+      assert.equal(fs.readFileSync(baselineFile, 'utf8'), fs.readFileSync(BASELINE, 'utf8'));
+      assert.notEqual(before, fs.readFileSync(baselineFile, 'utf8'));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('--write refuses when a pin mismatches, and leaves the file alone', () => {
+    const dir = fs.mkdtempSync(path.join(HERE, '.pins-test-'));
+    try {
+      const baseline = readBaseline(BASELINE);
+      const pins = { ...baseline.releasedDataSha256, [Object.keys(baseline.releasedDataSha256)[0]]: '0'.repeat(64) };
+      const baselineFile = path.join(dir, 'baseline.json');
+      const body = JSON.stringify({ ...baseline, releasedDataSha256: pins }, null, 2) + '\n';
+      fs.writeFileSync(baselineFile, body);
+      const silence = console.log;
+      const silenceErr = console.error;
+      console.log = () => {};
+      console.error = () => {};
+      try {
+        assert.equal(pinsMain(['--write'], { migrationsDir: MIGRATIONS, baselineFile }), 1);
+      } finally {
+        console.log = silence;
+        console.error = silenceErr;
+      }
+      assert.equal(fs.readFileSync(baselineFile, 'utf8'), body);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

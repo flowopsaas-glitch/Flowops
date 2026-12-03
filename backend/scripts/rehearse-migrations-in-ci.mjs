@@ -195,7 +195,7 @@ export function releasedBoundary(allNames, baseline) {
     throw new Error(
       `prisma/rehearsal-baseline.json is missing or has no "lastReleasedMigration". ` +
         'It exists so the rehearsal knows which migrations are already live and which are ' +
-        'under review. Generate it with --write-baseline once a release is confirmed.',
+        'under review. Write it by hand, as the comment in that file describes, once a release is confirmed.',
     );
   }
   const name = baseline.lastReleasedMigration;
@@ -236,11 +236,41 @@ export function inspectArgs({ url, rehearsalDatabase, pendingFile, pendingSha256
   ];
 }
 
-/** The commit under test as a full SHA. CI supplies GITHUB_SHA; locally, HEAD. */
+/**
+ * The commit under test, as a full SHA. The order is deliberate:
+ *  1. REHEARSAL_REVISION, which the workflow sets to the PR head SHA. This is the
+ *     reviewed commit.
+ *  2. GITHUB_SHA, but only off a pull request. On `pull_request` events GITHUB_SHA
+ *     is GitHub's synthetic merge commit, not the reviewed head, so it is refused.
+ *  3. Locally, HEAD.
+ * A malformed value is an error, never a silent fallback.
+ */
+export function resolveRevision(env, gitHead) {
+  const sha = (value) => (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value.trim()) ? value.trim().toLowerCase() : null);
+  if (env.REHEARSAL_REVISION !== undefined && env.REHEARSAL_REVISION !== '') {
+    const explicit = sha(env.REHEARSAL_REVISION);
+    if (!explicit) throw new Error('REHEARSAL_REVISION must be a full 40-character Git SHA.');
+    return explicit;
+  }
+  if (env.GITHUB_EVENT_NAME === 'pull_request' || env.GITHUB_EVENT_NAME === 'pull_request_target') {
+    throw new Error(
+      'On a pull request GITHUB_SHA is the merge commit, not the reviewed head. Set REHEARSAL_REVISION to the PR head SHA.',
+    );
+  }
+  if (env.GITHUB_SHA !== undefined && env.GITHUB_SHA !== '') {
+    const fromCi = sha(env.GITHUB_SHA);
+    if (!fromCi) throw new Error('GITHUB_SHA is not a full 40-character Git SHA.');
+    return fromCi;
+  }
+  const local = sha(gitHead());
+  if (!local) throw new Error('git rev-parse HEAD did not return a full SHA.');
+  return local;
+}
+
 function gitRevision() {
-  const fromEnv = process.env.GITHUB_SHA;
-  if (fromEnv && /^[0-9a-f]{40}$/i.test(fromEnv)) return fromEnv.toLowerCase();
-  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: BACKEND_ROOT, encoding: 'utf8' }).trim();
+  return resolveRevision(process.env, () =>
+    execFileSync('git', ['rev-parse', 'HEAD'], { cwd: BACKEND_ROOT, encoding: 'utf8' }),
+  );
 }
 
 function run(command, args, options = {}) {
