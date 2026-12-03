@@ -1,0 +1,135 @@
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  assertSafeAdminUrl,
+  classifySeedResult,
+  countApplicationRows,
+  dropClone,
+  quoteIdentifier,
+  releasedBoundary,
+  rehearsalUrl,
+} from './rehearse-migrations-in-ci.mjs';
+
+describe('rehearsal database target is a distinct disposable database', () => {
+  test('derives a separate rehearsal URL from a local disposable source', () => {
+    const result = rehearsalUrl('postgresql://flowops_test:pw@localhost:5432/flowops_test');
+    assert.equal(result.sourceDatabase, 'flowops_test');
+    assert.equal(result.rehearsalDatabase, 'flowops_test_rehearsal');
+    assert.equal(new URL(result.url).pathname, '/flowops_test_rehearsal');
+    assert.notEqual(result.url, result.adminUrl);
+  });
+
+  test('refuses a source that is already the destructive target', () => {
+    assert.throws(
+      () => rehearsalUrl('postgresql://flowops_test:pw@localhost:5432/flowops_test_rehearsal'),
+      /both source and disposable target/,
+    );
+  });
+
+  test('refuses production-looking names and hosts before any database connection', () => {
+    assert.throws(
+      () => rehearsalUrl('postgresql://u:p@localhost:5432/flowops_prod_test'),
+      /contains "prod"/,
+    );
+    assert.throws(
+      () => rehearsalUrl('postgresql://u:p@prod-db.example.com:5432/flowops_test', { allowRemote: true }),
+      /contains "prod"/,
+    );
+  });
+
+  test('remote disposable sources require an explicit acknowledgement', () => {
+    const url = 'postgresql://u:p@staging-db.example.com:5432/flowops_test';
+    assert.throws(() => assertSafeAdminUrl(url), /--i-have-a-clone/);
+    assert.equal(assertSafeAdminUrl(url, { allowRemote: true }).sourceDatabase, 'flowops_test');
+  });
+
+  test('only explicitly disposable source database suffixes are accepted', () => {
+    assert.throws(
+      () => rehearsalUrl('postgresql://u:p@localhost:5432/flowops'),
+      /use a disposable database/,
+    );
+  });
+
+  test('rejects names that would exceed PostgreSQL identifier length after suffixing', () => {
+    const longName = `${'x'.repeat(53)}_test`;
+    assert.throws(
+      () => rehearsalUrl(`postgresql://u:p@localhost:5432/${longName}`),
+      /rehearsal database name exceeds/,
+    );
+  });
+
+  test('quotes SQL identifiers rather than interpolating executable syntax', () => {
+    assert.equal(quoteIdentifier('a"b'), '"a""b"');
+  });
+
+  test('cleanup drops the rehearsal database and never recreates it', async () => {
+    const queries = [];
+    await dropClone(
+      { query: async (sql) => queries.push(sql) },
+      'flowops_test_rehearsal',
+    );
+    assert.deepEqual(queries, [
+      'DROP DATABASE IF EXISTS "flowops_test_rehearsal" WITH (FORCE)',
+    ]);
+    assert.ok(queries.every((sql) => !/^CREATE DATABASE/i.test(sql)));
+  });
+});
+
+describe('the released migration boundary is explicit and validated', () => {
+  test('the first migration after the released baseline is under review', () => {
+    assert.equal(
+      releasedBoundary(['001_init', '002_release', '003_pending'], {
+        lastReleasedMigration: '002_release',
+      }),
+      2,
+    );
+  });
+
+  test('a missing or stale baseline fails closed', () => {
+    assert.throws(() => releasedBoundary(['001_init'], null), /missing or has no/);
+    assert.throws(
+      () => releasedBoundary(['001_init'], { lastReleasedMigration: '002_release' }),
+      /not in prisma\/migrations/,
+    );
+  });
+});
+
+describe('seed evidence excludes Prisma bookkeeping and rejects partial failures', () => {
+  test('only application tables contribute to the measured row total', async () => {
+    const queries = [];
+    const client = {
+      async query(sql) {
+        queries.push(sql);
+        if (sql.includes('information_schema.tables')) {
+          return { rows: [{ table_name: 'users' }, { table_name: 'odd"table' }] };
+        }
+        if (sql.includes('public."users"')) return { rows: [{ n: '3' }] };
+        if (sql.includes('public."odd""table"')) return { rows: [{ n: '2' }] };
+        throw new Error(`unexpected query: ${sql}`);
+      },
+    };
+
+    assert.equal(await countApplicationRows(client), 5n);
+    assert.match(queries[0], /table_name <> '_prisma_migrations'/);
+    assert.deepEqual(queries.slice(1), [
+      'SELECT count(*)::text AS n FROM public."users"',
+      'SELECT count(*)::text AS n FROM public."odd""table"',
+    ]);
+    assert.ok(!queries.some((sql) => sql.includes('public."_prisma_migrations"')));
+  });
+
+  test('a successful seed needs at least one measured application row', () => {
+    assert.equal(classifySeedResult({ seedSucceeded: true, rows: 9n }), 'seeded');
+    assert.equal(classifySeedResult({ seedSucceeded: true, rows: 0n }), 'empty');
+  });
+
+  test('partial rows left by a failed seed are never accepted as evidence', () => {
+    assert.equal(classifySeedResult({ seedSucceeded: false, rows: 9n }), 'seed-failed');
+    assert.equal(classifySeedResult({ seedSucceeded: false, rows: 0n }), 'seed-failed');
+  });
+
+  test('an unmeasured count is distinct from an empty or successful seed', () => {
+    assert.equal(classifySeedResult({ seedSucceeded: true, rows: null, measured: false }), 'unmeasured');
+  });
+});

@@ -302,6 +302,7 @@ export function parseMigration(sql) {
       columns: splitColumns(match[4] ?? ''),
       unique: Boolean(match[1]),
       predicate: where ? where[1] : null,
+      ...(/\bNULLS\s+NOT\s+DISTINCT\b/i.test(trailing) ? { nullsNotDistinct: true } : {}),
     });
   }
 
@@ -356,7 +357,11 @@ export const QUERIES = {
             LEFT JOIN pg_class ic
               ON ic.relname = i.indexname
              AND ic.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public')
-            LEFT JOIN pg_constraint con ON con.conindid = ic.oid
+            -- Only indexes that BACK a primary key, unique or exclusion constraint are
+            -- excluded (they are reported via constraints). A foreign key also sets
+            -- conindid, to the REFERENCED unique index; excluding on any constraint hid
+            -- those indexes, so the inspector reported real indexes as missing.
+            LEFT JOIN pg_constraint con ON con.conindid = ic.oid AND con.contype IN ('p', 'u', 'x')
             WHERE i.schemaname = 'public' AND con.oid IS NULL
             ORDER BY i.indexname`,
   constraints: `SELECT c.conname AS name, c.contype AS type, rel.relname AS table_name,
@@ -405,12 +410,10 @@ export function normalizePredicate(predicate) {
 }
 
 export function parseIndexDef(indexdef) {
-  // The column list stops at the FIRST closing bracket; anything after it is
-  // the predicate. Left greedy, `.*` swallows `) WHERE (…)` into the columns,
-  // which is how a partial index used to parse as one bogus column named
-  // `externalOrderId) WHERE (status = 'SUCCESS'::text`.
+  // The column list stops at the FIRST closing bracket; anything after it may
+  // include PostgreSQL 15's NULLS NOT DISTINCT option and/or a partial predicate.
   const match =
-    /^CREATE (UNIQUE )?INDEX (\S+) ON (?:(\w+)\.)?(\S+) USING (\w+) \((.*?)\)(?:\s+WHERE\s+(.*))?$/.exec(
+    /^CREATE (UNIQUE )?INDEX (\S+) ON (?:(\w+)\.)?(\S+) USING (\w+) \((.*?)\)(?:\s+(NULLS NOT DISTINCT))?(?:\s+WHERE\s+(.*))?$/.exec(
       indexdef.trim(),
     );
   if (!match) return undefined;
@@ -421,7 +424,8 @@ export function parseIndexDef(indexdef) {
     unique: Boolean(match[1]),
     method: match[5],
     columns: splitColumns(match[6]),
-    predicate: match[7] ? match[7] : null,
+    ...(match[7] ? { nullsNotDistinct: true } : {}),
+    predicate: match[8] ? match[8] : null,
   };
 }
 
@@ -601,6 +605,7 @@ export function compareInventory(migration, inventory) {
   // real difference disappears into the match.
   const indexKey = (index) =>
     `${index.table}(${index.columns.join(',')})${index.unique ? ' unique' : ''}` +
+    `${index.nullsNotDistinct ? ' nulls not distinct' : ''}` +
     `${index.predicate ? ` where ${normalizePredicate(index.predicate)}` : ''}`;
   const migrationIndexes = new Map(migration.indexes.map((index) => [indexKey(index), index]));
   const dbIndexes = new Map(
@@ -795,7 +800,12 @@ export function decide(migration, inventory, comparison) {
  */
 export async function safetyChecks(client, migration, comparison, inventory) {
   const findings = [];
-  const count = async (sql) => Number((await client.query(sql)).rows[0].count);
+  const quote = (identifier) => `"${String(identifier).replace(/"/g, '""')}"`;
+  const count = async (sql) => {
+    const value = (await client.query(sql)).rows[0]?.count;
+    if (value === undefined || value === null) throw new Error('count query returned no value');
+    return BigInt(value);
+  };
 
   // A constraint can only be endangered by data that exists. If the target
   // does not hold the table yet, the migration creates it (empty) and there is
@@ -806,85 +816,119 @@ export async function safetyChecks(client, migration, comparison, inventory) {
   const unknown = (finding) => {
     if (uncheckable.length < 15) uncheckable.push(finding);
   };
+  const emptyFixture = (kind, target) =>
+    unknown({
+      severity: 'unknown',
+      kind,
+      target,
+      detail:
+        'the rehearsal fixture has no applicable row for this constraint; the check would be vacuous. ' +
+        'Seed a representative row before treating this migration as verified.',
+    });
 
   // Unique indexes the migration expects that the database does not have yet.
   for (const index of comparison.indexesOnlyInMigration) {
     if (!index.unique || !dbTables.has(index.table)) continue;
-    const columns = index.columns.map((column) => `"${column}"`).join(', ');
-    const sql = `SELECT COALESCE(SUM(duplicates), 0)::int AS count FROM (
-                   SELECT COUNT(*) AS duplicates FROM "${index.table}"
-                   GROUP BY ${columns} HAVING COUNT(*) > 1
-                 ) grouped`;
+    const columns = index.columns.map(quote).join(', ');
+    // PostgreSQL's ordinary UNIQUE semantics allow multiple NULLs. A partial
+    // unique index constrains only rows satisfying its predicate. The previous
+    // check ignored both facts, so it could report duplicates the real index
+    // would accept. Include precisely the rows PostgreSQL will index.
+    const predicates = [];
+    if (index.predicate) predicates.push(`(${index.predicate})`);
+    if (!index.nullsNotDistinct) {
+      predicates.push(...index.columns.map((column) => `${quote(column)} IS NOT NULL`));
+    }
+    const where = predicates.length ? ` WHERE ${predicates.join(' AND ')}` : '';
+    const target = `${index.table}(${index.columns.join(',')})`;
     try {
-      const duplicates = await count(sql);
-      if (duplicates > 0) {
+      const applicable = await count(
+        `SELECT COUNT(*)::text AS count FROM public.${quote(index.table)}${where}`,
+      );
+      if (applicable === 0n) {
+        emptyFixture('unique-index', target);
+        continue;
+      }
+      const duplicates = await count(`SELECT COALESCE(SUM(duplicates), 0)::text AS count FROM (
+                   SELECT COUNT(*) AS duplicates FROM public.${quote(index.table)}${where}
+                   GROUP BY ${columns} HAVING COUNT(*) > 1
+                 ) grouped`);
+      if (duplicates > 0n) {
         findings.push({
           severity: 'blocking',
           kind: 'unique-index',
-          target: `${index.table}(${index.columns.join(',')})`,
+          target,
           detail: `${duplicates} row(s) share a key with another row — CREATE UNIQUE INDEX "${index.name}" would fail. Resolve the duplicates first.`,
-          sql,
+          sql: `SELECT COUNT(*) FROM public.${quote(index.table)}${where} GROUP BY ${columns} HAVING COUNT(*) > 1`,
         });
       }
     } catch (error) {
       unknown({
         severity: 'unknown',
         kind: 'unique-index',
-        target: `${index.table}(${index.columns.join(',')})`,
-        detail: `could not check duplicates: ${error.message}`,
+        target,
+        detail: `could not check duplicate keys: ${error.message}`,
       });
     }
   }
 
-  // Foreign keys the migration expects that are not enforced yet.
+  // Foreign keys the migration expects that are not enforced yet. PostgreSQL's
+  // default MATCH SIMPLE skips any composite key containing NULL, so count and
+  // check only tuples with every child column present.
   for (const fk of comparison.foreignKeysOnlyInMigration) {
     if (!dbTables.has(fk.table)) continue;
-    const columns = fk.columns.map((column) => `"${column}"`).join(', ');
-    const present = await count(
-      `SELECT COUNT(*)::int AS count FROM "${fk.table}" WHERE "${fk.columns[0]}" IS NOT NULL`,
-    ).catch(() => undefined);
-
-    if (present === undefined) {
+    const childTable = quote(fk.table);
+    const refTable = quote(fk.refTable);
+    const childColumns = fk.columns.map((column) => `child.${quote(column)}`);
+    const matchable = childColumns.map((column) => `${column} IS NOT NULL`).join(' AND ');
+    const target = `${fk.table}(${fk.columns.join(',')}) → ${fk.refTable}`;
+    let present;
+    try {
+      present = await count(
+        `SELECT COUNT(*)::text AS count FROM public.${childTable} child WHERE ${matchable}`,
+      );
+    } catch (error) {
       unknown({
         severity: 'unknown',
         kind: 'foreign-key',
-        target: `${fk.table}(${fk.columns.join(',')}) → ${fk.refTable}`,
-        detail: 'could not count rows referencing the parent table',
+        target,
+        detail: `could not count non-NULL foreign-key fixture rows: ${error.message}`,
       });
       continue;
     }
-
-    if (present === 0) continue; // no rows to orphan; the constraint is safe.
+    if (present === 0n) {
+      emptyFixture('foreign-key', target);
+      continue;
+    }
 
     if (!dbTables.has(fk.refTable)) {
       // The parent is created empty by the migration, so every existing row
-      // with a value in this column is guaranteed to be an orphan.
+      // with a complete key is guaranteed to be an orphan.
       findings.push({
         severity: 'blocking',
         kind: 'foreign-key',
-        target: `${fk.table}(${fk.columns.join(',')}) → ${fk.refTable}`,
+        target,
         detail:
-          `${present} row(s) carry a value in ${columns} but \`${fk.refTable}\` does not exist yet. ` +
-          `The migration creates it empty, so adding "${fk.name}" would fail. Backfill or null those rows first.`,
-        sql: `SELECT COUNT(*) FROM "${fk.table}" WHERE "${fk.columns[0]}" IS NOT NULL`,
+          `${present} row(s) carry a complete key in ${fk.columns.map(quote).join(', ')} but ` +
+          `\`${fk.refTable}\` does not exist yet. The migration creates it empty, so adding "${fk.name}" would fail.`,
+        sql: `SELECT COUNT(*) FROM public.${childTable} child WHERE ${matchable}`,
       });
       continue;
     }
 
     const pairs = fk.columns
-      .map((column, position) => `child."${column}" = parent."${fk.refColumns[position]}"`)
+      .map((column, position) => `child.${quote(column)} = parent.${quote(fk.refColumns[position])}`)
       .join(' AND ');
-    const sql = `SELECT COUNT(*)::int AS count FROM "${fk.table}" child
-                 LEFT JOIN "${fk.refTable}" parent ON ${pairs}
-                 WHERE child."${fk.columns[0]}" IS NOT NULL
-                   AND parent."${fk.refColumns[0]}" IS NULL`;
+    const sql = `SELECT COUNT(*)::text AS count FROM public.${childTable} child
+                 LEFT JOIN public.${refTable} parent ON ${pairs}
+                 WHERE ${matchable} AND parent.${quote(fk.refColumns[0])} IS NULL`;
     try {
       const orphans = await count(sql);
-      if (orphans > 0) {
+      if (orphans > 0n) {
         findings.push({
           severity: 'blocking',
           kind: 'foreign-key',
-          target: `${fk.table}(${fk.columns.join(',')}) → ${fk.refTable}`,
+          target,
           detail: `${orphans} row(s) reference a parent that does not exist — adding "${fk.name}" would fail.`,
           sql,
         });
@@ -893,8 +937,8 @@ export async function safetyChecks(client, migration, comparison, inventory) {
       unknown({
         severity: 'unknown',
         kind: 'foreign-key',
-        target: `${fk.table}(${fk.columns.join(',')}) → ${fk.refTable}`,
-        detail: `could not check orphans: ${error.message}`,
+        target,
+        detail: `could not check orphan rows: ${error.message}`,
       });
     }
   }
@@ -902,24 +946,37 @@ export async function safetyChecks(client, migration, comparison, inventory) {
   // Columns the migration wants NOT NULL that are currently nullable.
   for (const diff of comparison.columnNullabilityDiffs) {
     if (diff.migration !== true || !dbTables.has(diff.table)) continue;
-    const sql = `SELECT COUNT(*)::int AS count FROM "${diff.table}" WHERE "${diff.column}" IS NULL`;
+    const table = quote(diff.table);
+    const column = quote(diff.column);
+    const target = `${diff.table}."${diff.column}"`;
     try {
-      const nulls = await count(sql);
-      if (nulls > 0) {
+      const result = (await client.query(
+        `SELECT COUNT(*)::text AS total,
+                COUNT(*) FILTER (WHERE ${column} IS NULL)::text AS nulls
+           FROM public.${table}`,
+      )).rows[0];
+      if (!result?.total || result.nulls === undefined) {
+        throw new Error('count query returned no value');
+      }
+      const total = BigInt(result.total);
+      const nulls = BigInt(result.nulls);
+      if (total === 0n) {
+        emptyFixture('not-null', target);
+      } else if (nulls > 0n) {
         findings.push({
           severity: 'blocking',
           kind: 'not-null',
-          target: `${diff.table}."${diff.column}"`,
+          target,
           detail: `${nulls} row(s) are NULL — setting NOT NULL would fail without a backfill.`,
-          sql,
+          sql: `SELECT COUNT(*) FROM public.${table} WHERE ${column} IS NULL`,
         });
       }
     } catch (error) {
       unknown({
         severity: 'unknown',
         kind: 'not-null',
-        target: `${diff.table}."${diff.column}"`,
-        detail: `could not count NULLs: ${error.message}`,
+        target,
+        detail: `could not count fixture rows: ${error.message}`,
       });
     }
   }
@@ -957,6 +1014,16 @@ const group = (specs) => {
  * SQL would fail, and an `unknown` finding, which means the check never ran.
  * Unverified is not the same as safe — see the runbook's decision rules.
  */
+export function gateFindings(findings = []) {
+  const blocking = findings.filter((finding) => finding.severity === 'blocking');
+  const unverifiable = findings.filter((finding) => finding.severity !== 'blocking');
+  return {
+    blocking,
+    unverifiable,
+    fails: blocking.length > 0 || unverifiable.length > 0,
+  };
+}
+
 export function applyRefusal({ verdict, findings = [] }) {
   if (verdict !== 'clean') return `the verdict is "${verdict}"`;
   const blocking = findings.filter((finding) => finding.severity === 'blocking');
@@ -1089,13 +1156,37 @@ ${unverifiable.length === 0 ? 'None: every check ran against the target.' : capp
 `;
 }
 
+/**
+ * Read host and database from a connection string with the WHATWG URL parser, not a
+ * regex. A regex mistook `localhost` in `postgresql://localhost/db` (no userinfo) for
+ * userinfo and reported the host as "unknown". Credentials are never returned.
+ */
 export function describeTarget(url) {
-  const match = /^postgres(?:ql)?:\/\/(?<userinfo>[^@]*)@?(?<hostport>[^/?]*)\/(?<db>[^?]*)/.exec(url);
-  const query = new URLSearchParams((url.split('?')[1] ?? '').replace(/\?/g, '&'));
-  return {
-    host: query.get('host') || match?.groups?.hostport || 'unknown',
-    database: match?.groups?.db || 'unknown',
-  };
+  let parsed;
+  try {
+    // Drop userinfo before parsing: WHATWG rejects `postgres:@/db` (empty host with
+    // an empty password), and the credentials have no business in this object.
+    parsed = new URL(url.replace(/^(postgres(?:ql)?:\/\/)[^/?]*@/, '$1'));
+  } catch {
+    return { host: 'unknown', database: 'unknown' };
+  }
+  let database = 'unknown';
+  try {
+    database = decodeURIComponent(parsed.pathname.replace(/^\//, '')) || 'unknown';
+  } catch {
+    database = 'unknown';
+  }
+  // `?host=` names a unix-socket directory or a host and takes precedence, as libpq does.
+  const override = parsed.searchParams.get('host');
+  const endpoint = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+  return { host: override || endpoint || '', database };
+}
+
+/** The bare host of a `describeTarget` host string: strips brackets and a port. */
+export function hostnameOf(host) {
+  if (host.startsWith('[')) return host.slice(1, host.indexOf(']'));
+  // A single colon means host:port. Several colons mean a bare IPv6 literal.
+  return host.split(':').length === 2 ? host.split(':')[0] : host;
 }
 
 /** Refuse anything that is not unmistakably a disposable clone. */
@@ -1113,7 +1204,7 @@ export function assertDisposableTarget(url, { allowRemote = false } = {}) {
         'so it is unmistakably a disposable clone.',
     );
   }
-  const hostname = host.replace(/:\d+$/, '');
+  const hostname = hostnameOf(host);
   const local = host === '' || host.startsWith('/') || LOCAL_HOSTS.includes(hostname) || hostname.endsWith('.local');
   if (!local && !allowRemote) {
     throw new Error(
@@ -1284,9 +1375,8 @@ async function main(argv) {
     if (failOnBlocking) {
       // Evaluated after the report is written and printed, so the reason is on
       // screen before the exit code.
-      const blocking = findings.filter((finding) => finding.severity === 'blocking');
-      const unverifiable = findings.filter((finding) => finding.severity !== 'blocking');
-      if (blocking.length > 0 || unverifiable.length > 0) {
+      const { blocking, unverifiable, fails } = gateFindings(findings);
+      if (fails) {
         console.error(
           `::error::Migration rehearsal is not clean: ${blocking.length} blocking, ` +
             `${unverifiable.length} unverifiable finding(s). See ${reportPath}.`,

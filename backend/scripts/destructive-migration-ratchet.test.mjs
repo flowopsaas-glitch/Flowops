@@ -49,16 +49,20 @@ const MIGRATIONS_DIR = path.join(BACKEND_ROOT, 'prisma', 'migrations');
  * list, and the comment on each says why it is in or out.
  */
 const DATA_LOSS_PATTERNS = [
-  // Rows in the table are gone.
+  // Rows in a table or every table in a schema/database are gone.
   { pattern: /\bDROP\s+TABLE\b/i, what: 'DROP TABLE' },
+  { pattern: /\bDROP\s+(?:SCHEMA|DATABASE)\b/i, what: 'DROP SCHEMA/DATABASE' },
+  // CASCADE can turn dropping a type into dropping the table columns that use it.
+  { pattern: /\bDROP\s+TYPE\b[^;]*\bCASCADE\b/i, what: 'DROP TYPE ... CASCADE' },
   // A column's values are gone. This is the one most likely to be added by
   // accident — "Prisma generated it" — and the least noticed.
   { pattern: /\bALTER\s+TABLE\b[^;]*\bDROP\s+COLUMN\b/i, what: 'DROP COLUMN' },
   // Empties a table wholesale.
   { pattern: /\bTRUNCATE\b/i, what: 'TRUNCATE' },
-  // Removes rows selectively. A migration that needs this wants a backfill
-  // script with its own evidence trail, not a schema migration.
-  { pattern: /^\s*DELETE\s+FROM\b/im, what: 'DELETE FROM' },
+  // Removes rows selectively, including a DELETE after a CTE. A migration that
+  // needs this wants a backfill script with its own evidence trail, not a schema
+  // migration.
+  { pattern: /\bDELETE\s+FROM\b/i, what: 'DELETE FROM' },
 ];
 
 export function findDataLoss(statements) {
@@ -181,8 +185,11 @@ test('the ratchet detects the exact statement it is meant to stop', () => {
   const samples = [
     'ALTER TABLE "users" DROP COLUMN "legacyToken";',
     'DROP TABLE "old_audit_log";',
+    'DROP SCHEMA "tenant_data" CASCADE;',
+    'DROP TYPE "legacy_enum" CASCADE;',
     'TRUNCATE "webhook_deliveries";',
     'DELETE FROM "sessions" WHERE "expiresAt" < now();',
+    'WITH expired AS (SELECT id FROM sessions) DELETE FROM sessions USING expired WHERE sessions.id = expired.id;',
   ];
   for (const sql of samples) {
     assert.equal(
