@@ -100,7 +100,10 @@ export class WebhooksService {
   list(companyId: string) {
     return this.prisma.withTenant(companyId, (tx) =>
       tx.webhookEndpoint.findMany({
-        where: { companyId },
+        // `removedAt: null` is the soft-delete predicate. Every tenant-facing read
+        // carries it; a removed endpoint must look gone even though its deliveries
+        // are deliberately still there.
+        where: { companyId, removedAt: null },
         select: { id: true, url: true, events: true, active: true, createdAt: true },
         orderBy: { createdAt: 'desc' },
       }),
@@ -140,13 +143,99 @@ export class WebhooksService {
     return { id: endpoint.id, url: endpoint.url, events: endpoint.events, secret };
   }
 
+  /**
+   * Stop delivering to an endpoint and hide it, WITHOUT destroying its history.
+   *
+   * This used to be `tx.webhookEndpoint.delete(...)`. `WebhookDelivery.endpoint`
+   * is `onDelete: Cascade`, so that deleted every delivery the endpoint had ever
+   * produced — the integration audit trail, and the record of what failed and why.
+   * It was also the tenant's only off-switch, since there was no way to edit or
+   * deactivate an endpoint, so a mistyped URL cost them the history.
+   *
+   * Soft delete keeps the row so the deliveries stay justified, marks it removed
+   * so it disappears from every tenant-facing read, and clears `active` so even a
+   * query that forgets the predicate will not deliver to it.
+   *
+   * Idempotent: removing an already-removed endpoint is a no-op returning
+   * `{ deleted: true }`. A retry after a dropped connection must not 404.
+   */
   async remove(id: string, companyId: string) {
     await this.prisma.withTenant(companyId, async (tx) => {
       const ep = await tx.webhookEndpoint.findFirst({ where: { id, companyId } });
       if (!ep) throw new NotFoundException('Webhook endpoint not found');
-      await tx.webhookEndpoint.delete({ where: { id } });
+      if (ep.removedAt) return; // already removed — idempotent
+      await tx.webhookEndpoint.update({
+        where: { id },
+        data: { removedAt: new Date(), active: false },
+      });
     });
     return { deleted: true };
+  }
+
+  /**
+   * Edit an endpoint: pause it, resume it, repoint it, or re-subscribe it.
+   *
+   * WHY THIS EXISTS
+   * ---------------
+   * There was no update route at all. The only way to change anything about an
+   * endpoint was to delete it and create a new one — which, before the soft-delete
+   * change above, also destroyed its history and minted a new signing secret,
+   * silently breaking every receiver the tenant had already configured.
+   *
+   * The secret is deliberately NOT rotatable here: rotation is a security action
+   * with its own blast radius (every receiver must be updated in lockstep) and
+   * belongs in a dedicated flow, not a generic PATCH.
+   */
+  async update(
+    id: string,
+    companyId: string,
+    dto: { url?: string; events?: string[]; active?: boolean },
+  ) {
+    return this.prisma.withTenant(companyId, async (tx) => {
+      const ep = await tx.webhookEndpoint.findFirst({ where: { id, companyId } });
+      if (!ep) throw new NotFoundException('Webhook endpoint not found');
+      // A removed endpoint is not editable. Restoring one is a separate decision,
+      // and silently un-deleting it because someone PATCHed `active: true` would
+      // resurrect delivery to a destination the tenant believed was gone.
+      if (ep.removedAt) throw new NotFoundException('Webhook endpoint not found');
+
+      const data: { url?: string; events?: string[]; active?: boolean } = {};
+
+      if (dto.url !== undefined) {
+        // Same validation as create, for the same reason: a tenant-supplied URL is
+        // an instruction to make a request from inside the network. Repointing an
+        // endpoint is exactly as dangerous as creating one, and skipping the check
+        // here would leave a path to a poisoned row.
+        data.url = assertSafeOutboundUrl(dto.url, 'Webhook URL').toString();
+      }
+
+      if (dto.events !== undefined) {
+        const events = unique(dto.events.filter((e) => isKnownEvent(e)));
+        if (!events.length) {
+          throw new BadRequestException(
+            `Webhook needs at least one known event (received: ${
+              dto.events.join(', ') || 'none'
+            })`,
+          );
+        }
+        data.events = events;
+      }
+
+      if (dto.active !== undefined) data.active = dto.active;
+
+      // Nothing to change is not an error, but it must not write an empty update.
+      if (Object.keys(data).length === 0) {
+        return { id: ep.id, url: ep.url, events: ep.events, active: ep.active };
+      }
+
+      const updated = await tx.webhookEndpoint.update({ where: { id }, data });
+      return {
+        id: updated.id,
+        url: updated.url,
+        events: updated.events,
+        active: updated.active,
+      };
+    });
   }
 
   /**
@@ -160,7 +249,10 @@ export class WebhooksService {
     try {
       endpoints = await this.prisma.withTenant(companyId, (tx) =>
         tx.webhookEndpoint.findMany({
-          where: { companyId, active: true, events: { has: event } },
+          // `removedAt: null` as well as `active`: soft delete clears `active`,
+          // but stating both means a future change to the remove path cannot
+          // quietly start delivering to a deleted endpoint.
+          where: { companyId, active: true, removedAt: null, events: { has: event } },
           select: { id: true, url: true, secret: true },
         }),
       );
@@ -284,6 +376,11 @@ export class WebhooksService {
         // Filtered through the endpoint's owner, not the delivery row's own
         // scoping: RLS confines the query to the tenant, but the relation filter
         // is what makes a delivery id from another tenant useless here.
+        //
+        // Deliberately NOT filtered by `endpoint.removedAt: null`. The point of
+        // keeping removed endpoints is that their history stays readable — "what
+        // did the endpoint I just deleted actually deliver?" is the question this
+        // log exists to answer.
         where: { endpoint: { companyId } },
         orderBy: { createdAt: 'desc' },
         take: bounded,

@@ -162,6 +162,23 @@ describe('WebhooksService', () => {
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
+    it('stops retrying an endpoint that was soft-deleted, keeping the history row', async () => {
+      // `remove()` clears `active`, so the sweep treats a removed endpoint like a
+      // paused one: the delivery is marked EXHAUSTED rather than POSTed to a
+      // destination the tenant deleted. The row is kept, which is the whole point
+      // of the soft delete — the log can still say what happened and why it stopped.
+      (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue({
+        url: 'https://x.com/hook', secret: 'sec', active: false, companyId: 'co1',
+      });
+      mockFetch(200);
+
+      await (svc as any).retryDelivery(delivery);
+
+      expect(global.fetch).not.toHaveBeenCalled();
+      const upd = (prisma.webhookDelivery.update as jest.Mock).mock.calls[0][0];
+      expect(upd.data.status).toBe('EXHAUSTED');
+    });
+
     it('marks DELIVERED on 2xx response', async () => {
       (prisma.webhookEndpoint.findUnique as jest.Mock).mockResolvedValue(
         { url: 'https://x.com', secret: 's', active: true, companyId: 'co1' },

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { WebhooksService } from './webhooks.service';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -7,6 +7,7 @@ import { RequireFeature } from '../billing/require-feature.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { UserRole } from '@prisma/client';
 import { CreateWebhookDto } from './dto/create-webhook.dto';
+import { UpdateWebhookDto } from './dto/update-webhook.dto';
 
 @ApiTags('Webhooks')
 @ApiBearerAuth()
@@ -28,6 +29,22 @@ export class WebhooksController {
     // now actually validates it. As a bare `{ url: string }` interface it was
     // erased at compile time and nothing was checked.
     return this.svc.create(u.companyId, body);
+  }
+
+  /**
+   * Edit an endpoint — pause/resume, repoint, or re-subscribe.
+   *
+   * Added because there was no way to do any of these: the only route was DELETE,
+   * which (before the soft-delete change) also destroyed the delivery history and
+   * minted a new signing secret.
+   */
+  @Patch(':id')
+  update(
+    @Param('id') id: string,
+    @CurrentUser() u: any,
+    @Body() body: UpdateWebhookDto,
+  ) {
+    return this.svc.update(id, u.companyId, body);
   }
 
   @Delete(':id')

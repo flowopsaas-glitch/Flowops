@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   Activity, Check, CheckCircle2, Copy, Loader2, Plus, RefreshCw,
-  Trash2, Webhook, KeyRound, AlertTriangle, Clock, XCircle, ShoppingBag,
+  Trash2, Webhook, KeyRound, AlertTriangle, Clock, XCircle, ShoppingBag, Pause, Play,
   MessageCircle, ShieldCheck, Save,
 } from "lucide-react";
 import { api } from "../../api/client";
@@ -172,9 +172,33 @@ export default function Integrations() {
     } finally { setBusy(false); }
   };
 
+  /**
+   * Pause or resume delivery without deleting the endpoint.
+   *
+   * Before the PATCH route existed there was no way to do this, so the only
+   * off-switch was delete — which also discarded the delivery history and minted
+   * a new signing secret, breaking every receiver the tenant had configured.
+   */
+  const toggleHook = async (h: WebhookEndpoint) => {
+    setHookError(null);
+    const previous = h.active;
+    // Optimistic: the switch should feel instant. Reverted below if the server
+    // disagrees, so the UI never claims a state the backend is not in.
+    setHooks((cur) => cur.map((x) => (x.id === h.id ? { ...x, active: !previous } : x)));
+    try {
+      await api.patch(`/integrations/webhooks/${h.id}`, { active: !previous });
+    } catch (e: any) {
+      setHooks((cur) => cur.map((x) => (x.id === h.id ? { ...x, active: previous } : x)));
+      setHookError(e?.message || "Could not update this webhook.");
+    }
+  };
+
   const deleteHook = async (id: string) => {
+    // The server keeps the delivery history (soft delete), so say so rather than
+    // implying the log is about to be wiped.
     await api.delete(`/integrations/webhooks/${id}`);
     void loadHooks();
+    void loadLog();
   };
 
   // Delivery log stats
@@ -336,11 +360,32 @@ export default function Integrations() {
               <div key={h.id} className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/[0.02] p-3">
                 <div className="min-w-0">
                   <div className="text-sm font-mono truncate">{h.url}</div>
-                  <div className="text-[11px] text-white/40">{h.events.join(", ")}</div>
+                  <div className="text-[11px] text-white/40">
+                    {h.active ? h.events.join(", ") : "Paused — " + h.events.join(", ")}
+                  </div>
                 </div>
-                <button onClick={() => deleteHook(h.id)} className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-rose-300 ml-3 shrink-0">
-                  <Trash2 size={14} />
-                </button>
+                <div className="flex items-center gap-2 ml-3 shrink-0">
+                  <button
+                    onClick={() => void toggleHook(h)}
+                    title={h.active ? "Pause delivery — history is kept" : "Resume delivery"}
+                    aria-label={h.active ? "Pause delivery" : "Resume delivery"}
+                    className={`rounded-lg border p-2 ${
+                      h.active
+                        ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-300"
+                        : "border-white/15 bg-white/5 text-white/40"
+                    }`}
+                  >
+                    {h.active ? <Pause size={14} /> : <Play size={14} />}
+                  </button>
+                  <button
+                    onClick={() => deleteHook(h.id)}
+                    title="Remove endpoint — its delivery history is kept"
+                    aria-label="Remove endpoint"
+                    className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-rose-300"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
