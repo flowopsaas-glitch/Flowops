@@ -32,6 +32,7 @@ import {
   parseMigration,
   parsePrimaryKeyDef,
 } from './migrate-rehearsal.mjs';
+import { parseVerdict } from './rehearse-migrations-in-ci.mjs';
 
 const MIGRATION_SQL = `
 -- CreateEnum
@@ -748,5 +749,45 @@ describe('the disposable-database allow-lists agree', () => {
         'must agree. The rehearsal creates names the seed must accept; when they drifted, ' +
         'the rehearsal silently ran against empty tables.',
     );
+  });
+});
+
+/**
+ * The harness reads the tool's verdict back out of its Markdown report. That is a
+ * contract between two scripts across a process boundary: if the report's headings
+ * change, the regex matches nothing and the harness reports verdict "none" — which
+ * looks identical to a run that crashed before writing a report. Pinned here so a
+ * formatting change fails loudly instead of quietly disarming the gate.
+ */
+describe('parseVerdict reads the report the tool actually writes', () => {
+  test('drift with no findings', () => {
+    const { verdict, count } = parseVerdict(
+      '## Verdict: drift\n\n### Blocking findings\n\nNone: no existing row contradicts a unique index.\n\n' +
+        '### Could not be verified\n\nNone: every check ran against the target.\n',
+    );
+    assert.equal(verdict, 'drift');
+    assert.equal(count, 0);
+  });
+
+  test('blocking findings are counted', () => {
+    const { verdict, count } = parseVerdict(
+      '## Verdict: blocked\n\n### Blocking findings\n\n**unique** `Widget.name` — 4 rows share a value\n' +
+        '**not-null** `Widget.code` — 4 nulls\n\n### Could not be verified\n\nNone: every check ran.\n',
+    );
+    assert.equal(verdict, 'blocked');
+    assert.equal(count, 2);
+  });
+
+  test('unverifiable findings count — a check that could not run is not a pass', () => {
+    const { verdict, count } = parseVerdict(
+      '## Verdict: drift\n\n### Blocking findings\n\nNone: nothing contradicts.\n\n' +
+        '### Could not be verified\n\n**unique** `A.b` — table absent\n',
+    );
+    assert.equal(verdict, 'drift');
+    assert.equal(count, 1);
+  });
+
+  test('an empty report yields no verdict rather than a fabricated one', () => {
+    assert.equal(parseVerdict('').verdict, 'none');
   });
 });

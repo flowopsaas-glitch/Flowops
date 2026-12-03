@@ -304,8 +304,8 @@ async function main() {
 
   // 4. Always surface the report, even when the run failed early.
   const reportPath = path.join(BACKEND_ROOT, REPORT);
-  if (existsSync(reportPath)) {
-    const report = readFileSync(reportPath, 'utf8');
+  const report = existsSync(reportPath) ? readFileSync(reportPath, 'utf8') : '';
+  if (report) {
     console.log(`\n${report}`);
     // Annotations survive log truncation; the step summary is what a reviewer
     // reads without downloading anything.
@@ -314,6 +314,21 @@ async function main() {
       writeFileSync(summary, `# Migration rehearsal\n\n${report}\n`, { flag: 'a' });
     }
   }
+
+  // A verdict that lives only in a truncated log — or inside an artifact zip that
+  // has already expired, or that the reader cannot reach — cannot be audited.
+  // Restate the outcome on the run itself: `gh api …/check-runs/<id>/annotations`
+  // and the PR's Checks tab then carry the answer, not just the scrollback.
+  const { verdict, count } = parseVerdict(report);
+  const lines = [
+    `Rehearsal of ${underReview.length} migration(s) under review against a ` +
+      `${seeded ? 'seeded' : 'EMPTY (unproven)'} clone of the released schema.`,
+    `Verdict: ${verdict}. Blocking findings: ${count}.`,
+    `Released through ${baseline.lastReleasedMigration}.`,
+  ];
+  const annotation =
+    code === 0 ? '::notice title=Migration rehearsal::' : '::error title=Migration rehearsal::';
+  for (const line of lines) console.log(annotation + line);
 
   // Leave no clone behind: the service container is ephemeral anyway, but a
   // local run should not accumulate databases.
@@ -324,6 +339,26 @@ async function main() {
   }
 
   return code;
+}
+
+/**
+ * Read the verdict out of a rehearsal report.
+ *
+ * Exported because the shape of this report is a contract between two scripts,
+ * and a regex that silently matches nothing would report "none" — indistinguishable
+ * from a run that crashed before writing anything. Tested against the real report
+ * shapes rather than trusted.
+ */
+export function parseVerdict(report) {
+  const verdict = /## Verdict:\s*`?([a-z-]+)`?/i.exec(report)?.[1] ?? 'none';
+  const section = (heading) =>
+    new RegExp(`### ${heading}\\s*\\n+([\\s\\S]*?)(?=\\n### |\\n## |$)`).exec(report)?.[1]?.trim() ?? '';
+  // Findings render as `**<kind>** \`<target>\` — <detail>`; "None: …" otherwise.
+  // Unverifiable findings count: a check that could not run is not a pass.
+  const count =
+    (section('Blocking findings').match(/^\*\*/gm) ?? []).length +
+    (section('Could not be verified').match(/^\*\*/gm) ?? []).length;
+  return { verdict, count };
 }
 
 if (INVOKED_DIRECTLY) {
