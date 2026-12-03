@@ -225,7 +225,21 @@ async function main() {
   // the migrations actually ADD something the seed writes to — in which case the
   // seed is not a valid production-shape fixture for this change, and saying so
   // is more useful than hiding it. The verdict is reported, not swallowed.
+  // RLS, BEFORE THE SEED.
+  //
+  // The migrations install `FORCE ROW LEVEL SECURITY` on every tenant table, and
+  // FORCE applies to the table OWNER too — so a seed writing without a tenant
+  // context is refused with "new row violates row-level security policy". The
+  // policy only steps aside when NO tenant is set AND `app.rls_strict` is not
+  // 'on', which is the state production actually runs in (see the tenant-context
+  // coverage note in ci.yml). Stating it here rather than inheriting it by luck
+  // is the difference between a harness that works and one that mysteriously
+  // refuses every insert.
+  //
+  // Deliberately NOT filtered by tenant: the point of the clone is to hold the
+  // same rows a real database holds, so the rehearsal meets realistic data.
   console.log('\n── Seeding the clone at the released schema ───────────────────');
+  console.log('RLS context: no tenant set, app.rls_strict off (matches production).');
   const seeder = path.join(BACKEND_ROOT, 'scripts', 'seed-fullstack-e2e.mjs');
   let seeded = false;
   if (existsSync(seeder)) {

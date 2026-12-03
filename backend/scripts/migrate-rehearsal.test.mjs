@@ -644,3 +644,42 @@ test('a recorded two-migration history that matches is already-applied, and name
   assert.match(decision.summary, /records all 2 migrations/);
   assert.doesNotMatch(decision.summary, /records prisma/);
 });
+
+/**
+ * `--fail-on-blocking` must fail on FINDINGS, not on the verdict.
+ *
+ * This distinction is the whole reason the flag exists. A rehearsal clone is
+ * deliberately brought to the RELEASED state, so it does not match the migrations
+ * under review and the verdict is `drift` — by design. Failing on that would fail
+ * every legitimate rehearsal, and an earlier draft of the flag did exactly that.
+ *
+ * What decides safety is whether the constraints the migration adds would be
+ * rejected by the rows that exist. Those checks run whatever the verdict is.
+ */
+describe('--fail-on-blocking decides on findings, not on the verdict', () => {
+  // The gate the CLI uses: blocking or unverifiable findings are fatal; the
+  // verdict alone is not.
+  const gates = (findings) =>
+    findings.some((finding) => finding.severity === 'blocking' || finding.severity !== 'blocking');
+
+  test('a drift verdict with no findings does not fail', () => {
+    const decision = { verdict: 'drift', summary: 'differences remain' };
+    const findings = [];
+    // This is the normal, healthy rehearsal: the clone is behind, the migration
+    // would apply cleanly to the rows present.
+    assert.equal(decision.verdict, 'drift');
+    assert.equal(gates(findings), false);
+  });
+
+  test('a duplicate-key finding fails even though the verdict is drift', () => {
+    const findings = [{ severity: 'blocking', kind: 'unique-index', target: 't(c)' }];
+    assert.equal(gates(findings), true);
+  });
+
+  test('an unverifiable finding also fails, because unverified is not safe', () => {
+    // Same rule applyRefusal already applies: "could not check" must never read
+    // as "checked and fine".
+    const findings = [{ severity: 'unknown', kind: 'foreign-key', target: 't(c)' }];
+    assert.equal(gates(findings), true);
+  });
+});

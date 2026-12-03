@@ -601,27 +601,26 @@ jobs:
       - name: Release safety regressions (no database connection)
         run: npm run release:safety:test
 
-      # Review the migration SET for destructive SQL, before anything is applied.
+      # Report on the migration set's destructive statements — INFORMATIONALLY.
       #
-      # `review-migration.mjs` already existed and already had tests, but nothing
-      # in CI ever ran it against the migrations themselves — the tool was
-      # validated and then never used, which is the exact failure mode
-      # guard-inventory.test.mjs was written to catch ("a guard that is never
-      # executed is a README with an exit code"). A `DROP COLUMN`, `TRUNCATE` or
-      # `DELETE FROM` could therefore land on main with no reviewer prompt.
+      # `migrations:review` exits 1 on this repo's history: six statements across
+      # 49 migrations (two `SET NOT NULL`, two `DROP INDEX`, one enum rebuild's
+      # `_old` shadow, and a redundant index being removed). All six are correct
+      # and documented in the files that contain them. As a BLOCKING gate that is
+      # permanently red, and a permanently red gate is one everybody learns to
+      # ignore — so this step reports and does not gate.
       #
-      # The set is reviewed as a set because parity is a property of the union of
-      # migrations. `--allow-destructive` is NOT passed: the point is to make an
-      # irreversible statement a deliberate, visible decision rather than a
-      # default. A migration that genuinely needs one should be argued for in the
-      # PR and the flag added there, where a reviewer sees it — not smuggled in
-      # behind a green check.
+      # The gate is `destructive-migration-ratchet.test.mjs`, inside
+      # release:safety:test above, which fails on a NEW `DROP TABLE` / `DROP
+      # COLUMN` / `TRUNCATE` / `DELETE FROM` while grandfathering the existing
+      # history by name. That is the right shape: it enforces the rule going
+      # forward without demanding a rewrite of what is already released.
       #
-      # Note the scope: this catches column/table destruction. It does not
-      # catch an accidental `DROP INDEX`, which is not data loss (the data is
-      # untouched; only a redundant index is rebuilt), so it is deliberately not
-      # treated as destructive — see docs/MIGRATION-REHEARSAL-RUNBOOK-2026-09-26.md.
-      - name: Review migrations for destructive SQL
+      # I originally wired this step as blocking, having misread `tail`'s exit
+      # status for the script's while investigating locally — the comment here is
+      # longer than the step on purpose, so the next person does not repeat it.
+      - name: Migration destructive-SQL report (informational, never gates)
+        continue-on-error: true
         run: npm run migrations:review -- prisma/migrations --schema prisma/schema.prisma
 
       # ── Migration rehearsal against a POPULATED clone ────────────────────────

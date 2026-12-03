@@ -201,3 +201,32 @@ test('the ratchet detects the exact statement it is meant to stop', () => {
     assert.equal(findDataLoss(splitStatements(sql)).length, 0, `false positive: ${sql}`);
   }
 });
+
+test('CI does not gate on the blanket review — the ratchet is the gate', () => {
+  // Running `migrations:review` as a blocking CI step would be red on this repo's
+  // history forever (six documented statements), and a permanently red check is
+  // one people learn to ignore. The gate is the ratchet above; the review is a
+  // report. This test exists because I wired it the wrong way round once, having
+  // misread `tail`'s exit status for the script's.
+  const workflow = path.join(BACKEND_ROOT, '..', '.github', 'workflows', 'ci.yml');
+  const source = readFileSync(workflow, 'utf8');
+
+  const lines = source.split('\n');
+  // Match the `run:` line, not the prose above it: the explanatory comment names
+  // the script too, and searching for the bare string finds the comment first.
+  const stepStart = lines.findIndex((line) => /^\s*run:\s*npm run migrations:review/.test(line));
+  assert.notEqual(stepStart, -1, 'expected a migrations:review run step in ci.yml');
+
+  // Walk back to the step's `- name:` to read its `continue-on-error`.
+  let start = stepStart;
+  while (start > 0 && !/^\s*- name:/.test(lines[start])) start -= 1;
+  const step = lines.slice(start, stepStart + 1).join('\n');
+
+  assert.match(
+    step,
+    /continue-on-error:\s*true/,
+    'the migrations:review CI step must be informational. As a blocking gate it is red ' +
+      'on this repo\'s history (six documented statements), and destructive-migration-ratchet ' +
+      'already enforces the forward rule. See the comment on the step.',
+  );
+});

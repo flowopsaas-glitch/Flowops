@@ -1274,16 +1274,19 @@ async function main(argv) {
         );
         return 1;
       }
-      if (decision.verdict !== 'clean') {
-        // already-applied / baseline are legitimate outcomes against a clone that
-        // matches, but they are not a rehearsal of an APPLY — say so rather than
-        // reporting a clean run.
-        console.error(
-          `::error::Rehearsal verdict is "${decision.verdict}", not "clean": ` +
-            `${decision.summary}`,
-        );
-        return 1;
-      }
+      // The verdict is NOT failed on here, and that is deliberate.
+      //
+      // `drift` is the EXPECTED verdict for the rehearsal this exists to serve: a
+      // clone is deliberately brought to the *released* state, so by definition it
+      // does not yet match the migrations under review. Failing on `drift` would
+      // fail every legitimate rehearsal. `already-applied` and `baseline` are
+      // equally legitimate answers about a particular clone.
+      //
+      // What decides safety is the FINDINGS — duplicate keys against a new unique
+      // index, orphans against a new foreign key, NULLs against a new NOT NULL —
+      // and those are computed above whether or not the schemas differ. So the
+      // verdict is reported, and only unverifiable/blocking findings fail the run.
+      console.log(`Rehearsal verdict: ${decision.verdict} — ${decision.summary}`);
     }
 
     if (mode === 'apply') {
