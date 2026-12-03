@@ -593,6 +593,7 @@ jobs:
         run: |
           npm run migrations:test
           npm run migrations:rehearsal:test
+          npm run migrations:rehearsal:pins
 
       # Release-safety regressions: policy tests over the CI workflow, the
       # Dockerfile and the migration path (no `migrate dev` fallback in CI,
