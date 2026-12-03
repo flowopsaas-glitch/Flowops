@@ -598,30 +598,12 @@ jobs:
       # Dockerfile and the migration path (no `migrate dev` fallback in CI,
       # deploy-only when migrations exist, fixture push never mistaken for
       # migration evidence). Reinstated after the #436 squash-merge dropped it.
+      #
+      # It is also the gate for row-destroying migration SQL
+      # (destructive-migration-ratchet.test.mjs). The blanket `migrations:review`
+      # report is deliberately not run in CI; the ratchet's last test says why.
       - name: Release safety regressions (no database connection)
         run: npm run release:safety:test
-
-      # Report on the migration set's destructive statements — INFORMATIONALLY.
-      #
-      # `migrations:review` exits 1 on this repo's history: six statements across
-      # 49 migrations (two `SET NOT NULL`, two `DROP INDEX`, one enum rebuild's
-      # `_old` shadow, and a redundant index being removed). All six are correct
-      # and documented in the files that contain them. As a BLOCKING gate that is
-      # permanently red, and a permanently red gate is one everybody learns to
-      # ignore — so this step reports and does not gate.
-      #
-      # The gate is `destructive-migration-ratchet.test.mjs`, inside
-      # release:safety:test above, which fails on a NEW `DROP TABLE` / `DROP
-      # COLUMN` / `TRUNCATE` / `DELETE FROM` while grandfathering the existing
-      # history by name. That is the right shape: it enforces the rule going
-      # forward without demanding a rewrite of what is already released.
-      #
-      # I originally wired this step as blocking, having misread `tail`'s exit
-      # status for the script's while investigating locally — the comment here is
-      # longer than the step on purpose, so the next person does not repeat it.
-      - name: Migration destructive-SQL report (informational, never gates)
-        continue-on-error: true
-        run: npm run migrations:review -- prisma/migrations --schema prisma/schema.prisma
 
       # ── Migration rehearsal against a POPULATED clone ────────────────────────
       #

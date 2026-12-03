@@ -4,26 +4,26 @@
  * WHY THIS EXISTS, AND WHY IT IS NOT JUST "RUN review-migration.mjs"
  *
  * `review-migration.mjs` already finds destructive statements, but it is
- * all-or-nothing: run over this repo's history it flags five statements and
- * exits 1. Enabling it as-is would mean either going red on main forever or
- * passing `--allow-destructive` on every run — and a permanent `--allow-destructive`
- * is indistinguishable from having no check at all.
+ * all-or-nothing: run over this repo's history it flags statements that are all
+ * structural (see BENIGN) and exits 1. Enabling it as-is would mean either going
+ * red on main forever or passing `--allow-destructive` on every run — and a
+ * permanent `--allow-destructive` is indistinguishable from having no check.
  *
  * So this ratchet separates the two things the word "destructive" conflates:
  *
- *   DATA LOSS — `DROP TABLE`, `DROP COLUMN`, `TRUNCATE`, `DELETE FROM`,
- *   `ALTER TABLE … DROP CONSTRAINT` on a populated table. The rows are gone and
- *   no amount of later migration gets them back.
+ *   DATA LOSS — `DROP TABLE`, `DROP COLUMN`, `TRUNCATE`, `DELETE FROM`. The rows
+ *   are gone and no amount of later migration gets them back.
  *
  *   NOT DATA LOSS — `DROP INDEX`, an enum rebuild (`DROP TYPE` of a `_old`
  *   shadow created moments earlier in the same file), `SET NOT NULL` preceded by
  *   a backfill. These are structural, and treating them as data loss is how a
  *   check earns a permanent waiver.
  *
- * The backlog is grandfathered by name, so this does not demand a rewrite of
- * history: the five existing statements are listed in BASELINE with the reason
- * each is benign, and a test asserts every baseline entry still exists (no
- * dead weight hiding progress). A NEW migration introducing data loss fails.
+ * Released data loss would be grandfathered by migration name in BASELINE, with
+ * the reason it was acceptable, so the ratchet never demands a rewrite of
+ * history; a test asserts every entry still exists, so the list cannot hide dead
+ * weight. BASELINE is empty — this history destroys no rows — and a NEW
+ * migration introducing data loss fails.
  *
  * The other half of the rehearsal story — does this migration survive a database
  * that already holds rows? — cannot be answered without a database, so it is
@@ -202,31 +202,32 @@ test('the ratchet detects the exact statement it is meant to stop', () => {
   }
 });
 
-test('CI does not gate on the blanket review — the ratchet is the gate', () => {
-  // Running `migrations:review` as a blocking CI step would be red on this repo's
-  // history forever (six documented statements), and a permanently red check is
-  // one people learn to ignore. The gate is the ratchet above; the review is a
-  // report. This test exists because I wired it the wrong way round once, having
-  // misread `tail`'s exit status for the script's.
+test('CI never runs the blanket review — the ratchet is the gate', () => {
+  // `migrations:review` exits 1 on this history and always will: it flags the
+  // structural statements in BENIGN, and it cannot tell old from new. As a
+  // blocking step it is permanently red. Under `continue-on-error` it is no
+  // better: the script prints `::error::` and exits 1, so every green run
+  // carried two failure annotations (how that wiring was caught, in #673).
+  // Noise that never changes teaches people to skip the annotation that matters.
+  //
+  // Nothing depends on it: this ratchet gates row-destroying SQL, and the CI
+  // rehearsal checks each new NOT NULL, unique index and foreign key against
+  // real rows. The review remains a local tool.
   const workflow = path.join(BACKEND_ROOT, '..', '.github', 'workflows', 'ci.yml');
-  const source = readFileSync(workflow, 'utf8');
+  const invocations = readFileSync(workflow, 'utf8')
+    .split('\n')
+    .map((line, index) => ({ line, number: index + 1 }))
+    // Comments may name the script; only executable lines count. Matching every
+    // non-comment line also covers the body of a multi-line `run: |` block.
+    .filter(({ line }) => !line.trimStart().startsWith('#'))
+    .filter(({ line }) => /migrations:review|review-migration\.mjs/.test(line));
 
-  const lines = source.split('\n');
-  // Match the `run:` line, not the prose above it: the explanatory comment names
-  // the script too, and searching for the bare string finds the comment first.
-  const stepStart = lines.findIndex((line) => /^\s*run:\s*npm run migrations:review/.test(line));
-  assert.notEqual(stepStart, -1, 'expected a migrations:review run step in ci.yml');
-
-  // Walk back to the step's `- name:` to read its `continue-on-error`.
-  let start = stepStart;
-  while (start > 0 && !/^\s*- name:/.test(lines[start])) start -= 1;
-  const step = lines.slice(start, stepStart + 1).join('\n');
-
-  assert.match(
-    step,
-    /continue-on-error:\s*true/,
-    'the migrations:review CI step must be informational. As a blocking gate it is red ' +
-      'on this repo\'s history (six documented statements), and destructive-migration-ratchet ' +
-      'already enforces the forward rule. See the comment on the step.',
+  assert.deepEqual(
+    invocations,
+    [],
+    'ci.yml runs the blanket migration review. It is red on this history forever and ' +
+      'prints ::error:: even under continue-on-error; destructive-migration-ratchet is ' +
+      'the gate. Remove the step:\n  ' +
+      invocations.map(({ number, line }) => `ci.yml:${number}: ${line.trim()}`).join('\n  '),
   );
 });
