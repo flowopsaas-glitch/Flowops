@@ -1144,6 +1144,12 @@ async function main(argv) {
   const mode = argOf(argv, '--mode', 'inspect');
   const allowRemote = argv.includes('--i-have-a-clone') || process.env.REHEARSAL_ALLOW_REMOTE === '1';
   const confirmApply = argv.includes('--confirm-apply');
+  // `inspect` is a report, not a gate: it exits 0 whatever the verdict, on the
+  // reasonable grounds that "the rehearsal ran" and "the migration is safe" are
+  // different questions. A CI job needs the second one, so make it askable.
+  // `unknown` counts as failing here for the same reason `applyRefusal` treats it
+  // that way — unverified is not the same as safe.
+  const failOnBlocking = argv.includes('--fail-on-blocking');
   const reportPath = argOf(argv, '--report', 'rehearsal-report.md');
 
   const wantsHelp = argv.includes('--help') || argv.includes('-h');
@@ -1162,6 +1168,10 @@ async function main(argv) {
         '  --report <file>       Where to write the markdown report (default: rehearsal-report.md).',
         '  --i-have-a-clone      Required for non-local hosts; acknowledges the target is disposable.',
         '  --confirm-apply       Required together with --mode apply.',
+        '  --fail-on-blocking    Inspect only, but exit 1 if any finding is blocking or',
+        '                        unverifiable, so the tool can gate CI. Without it,',
+        '                        inspect always exits 0 because "I ran and looked" is not',
+        '                        the same question as "is this safe".',
         '  --help                This text.',
         '',
         'Refuses any database whose name does not end in _clone, _rehearsal, _test, _ci, _ephemeral',
@@ -1251,6 +1261,30 @@ async function main(argv) {
     });
     writeFileSync(reportPath, report);
     console.log(report);
+
+    if (failOnBlocking) {
+      // Evaluated after the report is written and printed, so the reason is on
+      // screen before the exit code.
+      const blocking = findings.filter((finding) => finding.severity === 'blocking');
+      const unverifiable = findings.filter((finding) => finding.severity !== 'blocking');
+      if (blocking.length > 0 || unverifiable.length > 0) {
+        console.error(
+          `::error::Migration rehearsal is not clean: ${blocking.length} blocking, ` +
+            `${unverifiable.length} unverifiable finding(s). See ${reportPath}.`,
+        );
+        return 1;
+      }
+      if (decision.verdict !== 'clean') {
+        // already-applied / baseline are legitimate outcomes against a clone that
+        // matches, but they are not a rehearsal of an APPLY — say so rather than
+        // reporting a clean run.
+        console.error(
+          `::error::Rehearsal verdict is "${decision.verdict}", not "clean": ` +
+            `${decision.summary}`,
+        );
+        return 1;
+      }
+    }
 
     if (mode === 'apply') {
       const refusal = applyRefusal({ verdict: decision.verdict, findings });

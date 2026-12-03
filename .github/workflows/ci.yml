@@ -16,9 +16,41 @@ on:
   pull_request:
   workflow_dispatch:
 
+# CONCURRENCY — keyed by ref AND event, with the two triggers treated differently.
+#
+# This was `group: ci-${{ github.ref }}` with `cancel-in-progress: true`. Because
+# a `push` to main and a `workflow_dispatch` on main share one `github.ref`
+# (`refs/heads/main`), they shared one group — so dispatching a manual run
+# CANCELLED the live push run that was already validating a merge. That happened
+# twice on this repo. The cost is not just a red X: a cancelled run reports as
+# cancelled rather than failed, the commit keeps whatever check state it had, and
+# `frontend-image` / `backend-image` silently never publish, so a release can be
+# declared green with no image behind it.
+#
+# The fix has two halves:
+#
+#   1. `github.event_name` joins the key, so the three triggers never share a
+#      group with each other. A manual rebuild can no longer kill a push run.
+#
+#   2. `cancel-in-progress` is false for `push`. Two pushes to the same ref are
+#      still distinct runs (and for pull_request, cancelling a superseded run is
+#      exactly right and cheap). But a push run PUBLISHES: `frontend-image` and
+#      `backend-image` run `push: true` on `github.event_name == 'push'`, tagging
+#      `sha-<sha>` and the branch tag. Cancelling that mid-flight can leave the
+#      branch tag pointing at a half-finished build, or consume the run that
+#      would have moved it.
+#
+# The two are set independently on purpose: this is not a cosmetic tidy, it is
+# the difference between "superseded, fine to drop" and "publishing, do not
+# interrupt". Expressing it this way also keeps the protection in the same three
+# lines a reviewer reads, rather than behind a conditional `cancel-in-progress`
+# expression that silently changes meaning when a trigger is added.
+#
+# `ci-workflow-concurrency.test.mjs` pins all of this: the event name in the key,
+# the push exemption, and the fact that every publishing job runs only on push.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 # Default permissions: read-only. Individual jobs (frontend-image) widen
 # what they need.
@@ -568,6 +600,67 @@ jobs:
       # migration evidence). Reinstated after the #436 squash-merge dropped it.
       - name: Release safety regressions (no database connection)
         run: npm run release:safety:test
+
+      # Review the migration SET for destructive SQL, before anything is applied.
+      #
+      # `review-migration.mjs` already existed and already had tests, but nothing
+      # in CI ever ran it against the migrations themselves — the tool was
+      # validated and then never used, which is the exact failure mode
+      # guard-inventory.test.mjs was written to catch ("a guard that is never
+      # executed is a README with an exit code"). A `DROP COLUMN`, `TRUNCATE` or
+      # `DELETE FROM` could therefore land on main with no reviewer prompt.
+      #
+      # The set is reviewed as a set because parity is a property of the union of
+      # migrations. `--allow-destructive` is NOT passed: the point is to make an
+      # irreversible statement a deliberate, visible decision rather than a
+      # default. A migration that genuinely needs one should be argued for in the
+      # PR and the flag added there, where a reviewer sees it — not smuggled in
+      # behind a green check.
+      #
+      # Note the scope: this catches column/table destruction. It does not
+      # catch an accidental `DROP INDEX`, which is not data loss (the data is
+      # untouched; only a redundant index is rebuilt), so it is deliberately not
+      # treated as destructive — see docs/MIGRATION-REHEARSAL-RUNBOOK-2026-09-26.md.
+      - name: Review migrations for destructive SQL
+        run: npm run migrations:review -- prisma/migrations --schema prisma/schema.prisma
+
+      # ── Migration rehearsal against a POPULATED clone ────────────────────────
+      #
+      # Everything above answers "do the migrations reconstruct the schema?" on a
+      # database built from empty. None of it answers the question a deploy
+      # actually depends on: would these migrations succeed against a database
+      # that already holds rows? A new NOT NULL, a unique index, or a foreign key
+      # can all be valid SQL and still fail on production data.
+      #
+      # `migrate-rehearsal.mjs` answers that properly — it checks duplicate keys,
+      # orphans and NULLs against the rows that exist — but it needs a disposable
+      # clone, and until now only ran by hand from the runbook. A tool that is
+      # tested and never executed is a README with an exit code, which is exactly
+      # what guard-inventory.test.mjs was written to catch.
+      #
+      # This step closes that gap on the Postgres service this job already runs:
+      # it creates `<db>_rehearsal`, applies the released history (per
+      # prisma/rehearsal-baseline.json), seeds it, and rehearses the migrations
+      # under review against those rows. It runs BEFORE the real deploy so a
+      # migration that would fail on production data is caught here, on a
+      # throwaway database, rather than during a release.
+      #
+      # `continue-on-error` is deliberately NOT set. The whole point is that this
+      # can fail. If it becomes flaky the fix is to make the rehearsal
+      # deterministic, not to stop failing.
+      - name: Rehearse migrations against a populated clone
+        run: node scripts/rehearse-migrations-in-ci.mjs --report rehearsal-report.md
+        env:
+          DATABASE_URL: postgresql://flowops_test:test_password@localhost:5432/flowops_test
+
+      - name: Upload rehearsal report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: migration-rehearsal-report
+          path: backend/rehearsal-report.md
+          if-no-files-found: warn
+          retention-days: 30
 
       # Deploy-only: no `|| npx prisma migrate dev` fallback. A failed deploy is
       # a broken migration and must fail the job — `migrate dev` would generate
