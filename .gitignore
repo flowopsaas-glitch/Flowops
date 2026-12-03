@@ -127,3 +127,6 @@ rehearsal-report*.json
 
 # Advisory audit scanner output (CI artifact)
 audit-reports/
+
+# Staged released-only migrations, created and removed by rehearse-migrations-in-ci.mjs
+backend/.rehearsal-migrations/

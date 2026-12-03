@@ -10,6 +10,11 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 import {
   applyRefusal,
@@ -21,12 +26,17 @@ import {
   normalizeFormattedType,
   normalizeType,
   parseColumnDefinition,
+  QUERIES,
   parseConstraintDef,
   parseIndexDef,
   normalizePredicate,
   parseMigration,
   parsePrimaryKeyDef,
+  gateFindings,
+  renderReport,
+  safetyChecks,
 } from './migrate-rehearsal.mjs';
+import { parseVerdict } from './rehearse-migrations-in-ci.mjs';
 
 const MIGRATION_SQL = `
 -- CreateEnum
@@ -209,6 +219,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS "order_sync_logs_integration_external_success_
     const parsed = parseIndexDef('CREATE INDEX "t_a_idx" ON public."t" USING btree ("a")');
     assert.equal(parsed.predicate, null);
     assert.deepEqual(parsed.columns, ['a']);
+  });
+
+  test('NULLS NOT DISTINCT is preserved from both migration SQL and pg_indexes', () => {
+    const migration = parseMigration(
+      'CREATE UNIQUE INDEX "t_a_nulls_key" ON "t"("a") NULLS NOT DISTINCT;',
+    ).indexes[0];
+    const installed = parseIndexDef(
+      'CREATE UNIQUE INDEX "t_a_nulls_key" ON public."t" USING btree ("a") NULLS NOT DISTINCT',
+    );
+    assert.equal(migration.nullsNotDistinct, true);
+    assert.equal(installed.nullsNotDistinct, true);
   });
 
   test('the database rendering and the migration spelling compare equal', () => {
@@ -467,6 +488,35 @@ test('reads the target out of both TCP and unix-socket connection strings', () =
   });
 });
 
+test('the index inventory hides only constraint-backed indexes, never foreign-key targets', () => {
+  // Regression: a foreign key sets conindid to the REFERENCED unique index, so excluding
+  // every constraint-backed index hid real indexes (e.g. invoices_id_companyId_key,
+  // referenced by disbursements_invoiceId_companyId_fkey) and reported them as missing.
+  assert.match(QUERIES.indexes, /con\.contype IN \('p', 'u', 'x'\)/);
+});
+
+test('a bare localhost URL (no userinfo, no port) is read as local, not "unknown"', () => {
+  // Regression: a userinfo-first regex took `localhost` for credentials and
+  // reported the host as "unknown", so the inspector refused a URL the harness accepted.
+  assert.deepEqual(describeTarget('postgresql://localhost/flowops_test_rehearsal'), {
+    host: 'localhost',
+    database: 'flowops_test_rehearsal',
+  });
+  assert.doesNotThrow(() => assertDisposableTarget('postgresql://localhost/flowops_test_rehearsal'));
+});
+
+test('IPv6 loopback is local with or without a port, and credentials never appear in the description', () => {
+  const secret = 'pw-MUST-NOT-APPEAR';
+  for (const url of [
+    `postgresql://u:${secret}@[::1]:5432/okay_clone`,
+    `postgresql://u:${secret}@[::1]/okay_clone`,
+  ]) {
+    assert.doesNotThrow(() => assertDisposableTarget(url));
+    assert.ok(!JSON.stringify(describeTarget(url)).includes(secret));
+  }
+  assert.equal(describeTarget(`postgresql://u:${secret}@[::1]:5432/okay_clone`).host, '[::1]:5432');
+});
+
 test('refuses anything that is not unmistakably a disposable clone', () => {
   assert.doesNotThrow(() => assertDisposableTarget('postgresql://u:p@localhost:5432/flowops_staging_clone'));
   assert.doesNotThrow(() => assertDisposableTarget('postgresql://postgres:@/flowops_test?host=/tmp/dev-pg/data'));
@@ -644,3 +694,299 @@ test('a recorded two-migration history that matches is already-applied, and name
   assert.match(decision.summary, /records all 2 migrations/);
   assert.doesNotMatch(decision.summary, /records prisma/);
 });
+
+describe('safetyChecks require representative fixture rows', () => {
+  const inventoryFor = (...names) => ({ tables: names.map((name) => ({ name })) });
+
+  test('an empty table is unknown, not a clean unique-index check', async () => {
+    const calls = [];
+    const client = {
+      async query(sql) {
+        calls.push(sql);
+        return { rows: [{ count: '0' }] };
+      },
+    };
+    const findings = await safetyChecks(
+      client,
+      {},
+      {
+        indexesOnlyInMigration: [
+          { name: 'events_external_key', table: 'events', columns: ['externalId'], unique: true },
+        ],
+        foreignKeysOnlyInMigration: [],
+        columnNullabilityDiffs: [],
+      },
+      inventoryFor('events'),
+    );
+
+    assert.equal(findings.length, 1);
+    assert.equal(findings[0].severity, 'unknown');
+    assert.match(findings[0].detail, /no applicable row/);
+    assert.match(calls[0], /SELECT COUNT\(\*\)::text AS count FROM public\."events"/);
+    assert.doesNotMatch(calls[0], /reltuples/);
+  });
+
+  test('partial unique indexes filter to qualifying, non-NULL keys', async () => {
+    const calls = [];
+    const client = {
+      async query(sql) {
+        calls.push(sql);
+        return { rows: [{ count: calls.length === 1 ? '2' : '0' }] };
+      },
+    };
+    const findings = await safetyChecks(
+      client,
+      {},
+      {
+        indexesOnlyInMigration: [
+          {
+            name: 'successful_external_key',
+            table: 'events',
+            columns: ['externalId'],
+            unique: true,
+            predicate: '"status" = \'SUCCESS\'',
+          },
+        ],
+        foreignKeysOnlyInMigration: [],
+        columnNullabilityDiffs: [],
+      },
+      inventoryFor('events'),
+    );
+
+    assert.deepEqual(findings, []);
+    assert.match(calls[0], /WHERE \("status" = 'SUCCESS'\) AND "externalId" IS NOT NULL/);
+    assert.match(calls[1], /WHERE \("status" = 'SUCCESS'\) AND "externalId" IS NOT NULL/);
+    assert.match(calls[1], /GROUP BY "externalId" HAVING COUNT\(\*\) > 1/);
+  });
+
+  test('NULLS NOT DISTINCT indexes retain NULLs in the duplicate check', async () => {
+    const calls = [];
+    const client = {
+      async query(sql) {
+        calls.push(sql);
+        return { rows: [{ count: calls.length === 1 ? '2' : '0' }] };
+      },
+    };
+    await safetyChecks(
+      client,
+      {},
+      {
+        indexesOnlyInMigration: [
+          {
+            name: 'events_nulls_not_distinct_key',
+            table: 'events',
+            columns: ['externalId'],
+            unique: true,
+            nullsNotDistinct: true,
+          },
+        ],
+        foreignKeysOnlyInMigration: [],
+        columnNullabilityDiffs: [],
+      },
+      inventoryFor('events'),
+    );
+    assert.doesNotMatch(calls[0], /externalId" IS NOT NULL/);
+  });
+
+  test('a composite foreign key with no fully populated fixture tuple is unknown', async () => {
+    const calls = [];
+    const client = {
+      async query(sql) {
+        calls.push(sql);
+        return { rows: [{ count: '0' }] };
+      },
+    };
+    const findings = await safetyChecks(
+      client,
+      {},
+      {
+        indexesOnlyInMigration: [],
+        foreignKeysOnlyInMigration: [
+          {
+            name: 'child_parent_fkey',
+            table: 'child',
+            columns: ['parentA', 'parentB'],
+            refTable: 'parent',
+            refColumns: ['idA', 'idB'],
+          },
+        ],
+        columnNullabilityDiffs: [],
+      },
+      inventoryFor('child', 'parent'),
+    );
+
+    assert.equal(findings[0].severity, 'unknown');
+    assert.match(calls[0], /child\."parentA" IS NOT NULL AND child\."parentB" IS NOT NULL/);
+  });
+
+  test('an empty table is unknown when adding NOT NULL', async () => {
+    const client = {
+      async query() {
+        return { rows: [{ total: '0', nulls: '0' }] };
+      },
+    };
+    const findings = await safetyChecks(
+      client,
+      {},
+      {
+        indexesOnlyInMigration: [],
+        foreignKeysOnlyInMigration: [],
+        columnNullabilityDiffs: [{ table: 'events', column: 'requiredAt', db: false, migration: true }],
+      },
+      inventoryFor('events'),
+    );
+    assert.equal(findings[0].severity, 'unknown');
+    assert.match(findings[0].detail, /no applicable row/);
+  });
+});
+
+/**
+ * `--fail-on-blocking` must fail on FINDINGS, not on the verdict.
+ *
+ * This distinction is the whole reason the flag exists. A rehearsal clone is
+ * deliberately brought to the RELEASED state, so it does not match the migrations
+ * under review and the verdict is `drift` — by design. Failing on that would fail
+ * every legitimate rehearsal, and an earlier draft of the flag did exactly that.
+ *
+ * What decides safety is whether the constraints the migration adds would be
+ * rejected by the rows that exist. Those checks run whatever the verdict is.
+ */
+describe('--fail-on-blocking decides on findings, not on the verdict', () => {
+  // Exercise the same helper used by the CLI, not a duplicate test predicate.
+  const gates = (findings) => gateFindings(findings).fails;
+
+  test('a drift verdict with no findings does not fail', () => {
+    const decision = { verdict: 'drift', summary: 'differences remain' };
+    const findings = [];
+    // This is the normal, healthy rehearsal: the clone is behind, the migration
+    // would apply cleanly to the rows present.
+    assert.equal(decision.verdict, 'drift');
+    assert.equal(gates(findings), false);
+  });
+
+  test('a duplicate-key finding fails even though the verdict is drift', () => {
+    const findings = [{ severity: 'blocking', kind: 'unique-index', target: 't(c)' }];
+    assert.equal(gates(findings), true);
+  });
+
+  test('an unverifiable finding also fails, because unverified is not safe', () => {
+    // Same rule applyRefusal already applies: "could not check" must never read
+    // as "checked and fine".
+    const findings = [{ severity: 'unknown', kind: 'foreign-key', target: 't(c)' }];
+    assert.equal(gates(findings), true);
+  });
+});
+
+/**
+ * Parsing regression: `IF NOT EXISTS` forms.
+ *
+ * Four migrations in this repo write `CREATE TABLE IF NOT EXISTS`. The stricter
+ * pattern skipped every one, so those tables were reported as "objects only in
+ * the database", `identical` could never be true, and a correctly migrated
+ * database was always verdicted `drift`. A parser that cannot see a statement the
+ * repo actually writes reports the repo as broken.
+ */
+describe('parseMigration accepts IF NOT EXISTS forms', () => {
+  test('CREATE TABLE IF NOT EXISTS is parsed as a table the migration creates', () => {
+    const parsed = parseMigration(
+      'CREATE TABLE IF NOT EXISTS "rail_networks" (\n  "id" TEXT NOT NULL,\n  PRIMARY KEY ("id")\n);\n',
+    );
+    assert.deepEqual(parsed.tables.map((t) => t.name), ['rail_networks']);
+  });
+
+  test('CREATE TYPE IF NOT EXISTS is parsed as an enum the migration creates', () => {
+    const parsed = parseMigration('CREATE TYPE IF NOT EXISTS "Foo" AS ENUM (\'A\', \'B\');\n');
+    assert.deepEqual(parsed.enums.map((e) => e.name), ['Foo']);
+  });
+
+  test('the plain forms still parse — the widening did not break them', () => {
+    const parsed = parseMigration(
+      'CREATE TABLE "plain" (\n  "id" TEXT NOT NULL\n);\nCREATE TYPE "Bar" AS ENUM (\'A\');\n',
+    );
+    assert.deepEqual(parsed.tables.map((t) => t.name), ['plain']);
+    assert.deepEqual(parsed.enums.map((e) => e.name), ['Bar']);
+  });
+});
+
+/**
+ * The two disposable-suffix lists must agree.
+ *
+ * `seed-fullstack-e2e.mjs` truncates and rewrites whatever database it is given,
+ * so it keeps its own allow-list; `migrate-rehearsal.mjs` creates the clone. They
+ * disagreed: the rehearsal creates `<db>_rehearsal`, the seed refused it, and the
+ * failure surfaced as "the seed could not run" — which reads like a broken
+ * fixture rather than a list that had drifted from its consumer's.
+ */
+describe('the disposable-database allow-lists agree', () => {
+  test('seed and rehearsal accept the same suffixes', () => {
+    const read = (file) => readFileSync(path.join(HERE, file), 'utf8');
+    const extract = (source, name) => {
+      const match = new RegExp(`${name}\\s*=\\s*\\[([^\\]]*)\\]`).exec(source);
+      assert.ok(match, `${name} not found`);
+      return [...match[1].matchAll(/'([^']+)'/g)].map((m) => m[1]).sort();
+    };
+
+    const seed = extract(read('seed-fullstack-e2e.mjs'), 'ALLOWED_SUFFIXES');
+    const rehearsal = extract(read('migrate-rehearsal.mjs'), 'DISPOSABLE_SUFFIXES');
+
+    assert.deepEqual(
+      seed,
+      rehearsal,
+      'These two lists gate the same act — truncating a database — for two scripts that ' +
+        'must agree. The rehearsal creates names the seed must accept; when they drifted, ' +
+        'the rehearsal silently ran against empty tables.',
+    );
+  });
+});
+
+/**
+ * The harness reads the tool's verdict back out of its Markdown report. That is a
+ * contract between two scripts across a process boundary: if the report's headings
+ * change, the regex matches nothing and the harness reports verdict "none" — which
+ * looks identical to a run that crashed before writing a report. Pinned here so a
+ * formatting change fails loudly instead of quietly disarming the gate.
+ */
+describe('parseVerdict reads the report the tool actually writes', () => {
+  test('parses an empty and populated report rendered by the migration tool', () => {
+    const migration = parseMigration('');
+    const comparison = compareInventory(migration, EMPTY_INVENTORY);
+    const report = (findings) =>
+      renderReport({
+        target: describeTarget('postgresql://u:p@localhost:5432/flowops_test_rehearsal'),
+        migrationPath: path.join(HERE, 'fixture.sql'),
+        migrationNames: ['pending'],
+        inventory: EMPTY_INVENTORY,
+        comparison,
+        decision: { verdict: 'drift', summary: 'Fixture report.', commands: [] },
+        findings,
+        mode: 'inspect',
+      });
+
+    assert.deepEqual(parseVerdict(report([])), { verdict: 'drift', count: 0, valid: true });
+    assert.deepEqual(
+      parseVerdict(
+        report([
+          { severity: 'blocking', kind: 'unique-index', target: 'Widget.name', detail: 'duplicates' },
+          { severity: 'unknown', kind: 'foreign-key', target: 'Widget.parentId', detail: 'not checked' },
+        ]),
+      ),
+      { verdict: 'drift', count: 2, valid: true },
+    );
+  });
+
+  test('counts findings omitted by the report cap', () => {
+    const parsed = parseVerdict(
+      '## Verdict: blocked\n\n### Blocking findings\n\n' +
+        '- **unique** `Widget.name` — duplicates\n- …and 27 more\n\n' +
+        '### Could not be verified\n\nNone: every check ran.\n',
+    );
+    assert.equal(parsed.count, 28);
+    assert.equal(parsed.valid, true);
+  });
+
+  test('a missing or malformed report is not accepted as a pass', () => {
+    assert.deepEqual(parseVerdict(''), { verdict: 'none', count: 0, valid: false });
+    const malformed = parseVerdict('## Verdict: drift\n\n### Blocking findings\n\n');
+    assert.equal(malformed.valid, false);
+  });
+});;

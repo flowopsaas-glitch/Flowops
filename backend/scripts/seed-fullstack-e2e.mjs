@@ -15,7 +15,17 @@ const bcrypt = require('bcrypt');
 const pg = require('pg');
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const ALLOWED_SUFFIXES = ['_test', '_ci', '_ephemeral', '_shadow'];
+// Every name this seeder will TRUNCATE and rewrite.
+//
+// `_rehearsal` and `_clone` are here because migrate-rehearsal.mjs — the tool
+// that exists to rehearse against a populated clone — creates exactly those
+// names. Without them the rehearsal harness could not seed its own clone, and
+// the failure surfaced as "the seed could not run", which reads like a broken
+// fixture rather than a suffix list that had drifted from its consumer's.
+//
+// Kept identical to DISPOSABLE_SUFFIXES in migrate-rehearsal.mjs: two lists that
+// must agree, where disagreement is silent. A test asserts they match.
+const ALLOWED_SUFFIXES = ['_clone', '_rehearsal', '_test', '_ci', '_ephemeral', '_shadow'];
 
 const adminUrl = process.env.ADMIN_DATABASE_URL || process.env.DATABASE_URL;
 if (!adminUrl) {

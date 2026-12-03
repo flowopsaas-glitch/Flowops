@@ -1,0 +1,18 @@
+{
+  "_comment": [
+    "The last migration that is LIVE in production. Everything up to and including it",
+    "is applied to the rehearsal clone; everything after it is what the rehearsal",
+    "tests against a database holding real rows.",
+    "",
+    "WHY A FILE AND NOT A GIT QUERY",
+    "Deriving 'released' from git ('migrations added in this PR') breaks on a",
+    "squash-merge and is impossible on a shallow clone, so it would fail open —",
+    "rehearsing the wrong subset or silently rehearsing nothing. An explicit file",
+    "cannot be wrong by accident, only by neglect, and neglect is visible: if this",
+    "names a migration that does not exist the rehearsal run fails loudly.",
+    "",
+    "UPDATE IT when a release is confirmed live. Advancing it does not change any",
+    "migration; it changes what future rehearsals assume about the world."
+  ],
+  "lastReleasedMigration": "20261123090000_afcfta_compliance_outage_resilience"
+}

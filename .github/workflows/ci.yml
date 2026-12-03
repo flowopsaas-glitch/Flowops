@@ -16,9 +16,41 @@ on:
   pull_request:
   workflow_dispatch:
 
+# CONCURRENCY — keyed by ref AND event, with the two triggers treated differently.
+#
+# This was `group: ci-${{ github.ref }}` with `cancel-in-progress: true`. Because
+# a `push` to main and a `workflow_dispatch` on main share one `github.ref`
+# (`refs/heads/main`), they shared one group — so dispatching a manual run
+# CANCELLED the live push run that was already validating a merge. That happened
+# twice on this repo. The cost is not just a red X: a cancelled run reports as
+# cancelled rather than failed, the commit keeps whatever check state it had, and
+# `frontend-image` / `backend-image` silently never publish, so a release can be
+# declared green with no image behind it.
+#
+# The fix has two halves:
+#
+#   1. `github.event_name` joins the key, so the three triggers never share a
+#      group with each other. A manual rebuild can no longer kill a push run.
+#
+#   2. `cancel-in-progress` is false for `push`. Two pushes to the same ref are
+#      still distinct runs (and for pull_request, cancelling a superseded run is
+#      exactly right and cheap). But a push run PUBLISHES: `frontend-image` and
+#      `backend-image` run `push: true` on `github.event_name == 'push'`, tagging
+#      `sha-<sha>` and the branch tag. Cancelling that mid-flight can leave the
+#      branch tag pointing at a half-finished build, or consume the run that
+#      would have moved it.
+#
+# The two are set independently on purpose: this is not a cosmetic tidy, it is
+# the difference between "superseded, fine to drop" and "publishing, do not
+# interrupt". Expressing it this way also keeps the protection in the same three
+# lines a reviewer reads, rather than behind a conditional `cancel-in-progress`
+# expression that silently changes meaning when a trigger is added.
+#
+# `ci-workflow-concurrency.test.mjs` pins all of this: the event name in the key,
+# the push exemption, and the fact that every publishing job runs only on push.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 # Default permissions: read-only. Individual jobs (frontend-image) widen
 # what they need.
@@ -32,7 +64,7 @@ jobs:
     outputs:
       has_backend: ${{ steps.check.outputs.has_backend }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: check
         shell: bash
         run: |
@@ -58,7 +90,7 @@ jobs:
     name: CI Tooling Guards
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: GHCR publish preflight logic (mock registry)
         run: |
@@ -272,7 +304,7 @@ jobs:
       JWT_REFRESH_SECRET: ci-placeholder
       OWNER_SEED_PASSWORD: ci-placeholder
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Show Compose version
         run: docker compose version
@@ -397,9 +429,9 @@ jobs:
         working-directory: frontend
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -449,9 +481,9 @@ jobs:
         working-directory: driver-portal
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -525,9 +557,9 @@ jobs:
       RBAC_STRICT: "true"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -566,8 +598,51 @@ jobs:
       # Dockerfile and the migration path (no `migrate dev` fallback in CI,
       # deploy-only when migrations exist, fixture push never mistaken for
       # migration evidence). Reinstated after the #436 squash-merge dropped it.
+      #
+      # It is also the gate for row-destroying migration SQL
+      # (destructive-migration-ratchet.test.mjs). The blanket `migrations:review`
+      # report is deliberately not run in CI; the ratchet's last test says why.
       - name: Release safety regressions (no database connection)
         run: npm run release:safety:test
+
+      # ── Migration rehearsal against a POPULATED clone ────────────────────────
+      #
+      # Everything above answers "do the migrations reconstruct the schema?" on a
+      # database built from empty. This rehearsal adds representative E2E fixture
+      # rows before the pending migrations run. It is not a copy of production;
+      # it proves the actual DDL applies to seeded data, and reports unknown when
+      # a new NOT NULL, unique index, or foreign key has no applicable fixture row.
+      #
+      # `migrate-rehearsal.mjs` answers that properly — it checks duplicate keys,
+      # orphans and NULLs against the rows that exist — but it needs a disposable
+      # clone, and until now only ran by hand from the runbook. A tool that is
+      # tested and never executed is a README with an exit code, which is exactly
+      # what guard-inventory.test.mjs was written to catch.
+      #
+      # This step closes that gap on the Postgres service this job already runs:
+      # it creates `<db>_rehearsal`, applies the released history (per
+      # prisma/rehearsal-baseline.json), seeds representative application rows,
+      # inspects the pending migrations, then applies their actual SQL to that
+      # populated clone. The clone is a CI fixture, not production data; it proves
+      # the SQL applies to the seeded cases and fails closed when a constraint
+      # has no fixture coverage. The real test DB is deployed only afterwards.
+      #
+      # `continue-on-error` is deliberately NOT set. The whole point is that this
+      # can fail. If it becomes flaky the fix is to make the rehearsal
+      # deterministic, not to stop failing.
+      - name: Rehearse migrations against a populated clone
+        run: node scripts/rehearse-migrations-in-ci.mjs --report rehearsal-report.md
+        env:
+          DATABASE_URL: postgresql://flowops_test:test_password@localhost:5432/flowops_test
+
+      - name: Upload rehearsal report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: migration-rehearsal-report
+          path: backend/rehearsal-report.md
+          if-no-files-found: warn
+          retention-days: 30
 
       # Deploy-only: no `|| npx prisma migrate dev` fallback. A failed deploy is
       # a broken migration and must fail the job — `migrate dev` would generate
@@ -638,7 +713,7 @@ jobs:
 
       - name: Upload backend build log
         if: ${{ failure() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backend-build-log
           path: backend/backend-build.log
@@ -699,7 +774,7 @@ jobs:
       # is a log line, and log retention is shorter than the investigation.
       - name: Upload unit test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backend-unit-report
           path: backend/unit-report.json
@@ -799,7 +874,7 @@ jobs:
 
       - name: Upload advisory audit reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: advisory-audit-reports
           # upload-artifact resolves paths from the repo root, while the run
@@ -907,9 +982,9 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -940,7 +1015,7 @@ jobs:
           grep -c ';' ../schema-sql/schema.sql || true
 
       - name: Upload schema SQL
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: schema-sql
           path: schema-sql/schema.sql
@@ -977,9 +1052,9 @@ jobs:
     if: needs.detect.outputs.has_backend == 'true'
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -1042,7 +1117,7 @@ jobs:
         run: npx playwright test
         working-directory: frontend
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: playwright-report
@@ -1098,9 +1173,9 @@ jobs:
       E2E_PLATFORM_PASSWORD: flowops_platform_live_e2e_pw
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
           cache: npm
@@ -1234,7 +1309,7 @@ jobs:
 
       - name: Upload live E2E logs and Playwright report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fullstack-e2e-artifacts
           path: |
@@ -1266,12 +1341,11 @@ jobs:
     permissions:
       contents: read
       packages: write
-      security-events: write   # needed for SARIF upload to GitHub Security tab
     env:
       IMAGE_NAME: ghcr.io/${{ github.repository }}-frontend
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -1415,7 +1489,9 @@ jobs:
       # ── Trivy image scan ───────────────────────────────────────────────
       # Scan the freshly built image for OS + app CVEs before we push it.
       # CRITICAL findings → exit 1 (hard fail).
-      # HIGH findings → reported in SARIF only (visible in Security tab).
+      # HIGH findings → retained in the downloadable SARIF report artifact.
+      # This repository has Code Scanning disabled, so upload-sarif returns 403;
+      # the artifact is the reliable review surface until that setting is enabled.
       # The amd64 image is already loaded from the smoke-test step, so
       # Trivy scans it from the local Docker daemon — no extra pull needed.
       - name: Scan image for CVEs (Trivy)
@@ -1428,14 +1504,6 @@ jobs:
           exit-code: '0'
           vuln-type: 'os,library'
           ignore-unfixed: true
-
-      - name: Upload image SARIF to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@v3
-        if: ${{ always() && hashFiles('trivy-image-results.sarif') != '' }}
-        continue-on-error: true
-        with:
-          sarif_file: trivy-image-results.sarif
-          category: trivy-image
 
       - name: Enforce critical image vulnerabilities
         id: frontend_image_critical_gate
@@ -1450,11 +1518,9 @@ jobs:
           vuln-type: 'os,library'
           ignore-unfixed: true
 
-      # Keep the machine-readable Trivy report as a downloadable artifact and
-      # mirror each finding into the run annotations/summary. This repository
-      # does not have code scanning enabled, so the annotations make the
-      # blocking finding reviewable even when the SARIF upload has nowhere to
-      # display it.
+      # Keep critical findings in annotations/summary and retain the full
+      # CRITICAL+HIGH SARIF scan as a downloadable artifact. Code Scanning is
+      # disabled for this repository, so there is no Security-tab destination.
       - name: Publish frontend critical scan details
         if: always()
         shell: bash
@@ -1474,11 +1540,21 @@ jobs:
 
       - name: Upload frontend critical scan
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: trivy-frontend-critical
           path: trivy-frontend-critical.json
           if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload frontend SARIF report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-frontend-sarif
+          path: trivy-image-results.sarif
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Fail on critical frontend image vulnerabilities
         if: steps.frontend_image_critical_gate.outcome == 'failure'
@@ -1531,7 +1607,7 @@ jobs:
     name: Terraform fmt + validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@v3
@@ -1592,29 +1668,27 @@ jobs:
           done
           exit "$failed"
 
-
   # ──────────────────────────────────────────────────────────────────────────
   # Dependency / filesystem security scan (Trivy).
   #
   # Scans both frontend and backend package-lock.json for known CVEs.
   # Runs in parallel with the image jobs — no docker build needed.
-  # CRITICAL findings fail the job; results always upload to the GitHub
-  # Security tab so HIGH findings are visible and trackable.
+  # CRITICAL findings fail the job. The repository API reports Code Scanning
+  # disabled, so its upload-sarif action returned 403 on every run; retain the
+  # complete SARIF outputs as downloadable artifacts instead of noisy failures.
   # ──────────────────────────────────────────────────────────────────────────
   security-scan:
     name: Dependency Security Scan (Trivy)
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      security-events: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      # The report scan is non-blocking so both lockfiles are scanned and
-      # uploaded even when one contains a finding. The explicit CRITICAL-only
-      # gates below enforce the policy documented above; HIGH findings remain
-      # visible in SARIF and in the human-readable summaries.
+      # The report scans are non-blocking so both lockfiles are scanned even
+      # when one contains a finding. The explicit CRITICAL-only gates below
+      # enforce policy; HIGH findings remain in the SARIF artifact and summaries.
       - name: Scan frontend for CVEs (Trivy)
         id: frontend_dependency_report
         uses: aquasecurity/trivy-action@v0.36.0
@@ -1628,14 +1702,6 @@ jobs:
           vuln-type: 'library'
           ignore-unfixed: true
 
-      - name: Upload frontend SARIF to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@v3
-        if: ${{ always() && hashFiles('trivy-fs-frontend.sarif') != '' }}
-        continue-on-error: true
-        with:
-          sarif_file: trivy-fs-frontend.sarif
-          category: trivy-frontend
-
       - name: Scan backend for CVEs (Trivy)
         id: backend_dependency_report
         uses: aquasecurity/trivy-action@v0.36.0
@@ -1648,14 +1714,6 @@ jobs:
           exit-code: '0'
           vuln-type: 'library'
           ignore-unfixed: true
-
-      - name: Upload backend SARIF to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@v3
-        if: ${{ always() && hashFiles('trivy-fs-backend.sarif') != '' }}
-        continue-on-error: true
-        with:
-          sarif_file: trivy-fs-backend.sarif
-          category: trivy-backend-deps
 
       - name: Enforce critical frontend dependency findings
         id: frontend_dependency_gate
@@ -1718,6 +1776,16 @@ jobs:
           vuln-type: 'library'
           ignore-unfixed: true
 
+      - name: Upload dependency SARIF reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-dependency-reports
+          path: |
+            trivy-fs-frontend.sarif
+            trivy-fs-backend.sarif
+          if-no-files-found: warn
+          retention-days: 30
 
   # ────────────────────────────────────────────────────────────────────────
   # Backend container image: build, smoke-test, push to GHCR.
@@ -1731,12 +1799,11 @@ jobs:
     permissions:
       contents: read
       packages: write
-      security-events: write
     env:
       IMAGE_NAME: ghcr.io/${{ github.repository }}-backend
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -1924,14 +1991,6 @@ jobs:
           vuln-type: 'os,library'
           ignore-unfixed: true
 
-      - name: Upload backend SARIF
-        uses: github/codeql-action/upload-sarif@v3
-        if: ${{ always() && hashFiles('trivy-backend-results.sarif') != '' }}
-        continue-on-error: true
-        with:
-          sarif_file: trivy-backend-results.sarif
-          category: trivy-backend
-
       - name: Enforce critical backend image vulnerabilities
         id: backend_image_critical_gate
         continue-on-error: true
@@ -1964,11 +2023,21 @@ jobs:
 
       - name: Upload backend critical scan
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: trivy-backend-critical
           path: trivy-backend-critical.json
           if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload backend SARIF report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-backend-sarif
+          path: trivy-backend-results.sarif
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Fail on critical backend image vulnerabilities
         if: steps.backend_image_critical_gate.outcome == 'failure'
