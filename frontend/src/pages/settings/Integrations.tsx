@@ -196,9 +196,19 @@ export default function Integrations() {
   const deleteHook = async (id: string) => {
     // The server keeps the delivery history (soft delete), so say so rather than
     // implying the log is about to be wiped.
-    await api.delete(`/integrations/webhooks/${id}`);
-    void loadHooks();
-    void loadLog();
+    setHookError(null);
+    try {
+      await api.delete(`/integrations/webhooks/${id}`);
+      void loadHooks();
+      // Refresh the log too: the endpoint is gone from the list but its history
+      // is deliberately still here, and that is the thing worth showing.
+      void loadLog();
+    } catch (e: any) {
+      // Without this the click did nothing and the row stayed put with no
+      // explanation — the failure was a floating promise that rejected into
+      // nowhere.
+      setHookError(e?.message || "Could not remove this webhook.");
+    }
   };
 
   // Delivery log stats
