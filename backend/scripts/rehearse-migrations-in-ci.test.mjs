@@ -133,3 +133,30 @@ describe('seed evidence excludes Prisma bookkeeping and rejects partial failures
     assert.equal(classifySeedResult({ seedSucceeded: true, rows: null, measured: false }), 'unmeasured');
   });
 });
+
+test('the inspector is called with the URL in the environment, never on the command line, and every required flag', async () => {
+  const { inspectArgs } = await import('./rehearse-migrations-in-ci.mjs');
+  const { parseOptions } = await import('./migrate-rehearsal.mjs');
+  const url = 'postgresql://inspector:synthetic-pw@localhost:5432/flowops_clone_rehearsal';
+  const args = inspectArgs({
+    url,
+    rehearsalDatabase: 'flowops_clone_rehearsal',
+    pendingFile: '/repo/backend/prisma/migrations/20261203120000_x/migration.sql',
+    pendingSha256: 'a'.repeat(64),
+    migrationsDir: '/repo/backend/prisma/migrations',
+    reportPath: '/tmp/report.md.123.tmp',
+    revision: 'b'.repeat(40),
+  });
+
+  assert.ok(!args.includes('--url'));
+  assert.ok(!JSON.stringify(args).includes('synthetic-pw'));
+  assert.equal(args[args.indexOf('--migrations-dir') + 1], '/repo/backend/prisma/migrations');
+  assert.equal(args[args.indexOf('--expected-role') + 1], 'inspector');
+  assert.equal(args[args.indexOf('--expected-host') + 1], 'localhost');
+
+  // The real parser accepts exactly what the harness passes, given the same environment.
+  const parsed = parseOptions(args.slice(1), { REHEARSAL_DATABASE_URL: url });
+  assert.equal(parsed.mode, 'inspect');
+  assert.equal(parsed.migrationsDir, '/repo/backend/prisma/migrations');
+  assert.equal(parsed.target.database, 'flowops_clone_rehearsal');
+});

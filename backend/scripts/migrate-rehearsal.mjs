@@ -7,29 +7,30 @@
  * tool answers the questions that decision actually needs:
  *
  *   1. what does the existing database contain (tables, enums, indexes,
- *      constraints, row estimates)?
- *   2. how does it differ from the migration — missing objects, extra objects,
- *      columns whose type/nullability/default changed?
- *   3. must the migration be applied, or marked as an already-applied baseline
- *      because the database already matches it?
- *   4. are the data-preserving alterations safe — would the unique indexes,
- *      foreign keys or NOT NULL columns the migration expects be rejected by
+ *      constraints, ledger, objects the tool cannot model)?
+ *   2. how does it differ from the migration history — missing objects, extra
+ *      objects, columns, indexes, foreign keys and primary keys that changed?
+ *   3. are the data-preserving steps safe — would the unique indexes, foreign
+ *      keys, primary keys or NOT NULL columns the history expects be rejected by
  *      the rows that actually exist?
+ *   4. is the migration ledger holding evidence that must be resolved first?
  *
- * Read-only by default. `--mode apply` only ever runs on a target that passed
- * the guards below and only when the verdict says applying is the right move.
+ * INSPECT ONLY. This tool never executes migration SQL. It opens one
+ * REPEATABLE READ, READ ONLY snapshot, verifies the connected identity, reads the
+ * catalog, runs read-only checks and always rolls back. It prints no migration
+ * command: applying anything is a reviewed, separate decision.
  *
- * Usage:
- *   node scripts/migrate-rehearsal.mjs --url <clone-url> [--mode inspect|apply]
- *                                     [--migration <path>] [--schema <path>]
- *                                     [--report <file>] [--i-have-a-clone]
- *                                     [--confirm-apply]
+ * `--migration` is the pending migration under review; its SHA-256 must be passed in,
+ * so the inspected bytes are the reviewed bytes. `--migrations-dir` supplies the
+ * history: every migration up to and including the pending one, applied in order.
+ * Without it, only the single file is compared.
  *
- * Exit codes: 0 = rehearsal completed (whatever the verdict), 1 = could not run
- * (guard refused, connection failed, unreadable migration).
+ * Exit codes: 0 = inspection completed (whatever the verdict), 1 = could not run,
+ * or `--fail-on-blocking` and a blocking or unverifiable finding exists.
  */
 
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -38,10 +39,33 @@ const BACKEND_ROOT = path.resolve(HERE, '..');
 
 /** Database names this tool will ever touch. */
 const DISPOSABLE_SUFFIXES = ['_clone', '_rehearsal', '_test', '_ci', '_ephemeral', '_shadow'];
+/**
+ * `.local` is deliberately NOT here. A `.local` name is a mDNS convention, not
+ * proof that the host is this machine; it needs the same explicit clone assertion
+ * as any other remote host.
+ */
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1'];
+/** Connection-string options the tool accepts. Anything else can change the session. */
+const ALLOWED_CONNECTION_OPTIONS = ['host', 'sslmode', 'sslrootcert'];
+
+/** Prisma's own ledger is bookkeeping, not application schema. */
+export const LEDGER_TABLE = '_prisma_migrations';
+
+const SAVEPOINT = 'rehearsal_check';
+
+/** The identity the inspector must see before it reads anything. */
+export const IDENTITY_QUERY = `SELECT current_database() AS database,
+       current_user::text AS role,
+       session_user::text AS session_role,
+       current_setting('transaction_read_only') AS read_only,
+       current_setting('transaction_isolation') AS isolation,
+       current_setting('row_security') AS row_security,
+       current_setting('search_path') AS search_path,
+       current_setting('server_version') AS server_version,
+       inet_server_addr()::text AS server_address`;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Parsing the migration
+// Normalisation
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -72,12 +96,10 @@ export function normalizeType(raw) {
   return upper.toLowerCase();
 }
 
-/** Canonical form for the same type as reported by information_schema. */
 /**
  * Normalise `format_type()` output (what pg_catalog hands back) into the same
- * spellings the migration uses. `format_type` is the canonical DDL text, so
- * this needs fewer special cases than information_schema, but PostgreSQL spells
- * timestamps in full and defaults the precision to 6.
+ * spellings the migration uses. `format_type` is the canonical DDL text, so this
+ * needs fewer special cases than information_schema.
  */
 export function normalizeFormattedType(formatted) {
   // format_type() schema-qualifies a type that is not on the caller's search path.
@@ -96,46 +118,156 @@ export function normalizeFormattedType(formatted) {
   return normalizeType(raw);
 }
 
+/** Index of the parenthesis that closes the one at `start`, skipping string literals. */
+function closingIndex(value, start) {
+  let depth = 0;
+  let quoted = false;
+  for (let index = start; index < value.length; index += 1) {
+    const char = value[index];
+    if (char === "'") {
+      quoted = !quoted;
+    } else if (!quoted && char === '(') {
+      depth += 1;
+    } else if (!quoted && char === ')') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
 /**
- * Defaults are stored as expressions, so `'PENDING'` comes back as
- * `'PENDING'::"ApprovalStatus"` and `CURRENT_TIMESTAMP` may be wrapped in
- * parentheses. Normalise both sides; a difference that survives this is worth a
- * human look, but harmless spelling differences should not fake a drift.
+ * Reduce a column default to a comparable string.
+ *
+ * What is normalised: a cast after a string literal is dropped (`'PENDING'::"S"`
+ * is `'PENDING'`); redundant outer parentheses are dropped; `now()` and
+ * `CURRENT_TIMESTAMP` both become `current_timestamp`; an empty array becomes
+ * `array[]`; integral numerics lose trailing zeros.
+ *
+ * What is NOT normalised: the content of a string literal. Its case, spacing and
+ * doubled quotes are data. `'ABC'` and `'abc'` are different defaults, and a
+ * function name is compared as written.
  */
 export function normalizeDefault(raw) {
   if (raw === null || raw === undefined) return null;
   let value = String(raw).trim();
   if (value === '') return null;
-  value = value.replace(/::"?[a-zA-Z_][\w ]*"?(\(\d+(,\d+)?\))?(\[\])?/g, '');
-  while (/^\(.*\)$/.test(value) && balanced(value)) value = value.slice(1, -1).trim();
-  return value
-    .replace(/\s+/g, ' ')
-    .replace(/^now\(\)$/i, 'current_timestamp')
-    .replace(/'([^']*)'/, "'$1'")
-    .toLowerCase();
-}
-
-function balanced(value) {
-  let depth = 0;
-  for (const char of value) {
-    if (char === '(') depth += 1;
-    else if (char === ')') depth -= 1;
-    if (depth === 0 && char !== value[value.length - 1]) return false;
+  while (value.startsWith('(') && closingIndex(value, 0) === value.length - 1) {
+    value = value.slice(1, -1).trim();
   }
-  return depth === 0;
+
+  // A string literal, with an optional cast. The literal is returned verbatim.
+  const literal =
+    /^('(?:[^']|'')*')(?:\s*::\s*(?:"[^"]+"|[A-Za-z_][\w ]*?)(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\s*\[\])*)?$/.exec(
+      value,
+    );
+  if (literal) return literal[1];
+
+  // Prisma writes `ARRAY[]::TEXT[]`; PostgreSQL stores it as `ARRAY[]::text[]`.
+  if (/^ARRAY\[\]\s*::/i.test(value)) return 'array[]';
+
+  const number = /^(-?\d+(?:\.\d+)?)(?:\s*::\s*[A-Za-z_][\w ]*)?$/.exec(value);
+  if (number) {
+    return number[1].replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  }
+
+  const keyword = /^(true|false|null)(?:\s*::\s*\w+)?$/i.exec(value);
+  if (keyword) return keyword[1].toLowerCase();
+
+  if (/^(current_timestamp|now\(\))$/i.test(value)) return 'current_timestamp';
+
+  return value.replace(/\s+/g, ' ');
 }
 
 /**
- * Parse the objects a migration creates. Prisma emits predictable shapes:
- * one-line CREATE TYPE / CREATE INDEX / ALTER TABLE ... FOREIGN KEY, and
- * CREATE TABLE blocks whose columns are one per line.
+ * Whether a normalised default is one this tool can reason about: a string
+ * literal, a number, a boolean, NULL, `current_timestamp` or `array[]`. Anything
+ * else (a function call, an expression) is unsupported, and whether it backfills
+ * existing rows cannot be checked here.
  */
+export function isSupportedDefault(normalized) {
+  if (normalized === null || normalized === undefined) return true;
+  return (
+    /^'(?:[^']|'')*'$/.test(normalized) ||
+    /^-?\d+(\.\d+)?$/.test(normalized) ||
+    /^(true|false|null)$/.test(normalized) ||
+    normalized === 'current_timestamp' ||
+    normalized === 'array[]'
+  );
+}
+
 /**
- * A column definition as Prisma writes it inside a CREATE TABLE body, or the tail of
- * an `ADD COLUMN` clause: `"name" TYPE [NOT NULL] [DEFAULT ...]`.
+ * Canonical form of a foreign key's referential actions and deferral. Every
+ * clause is written out, so an omitted clause (which PostgreSQL defaults) and an
+ * explicit default compare equal, while CASCADE vs RESTRICT, DEFERRABLE, and
+ * MATCH SIMPLE/FULL never do.
+ */
+export function normalizeForeignKeyActions(raw = '') {
+  const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  const action = (event) => {
+    const match = new RegExp(
+      `ON ${event} (NO ACTION|RESTRICT|CASCADE|SET NULL|SET DEFAULT)(?: \\(([^)]*)\\))?`,
+      'i',
+    ).exec(text);
+    if (!match) return 'NO ACTION';
+    const keyword = match[1].toUpperCase();
+    if (match[2] === undefined) return keyword;
+    return `${keyword} (${match[2].split(',').map((column) => column.trim()).join(', ')})`;
+  };
+  const deferrable = !/\bNOT\s+DEFERRABLE\b/i.test(text) && /\bDEFERRABLE\b/i.test(text);
+  const initially = /INITIALLY\s+DEFERRED/i.test(text) ? 'DEFERRED' : 'IMMEDIATE';
+  const match = /\bMATCH\s+(FULL|PARTIAL|SIMPLE)\b/i.exec(text);
+  return [
+    `ON DELETE ${action('DELETE')}`,
+    `ON UPDATE ${action('UPDATE')}`,
+    deferrable ? `DEFERRABLE INITIALLY ${initially}` : 'NOT DEFERRABLE',
+    `MATCH ${match ? match[1].toUpperCase() : 'SIMPLE'}`,
+  ].join(' ');
+}
+
+/**
+ * Reduce a partial-index predicate to a comparable string.
+ *
+ * `pg_indexes` renders the stored expression, so `WHERE "status" = 'SUCCESS'`
+ * comes out as `WHERE ((status = 'SUCCESS'::text) AND ...)`. Compared as written,
+ * every partial index would look like drift.
+ *
+ * DOCUMENTED LIMIT: parentheses are dropped, so a predicate differing only in
+ * redundant brackets is treated as the same predicate. That direction is chosen
+ * on purpose (a false alarm would block a deploy), at the cost of equating
+ * `a AND (b OR c)` with `a AND b OR c`. Nothing in this schema mixes AND and OR
+ * in one predicate; revisit this if that ever changes.
+ */
+export function normalizePredicate(predicate) {
+  if (!predicate) return null;
+  return predicate
+    .trim()
+    .replace(/::\s*[\w"]+(\s*\[\])?/g, '') // explicit casts Postgres renders
+    .replace(/"([^"]+)"/g, '$1') // quoted identifiers vs unquoted
+    .replace(/[()]/g, ' ')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Parsing the migration history
+// ─────────────────────────────────────────────────────────────────────────────
+
+const splitColumns = (list) =>
+  list
+    .split(',')
+    .map((part) => part.trim().replace(/^"|"$/g, '').replace(/ (ASC|DESC)$/i, ''))
+    .filter(Boolean);
+
+const splitLabels = (list) =>
+  [...list.matchAll(/'((?:[^']|'')*)'/g)].map((match) => match[1].replace(/''/g, "'"));
+
+/**
+ * A column definition as Prisma writes it inside a CREATE TABLE body, or the tail
+ * of an `ADD COLUMN` clause: `"name" TYPE [NOT NULL] [DEFAULT ...]`.
  */
 export function parseColumnDefinition(name, rest) {
-  let remainder = rest.trim();
+  let remainder = rest.trim().replace(/,$/, '').trim();
   let columnDefault = null;
   const defaultIndex = remainder.indexOf(' DEFAULT ');
   if (defaultIndex !== -1) {
@@ -150,175 +282,379 @@ export function parseColumnDefinition(name, rest) {
   return { name, type: normalizeType(remainder), notNull, default: columnDefault };
 }
 
+/**
+ * Split a SQL script into statements. Honours single- and double-quoted text,
+ * dollar quoting and `--` comments, so a semicolon inside a literal or a DO block
+ * does not end a statement early.
+ */
+export function splitStatements(sql) {
+  const statements = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let inDollar = false;
+  for (let index = 0; index < sql.length; index += 1) {
+    const char = sql[index];
+    const next = sql[index + 1];
+    if (!inSingle && !inDouble) {
+      if (!inDollar && char === '-' && next === '-') {
+        while (index < sql.length && sql[index] !== '\n') index += 1;
+        current += '\n';
+        continue;
+      }
+      if (char === '$' && next === '$') {
+        inDollar = !inDollar;
+        current += '$$';
+        index += 1;
+        continue;
+      }
+    }
+    if (!inDollar) {
+      if (char === "'" && !inDouble) inSingle = !inSingle;
+      else if (char === '"' && !inSingle) inDouble = !inDouble;
+      else if (char === ';' && !inSingle && !inDouble) {
+        statements.push(current.trim());
+        current = '';
+        continue;
+      }
+    }
+    current += char;
+  }
+  if (current.trim()) statements.push(current.trim());
+  return statements.filter(Boolean);
+}
+
 const INDEX_STATEMENT =
-  /CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s+ON\s+"([^"]+)"\s*\(([^)]*)\)([^;]*)/gi;
+  /^CREATE\s+(UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s+ON\s+"([^"]+)"(?:\s+USING\s+(\w+))?\s*\(([^)]*)\)([\s\S]*)$/i;
+
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Parse the history into the objects it declares.
+ *
+ * Every statement is either understood, or recorded in `unsupported`. Nothing is
+ * skipped silently: a VIEW, a partial index, a policy, a function, a data-changing
+ * statement or a default the tool cannot evaluate each make the verdict unknown.
+ * `DROP INDEX` is modelled (the index leaves the history), so an index the history
+ * drops is not reported as work to do.
+ *
+ * `ALTER TABLE` against a table the history never creates is kept as an external
+ * table holding only the columns the history touches. The rest of that table is
+ * unknown from here, so it is not reported as "only in the database".
+ */
+/**
+ * `ALTER TABLE "t" ADD COLUMN a ..., ADD COLUMN b ...` is one statement with several
+ * clauses. Split it at its top-level commas (outside parentheses and quotes) and
+ * return one `ALTER TABLE "t" <clause>` statement per clause, so none is lost.
+ */
+export function splitTopLevelCommas(body) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let index = 0; index < body.length; index += 1) {
+    const ch = body[index];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      parts.push(body.slice(start, index));
+      start = index + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  return parts;
+}
+
+/** Collapse runs of whitespace outside string literals; literal text is kept byte for byte. */
+export function collapseWhitespace(text) {
+  let out = '';
+  let quote = null;
+  let pendingSpace = false;
+  for (const ch of text) {
+    if (quote) {
+      out += ch;
+      if (ch === quote) quote = null;
+    } else if (/\s/.test(ch)) {
+      pendingSpace = true;
+    } else {
+      if (pendingSpace && out !== '') out += ' ';
+      pendingSpace = false;
+      out += ch;
+      if (ch === '"' || ch === "'") quote = ch;
+    }
+  }
+  return out;
+}
+
+export function expandAlterClauses(statement) {
+  const head = /^(ALTER\s+TABLE\s+"[^"]+")\s+([\s\S]+)$/i.exec(statement.trim());
+  if (!head) return [statement];
+  const clauses = splitTopLevelCommas(head[2]).map((clause) => collapseWhitespace(clause).trim());
+  if (clauses.length === 1) return [statement];
+  return clauses.map((clause) => `${head[1]} ${clause}`);
+}
 
 export function parseMigration(sql) {
   const enums = [];
   const tables = [];
   const indexes = [];
   const foreignKeys = [];
-  // `ALTER TABLE ... ADD COLUMN` / `ALTER COLUMN ...` statements, applied after the
-  // whole file is read so ordering between files in a history cannot matter.
-  const alterations = [];
+  const unsupported = [];
 
-  const lines = sql.split('\n');
-  let block = null;
-
-  const flush = () => {
-    if (!block) return;
-    tables.push({ name: block.name, columns: block.columns, primaryKey: block.primaryKey });
-    block = null;
+  const findTable = (name) => tables.find((table) => table.name === name);
+  const ensureTable = (name) => {
+    let table = findTable(name);
+    if (!table) {
+      table = { name, columns: [], primaryKey: undefined, external: true };
+      tables.push(table);
+    }
+    return table;
   };
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('--')) continue;
+  for (const statement of splitStatements(sql).flatMap(expandAlterClauses)) {
+    const text = statement.trim();
+    let match;
 
-    if (block) {
-      if (line.startsWith(')')) {
-        flush();
-        continue;
+    if ((match = /^CREATE\s+TYPE\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s+AS\s+ENUM\s*\(([\s\S]*)\)$/i.exec(text))) {
+      const entry = { name: match[1], values: splitLabels(match[2]) };
+      const existing = enums.find((candidate) => candidate.name === entry.name);
+      if (!existing) enums.push(entry);
+      else if (!sameJson(existing, entry)) {
+        unsupported.push(`Duplicate enum "${entry.name}" is declared more than once with different values`);
       }
-      const body = line.replace(/,$/, '');
-      const primaryKey = /^CONSTRAINT\s+"[^"]+"\s+PRIMARY KEY\s+\(([^)]*)\)$/i.exec(body);
-      if (primaryKey) {
-        block.primaryKey = splitColumns(primaryKey[1]);
-        continue;
+      continue;
+    }
+
+    if ((match = /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s*\(([\s\S]*)\)$/i.exec(text))) {
+      const name = match[1];
+      const table = { name, columns: [], primaryKey: undefined };
+      // Elements are split at top-level commas, so a foreign key wrapped over two lines is one element.
+      for (const element of splitTopLevelCommas(match[2]).map((part) => collapseWhitespace(part).trim())) {
+        const line = element;
+        if (!line) continue;
+        const primaryKey = /^CONSTRAINT\s+"([^"]+)"\s+PRIMARY KEY\s+\(([^)]*)\)$/i.exec(line);
+        if (primaryKey) {
+          table.primaryKey = splitColumns(primaryKey[2]);
+          table.primaryKeyName = primaryKey[1];
+          continue;
+        }
+        const inlineForeignKey = /^CONSTRAINT\s+"([^"]+)"\s+FOREIGN\s+KEY\s*\(([^)]*)\)\s+REFERENCES\s+"([^"]+)"\s*\(([^)]*)\)([\s\S]*)$/i.exec(
+          line,
+        );
+        if (inlineForeignKey) {
+          // Same shape as the ALTER TABLE ... ADD CONSTRAINT form, so both spellings compare equal.
+          const foreignKey = {
+            name: inlineForeignKey[1],
+            table: name,
+            columns: splitColumns(inlineForeignKey[2]),
+            refTable: inlineForeignKey[3],
+            refColumns: splitColumns(inlineForeignKey[4]),
+          };
+          const actions = inlineForeignKey[5].trim();
+          if (actions) foreignKey.actions = actions;
+          const existing = foreignKeys.find((candidate) => candidate.name === foreignKey.name);
+          if (!existing) foreignKeys.push(foreignKey);
+          else if (!sameJson(existing, foreignKey)) {
+            unsupported.push(`Duplicate foreign key "${foreignKey.name}" is declared more than once with different definitions`);
+          }
+          continue;
+        }
+        const column = /^"([^"]+)"\s+(.+)$/.exec(line);
+        if (column) {
+          table.columns.push(parseColumnDefinition(column[1], column[2]));
+          continue;
+        }
+        unsupported.push(`Unsupported element in CREATE TABLE "${name}": ${line.slice(0, 100)}`);
       }
-      if (/^CONSTRAINT\s+/i.test(body)) continue;
-      const column = /^"([^"]+)"\s+(.+)$/.exec(body);
-      if (!column) continue;
-      block.columns.push(parseColumnDefinition(column[1], column[2]));
+      for (const column of table.columns) {
+        if (!isSupportedDefault(column.default)) {
+          unsupported.push(`Unsupported default for "${name}"."${column.name}": ${column.default}`);
+        }
+      }
+      const existing = findTable(name);
+      if (existing && !existing.external) {
+        if (!sameJson({ c: existing.columns, p: existing.primaryKey }, { c: table.columns, p: table.primaryKey })) {
+          unsupported.push(`Duplicate table "${name}" is declared more than once with different columns`);
+        }
+      } else {
+        if (existing) tables.splice(tables.indexOf(existing), 1);
+        tables.push(table);
+      }
       continue;
     }
 
-    // `ALTER TABLE "t" ADD COLUMN     "c" TYPE ...;` — how Prisma adds a column to a table
-    // that already exists, which is the form every delta migration uses. Without this the
-    // tool reports the added column as an object the migration does not know about, and a
-    // perfectly migrated database verdicts as drift.
-    const addColumn = /^ALTER TABLE "([^"]+)" ADD COLUMN\s+"([^"]+)"\s+(.+);$/i.exec(line);
-    if (addColumn) {
-      const definition = addColumn[3].replace(/;$/, '');
-      alterations.push({ table: addColumn[1], definition: parseColumnDefinition(addColumn[2], definition) });
+    if ((match = INDEX_STATEMENT.exec(text))) {
+      const trailing = match[6] ?? '';
+      const where = /\bWHERE\s+([\s\S]*)$/i.exec(trailing);
+      const index = {
+        name: match[2],
+        table: match[3],
+        columns: splitColumns(match[5] ?? ''),
+        unique: Boolean(match[1]),
+        predicate: where ? where[1].trim() : null,
+      };
+      if (match[4]) index.method = match[4].toLowerCase();
+      if (/\bNULLS\s+NOT\s+DISTINCT\b/i.test(trailing)) index.nullsNotDistinct = true;
+      if (index.predicate) {
+        unsupported.push(`Unsupported partial index "${index.name}" on "${index.table}": the predicate is not modelled`);
+      }
+      const existing = indexes.find((candidate) => candidate.name === index.name);
+      if (!existing) indexes.push(index);
+      else if (!sameJson(existing, index)) {
+        unsupported.push(`Duplicate index "${index.name}" is declared more than once with different definitions`);
+      }
       continue;
     }
 
-    // In-place changes to a column: `SET NOT NULL`, `DROP NOT NULL`, `SET DEFAULT ...`,
-    // `DROP DEFAULT` and `TYPE ...`.
-    const alterColumn = /^ALTER TABLE "([^"]+)" ALTER COLUMN "([^"]+)" (.+);$/i.exec(line);
-    if (alterColumn) {
-      const clause = alterColumn[3].trim();
-      alterations.push({ table: alterColumn[1], column: alterColumn[2], clause });
+    if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?"([^"]+)"\s+([\s\S]+)$/i.exec(text))) {
+      const column = parseColumnDefinition(match[2], match[3]);
+      if (column.default !== null && !isSupportedDefault(column.default)) {
+        unsupported.push(`Unsupported default for "${match[1]}"."${column.name}": ${column.default}`);
+      }
+      const table = ensureTable(match[1]);
+      const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
+      if (existing === -1) table.columns.push(column);
+      else table.columns[existing] = column;
       continue;
     }
 
-    // `IF NOT EXISTS` is accepted here, not merely tolerated.
-    //
-    // Four migrations in this repo use `CREATE TABLE IF NOT EXISTS`, and the
-    // stricter pattern silently skipped every one. The consequence was not
-    // cosmetic: those four tables were then reported as "objects only in the
-    // database", so `identical` could never be true, `decide()` could never
-    // return `already-applied`, and a correctly migrated database was always
-    // verdicted `drift`. A parser that cannot see a statement the repo actually
-    // writes reports the repo as broken.
-    const createTable = /^CREATE TABLE (?:IF NOT EXISTS )?"([^"]+)"\s*\($/.exec(line);
-    if (createTable) {
-      block = { name: createTable[1], columns: [], primaryKey: undefined };
+    if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+ALTER\s+COLUMN\s+"([^"]+)"\s+([\s\S]+)$/i.exec(text))) {
+      const table = ensureTable(match[1]);
+      let column = table.columns.find((candidate) => candidate.name === match[2]);
+      if (!column && table.external) {
+        // The column's other attributes live in the database, not in this history.
+        column = { name: match[2], type: undefined, notNull: undefined, default: undefined };
+        table.columns.push(column);
+      }
+      const clause = match[3].trim();
+      if (!column) {
+        unsupported.push(`ALTER COLUMN on unknown column "${match[1]}"."${match[2]}"`);
+      } else if (/^SET NOT NULL$/i.test(clause)) column.notNull = true;
+      else if (/^DROP NOT NULL$/i.test(clause)) column.notNull = false;
+      else if (/^DROP DEFAULT$/i.test(clause)) column.default = null;
+      else if ((match = /^SET DEFAULT ([\s\S]+)$/i.exec(clause))) {
+        column.default = normalizeDefault(match[1]);
+        if (!isSupportedDefault(column.default)) {
+          unsupported.push(`Unsupported default for "${table.name}"."${column.name}": ${column.default}`);
+        }
+      } else if ((match = /^TYPE ([\s\S]+?)(?: USING [\s\S]*)?$/i.exec(clause))) {
+        column.type = normalizeType(match[1]);
+      } else {
+        unsupported.push(`Unsupported ALTER COLUMN clause on "${table.name}"."${column.name}": ${clause.slice(0, 80)}`);
+      }
       continue;
     }
 
-    const createEnum = /^CREATE TYPE (?:IF NOT EXISTS )?"([^"]+)" AS ENUM \((.*)\);?$/i.exec(line);
-    if (createEnum) {
-      enums.push({ name: createEnum[1], values: splitLabels(createEnum[2]) });
+    if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+ADD\s+CONSTRAINT\s+"([^"]+)"\s+FOREIGN\s+KEY\s*\(([^)]*)\)\s+REFERENCES\s+"([^"]+)"\s*\(([^)]*)\)([\s\S]*)$/i.exec(text))) {
+      const foreignKey = {
+        name: match[2],
+        table: match[1],
+        columns: splitColumns(match[3]),
+        refTable: match[4],
+        refColumns: splitColumns(match[5]),
+      };
+      const actions = match[6].trim();
+      if (actions) foreignKey.actions = actions;
+      const existing = foreignKeys.find((candidate) => candidate.name === foreignKey.name);
+      if (!existing) foreignKeys.push(foreignKey);
+      else if (!sameJson(existing, foreignKey)) {
+        unsupported.push(`Duplicate foreign key "${foreignKey.name}" is declared more than once with different definitions`);
+      }
       continue;
     }
 
-    // Indexes are NOT matched here. They are extracted from the whole file
-    // after this loop — see the note above `INDEX_STATEMENT` for why a
-    // line-anchored match cannot work.
-
-    const addForeignKey =
-      /^ALTER TABLE "([^"]+)" ADD CONSTRAINT "([^"]+)" FOREIGN KEY \(([^)]*)\) REFERENCES "([^"]+)"\s*\(([^)]*)\)(.*)$/i.exec(
-        line,
-      );
-    if (addForeignKey) {
-      foreignKeys.push({
-        name: addForeignKey[2],
-        table: addForeignKey[1],
-        columns: splitColumns(addForeignKey[3]),
-        refTable: addForeignKey[4],
-        refColumns: splitColumns(addForeignKey[5]),
-      });
-    }
-  }
-  flush();
-
-  for (const alteration of alterations) {
-    const table = tables.find((candidate) => candidate.name === alteration.table);
-    if (!table) continue; // the table is not in this history; nothing to reconcile
-    if (alteration.definition) {
-      const existing = table.columns.findIndex((column) => column.name === alteration.definition.name);
-      if (existing === -1) table.columns.push(alteration.definition);
-      else table.columns[existing] = alteration.definition;
+    if ((match = /^DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?"([^"]+)"$/i.exec(text))) {
+      const position = indexes.findIndex((candidate) => pgIdentifier(candidate.name) === pgIdentifier(match[1]));
+      if (position !== -1) indexes.splice(position, 1);
       continue;
     }
-    const column = table.columns.find((candidate) => candidate.name === alteration.column);
-    if (!column) continue;
-    const clause = alteration.clause;
-    if (/^SET NOT NULL$/i.test(clause)) column.notNull = true;
-    else if (/^DROP NOT NULL$/i.test(clause)) column.notNull = false;
-    else if (/^SET DEFAULT (.+)$/i.test(clause)) {
-      column.default = normalizeDefault(/^SET DEFAULT (.+)$/i.exec(clause)[1]);
-    } else if (/^DROP DEFAULT$/i.test(clause)) column.default = null;
-    else if (/^TYPE (.+)$/i.test(clause)) {
-      column.type = normalizeType(/^TYPE (.+)$/i.exec(clause)[1].replace(/ USING .*$/i, ''));
-    }
-  }
 
-  // Indexes, read from the whole file rather than line by line. Two shapes
-  // defeated the line-anchored match this replaces, and both are the house
-  // style for every hand-written index in prisma/migrations:
-  //
-  //   CREATE UNIQUE INDEX IF NOT EXISTS "x"  - the old regex demanded a quote
-  //   immediately after `INDEX`, so `IF NOT EXISTS` made it never match.
-  //
-  //   The statement wraps onto a second line, so no single line carries the
-  //   column list, let alone a WHERE clause.
-  //
-  // An index this tool cannot see is reported as drift on the next rehearsal,
-  // and `indexesOnlyInDb` is one of the things that stops a migration counting
-  // as additive - so the failure is not cosmetic.
-  //
-  // The last group grabs everything up to the next semicolon, which is where a
-  // partial index keeps its predicate. It cannot run past the statement
-  // because `[^;]*` stops at the first `;`.
-  for (const match of sql.matchAll(INDEX_STATEMENT)) {
-    const trailing = match[5] ?? '';
-    const where = /\bWHERE\s+(.*)$/is.exec(trailing);
-    indexes.push({
-      name: match[2],
-      table: match[3],
-      columns: splitColumns(match[4] ?? ''),
-      unique: Boolean(match[1]),
-      predicate: where ? where[1] : null,
-      ...(/\bNULLS\s+NOT\s+DISTINCT\b/i.test(trailing) ? { nullsNotDistinct: true } : {}),
-    });
+    unsupported.push(`Unsupported statement: ${text.replace(/\s+/g, ' ').slice(0, 120)}`);
   }
 
-  return { enums, tables, indexes, foreignKeys };
-
+  return truncateIdentifiers({ enums, tables, indexes, foreignKeys, unsupported });
 }
 
-function splitColumns(list) {
-  return list
-    .split(',')
-    .map((part) => part.trim().replace(/^"|"$/g, '').replace(/ (ASC|DESC)$/i, ''))
-    .filter(Boolean);
+/**
+ * PostgreSQL keeps at most 63 bytes of an identifier (NAMEDATALEN - 1) and truncates
+ * the rest silently. The database therefore holds the truncated name, and so must the
+ * migration side, or a long index name reads as a rename.
+ */
+export function pgIdentifier(name) {
+  const bytes = Buffer.from(String(name), 'utf8');
+  if (bytes.length <= 63) return String(name);
+  let end = 63;
+  // Never cut inside a multi-byte character: back up over continuation bytes.
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString('utf8');
 }
 
-function splitLabels(list) {
-  return [...list.matchAll(/'((?:[^']|'')*)'/g)].map((match) => match[1].replace(/''/g, "'"));
+function truncateIdentifiers(parsed) {
+  const id = (value) => (typeof value === 'string' ? pgIdentifier(value) : value);
+  const list = (values) => (Array.isArray(values) ? values.map(id) : values);
+  for (const table of parsed.tables) {
+    table.name = id(table.name);
+    for (const column of table.columns) column.name = id(column.name);
+    if (table.primaryKey) table.primaryKey = list(table.primaryKey);
+    if (table.primaryKeyName) table.primaryKeyName = id(table.primaryKeyName);
+  }
+  for (const index of parsed.indexes) {
+    index.name = id(index.name);
+    index.table = id(index.table);
+    index.columns = list(index.columns);
+  }
+  for (const foreignKey of parsed.foreignKeys) {
+    foreignKey.name = id(foreignKey.name);
+    foreignKey.table = id(foreignKey.table);
+    foreignKey.columns = list(foreignKey.columns);
+    foreignKey.refTable = id(foreignKey.refTable);
+    foreignKey.refColumns = list(foreignKey.refColumns);
+  }
+  for (const entry of parsed.enums) entry.name = id(entry.name);
+  return parsed;
+}
+
+/** `PRIMARY KEY (a, b)` -> ['a', 'b']. */
+export function parsePrimaryKeyDef(definition) {
+  const match = /^PRIMARY KEY \(([^)]*)\)$/.exec(definition.trim());
+  return match ? splitColumns(match[1]) : undefined;
+}
+
+/** Parse a PostgreSQL index definition into the same shape as the migration's. */
+export function parseIndexDef(indexdef) {
+  // The column list stops at the FIRST closing bracket; anything after it may
+  // include NULLS NOT DISTINCT and/or a partial predicate.
+  const match =
+    /^CREATE (UNIQUE )?INDEX (\S+) ON (?:(\w+)\.)?(\S+) USING (\w+) \((.*?)\)(?:\s+(NULLS NOT DISTINCT))?(?:\s+WHERE\s+(.*))?$/.exec(
+      indexdef.trim(),
+    );
+  if (!match) return undefined;
+  return {
+    // pg_indexes.indexdef quotes both the index and the table.
+    name: match[2].replace(/"/g, ''),
+    table: match[4].replace(/"/g, ''),
+    unique: Boolean(match[1]),
+    method: match[5],
+    columns: splitColumns(match[6]),
+    ...(match[7] ? { nullsNotDistinct: true } : {}),
+    predicate: match[8] ? match[8] : null,
+  };
+}
+
+/** `FOREIGN KEY ("a") REFERENCES t("b") ON DELETE ...` into the same shape. */
+export function parseConstraintDef(definition) {
+  const match = /^FOREIGN KEY \(([^)]*)\) REFERENCES ([^()]+)\(([^)]*)\)(.*)$/.exec(definition.trim());
+  if (!match) return undefined;
+  return {
+    columns: splitColumns(match[1]),
+    refTable: match[2].trim().replace(/"/g, '').replace(/^public\./, ''),
+    refColumns: splitColumns(match[3]),
+    actions: match[4].trim(),
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -327,8 +663,8 @@ function splitLabels(list) {
 
 export const QUERIES = {
   // pg_catalog, not information_schema: information_schema only shows objects the
-  // connecting role has privileges on, which silently turns a limited role into a
-  // bogus "empty database" reading.
+  // connecting role has privileges on, which turns a limited role into a bogus
+  // "empty database" reading.
   tables: `SELECT c.relname AS table_name
              FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -376,89 +712,63 @@ export const QUERIES = {
                    JOIN pg_namespace n ON n.oid = c.relnamespace
                   WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
                   ORDER BY c.relname`,
+  views: `SELECT c.relname AS name
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'public' AND c.relkind IN ('v', 'm')
+           ORDER BY c.relname`,
+  rowSecurity: `SELECT c.relname AS name
+                  FROM pg_class c
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'public' AND c.relrowsecurity
+                 ORDER BY c.relname`,
   migrationBookkeeping: `SELECT to_regclass('public._prisma_migrations') IS NOT NULL AS present`,
-  appliedMigrations: `SELECT migration_name FROM _prisma_migrations ORDER BY started_at`,
+  appliedMigrations: `SELECT migration_name, checksum, finished_at, rolled_back_at, applied_steps_count
+                        FROM _prisma_migrations
+                       ORDER BY started_at`,
 };
 
-/** Parse a PostgreSQL index definition into the same shape as the migration's. */
 /**
- * Reduce a partial-index predicate to a comparable string.
- *
- * `pg_indexes` does not echo the DDL back verbatim: it renders the stored
- * expression, so `WHERE "status" = 'SUCCESS'` comes out as
- * `WHERE ((status = 'SUCCESS'::text) AND ("externalOrderId" IS NOT NULL))`
- * — casts added, identifiers unquoted, the whole thing re-parenthesised.
- * Compared as written, every partial index in the migration would look like
- * drift against the database that has it.
- *
- * DOCUMENTED LIMIT: parentheses are dropped and parenthesization is therefore
- * not compared. A predicate differing only in redundant brackets is treated as
- * the same predicate, which is the direction we want — a false alarm here
- * blocks a deploy — and it is bought with the theoretical risk of equating
- * `a AND (b OR c)` with `a AND b OR c`. Nothing in this schema writes a
- * predicate mixing AND with OR; if one is ever added, revisit this.
+ * Run one read-only check inside a savepoint. A failure rolls back to the
+ * savepoint, so the snapshot stays usable for the checks that follow.
  */
-export function normalizePredicate(predicate) {
-  if (!predicate) return null;
-  return predicate
-    .trim()
-    .replace(/::\s*[\w"]+(\s*\[\])?/g, '') // explicit casts Postgres renders
-    .replace(/"([^"]+)"/g, '$1') // quoted identifiers vs unquoted
-    .replace(/[()]/g, ' ')
-    .replace(/\s+/g, '')
-    .trim();
+export async function checkedQuery(client, sql) {
+  await client.query(`SAVEPOINT ${SAVEPOINT}`);
+  try {
+    const result = await client.query(sql);
+    await client.query(`RELEASE SAVEPOINT ${SAVEPOINT}`);
+    return result.rows;
+  } catch (error) {
+    await client.query(`ROLLBACK TO SAVEPOINT ${SAVEPOINT}`);
+    await client.query(`RELEASE SAVEPOINT ${SAVEPOINT}`);
+    throw error;
+  }
 }
 
-export function parseIndexDef(indexdef) {
-  // The column list stops at the FIRST closing bracket; anything after it may
-  // include PostgreSQL 15's NULLS NOT DISTINCT option and/or a partial predicate.
-  const match =
-    /^CREATE (UNIQUE )?INDEX (\S+) ON (?:(\w+)\.)?(\S+) USING (\w+) \((.*?)\)(?:\s+(NULLS NOT DISTINCT))?(?:\s+WHERE\s+(.*))?$/.exec(
-      indexdef.trim(),
-    );
-  if (!match) return undefined;
-  return {
-    // pg_indexes.indexdef quotes both the index and the table.
-    name: match[2].replace(/"/g, ''),
-    table: match[4].replace(/"/g, ''),
-    unique: Boolean(match[1]),
-    method: match[5],
-    columns: splitColumns(match[6]),
-    ...(match[7] ? { nullsNotDistinct: true } : {}),
-    predicate: match[8] ? match[8] : null,
-  };
-}
+const indexSignature = (index) =>
+  `${index.table}(${index.columns.join(',')})` +
+  `|${index.unique ? 'unique' : 'plain'}` +
+  `|${index.method ?? 'btree'}` +
+  `|${index.nullsNotDistinct ? 'nulls-not-distinct' : 'nulls-distinct'}` +
+  `|${index.predicate ? normalizePredicate(index.predicate) : '-'}`;
 
-/** Parse `FOREIGN KEY ("a") REFERENCES t("b") ON DELETE ...` into the same shape. */
-export function parseConstraintDef(definition) {
-  const match =
-    /^FOREIGN KEY \(([^)]*)\) REFERENCES ([^()]+)\(([^)]*)\)(.*)$/.exec(definition.trim());
-  if (!match) return undefined;
-  return {
-    columns: splitColumns(match[1]),
-    refTable: match[2].trim().replace(/"/g, '').replace(/^public\./, ''),
-    refColumns: splitColumns(match[3]),
-    actions: match[4].trim(),
-  };
-}
-
-/** `PRIMARY KEY (a, b)` → ['a', 'b']. */
-export function parsePrimaryKeyDef(definition) {
-  const match = /^PRIMARY KEY \(([^)]*)\)$/.exec(definition.trim());
-  return match ? splitColumns(match[1]) : undefined;
-}
-
+/** Read what the database holds. Only SELECTs; the caller owns the transaction. */
 export async function readInventory(client) {
-  const q = async (sql) => (await client.query(sql)).rows;
-  const [tables, columns, enums, indexes, constraints, estimates, bookkeeping] = await Promise.all([
-    q(QUERIES.tables),
-    q(QUERIES.columns),
-    q(QUERIES.enums),
-    q(QUERIES.indexes),
-    q(QUERIES.constraints),
-    q(QUERIES.rowEstimates),
-    q(QUERIES.migrationBookkeeping),
-  ]);
+  const rows = async (sql) => (await client.query(sql)).rows;
+  const tables = await rows(QUERIES.tables);
+  const columns = await rows(QUERIES.columns);
+  const enums = await rows(QUERIES.enums);
+  const indexRows = await rows(QUERIES.indexes);
+  const constraints = await rows(QUERIES.constraints);
+  const estimates = await rows(QUERIES.rowEstimates);
+  const views = await rows(QUERIES.views);
+  const secured = await rows(QUERIES.rowSecurity);
+  const bookkeeping = await rows(QUERIES.migrationBookkeeping);
+
+  const unsupported = [
+    ...views.map((row) => ({ kind: 'view', name: row.name })),
+    ...secured.map((row) => ({ kind: 'row-security', name: row.name })),
+  ];
 
   const estimateByName = new Map(
     estimates.map((row) => [row.name, Number(row.rows) < 0 ? null : Number(row.rows)]),
@@ -469,15 +779,47 @@ export async function readInventory(client) {
     enumMap.get(row.name).push(row.label);
   }
 
-  let applied = [];
-  let bookkeepingReadable = true;
-  if (bookkeeping[0]?.present) {
+  const indexes = [];
+  for (const row of indexRows) {
+    const parsed = parseIndexDef(row.indexdef);
+    if (!parsed) {
+      // Kept as unsupported rather than silently filtered: an index the tool
+      // cannot read is an index it cannot compare.
+      unsupported.push({ kind: 'index-definition', name: row.indexname, reason: 'could not be parsed' });
+      continue;
+    }
+    if (parsed.predicate) {
+      unsupported.push({ kind: 'index-definition', name: parsed.name, reason: 'partial index: predicate not modelled' });
+    }
+    indexes.push(parsed);
+  }
+  const bySignature = new Map();
+  for (const index of indexes) {
+    const signature = indexSignature(index);
+    if (!bySignature.has(signature)) bySignature.set(signature, []);
+    bySignature.get(signature).push(index);
+  }
+  for (const group of bySignature.values()) {
+    if (group.length > 1) {
+      unsupported.push({
+        kind: 'duplicate-index-signature',
+        name: group.map((index) => index.name).join(', '),
+        table: group[0].table,
+        columns: group[0].columns,
+      });
+    }
+  }
+
+  const present = Boolean(bookkeeping[0]?.present);
+  let records = [];
+  let readable = true;
+  if (present) {
     try {
-      applied = await q(QUERIES.appliedMigrations);
+      records = await checkedQuery(client, QUERIES.appliedMigrations);
     } catch {
-      // The role can see that the table exists but cannot read it. Say so,
-      // rather than claiming the migration was never applied.
-      bookkeepingReadable = false;
+      // The role can see that the ledger exists but cannot read it. Say so, rather
+      // than claiming the migration was never applied.
+      readable = false;
     }
   }
 
@@ -495,20 +837,28 @@ export async function readInventory(client) {
         })),
     })),
     enums: [...enumMap.entries()].map(([name, values]) => ({ name, values })),
-    indexes: indexes.map((row) => parseIndexDef(row.indexdef)).filter(Boolean),
+    indexes,
     foreignKeys: constraints
       .filter((row) => row.type === 'f')
       .map((row) => ({ name: row.name, table: row.table_name, ...parseConstraintDef(row.definition) }))
       .filter((fk) => fk.columns),
     primaryKeys: constraints
       .filter((row) => row.type === 'p')
-      .map((row) => ({ table: row.table_name, columns: parsePrimaryKeyDef(row.definition) }))
+      .map((row) => ({ name: row.name, table: row.table_name, columns: parsePrimaryKeyDef(row.definition) }))
       .filter((pk) => pk.columns),
     migrationBookkeeping: {
-      present: Boolean(bookkeeping[0]?.present),
-      readable: bookkeepingReadable,
-      applied: applied.map((row) => row.migration_name),
+      present,
+      readable,
+      records: records.map((row) => ({
+        migration_name: row.migration_name,
+        checksum: row.checksum,
+        finished_at: row.finished_at,
+        rolled_back_at: row.rolled_back_at,
+        applied_steps_count: row.applied_steps_count,
+      })),
+      applied: records.map((row) => row.migration_name),
     },
+    unsupported,
   };
 }
 
@@ -516,21 +866,65 @@ export async function readInventory(client) {
 // Comparison
 // ─────────────────────────────────────────────────────────────────────────────
 
-const key = (table, columns) => `${table}(${columns.join(',')})`;
+const ledgerSucceeded = (record) => record.finished_at != null && record.rolled_back_at == null;
 
 /**
- * Compare what the migration creates with what the database already has.
- * Everything is reported in both directions: objects only in the migration are
- * work to do, objects only in the database are schema the migration does not
- * know about (and therefore a migration-history question, not a code question).
+ * Evidence in the ledger that must be resolved before anyone trusts a verdict.
+ * Returns an array of `migration-ledger` findings; empty means the ledger holds
+ * nothing against the history.
+ *
+ * HOLD cases: unreadable, unfinished, rolled back, duplicate successes, missing
+ * metadata, and (for the migration under review) a checksum that does not match.
+ * Only the LATEST record per name is judged, so an earlier rolled-back attempt
+ * followed by a completed success is not evidence against it.
  */
-/**
- * Prisma's own ledger is bookkeeping, not application schema. It exists in any
- * database that `prisma migrate` has touched, and the migration never creates
- * it, so comparing it would make every real clone look drifted.
- */
-export const LEDGER_TABLE = '_prisma_migrations';
+export function ledgerFindings(migration, inventory) {
+  const ledger = inventory.migrationBookkeeping;
+  if (!ledger?.present) return [];
+  const finding = (target, detail) => ({ severity: 'unknown', kind: 'migration-ledger', target, detail });
+  if (ledger.readable === false) {
+    return [
+      finding(
+        LEDGER_TABLE,
+        'the migration ledger exists but this role cannot read it, so whether the migration is recorded is unknown.',
+      ),
+    ];
+  }
 
+  const thisName = path.basename(path.dirname(migration.path ?? ''));
+  const groups = new Map();
+  for (const record of ledger.records ?? []) {
+    if (!groups.has(record.migration_name)) groups.set(record.migration_name, []);
+    groups.get(record.migration_name).push(record);
+  }
+
+  const findings = [];
+  for (const [name, records] of groups) {
+    const last = records[records.length - 1];
+    const successes = records.filter(ledgerSucceeded);
+    if (successes.length > 1) {
+      findings.push(finding(name, `${successes.length} completed records exist for one migration.`));
+    }
+    if (last.finished_at == null) {
+      findings.push(finding(name, 'the latest ledger record never finished.'));
+    } else if (last.rolled_back_at != null) {
+      findings.push(finding(name, 'the latest ledger record was rolled back.'));
+    }
+    if (last.applied_steps_count === undefined || last.applied_steps_count === null) {
+      findings.push(finding(name, 'the ledger record is missing applied_steps_count.'));
+    }
+    if (name === thisName && migration.sha256 && last.checksum !== migration.sha256) {
+      findings.push(finding(name, 'the ledger checksum does not match the migration file under review.'));
+    }
+  }
+  return findings;
+}
+
+/**
+ * Compare what the history declares with what the database holds. Differences are
+ * reported both ways: objects only in the history are work to do, objects only in
+ * the database are schema the history does not declare.
+ */
 export function compareInventory(migration, inventory) {
   const isLedger = (name) => name === LEDGER_TABLE;
 
@@ -540,9 +934,7 @@ export function compareInventory(migration, inventory) {
   );
 
   const tablesOnlyInMigration = [...migrationTables.keys()].filter((name) => !dbTables.has(name));
-  const tablesOnlyInDb = [...dbTables.keys()].filter(
-    (name) => !migrationTables.has(name) && !isLedger(name),
-  );
+  const tablesOnlyInDb = [...dbTables.keys()].filter((name) => !migrationTables.has(name));
 
   const columnsOnlyInMigration = [];
   const columnsOnlyInDb = [];
@@ -560,31 +952,29 @@ export function compareInventory(migration, inventory) {
         columnsOnlyInMigration.push({ table: name, column: column.name, type: column.type });
         continue;
       }
-      if (dbColumn.type !== column.type) {
+      // An external table's undeclared attributes are unknown, not different.
+      if (column.type !== undefined && dbColumn.type !== column.type) {
         columnTypeDiffs.push({ table: name, column: column.name, db: dbColumn.type, migration: column.type });
       }
-      if (dbColumn.notNull !== column.notNull) {
+      if (column.notNull !== undefined && dbColumn.notNull !== column.notNull) {
         columnNullabilityDiffs.push({ table: name, column: column.name, db: dbColumn.notNull, migration: column.notNull });
       }
-      if ((dbColumn.default ?? null) !== (column.default ?? null)) {
-        columnDefaultDiffs.push({
-          table: name,
-          column: column.name,
-          db: dbColumn.default,
-          migration: column.default,
-        });
+      if (column.default !== undefined && (dbColumn.default ?? null) !== (column.default ?? null)) {
+        columnDefaultDiffs.push({ table: name, column: column.name, db: dbColumn.default, migration: column.default });
       }
     }
-    for (const column of dbTable.columns) {
-      if (!table.columns.some((candidate) => candidate.name === column.name)) {
-        columnsOnlyInDb.push({ table: name, column: column.name, type: column.type });
+    if (!table.external) {
+      for (const column of dbTable.columns) {
+        if (!table.columns.some((candidate) => candidate.name === column.name)) {
+          columnsOnlyInDb.push({ table: name, column: column.name, type: column.type });
+        }
       }
     }
   }
 
-  const enumNames = (list) => new Map(list.map((entry) => [entry.name, entry]));
-  const migrationEnums = enumNames(migration.enums);
-  const dbEnums = enumNames(inventory.enums);
+  const enumsByName = (list) => new Map(list.map((entry) => [entry.name, entry]));
+  const migrationEnums = enumsByName(migration.enums);
+  const dbEnums = enumsByName(inventory.enums);
   const enumsOnlyInMigration = [...migrationEnums.keys()].filter((name) => !dbEnums.has(name));
   const enumsOnlyInDb = [...dbEnums.keys()].filter((name) => !migrationEnums.has(name));
   const enumValueDiffs = [];
@@ -593,54 +983,66 @@ export function compareInventory(migration, inventory) {
     if (!dbEntry) continue;
     const onlyInDb = dbEntry.values.filter((value) => !entry.values.includes(value));
     const onlyInMigration = entry.values.filter((value) => !dbEntry.values.includes(value));
-    if (onlyInDb.length || onlyInMigration.length) {
-      enumValueDiffs.push({ name, onlyInDb, onlyInMigration });
+    // Enum order is part of the type: ORDER BY and comparisons depend on it.
+    const orderDiffers =
+      onlyInDb.length === 0 &&
+      onlyInMigration.length === 0 &&
+      entry.values.join('\u0000') !== dbEntry.values.join('\u0000');
+    if (onlyInDb.length || onlyInMigration.length || orderDiffers) {
+      enumValueDiffs.push({ name, onlyInDb, onlyInMigration, orderDiffers });
     }
   }
 
-  // The predicate is part of an index's identity, not a detail of it. Two
-  // partial indexes over the same columns with different predicates are
-  // different constraints, and a total index over those columns is different
-  // again — keyed on columns alone, all three collapse into one entry and a
-  // real difference disappears into the match.
-  const indexKey = (index) =>
-    `${index.table}(${index.columns.join(',')})${index.unique ? ' unique' : ''}` +
-    `${index.nullsNotDistinct ? ' nulls not distinct' : ''}` +
-    `${index.predicate ? ` where ${normalizePredicate(index.predicate)}` : ''}`;
-  const migrationIndexes = new Map(migration.indexes.map((index) => [indexKey(index), index]));
+  // The access method, uniqueness, NULL semantics and predicate are part of an
+  // index's identity. The name is compared separately, so a rename is reported as
+  // a rename rather than as two unrelated indexes.
+  const migrationIndexes = new Map(migration.indexes.map((index) => [indexSignature(index), index]));
   const dbIndexes = new Map(
-    inventory.indexes.filter((index) => !isLedger(index.table)).map((index) => [indexKey(index), index]),
+    inventory.indexes.filter((index) => !isLedger(index.table)).map((index) => [indexSignature(index), index]),
   );
   const indexesOnlyInMigration = [...migrationIndexes.entries()]
-    .filter(([k]) => !dbIndexes.has(k))
+    .filter(([signature]) => !dbIndexes.has(signature))
     .map(([, index]) => index);
   const indexesOnlyInDb = [...dbIndexes.entries()]
-    .filter(([k]) => !migrationIndexes.has(k))
+    .filter(([signature]) => !migrationIndexes.has(signature))
     .map(([, index]) => index);
   const indexNameDiffs = [...migrationIndexes.entries()]
-    .filter(([k, index]) => dbIndexes.has(k) && dbIndexes.get(k).name !== index.name)
-    .map(([k, index]) => ({ table: index.table, columns: index.columns, migration: index.name, db: dbIndexes.get(k).name }));
+    .filter(([signature, index]) => dbIndexes.has(signature) && dbIndexes.get(signature).name !== index.name)
+    .map(([signature, index]) => ({
+      table: index.table,
+      columns: index.columns,
+      migration: index.name,
+      db: dbIndexes.get(signature).name,
+    }));
 
-  const fkKey = (fk) => `${fk.table}(${fk.columns.join(',')})->${fk.refTable}(${fk.refColumns.join(',')})`;
+  // Foreign keys: name, columns, target and referential actions are all identity.
+  const fkKey = (fk) =>
+    `${fk.name}|${fk.table}(${fk.columns.join(',')})->${fk.refTable}(${fk.refColumns.join(',')})` +
+    `|${normalizeForeignKeyActions(fk.actions)}`;
   const migrationFks = new Map(migration.foreignKeys.map((fk) => [fkKey(fk), fk]));
   const dbFks = new Map(
-    inventory.foreignKeys.filter((fk) => !isLedger(fk.table) && !isLedger(fk.refTable)).map((fk) => [fkKey(fk), fk]),
+    inventory.foreignKeys
+      .filter((fk) => !isLedger(fk.table) && !isLedger(fk.refTable))
+      .map((fk) => [fkKey(fk), fk]),
   );
   const foreignKeysOnlyInMigration = [...migrationFks.entries()]
-    .filter(([k]) => !dbFks.has(k))
+    .filter(([key]) => !dbFks.has(key))
     .map(([, fk]) => fk);
-  const foreignKeysOnlyInDb = [...dbFks.entries()]
-    .filter(([k]) => !migrationFks.has(k))
-    .map(([, fk]) => fk);
+  const foreignKeysOnlyInDb = [...dbFks.entries()].filter(([key]) => !migrationFks.has(key)).map(([, fk]) => fk);
 
-  const migrationPkKeys = new Set(
-    migration.tables.filter((table) => table.primaryKey).map((table) => key(table.name, table.primaryKey)),
-  );
-  const dbPkKeys = new Set(
-    inventory.primaryKeys.filter((pk) => !isLedger(pk.table)).map((pk) => key(pk.table, pk.columns)),
-  );
-  const primaryKeysOnlyInMigration = [...migrationPkKeys].filter((k) => !dbPkKeys.has(k));
-  const primaryKeysOnlyInDb = [...dbPkKeys].filter((k) => !migrationPkKeys.has(k));
+  const pkKey = (pk) => `${pk.name ?? ''}|${pk.table}(${pk.columns.join(',')})`;
+  const migrationPks = migration.tables
+    .filter((table) => table.primaryKey)
+    .map((table) => ({ name: table.primaryKeyName ?? '', table: table.name, columns: table.primaryKey }));
+  const dbPks = inventory.primaryKeys
+    .filter((pk) => !isLedger(pk.table))
+    .filter((pk) => !migrationTables.get(pk.table)?.external);
+  const migrationPkKeys = new Map(migrationPks.map((pk) => [pkKey(pk), pk]));
+  const dbPkKeys = new Map(dbPks.map((pk) => [pkKey(pk), pk]));
+  const primaryKeysOnlyInMigration = [...migrationPkKeys.entries()]
+    .filter(([key]) => !dbPkKeys.has(key))
+    .map(([, pk]) => pk);
+  const primaryKeysOnlyInDb = [...dbPkKeys.entries()].filter(([key]) => !migrationPkKeys.has(key)).map(([, pk]) => pk);
 
   const identical =
     tablesOnlyInMigration.length === 0 &&
@@ -655,6 +1057,7 @@ export function compareInventory(migration, inventory) {
     enumValueDiffs.length === 0 &&
     indexesOnlyInMigration.length === 0 &&
     indexesOnlyInDb.length === 0 &&
+    indexNameDiffs.length === 0 &&
     foreignKeysOnlyInMigration.length === 0 &&
     foreignKeysOnlyInDb.length === 0 &&
     primaryKeysOnlyInMigration.length === 0 &&
@@ -682,72 +1085,97 @@ export function compareInventory(migration, inventory) {
   };
 }
 
-/** Turn a comparison into the decision the merge gate asks for. */
+/** Objects the tool could not model, from both the history and the database. */
+export function unsupportedItems(migration, inventory) {
+  const fromMigration = (migration.unsupported ?? []).map((text) => ({ source: 'migration', text }));
+  const fromDatabase = (inventory.unsupported ?? []).map((item) => ({
+    source: 'database',
+    text: `${item.kind}: ${item.name}${item.reason ? ` (${item.reason})` : ''}`,
+  }));
+  return [...fromMigration, ...fromDatabase];
+}
+
+/**
+ * The inspection's verdict. Unsupported objects and ledger evidence are checked
+ * first, so nothing can read as `clean` or `already-applied` while either is open.
+ *
+ * `commands` is always empty. This tool prints no migration command: whichever
+ * action follows is a reviewed decision, not something the report recommends.
+ */
 export function decide(migration, inventory, comparison) {
   const hasObjects = inventory.tables.length > 0 || inventory.enums.length > 0;
-  const appliedName = `${path.basename(path.dirname(migration.path))}`;
+  const names = migration.appliedNames ?? [path.basename(path.dirname(migration.path ?? ''))];
+  const unsupported = unsupportedItems(migration, inventory);
+  const ledger = ledgerFindings(migration, inventory);
+
+  if (unsupported.length > 0) {
+    return {
+      verdict: 'unknown',
+      summary:
+        `${unsupported.length} object(s) or statement(s) could not be modelled, so this inspection cannot ` +
+        'verify the database against the history. They are listed under "Unsupported". Until they are ' +
+        'reviewed, no verdict of clean, already-applied or baseline is possible.',
+      commands: [],
+    };
+  }
+
+  if (ledger.length > 0) {
+    return {
+      verdict: 'unknown',
+      summary:
+        `The migration ledger holds ${ledger.length} item(s) that must be resolved before this ` +
+        'inspection can be trusted (see the migration-ledger findings).',
+      commands: [],
+    };
+  }
 
   if (!hasObjects) {
     return {
       verdict: 'clean',
-      summary: 'The target is empty: apply the migration normally.',
-      commands: [`npx prisma migrate deploy`],
+      summary: 'The target is empty: the history creates everything from scratch.',
+      commands: [],
     };
   }
 
-  // The history may hold several migrations (the whole set is what has to match the
-  // datamodel), so a set is recorded only when every one of its names is in the ledger.
-  // `appliedNames` is absent when decide() is called with a single-migration object.
-  const appliedNames = migration.appliedNames ?? [appliedName];
-  const recorded = appliedNames.every((name) => inventory.migrationBookkeeping.applied.includes(name));
-  const isSet = appliedNames.length > 1;
+  const successNames = new Set(
+    (inventory.migrationBookkeeping.records ?? []).filter(ledgerSucceeded).map((record) => record.migration_name),
+  );
+  for (const name of inventory.migrationBookkeeping.applied ?? []) successNames.add(name);
+  const recorded = names.every((name) => successNames.has(name));
+  const isSet = names.length > 1;
 
   if (comparison.identical && recorded) {
     return {
       verdict: 'already-applied',
       summary: isSet
-        ? `_prisma_migrations already records all ${appliedNames.length} migrations, and the ` +
-          'database matches them.'
-        : `_prisma_migrations already records ${appliedName}, and the database matches it.`,
-      commands: [`npx prisma migrate status`],
+        ? `The ledger already records all ${names.length} migrations, and the database matches them.`
+        : `The ledger already records ${names[0]}, and the database matches it.`,
+      commands: [],
     };
   }
 
   const ledgerUnknown =
     inventory.migrationBookkeeping.present && inventory.migrationBookkeeping.readable === false
-      ? ' Note: `_prisma_migrations` exists but this role cannot read it, so whether the ' +
-        'migration is already recorded is unknown — check that before resolving.'
+      ? ' Note: the migration ledger exists but this role cannot read it, so whether the migration is ' +
+        'recorded is unknown.'
       : '';
 
   if (comparison.identical) {
     return {
       verdict: 'baseline',
       summary:
-        `The database already matches ${isSet ? 'the whole history' : 'the migration'} exactly ` +
-        '(typical of an environment that was maintained with `prisma db push`). Applying the SQL ' +
-        'would fail on existing objects; record the migration(s) as applied instead, then deploy ' +
-        'onward.' +
-        // A rehearsal clone can reach `identical` for a completely different and
-        // innocent reason: it was brought to the released state and the migrations
-        // under review changed nothing structural (an index swap, a data-only
-        // migration). `migrate resolve --applied` would then be actively wrong —
-        // it would mark unreleased migrations as released. Name that possibility
-        // rather than letting the operator follow the commands into a bad state.
-        ' NOTE: if you are rehearsing against a clone, `identical` can also mean the ' +
-        'migrations under review change nothing structural. Do NOT run `migrate resolve ' +
-        '--applied` in that case — it records unreleased migrations as released. Confirm ' +
-        'why the histories match before acting on these commands.' +
+        `The database already matches the ${isSet ? 'whole history' : 'migration'} exactly (typical of an ` +
+        'environment maintained with `prisma db push`). Running the SQL would fail on existing objects, so ' +
+        'the migration would have to be recorded as applied instead. NOTE: on a rehearsal clone, identical ' +
+        'can also mean the migrations under review change nothing structural. Confirm why the histories ' +
+        'match before acting.' +
         ledgerUnknown,
-      commands: [
-        ...appliedNames.map((name) => `npx prisma migrate resolve --applied ${name}`),
-        `npx prisma migrate deploy`,
-      ],
+      commands: [],
     };
   }
 
-  // "Additive" means: the database is behind, but holds nothing the migration
-  // does not know about, and nothing differs in place. Anything that the
-  // migration would have to undo or rewrite needs a human decision.
+  // "Additive" means: the database is behind, but holds nothing the history does
+  // not know about, and nothing differs in place.
   const additive =
     comparison.tablesOnlyInDb.length === 0 &&
     comparison.columnsOnlyInDb.length === 0 &&
@@ -765,255 +1193,270 @@ export function decide(migration, inventory, comparison) {
     verdict: 'drift',
     additive,
     summary: recorded
-      ? `_prisma_migrations records ${isSet ? `all ${appliedNames.length} migrations` : appliedName}, ` +
-        'but the database does not match them: the ' +
-        'ledger and the schema disagree. Investigate before resolving anything — a migration ' +
-        'must never be marked applied on a database it did not build.'
+      ? `The ledger records ${isSet ? `all ${names.length} migrations` : names[0]}, but the database does ` +
+        'not match them: the ledger and the schema disagree. Investigate before resolving anything; a ' +
+        'migration must never be marked applied on a database it did not build.'
       : additive
-        ? 'The database is behind the history but has no objects the history does not know ' +
-          'about. This is the additive case: baseline-resolve the migration(s) the database ' +
-          'already matches, then let `prisma migrate deploy` add the missing objects.'
-        : 'The database and the migration disagree in both directions (or in type/nullability): ' +
-          'this needs a reviewed delta plan before anything is applied.' +
+        ? 'The database is behind the history but holds no objects the history does not know about. ' +
+          'This is the additive case: the missing objects are listed under "work to do".'
+        : 'The database and the history disagree in both directions, or in type, nullability or default. ' +
+          'This needs a reviewed plan before anything is applied.' +
           ledgerUnknown,
-    commands: isSet
-      ? [
-          `npx prisma migrate resolve --applied ${appliedNames[0]}`,
-          `npx prisma migrate deploy`,
-        ]
-      : [
-          `npx prisma migrate resolve --applied ${appliedName}`,
-          `npx prisma migrate diff --from-migrations ./prisma/migrations --to-schema-datamodel ./prisma/schema.prisma --script > delta.sql`,
-          `# review delta.sql, commit it as a new migration, then: npx prisma migrate deploy`,
-        ],
+    commands: [],
   };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Data-level safety checks
+// Data-level checks
 // ─────────────────────────────────────────────────────────────────────────────
 
+const quoteIdent = (identifier) => `"${String(identifier).replace(/"/g, '""')}"`;
+const qualified = (table) => `"public".${quoteIdent(table)}`;
+
+const FIXTURE_GAP =
+  'the rehearsal fixture has no applicable row for this constraint, so the check would be vacuous. ' +
+  'Seed a representative row before treating this migration as verified.';
+
+function failureDetail(error) {
+  if (error?.code === '42501') {
+    return 'permission denied: this role cannot read the rows this check needs. No database values are included.';
+  }
+  // A driver message can quote row values. Only the SQLSTATE class is kept.
+  return `the check could not complete (${error?.code ?? 'error'}); the message is withheld because it can contain database values.`;
+}
+
 /**
- * Can the indexes, foreign keys and NOT NULL columns the migration expects be
- * added to the rows that exist? Each check returns a finding only when there is
- * something to fix, so "no findings" means "safe to add".
+ * Can the constraints the history adds be added to the rows that exist?
+ *
+ * Every check runs inside a savepoint and records exactly one outcome: a blocking
+ * finding, an unknown finding (the check could not run or had nothing to test),
+ * or nothing (verified safe). A check that fails never counts as passed.
+ *
+ * `checks`, if supplied, receives one entry per check started, so a caller can
+ * prove that every check ran.
  */
-export async function safetyChecks(client, migration, comparison, inventory) {
-  const findings = [];
-  const quote = (identifier) => `"${String(identifier).replace(/"/g, '""')}"`;
+export async function safetyChecks(client, migration, rawComparison, inventory, checks = []) {
+  // A caller may supply a partial comparison; an absent list means "nothing of that kind".
+  const comparison = {
+    indexesOnlyInMigration: [],
+    foreignKeysOnlyInMigration: [],
+    columnsOnlyInMigration: [],
+    primaryKeysOnlyInMigration: [],
+    columnNullabilityDiffs: [],
+    ...rawComparison,
+  };
+  const findings = [...ledgerFindings(migration, inventory)];
+  const dbTables = new Set(inventory.tables.map((table) => table.name));
+
   const count = async (sql) => {
-    const value = (await client.query(sql)).rows[0]?.count;
+    const rows = await checkedQuery(client, sql);
+    const value = rows[0]?.count;
     if (value === undefined || value === null) throw new Error('count query returned no value');
     return BigInt(value);
   };
-
-  // A constraint can only be endangered by data that exists. If the target
-  // does not hold the table yet, the migration creates it (empty) and there is
-  // nothing to check — otherwise every CREATE TABLE in the migration would
-  // produce a wall of "relation does not exist".
-  const dbTables = new Set(inventory.tables.map((table) => table.name));
-  const uncheckable = [];
-  const unknown = (finding) => {
-    if (uncheckable.length < 15) uncheckable.push(finding);
+  const fixtureGap = (kind, target) =>
+    findings.push({ severity: 'unknown', kind, target, detail: FIXTURE_GAP });
+  const run = async (kind, target, body) => {
+    checks.push({ kind, target });
+    try {
+      await body();
+    } catch (error) {
+      findings.push({ severity: 'unknown', kind, target, detail: failureDetail(error) });
+    }
   };
-  const emptyFixture = (kind, target) =>
-    unknown({
-      severity: 'unknown',
-      kind,
-      target,
-      detail:
-        'the rehearsal fixture has no applicable row for this constraint; the check would be vacuous. ' +
-        'Seed a representative row before treating this migration as verified.',
-    });
 
-  // Unique indexes the migration expects that the database does not have yet.
+  // 1. Unique indexes the history expects, against the rows that exist.
   for (const index of comparison.indexesOnlyInMigration) {
     if (!index.unique || !dbTables.has(index.table)) continue;
-    const columns = index.columns.map(quote).join(', ');
-    // PostgreSQL's ordinary UNIQUE semantics allow multiple NULLs. A partial
-    // unique index constrains only rows satisfying its predicate. The previous
-    // check ignored both facts, so it could report duplicates the real index
-    // would accept. Include precisely the rows PostgreSQL will index.
-    const predicates = [];
-    if (index.predicate) predicates.push(`(${index.predicate})`);
-    if (!index.nullsNotDistinct) {
-      predicates.push(...index.columns.map((column) => `${quote(column)} IS NOT NULL`));
-    }
-    const where = predicates.length ? ` WHERE ${predicates.join(' AND ')}` : '';
-    const target = `${index.table}(${index.columns.join(',')})`;
-    try {
-      const applicable = await count(
-        `SELECT COUNT(*)::text AS count FROM public.${quote(index.table)}${where}`,
-      );
-      if (applicable === 0n) {
-        emptyFixture('unique-index', target);
-        continue;
+    const target = `${index.table}(${index.columns.join(', ')})`;
+    await run('unique-index', target, async () => {
+      // PostgreSQL's UNIQUE allows many NULLs, and a partial unique index only
+      // constrains rows matching its predicate. Count exactly the rows it indexes.
+      const predicates = [];
+      if (index.predicate) predicates.push(`(${index.predicate})`);
+      if (!index.nullsNotDistinct) {
+        predicates.push(...index.columns.map((column) => `${quoteIdent(column)} IS NOT NULL`));
       }
-      const duplicates = await count(`SELECT COALESCE(SUM(duplicates), 0)::text AS count FROM (
-                   SELECT COUNT(*) AS duplicates FROM public.${quote(index.table)}${where}
-                   GROUP BY ${columns} HAVING COUNT(*) > 1
-                 ) grouped`);
+      const where = predicates.length ? ` WHERE ${predicates.join(' AND ')}` : '';
+      const columns = index.columns.map(quoteIdent).join(', ');
+      const duplicateSql =
+        `SELECT COALESCE(SUM(duplicates), 0)::text AS count FROM (` +
+        `SELECT COUNT(*) AS duplicates FROM ${qualified(index.table)}${where} ` +
+        `GROUP BY ${columns} HAVING COUNT(*) > 1) grouped`;
+      const duplicates = await count(duplicateSql);
       if (duplicates > 0n) {
         findings.push({
           severity: 'blocking',
           kind: 'unique-index',
           target,
-          detail: `${duplicates} row(s) share a key with another row — CREATE UNIQUE INDEX "${index.name}" would fail. Resolve the duplicates first.`,
-          sql: `SELECT COUNT(*) FROM public.${quote(index.table)}${where} GROUP BY ${columns} HAVING COUNT(*) > 1`,
+          detail: `${duplicates} row(s) share a key with another row, so CREATE UNIQUE INDEX "${index.name}" would fail. Resolve the duplicates first.`,
+          sql: duplicateSql,
         });
+        return;
       }
-    } catch (error) {
-      unknown({
-        severity: 'unknown',
-        kind: 'unique-index',
-        target,
-        detail: `could not check duplicate keys: ${error.message}`,
-      });
-    }
+      const applicable = await count(`SELECT COUNT(*)::text AS count FROM ${qualified(index.table)}${where}`);
+      if (applicable === 0n) fixtureGap('unique-index', target);
+    });
   }
 
-  // Foreign keys the migration expects that are not enforced yet. PostgreSQL's
-  // default MATCH SIMPLE skips any composite key containing NULL, so count and
-  // check only tuples with every child column present.
+  // 2. Foreign keys the history expects. MATCH SIMPLE (the default) skips any key
+  //    with a NULL column, so only tuples with every child column present count.
   for (const fk of comparison.foreignKeysOnlyInMigration) {
     if (!dbTables.has(fk.table)) continue;
-    const childTable = quote(fk.table);
-    const refTable = quote(fk.refTable);
-    const childColumns = fk.columns.map((column) => `child.${quote(column)}`);
-    const matchable = childColumns.map((column) => `${column} IS NOT NULL`).join(' AND ');
-    const target = `${fk.table}(${fk.columns.join(',')}) → ${fk.refTable}`;
-    let present;
-    try {
-      present = await count(
-        `SELECT COUNT(*)::text AS count FROM public.${childTable} child WHERE ${matchable}`,
-      );
-    } catch (error) {
-      unknown({
-        severity: 'unknown',
-        kind: 'foreign-key',
-        target,
-        detail: `could not count non-NULL foreign-key fixture rows: ${error.message}`,
-      });
-      continue;
-    }
-    if (present === 0n) {
-      emptyFixture('foreign-key', target);
-      continue;
-    }
+    const target = `${fk.table}(${fk.columns.join(', ')}) → ${fk.refTable}`;
+    await run('foreign-key', target, async () => {
+      const child = `${qualified(fk.table)} child`;
+      const matchable = fk.columns.map((column) => `child.${quoteIdent(column)} IS NOT NULL`).join(' AND ');
+      const complete = `SELECT COUNT(*)::text AS count FROM ${child} WHERE ${matchable}`;
 
-    if (!dbTables.has(fk.refTable)) {
-      // The parent is created empty by the migration, so every existing row
-      // with a complete key is guaranteed to be an orphan.
-      findings.push({
-        severity: 'blocking',
-        kind: 'foreign-key',
-        target,
-        detail:
-          `${present} row(s) carry a complete key in ${fk.columns.map(quote).join(', ')} but ` +
-          `\`${fk.refTable}\` does not exist yet. The migration creates it empty, so adding "${fk.name}" would fail.`,
-        sql: `SELECT COUNT(*) FROM public.${childTable} child WHERE ${matchable}`,
-      });
-      continue;
-    }
+      if (!dbTables.has(fk.refTable)) {
+        // The parent is created empty by the history, so every complete key is an orphan.
+        const present = await count(complete);
+        if (present > 0n) {
+          findings.push({
+            severity: 'blocking',
+            kind: 'foreign-key',
+            target,
+            detail: `${present} row(s) carry a complete key, but \`${fk.refTable}\` does not exist yet. The history creates it empty, so adding "${fk.name}" would fail.`,
+            sql: complete,
+          });
+        } else if (present === 0n) fixtureGap('foreign-key', target);
+        return;
+      }
 
-    const pairs = fk.columns
-      .map((column, position) => `child.${quote(column)} = parent.${quote(fk.refColumns[position])}`)
-      .join(' AND ');
-    const sql = `SELECT COUNT(*)::text AS count FROM public.${childTable} child
-                 LEFT JOIN public.${refTable} parent ON ${pairs}
-                 WHERE ${matchable} AND parent.${quote(fk.refColumns[0])} IS NULL`;
-    try {
-      const orphans = await count(sql);
+      const pairs = fk.columns
+        .map((column, position) => `child.${quoteIdent(column)} = parent.${quoteIdent(fk.refColumns[position])}`)
+        .join(' AND ');
+      const orphanSql =
+        `SELECT COUNT(*)::text AS count FROM ${child} WHERE ${matchable} AND NOT EXISTS ` +
+        `(SELECT 1 FROM ${qualified(fk.refTable)} parent WHERE ${pairs})`;
+      const orphans = await count(orphanSql);
       if (orphans > 0n) {
         findings.push({
           severity: 'blocking',
           kind: 'foreign-key',
           target,
-          detail: `${orphans} row(s) reference a parent that does not exist — adding "${fk.name}" would fail.`,
+          detail: `${orphans} row(s) reference a parent that does not exist, so adding "${fk.name}" would fail.`,
+          sql: orphanSql,
+        });
+        return;
+      }
+      if ((await count(complete)) === 0n) fixtureGap('foreign-key', target);
+    });
+  }
+
+  // 3. NOT NULL columns the history adds to a table that already holds rows.
+  for (const added of comparison.columnsOnlyInMigration) {
+    const declared = migration.tables
+      .find((table) => table.name === added.table)
+      ?.columns.find((column) => column.name === added.column);
+    if (!declared?.notNull || !dbTables.has(added.table)) continue;
+    const column = { table: added.table, column: added.column, default: declared.default ?? null };
+    const target = `${column.table}."${column.column}"`;
+    const hasDefault = column.default !== null;
+    if (hasDefault && !isSupportedDefault(column.default)) {
+      findings.push({
+        severity: 'unknown',
+        kind: 'new-required-column-default',
+        target,
+        detail: `the new NOT NULL column has the default ${column.default}, which this tool cannot evaluate, so whether existing rows can be backfilled is unknown.`,
+      });
+      continue;
+    }
+    if (hasDefault) continue;
+    await run('new-required-column', target, async () => {
+      const sql = `SELECT COUNT(*)::text AS count FROM ${qualified(column.table)}`;
+      const rows = await count(sql);
+      if (rows > 0n) {
+        findings.push({
+          severity: 'blocking',
+          kind: 'new-required-column',
+          target,
+          detail: `${rows} row(s) exist and the new NOT NULL column has no default, so adding it would fail.`,
           sql,
         });
       }
-    } catch (error) {
-      unknown({
-        severity: 'unknown',
-        kind: 'foreign-key',
-        target,
-        detail: `could not check orphan rows: ${error.message}`,
-      });
-    }
+    });
   }
 
-  // Columns the migration wants NOT NULL that are currently nullable.
+  // 4. Primary keys the history adds: duplicates and NULLs against existing rows.
+  for (const pk of comparison.primaryKeysOnlyInMigration) {
+    if (!dbTables.has(pk.table)) continue;
+    const target = `${pk.table}(${pk.columns.join(', ')})`;
+    const columns = pk.columns.map(quoteIdent).join(', ');
+    await run('primary-key-duplicates', target, async () => {
+      const sql =
+        `SELECT COALESCE(SUM(duplicates), 0)::text AS count FROM (` +
+        `SELECT COUNT(*) AS duplicates FROM ${qualified(pk.table)} GROUP BY ${columns} HAVING COUNT(*) > 1) grouped`;
+      const duplicates = await count(sql);
+      if (duplicates > 0n) {
+        findings.push({
+          severity: 'blocking',
+          kind: 'primary-key-duplicates',
+          target,
+          detail: `${duplicates} row(s) share a primary key, so adding "${pk.name}" would fail.`,
+          sql,
+        });
+      }
+    });
+    await run('primary-key-nulls', target, async () => {
+      const sql = `SELECT COUNT(*)::text AS count FROM ${qualified(pk.table)} WHERE ${pk.columns
+        .map((column) => `${quoteIdent(column)} IS NULL`)
+        .join(' OR ')}`;
+      const nulls = await count(sql);
+      if (nulls > 0n) {
+        findings.push({
+          severity: 'blocking',
+          kind: 'primary-key-nulls',
+          target,
+          detail: `${nulls} row(s) have a NULL in the primary key, so adding "${pk.name}" would fail.`,
+          sql,
+        });
+      }
+    });
+  }
+
+  // 5. Existing nullable columns the history makes NOT NULL.
   for (const diff of comparison.columnNullabilityDiffs) {
     if (diff.migration !== true || !dbTables.has(diff.table)) continue;
-    const table = quote(diff.table);
-    const column = quote(diff.column);
     const target = `${diff.table}."${diff.column}"`;
-    try {
-      const result = (await client.query(
-        `SELECT COUNT(*)::text AS total,
-                COUNT(*) FILTER (WHERE ${column} IS NULL)::text AS nulls
-           FROM public.${table}`,
-      )).rows[0];
-      if (!result?.total || result.nulls === undefined) {
-        throw new Error('count query returned no value');
-      }
-      const total = BigInt(result.total);
-      const nulls = BigInt(result.nulls);
+    await run('not-null', target, async () => {
+      const total = await count(`SELECT COUNT(*)::text AS count FROM ${qualified(diff.table)}`);
       if (total === 0n) {
-        emptyFixture('not-null', target);
-      } else if (nulls > 0n) {
+        fixtureGap('not-null', target);
+        return;
+      }
+      const sql = `SELECT COUNT(*)::text AS count FROM ${qualified(diff.table)} WHERE ${quoteIdent(diff.column)} IS NULL`;
+      const nulls = await count(sql);
+      if (nulls > 0n) {
         findings.push({
           severity: 'blocking',
           kind: 'not-null',
           target,
-          detail: `${nulls} row(s) are NULL — setting NOT NULL would fail without a backfill.`,
-          sql: `SELECT COUNT(*) FROM public.${table} WHERE ${column} IS NULL`,
+          detail: `${nulls} row(s) are NULL, so setting NOT NULL would fail without a backfill.`,
+          sql,
         });
       }
-    } catch (error) {
-      unknown({
-        severity: 'unknown',
-        kind: 'not-null',
-        target,
-        detail: `could not count fixture rows: ${error.message}`,
-      });
-    }
+    });
   }
 
-  findings.push(...uncheckable);
+  // 6. Every table in the database is probed for visibility. A table this role
+  //    cannot read makes every check about it unknown rather than safe.
+  for (const table of inventory.tables) {
+    if (table.name === LEDGER_TABLE) continue;
+    await run('table-visibility', table.name, async () => {
+      await checkedQuery(client, `SELECT 1 AS accessible FROM ${qualified(table.name)} LIMIT 0`);
+    });
+  }
+
   return findings;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Reporting
+// Gating
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Render a list, but never let one section bury the report body. */
-const capped = (items, render, cap = 30) => {
-  if (!items.length) return '- none';
-  const shown = items.slice(0, cap).map((item) => `- ${render(item)}`);
-  if (items.length > cap) shown.push(`- …and ${items.length - cap} more`);
-  return shown.join('\n');
-};
-
-/** Render several related lists as one block, collapsing to a single "- none". */
-const group = (specs) => {
-  const body = specs
-    .map(({ items, render, cap }) => (items.length ? capped(items, render, cap) : ''))
-    .filter(Boolean)
-    .join('\n');
-  return body || '- none';
-};
-
-/**
- * Whether `--mode apply` may proceed, and if not, why.
- *
- * Applying is only ever a rehearsal on a disposable clone, but it still refuses
- * two things beyond a non-`clean` verdict: a `blocking` finding, which means the
- * SQL would fail, and an `unknown` finding, which means the check never ran.
- * Unverified is not the same as safe — see the runbook's decision rules.
- */
+/** Blocking findings and unverifiable findings. Unverified is not the same as safe. */
 export function gateFindings(findings = []) {
   const blocking = findings.filter((finding) => finding.severity === 'blocking');
   const unverifiable = findings.filter((finding) => finding.severity !== 'blocking');
@@ -1024,6 +1467,7 @@ export function gateFindings(findings = []) {
   };
 }
 
+/** Whether a future apply step may proceed. This tool never applies, so this is advisory. */
 export function applyRefusal({ verdict, findings = [] }) {
   if (verdict !== 'clean') return `the verdict is "${verdict}"`;
   const blocking = findings.filter((finding) => finding.severity === 'blocking');
@@ -1033,142 +1477,229 @@ export function applyRefusal({ verdict, findings = [] }) {
   const unverifiable = findings.filter((finding) => finding.severity !== 'blocking');
   if (unverifiable.length > 0) {
     return (
-      `${unverifiable.length} finding(s) could not be verified — resolve or explain them ` +
+      `${unverifiable.length} finding(s) could not be verified; resolve or explain them ` +
       'before applying'
     );
   }
   return null;
 }
 
-export function renderReport({
-  target,
-  migrationPath,
-  migrationNames,
-  inventory,
-  comparison,
-  decision,
-  findings,
-  mode,
-}) {
-  const { host, database } = target ?? describeTarget('');
-  const emptyTarget = inventory.tables.length === 0 && inventory.enums.length === 0;
+// ─────────────────────────────────────────────────────────────────────────────
+// Inspection and reporting
+// ─────────────────────────────────────────────────────────────────────────────
+
+const assertConnectedIdentity = (identity, target) => {
+  const expected = {
+    database: target.database,
+    role: target.role,
+    session_role: target.role,
+    read_only: 'on',
+    isolation: 'repeatable read',
+    row_security: 'off',
+    search_path: 'pg_catalog, public',
+  };
+  const mismatched = Object.keys(expected).filter((field) => identity[field] !== expected[field]);
+  if (mismatched.length > 0) {
+    // Field names only: the values are not echoed, so a wrong database or role is
+    // not written into the report or the log.
+    throw new Error(
+      `Connected identity does not match the reviewed target (${mismatched.join(', ')}). ` +
+        'Nothing was introspected and the snapshot was rolled back.',
+    );
+  }
+};
+
+/**
+ * Inspect the database in one read-only snapshot. Always ends with ROLLBACK.
+ * Returns the report object; `renderReport` and `writeReports` turn it into files.
+ */
+export async function inspectDatabase(client, migration, options) {
+  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  let report;
+  try {
+    await client.query('SET LOCAL row_security = off');
+    await client.query('SET LOCAL search_path = pg_catalog, public');
+    const identity = (await client.query(IDENTITY_QUERY)).rows[0] ?? {};
+    assertConnectedIdentity(identity, options.target);
+
+    const inventory = await readInventory(client);
+    const comparison = compareInventory(migration, inventory);
+    const decision = decide(migration, inventory, comparison);
+    const checks = [];
+    const findings = await safetyChecks(client, migration, comparison, inventory, checks);
+
+    report = {
+      schema: 'flowops.migration-rehearsal.inspect/v1',
+      mode: 'inspect',
+      status: 'REVIEW_REQUIRED',
+      approval: 'NOT_GRANTED',
+      generatedAt: new Date().toISOString(),
+      target: {
+        host: options.target.host,
+        port: options.target.port ?? null,
+        database: options.target.database,
+        role: options.target.role,
+      },
+      server: { version: identity.server_version ?? null, address: identity.server_address ?? null },
+      migration: {
+        path: options.migrationPath ?? migration.path ?? null,
+        sha256: migration.sha256 ?? null,
+        statements: migration.statementCount ?? null,
+        names: migration.appliedNames ?? null,
+        historySha256: migration.historySha256 ?? null,
+        sourceRevision: options.sourceRevision ?? null,
+        migrationRevision: options.migrationRevision ?? null,
+      },
+      cloneSource: {
+        declared: options.cloneSource ?? null,
+        independentlyVerifiedByTool: false,
+      },
+      inventory: {
+        tables: inventory.tables.length,
+        enums: inventory.enums.length,
+        indexes: inventory.indexes.length,
+        foreignKeys: inventory.foreignKeys.length,
+        primaryKeys: inventory.primaryKeys.length,
+        ledger: {
+          present: inventory.migrationBookkeeping.present,
+          readable: inventory.migrationBookkeeping.readable,
+          records: inventory.migrationBookkeeping.records.length,
+        },
+      },
+      unsupported: unsupportedItems(migration, inventory),
+      comparison,
+      decision: { ...decision, commands: [] },
+      checksRun: checks.length,
+      findings,
+      postApplyVerification: { status: 'not-applicable' },
+    };
+  } finally {
+    await client.query('ROLLBACK');
+  }
+  return report;
+}
+
+/** Render every finding and its SQL. Nothing is truncated: a reviewer sees the whole list. */
+export function renderReport(report) {
+  const { target, migration, decision, findings = [], comparison, unsupported = [], inventory } = report;
   const blocking = findings.filter((finding) => finding.severity === 'blocking');
   const unverifiable = findings.filter((finding) => finding.severity !== 'blocking');
+  const list = (items, render) => (items.length === 0 ? '- none' : items.map((item) => `- ${render(item)}`).join('\n'));
+  const findingLines = (items) =>
+    items
+      .map((finding) => {
+        const sql = finding.sql ? `\n  \n  \`\`\`sql\n  ${finding.sql.replace(/\n/g, '\n  ')}\n  \`\`\`` : '';
+        return `- **${finding.kind}** \`${finding.target}\` — ${finding.detail}${sql}`;
+      })
+      .join('\n');
+  const section = (items, empty, render) => (items.length === 0 ? empty : render(items));
 
-  const onlyInMigration = emptyTarget
-    ? `The target holds no tables and no enums: the migration creates all ${comparison.tablesOnlyInMigration.length} tables and ${comparison.enumsOnlyInMigration.length} enums from scratch.`
-    : group([
-        { items: comparison.tablesOnlyInMigration, render: (name) => `table \`${name}\`` },
-        { items: comparison.enumsOnlyInMigration, render: (name) => `enum \`${name}\`` },
-        {
-          items: comparison.columnsOnlyInMigration,
-          render: (c) => `column \`${c.table}."${c.column}"\` (${c.type})`,
-        },
-        {
-          items: comparison.indexesOnlyInMigration,
-          render: (i) => `${i.unique ? 'unique ' : ''}index on \`${i.table}(${i.columns.join(', ')})\``,
-        },
-        {
-          items: comparison.foreignKeysOnlyInMigration,
-          render: (fk) => `foreign key \`${fk.table}(${fk.columns.join(', ')})\` → \`${fk.refTable}\``,
-        },
-        { items: comparison.primaryKeysOnlyInMigration, render: (k) => `primary key \`${k}\`` },
-      ]);
+  const onlyInMigration = [
+    ...comparison.tablesOnlyInMigration.map((name) => `table \`${name}\``),
+    ...comparison.enumsOnlyInMigration.map((name) => `enum \`${name}\``),
+    ...comparison.columnsOnlyInMigration.map((c) => `column \`${c.table}."${c.column}"\` (${c.type ?? 'type not declared'})`),
+    ...comparison.indexesOnlyInMigration.map(
+      (i) => `${i.unique ? 'unique ' : ''}index \`${i.name ?? '(unnamed)'}\` on \`${i.table}(${i.columns.join(', ')})\``,
+    ),
+    ...comparison.foreignKeysOnlyInMigration.map((fk) => `foreign key \`${fk.name}\` on \`${fk.table}\``),
+    ...comparison.primaryKeysOnlyInMigration.map((pk) => `primary key \`${pk.name}\` on \`${pk.table}(${pk.columns.join(', ')})\``),
+  ];
+  const onlyInDb = [
+    ...comparison.tablesOnlyInDb.map((name) => `table \`${name}\``),
+    ...comparison.enumsOnlyInDb.map((name) => `enum \`${name}\``),
+    ...comparison.columnsOnlyInDb.map((c) => `column \`${c.table}."${c.column}"\``),
+    ...comparison.indexesOnlyInDb.map(
+      (i) => `${i.unique ? 'unique ' : ''}index \`${i.name}\` on \`${i.table}(${i.columns.join(', ')})\``,
+    ),
+    ...comparison.foreignKeysOnlyInDb.map((fk) => `foreign key \`${fk.name}\` on \`${fk.table}\``),
+    ...comparison.primaryKeysOnlyInDb.map((pk) => `primary key \`${pk.name}\` on \`${pk.table}(${pk.columns.join(', ')})\``),
+  ];
+  const changed = [
+    ...comparison.columnTypeDiffs.map((d) => `\`${d.table}."${d.column}"\`: type ${d.db} → ${d.migration}`),
+    ...comparison.columnNullabilityDiffs.map(
+      (d) => `\`${d.table}."${d.column}"\`: ${d.db ? 'NOT NULL' : 'NULL'} → ${d.migration ? 'NOT NULL' : 'NULL'}`,
+    ),
+    ...comparison.columnDefaultDiffs.map(
+      (d) => `\`${d.table}."${d.column}"\`: default ${d.db ?? '(none)'} → ${d.migration ?? '(none)'}`,
+    ),
+    ...comparison.enumValueDiffs.map((d) =>
+      d.orderDiffers && d.onlyInDb.length === 0 && d.onlyInMigration.length === 0
+        ? `enum \`${d.name}\`: same values in a different order`
+        : `enum \`${d.name}\`: only in database ${JSON.stringify(d.onlyInDb)}, only in migration ${JSON.stringify(d.onlyInMigration)}`,
+    ),
+    ...comparison.indexNameDiffs.map(
+      (d) => `index on \`${d.table}(${d.columns.join(', ')})\`: named \`${d.db}\` in the database but \`${d.migration}\` in the migration`,
+    ),
+  ];
+  const unsupportedLines = unsupported.map((item) => `${item.source}: ${item.text}`);
 
   return `# Migration rehearsal report
 
-- Target: \`${host}/${database}\` (disposable clone)
-- Migration${Array.isArray(migrationNames) && migrationNames.length > 1 ? ' history' : ''}: \`${path.relative(BACKEND_ROOT, migrationPath)}\`${
-    Array.isArray(migrationNames) && migrationNames.length > 1
-      ? ` — applied in order: ${migrationNames.map((name) => `\`${name}\``).join(', ')}`
-      : ''
-  }
-- Mode: ${mode}
-- Tables in target: ${inventory.tables.length}; enums: ${inventory.enums.length}; indexes: ${inventory.indexes.length}; foreign keys: ${inventory.foreignKeys.length}
+- **Status:** ${report.status} · **Approval:** ${report.approval} · **Mode:** ${report.mode} (nothing was applied)
+- **Target:** \`${target.host}${target.port ? `:${target.port}` : ''}/${target.database}\` as role \`${target.role}\` (disposable clone; ${report.cloneSource?.independentlyVerifiedByTool ? 'independently verified' : 'clone source declared, not verified by this tool'}: ${report.cloneSource?.declared ?? 'not stated'})
+- **Server:** PostgreSQL ${report.server?.version ?? 'unknown'}
+- **History under review:** \`${migration.path ?? 'unknown'}\` · sha256 \`${migration.sha256 ?? 'unknown'}\`${migration.names ? ` · ${migration.names.length} migration(s) in order, history sha256 \`${migration.historySha256 ?? 'unknown'}\`` : ''}
+- **Source revision:** \`${migration.sourceRevision ?? 'unknown'}\` · **Migration revision:** \`${migration.migrationRevision ?? 'unknown'}\`
+- **Checks run:** ${report.checksRun ?? 0}
+- **Tables:** ${inventory.tables} · **enums:** ${inventory.enums} · **indexes:** ${inventory.indexes} · **foreign keys:** ${inventory.foreignKeys} · **primary keys:** ${inventory.primaryKeys}
+- **Ledger:** ${inventory.ledger.present ? `present, ${inventory.ledger.readable ? 'readable' : 'NOT readable'}, ${inventory.ledger.records} record(s)` : 'absent'}
 
 ## Verdict: ${decision.verdict}
 
 ${decision.summary}
 
-${decision.commands.map((command) => `    ${command}`).join('\n')}
+## Unsupported (not verified)
 
-## Inventory
+${section(unsupportedLines, 'None: every object and statement was modelled.', (items) => list(items, (line) => line))}
 
-${capped(
-  inventory.tables.slice().sort((a, b) => (b.rowEstimate ?? 0) - (a.rowEstimate ?? 0)),
-  (table) => `\`${table.name}\` — ~${table.rowEstimate ?? '?'} rows, ${table.columns.length} columns`,
-  25,
-)}
+## Differences from the history
 
-## Differences from the migration
+### Only in the history (work to do)
 
-### Objects only in the migration (work to do)
+${section(onlyInMigration, 'None.', (items) => list(items, (line) => line))}
 
-${onlyInMigration}
+### Only in the database (not declared by the history)
 
-### Objects only in the database (not in the migration)
+${section(onlyInDb, 'None.', (items) => list(items, (line) => line))}
 
-${group([
-  { items: comparison.tablesOnlyInDb, render: (name) => `table \`${name}\`` },
-  { items: comparison.enumsOnlyInDb, render: (name) => `enum \`${name}\`` },
-  { items: comparison.columnsOnlyInDb, render: (c) => `column \`${c.table}."${c.column}"\` (${c.type})` },
-  {
-    items: comparison.indexesOnlyInDb,
-    render: (i) => `${i.unique ? 'unique ' : ''}index \`${i.name}\` on \`${i.table}(${i.columns.join(', ')})\``,
-  },
-  { items: comparison.foreignKeysOnlyInDb, render: (fk) => `foreign key \`${fk.name}\` on \`${fk.table}\`` },
-  { items: comparison.primaryKeysOnlyInDb, render: (k) => `primary key \`${k}\`` },
-])}
+### Changed in place
 
-### Changed in place (needs a data-preserving alteration)
-
-${group([
-  { items: comparison.columnTypeDiffs, render: (d) => `\`${d.table}."${d.column}"\`: ${d.db} → ${d.migration}` },
-  {
-    items: comparison.columnNullabilityDiffs,
-    render: (d) => `\`${d.table}."${d.column}"\`: ${d.db ? 'NOT NULL' : 'NULL'} → ${d.migration ? 'NOT NULL' : 'NULL'}`,
-  },
-  {
-    items: comparison.columnDefaultDiffs,
-    render: (d) => `\`${d.table}."${d.column}"\`: default ${d.db ?? '(none)'} → ${d.migration ?? '(none)'}`,
-  },
-  {
-    items: comparison.enumValueDiffs,
-    render: (d) =>
-      `enum \`${d.name}\`: only in database ${JSON.stringify(d.onlyInDb)}, only in migration ${JSON.stringify(d.onlyInMigration)}`,
-  },
-  {
-    items: comparison.indexNameDiffs,
-    render: (d) =>
-      `index on \`${d.table}(${d.columns.join(', ')})\`: named \`${d.db}\` but the migration calls it \`${d.migration}\``,
-  },
-])}
+${section(changed, 'None.', (items) => list(items, (line) => line))}
 
 ## Can the constraints be added to the existing rows?
 
 ### Blocking findings
 
-${blocking.length === 0 ? 'None: no existing row contradicts a unique index, foreign key or NOT NULL column the migration wants to add.' : capped(blocking, (f) => `**${f.kind}** \`${f.target}\` — ${f.detail}`)}
+${blocking.length === 0 ? 'None: no existing row contradicts a unique index, foreign key, primary key or NOT NULL column the history adds.' : findingLines(blocking)}
 
 ### Could not be verified
 
-${unverifiable.length === 0 ? 'None: every check ran against the target.' : capped(unverifiable, (f) => `**${f.kind}** \`${f.target}\` — ${f.detail}`)}
+${unverifiable.length === 0 ? 'None: every check ran against the target.' : findingLines(unverifiable)}
 `;
 }
 
 /**
- * Read host and database from a connection string with the WHATWG URL parser, not a
- * regex. A regex mistook `localhost` in `postgresql://localhost/db` (no userinfo) for
- * userinfo and reported the host as "unknown". Credentials are never returned.
+ * Read host, port, database and role from a connection string with the WHATWG URL
+ * parser. Credentials are never returned; the role is only the user name.
  */
 export function describeTarget(url) {
+  const raw = String(url);
+  const userinfo = /^postgres(?:ql)?:\/\/([^/?]*)@/.exec(raw)?.[1];
+  let role = '';
+  if (userinfo !== undefined) {
+    try {
+      role = decodeURIComponent(userinfo.split(':')[0]);
+    } catch {
+      role = 'unknown';
+    }
+  }
   let parsed;
   try {
-    // Drop userinfo before parsing: WHATWG rejects `postgres:@/db` (empty host with
-    // an empty password), and the credentials have no business in this object.
-    parsed = new URL(url.replace(/^(postgres(?:ql)?:\/\/)[^/?]*@/, '$1'));
+    // Drop userinfo before parsing: WHATWG rejects `postgres:@/db`, and the
+    // credentials have no business in this object.
+    parsed = new URL(raw.replace(/^(postgres(?:ql)?:\/\/)[^/?]*@/, '$1'));
   } catch {
-    return { host: 'unknown', database: 'unknown' };
+    return { host: 'unknown', port: null, database: 'unknown', role };
   }
   let database = 'unknown';
   try {
@@ -1176,10 +1707,21 @@ export function describeTarget(url) {
   } catch {
     database = 'unknown';
   }
+  let hostname = parsed.hostname;
+  try {
+    hostname = decodeURIComponent(hostname);
+  } catch {
+    hostname = 'unknown';
+  }
+  hostname = hostname.replace(/^\[|\]$/g, '');
   // `?host=` names a unix-socket directory or a host and takes precedence, as libpq does.
   const override = parsed.searchParams.get('host');
-  const endpoint = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
-  return { host: override || endpoint || '', database };
+  return {
+    host: override || hostname,
+    port: override || !parsed.port ? null : Number(parsed.port),
+    database,
+    role,
+  };
 }
 
 /** The bare host of a `describeTarget` host string: strips brackets and a port. */
@@ -1189,9 +1731,29 @@ export function hostnameOf(host) {
   return host.split(':').length === 2 ? host.split(':')[0] : host;
 }
 
-/** Refuse anything that is not unmistakably a disposable clone. */
-export function assertDisposableTarget(url, { allowRemote = false } = {}) {
-  const { host, database } = describeTarget(url);
+/**
+ * Refuse anything that is not unmistakably a disposable clone. Every refusal is
+ * a fixed sentence with the host and database name at most, never the credentials.
+ */
+export function assertDisposableTarget(url, { allowRemote = false, expected } = {}) {
+  const raw = String(url);
+  let query;
+  try {
+    query = new URL(raw.replace(/^(postgres(?:ql)?:\/\/)[^/?]*@/, '$1')).searchParams;
+  } catch {
+    throw new Error('The connection string is not a valid PostgreSQL URL.');
+  }
+  for (const key of query.keys()) {
+    if (!ALLOWED_CONNECTION_OPTIONS.includes(key)) {
+      throw new Error(
+        `Refusing: unsupported connection option "${key}". Only ${ALLOWED_CONNECTION_OPTIONS.join(', ')} are accepted, ` +
+          'because any other option can change the session.',
+      );
+    }
+  }
+
+  const target = describeTarget(raw);
+  const { host, database } = target;
   if (!database || database === 'unknown') {
     throw new Error('Could not read the database name from the connection string.');
   }
@@ -1204,235 +1766,281 @@ export function assertDisposableTarget(url, { allowRemote = false } = {}) {
         'so it is unmistakably a disposable clone.',
     );
   }
-  const hostname = hostnameOf(host);
-  const local = host === '' || host.startsWith('/') || LOCAL_HOSTS.includes(hostname) || hostname.endsWith('.local');
+  const local = host === '' || host.startsWith('/') || LOCAL_HOSTS.includes(host);
   if (!local && !allowRemote) {
     throw new Error(
       `Refusing to run against non-local host "${host}" without --i-have-a-clone. ` +
         'The target must be a disposable clone created for this rehearsal.',
     );
   }
-  return { host, database, local };
+  if (expected) {
+    for (const field of ['host', 'database', 'role']) {
+      if (expected[field] !== undefined && target[field] !== expected[field]) {
+        throw new Error(
+          `The connected ${field} does not match the expected ${field}. Refusing to continue; ` +
+            'the connection string was not printed.',
+        );
+      }
+    }
+  }
+  return { ...target, local };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Entry point
+// Command line
 // ─────────────────────────────────────────────────────────────────────────────
 
-function argOf(argv, flag, fallback) {
-  const index = argv.indexOf(flag);
-  return index === -1 ? fallback : argv[index + 1];
+const VALUE_FLAGS = new Set([
+  '--mode',
+  '--migration',
+  '--migration-sha256',
+  '--migrations-dir',
+  '--report',
+  '--source-revision',
+  '--migration-revision',
+  '--expected-host',
+  '--expected-database',
+  '--expected-role',
+  '--clone-source',
+]);
+const BOOLEAN_FLAGS = new Set(['--i-have-a-clone', '--fail-on-blocking']);
+
+export const USAGE = `Inspect a disposable clone against a migration history (read-only, never applies).
+
+Usage:
+  REHEARSAL_DATABASE_URL=postgresql://... node scripts/migrate-rehearsal.mjs \\
+    --mode inspect --i-have-a-clone \\
+    --migration <history.sql> --migration-sha256 <64 hex> \\
+    --report <report.md> \\
+    --source-revision <40 hex> --migration-revision <40 hex> \\
+    --expected-host <host> --expected-database <name> --expected-role <role> \\
+    --clone-source "<where the clone came from>" [--migrations-dir <dir>] [--fail-on-blocking]
+
+With --migrations-dir the whole history up to the pending migration is compared, so
+objects the released migrations created are not reported as missing.
+
+The connection string comes only from REHEARSAL_DATABASE_URL. It is never a
+command-line argument. The database name must end in one of ${DISPOSABLE_SUFFIXES.join(', ')}.`;
+
+/** Parse and validate the command line and environment. Refuses anything ambiguous. */
+export function parseOptions(argv, env = {}) {
+  const values = new Map();
+  const flags = new Set();
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (BOOLEAN_FLAGS.has(arg)) {
+      if (flags.has(arg)) throw new Error(`${arg} may be given only once.`);
+      flags.add(arg);
+      continue;
+    }
+    if (VALUE_FLAGS.has(arg)) {
+      if (values.has(arg)) throw new Error(`${arg} may be given only once.`);
+      const value = argv[index + 1];
+      if (value === undefined || value.startsWith('--')) throw new Error(`${arg} needs a value.`);
+      values.set(arg, value);
+      index += 1;
+      continue;
+    }
+    // The flag name is echoed, never its value: `--url <secret>` must not print the secret.
+    throw new Error(
+      `Unknown or refused option "${arg}". The connection string comes only from REHEARSAL_DATABASE_URL, ` +
+        'and this tool never applies a migration.',
+    );
+  }
+
+  const mode = values.get('--mode') ?? 'inspect';
+  if (mode !== 'inspect') {
+    throw new Error('Only --mode inspect is supported. This tool never applies a migration.');
+  }
+  if (!flags.has('--i-have-a-clone')) {
+    throw new Error(
+      'Refusing to run without --i-have-a-clone: state that the target is a disposable clone created for this rehearsal.',
+    );
+  }
+  for (const flag of ['--migration', '--migration-sha256', '--report', '--source-revision', '--migration-revision', '--expected-host', '--expected-database', '--expected-role', '--clone-source']) {
+    if (!values.get(flag)?.trim()) throw new Error(`${flag} is required.`);
+  }
+  const migrationSha256 = values.get('--migration-sha256').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(migrationSha256)) {
+    throw new Error('--migration-sha256 must be a SHA-256 hex digest (64 hexadecimal characters).');
+  }
+  for (const flag of ['--source-revision', '--migration-revision']) {
+    if (!/^[0-9a-f]{40}$/.test(values.get(flag).trim().toLowerCase())) {
+      throw new Error(`${flag} must be a full Git SHA (40 hexadecimal characters).`);
+    }
+  }
+  const url = env.REHEARSAL_DATABASE_URL;
+  if (!url) {
+    throw new Error(
+      'Inject REHEARSAL_DATABASE_URL into the environment. The connection string is never accepted as a command-line argument.',
+    );
+  }
+
+  const expected = {
+    host: values.get('--expected-host').trim(),
+    database: values.get('--expected-database').trim(),
+    role: values.get('--expected-role').trim(),
+  };
+  // The operator asserts the clone (--i-have-a-clone), so a remote host is allowed;
+  // the expected host, database and role are then checked against the URL.
+  const target = assertDisposableTarget(url, { allowRemote: true, expected });
+
+  return {
+    mode: 'inspect',
+    target,
+    expected,
+    migrationPath: path.resolve(values.get('--migration')),
+    migrationSha256,
+    reportPath: path.resolve(values.get('--report')),
+    sourceRevision: values.get('--source-revision').trim().toLowerCase(),
+    migrationRevision: values.get('--migration-revision').trim().toLowerCase(),
+    cloneSource: values.get('--clone-source').trim(),
+    failOnBlocking: flags.has('--fail-on-blocking'),
+    // Optional: the whole history, so the comparison sees every released object.
+    migrationsDir: values.has('--migrations-dir') ? path.resolve(values.get('--migrations-dir')) : null,
+  };
 }
 
 /**
- * Every migration file in the history, in the order Prisma applies them. The history as
- * a whole is what has to reconstruct `prisma/schema.prisma`, so the rehearsal defaults to
- * the set rather than to the last file: a two-migration history (baseline + delta) is only
- * meaningful compared as a set.
+ * The history as one SQL text. Every file is closed by a `;` on its own line, so a file
+ * without a final semicolon cannot fuse with the next one (the parser would otherwise
+ * read two statements as one and report nothing).
  */
-export function migrationSetPaths(migrationsDir = path.join(BACKEND_ROOT, 'prisma', 'migrations')) {
-  const dirs = readdirSync(migrationsDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
-  return dirs
-    .map((name) => path.join(migrationsDir, name, 'migration.sql'))
-    .filter((file) => existsSync(file));
+export function composeHistory(entries) {
+  return entries.map((entry) => `${entry.bytes.toString('utf8').trimEnd()}\n;`).join('\n');
 }
 
-export function latestMigrationPath(migrationsDir = path.join(BACKEND_ROOT, 'prisma', 'migrations')) {
-  const dirs = readdirSync(migrationsDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+/**
+ * The migration history up to and including the pending migration, oldest first.
+ * Each entry is a folder under `migrationsDir` holding a `migration.sql`. Prisma's
+ * folder names are timestamps, so lexical order is application order.
+ *
+ * The pending file passed with --migration must be the same bytes as its copy in
+ * the directory; otherwise the history would not be the one the operator approved.
+ */
+export function loadHistory(migrationsDir, pendingPath, pendingBytes) {
+  const pendingName = path.basename(path.dirname(pendingPath));
+  const names = readdirSync(migrationsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(path.join(migrationsDir, entry.name, 'migration.sql')))
     .map((entry) => entry.name)
     .sort();
-  if (dirs.length === 0) throw new Error(`No migrations in ${migrationsDir}.`);
-  return path.join(migrationsDir, dirs[dirs.length - 1], 'migration.sql');
-}
-
-async function main(argv) {
-  const url = argOf(argv, '--url', process.env.REHEARSAL_DATABASE_URL);
-  const mode = argOf(argv, '--mode', 'inspect');
-  const allowRemote = argv.includes('--i-have-a-clone') || process.env.REHEARSAL_ALLOW_REMOTE === '1';
-  const confirmApply = argv.includes('--confirm-apply');
-  // `inspect` is a report, not a gate: it exits 0 whatever the verdict, on the
-  // reasonable grounds that "the rehearsal ran" and "the migration is safe" are
-  // different questions. A CI job needs the second one, so make it askable.
-  // `unknown` counts as failing here for the same reason `applyRefusal` treats it
-  // that way — unverified is not the same as safe.
-  const failOnBlocking = argv.includes('--fail-on-blocking');
-  const reportPath = argOf(argv, '--report', 'rehearsal-report.md');
-
-  const wantsHelp = argv.includes('--help') || argv.includes('-h');
-  if (!url || wantsHelp) {
-    console.error(
-      [
-        'Rehearse the committed migration against a disposable clone of an existing database.',
-        '',
-        'Usage: node scripts/migrate-rehearsal.mjs --url <clone-url> [options]',
-        '',
-        'Options:',
-        '  --url <clone-url>     Connection string of the disposable clone (or REHEARSAL_DATABASE_URL).',
-        '  --mode <mode>         inspect (default, read-only) | apply (writes, and only on a clean, fully checked clone).',
-        '  --migration <path>    Rehearse one migration file instead of the whole history',
-        '                        (default: every migration under prisma/migrations, applied in order).',
-        '  --report <file>       Where to write the markdown report (default: rehearsal-report.md).',
-        '  --i-have-a-clone      Required for non-local hosts; acknowledges the target is disposable.',
-        '  --confirm-apply       Required together with --mode apply.',
-        '  --fail-on-blocking    Inspect only, but exit 1 if any finding is blocking or',
-        '                        unverifiable, so the tool can gate CI. Without it,',
-        '                        inspect always exits 0 because "I ran and looked" is not',
-        '                        the same question as "is this safe".',
-        '  --help                This text.',
-        '',
-        'Refuses any database whose name does not end in _clone, _rehearsal, _test, _ci, _ephemeral',
-        'or _shadow, and any name or host containing "prod". Read the runbook first:',
-        'docs/MIGRATION-REHEARSAL-RUNBOOK-2026-09-26.md',
-      ].join('\n'),
+  const last = names.indexOf(pendingName);
+  if (last === -1) {
+    throw new Error(`The pending migration ${pendingName} is not a folder in --migrations-dir.`);
+  }
+  const history = names.slice(0, last + 1).map((name) => ({
+    name,
+    bytes: readFileSync(path.join(migrationsDir, name, 'migration.sql')),
+  }));
+  if (!history[last].bytes.equals(pendingBytes)) {
+    throw new Error(
+      `${pendingName}/migration.sql in --migrations-dir differs from the file passed with --migration. ` +
+        'Review both and pass the one that was approved.',
     );
-    return wantsHelp ? 0 : 1;
   }
-  if (!['inspect', 'apply'].includes(mode)) {
-    console.error(`Unknown --mode "${mode}" (expected inspect or apply).`);
-    return 1;
-  }
-  if (mode === 'apply' && !confirmApply) {
-    console.error('--mode apply also needs --confirm-apply: it writes to the clone.');
-    return 1;
-  }
+  return history;
+}
 
-  let target;
-  try {
-    target = assertDisposableTarget(url, { allowRemote });
-  } catch (error) {
-    console.error(`::error::${error.message}`);
-    return 1;
-  }
+/** The markdown report and its JSON sibling: `report.md` pairs with `report.json`. */
+export function reportPathsFor(markdownPath) {
+  return {
+    markdownPath,
+    jsonPath: path.join(
+      path.dirname(markdownPath),
+      `${path.basename(markdownPath, path.extname(markdownPath))}.json`,
+    ),
+  };
+}
 
-  // Default to the whole history: `prisma migrate deploy` applies the set in order, so the
-  // set is what has to reconstruct the datamodel and what a clone must be compared against.
-  // `--migration <path>` still rehearses a single file (the pre-baseline workflow).
-  const migrationFlag = argOf(argv, '--migration');
-  const migrationsDir = path.join(BACKEND_ROOT, 'prisma', 'migrations');
-  let migrationPath;
-  let migrationNames;
-  let migrationSql;
-
-  if (migrationFlag) {
-    migrationPath = path.resolve(BACKEND_ROOT, migrationFlag);
-    if (!existsSync(migrationPath)) {
-      console.error(`::error::No migration to rehearse at ${migrationPath}`);
-      return 1;
+/** Write the markdown and JSON reports, private and never overwriting. */
+export function writeReports(report, markdownPath) {
+  const { jsonPath } = reportPathsFor(markdownPath);
+  for (const file of [markdownPath, jsonPath]) {
+    if (existsSync(file)) {
+      throw new Error(`${file} already exists; refusing to overwrite a rehearsal report.`);
     }
-    migrationNames = [path.basename(path.dirname(migrationPath))];
-    migrationSql = readFileSync(migrationPath, 'utf8');
-  } else {
-    const paths = migrationSetPaths(migrationsDir);
-    if (paths.length === 0) {
-      console.error(`::error::No migrations to rehearse under ${migrationsDir}`);
-      return 1;
-    }
-    migrationPath = migrationsDir;
-    migrationNames = paths.map((file) => path.basename(path.dirname(file)));
-    migrationSql = paths.map((file) => readFileSync(file, 'utf8')).join('\n\n');
+  }
+  mkdirSync(path.dirname(markdownPath), { recursive: true });
+  writeFileSync(markdownPath, renderReport(report), { flag: 'wx', mode: 0o600 });
+  writeFileSync(jsonPath, `${JSON.stringify(report, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+  chmodSync(markdownPath, 0o600);
+  chmodSync(jsonPath, 0o600);
+  return { markdownPath, jsonPath };
+}
+
+/**
+ * Entry point. The migration checksum is verified BEFORE any connection, so an
+ * unreviewed or changed file never reaches the database.
+ */
+export async function main(argv, env = process.env) {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(USAGE);
+    return 0;
+  }
+  const options = parseOptions(argv, env);
+
+  const bytes = readFileSync(options.migrationPath);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  if (sha256 !== options.migrationSha256) {
+    throw new Error(
+      `migration checksum mismatch: the file's SHA-256 is ${sha256}, but --migration-sha256 says ` +
+        `${options.migrationSha256}. Review the file you approved, then pass its checksum.`,
+    );
+  }
+  for (const file of Object.values(reportPathsFor(options.reportPath))) {
+    if (existsSync(file)) throw new Error(`${file} already exists; refusing to overwrite a rehearsal report.`);
   }
 
+  // With --migrations-dir the comparison covers every migration up to the pending one;
+  // without it, the single file is all there is (the older, narrower behaviour).
+  const history = options.migrationsDir ? loadHistory(options.migrationsDir, options.migrationPath, bytes) : null;
+  const sql = history ? composeHistory(history) : bytes.toString('utf8');
+  const parsed = parseMigration(sql);
   const migration = {
-    ...parseMigration(migrationSql),
-    path: migrationPath,
-    appliedNames: migrationNames,
+    ...parsed,
+    path: options.migrationPath,
+    sha256,
+    statementCount: splitStatements(sql).length,
+    ...(history
+      ? {
+          appliedNames: history.map((entry) => entry.name),
+          historySha256: createHash('sha256').update(sql).digest('hex'),
+        }
+      : {}),
   };
 
-  // `pg` is CommonJS: `import('pg')` exposes the module as `default` on some
-  // Node versions and as named exports on others. Accept either shape.
+  // `pg` is CommonJS: accept either export shape.
   const pg = await import('pg');
   const Client = pg.Client ?? pg.default?.Client;
-  if (typeof Client !== 'function') {
-    console.error('::error::The `pg` package is not installed or does not export Client');
-    return 1;
-  }
-  const client = new Client({ connectionString: url, connectionTimeoutMillis: 15000 });
+  if (typeof Client !== 'function') throw new Error('The `pg` package does not export Client.');
+  const client = new Client({ connectionString: env.REHEARSAL_DATABASE_URL, connectionTimeoutMillis: 15000 });
   await client.connect();
 
+  let report;
   try {
-    const inventory = await readInventory(client);
-    const comparison = compareInventory(migration, inventory);
-    const decision = decide(migration, inventory, comparison);
-    const findings = await safetyChecks(client, migration, comparison, inventory);
-
-    const report = renderReport({
-      target,
-      migrationPath,
-      migrationNames,
-      inventory,
-      comparison,
-      decision,
-      findings,
-      mode,
-    });
-    writeFileSync(reportPath, report);
-    console.log(report);
-
-    if (failOnBlocking) {
-      // Evaluated after the report is written and printed, so the reason is on
-      // screen before the exit code.
-      const { blocking, unverifiable, fails } = gateFindings(findings);
-      if (fails) {
-        console.error(
-          `::error::Migration rehearsal is not clean: ${blocking.length} blocking, ` +
-            `${unverifiable.length} unverifiable finding(s). See ${reportPath}.`,
-        );
-        return 1;
-      }
-      // The verdict is NOT failed on here, and that is deliberate.
-      //
-      // `drift` is the EXPECTED verdict for the rehearsal this exists to serve: a
-      // clone is deliberately brought to the *released* state, so by definition it
-      // does not yet match the migrations under review. Failing on `drift` would
-      // fail every legitimate rehearsal. `already-applied` and `baseline` are
-      // equally legitimate answers about a particular clone.
-      //
-      // What decides safety is the FINDINGS — duplicate keys against a new unique
-      // index, orphans against a new foreign key, NULLs against a new NOT NULL —
-      // and those are computed above whether or not the schemas differ. So the
-      // verdict is reported, and only unverifiable/blocking findings fail the run.
-      console.log(`Rehearsal verdict: ${decision.verdict} — ${decision.summary}`);
-    }
-
-    if (mode === 'apply') {
-      const refusal = applyRefusal({ verdict: decision.verdict, findings });
-      if (refusal) {
-        console.error(
-          `::error::Not applying: ${refusal}.` +
-            (decision.verdict === 'clean' ? '' : ` ${decision.summary}`),
-        );
-        return 1;
-      }
-      console.log('Applying the migration to the clone…');
-      await client.query('BEGIN');
-      try {
-        await client.query(migrationSql);
-        await client.query('COMMIT');
-      } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-      }
-      const after = await readInventory(client);
-      const afterComparison = compareInventory(migration, after);
-      console.log(
-        afterComparison.identical
-          ? 'Post-apply check: the clone now matches the migration exactly.'
-          : 'Post-apply check: differences remain — see the report.',
-      );
-    }
+    report = await inspectDatabase(client, migration, options);
   } finally {
     await client.end();
   }
 
+  writeReports(report, options.reportPath);
+  console.log(renderReport(report));
+
+  if (options.failOnBlocking) {
+    const { blocking, unverifiable, fails } = gateFindings(report.findings);
+    if (fails) {
+      console.error(
+        `::error::Migration rehearsal is not clean: ${blocking.length} blocking, ` +
+          `${unverifiable.length} unverifiable finding(s). See ${options.reportPath}.`,
+      );
+      return 1;
+    }
+  }
   return 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main(process.argv.slice(2))
+  main(process.argv.slice(2), process.env)
     .then((code) => process.exit(code))
     .catch((error) => {
       console.error(`::error::${error.message}`);

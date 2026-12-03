@@ -104,8 +104,9 @@ test('normalises pg_catalog format_type output to the migration spellings', () =
 });
 
 test('normalises defaults so casts and parentheses do not fake a drift', () => {
-  assert.equal(normalizeDefault(`'DRAFT'::"Status"`), `'draft'`);
-  assert.equal(normalizeDefault(`'DRAFT'::text`), `'draft'`);
+  // Literal case is data and is preserved; lowercasing it hid real drift.
+  assert.equal(normalizeDefault(`'DRAFT'::"Status"`), `'DRAFT'`);
+  assert.equal(normalizeDefault(`'DRAFT'::text`), `'DRAFT'`);
   assert.equal(normalizeDefault('CURRENT_TIMESTAMP'), 'current_timestamp');
   assert.equal(normalizeDefault('(now())'), 'current_timestamp');
   assert.equal(normalizeDefault('0'), '0');
@@ -127,7 +128,7 @@ test('parses enums, tables, columns, indexes and foreign keys out of a migration
   assert.deepEqual(widget.columns, [
     { name: 'id', type: 'text', notNull: true, default: null },
     { name: 'name', type: 'text', notNull: true, default: null },
-    { name: 'status', type: 'Status', notNull: true, default: `'draft'` },
+    { name: 'status', type: 'Status', notNull: true, default: `'DRAFT'` },
     { name: 'quantity', type: 'integer', notNull: true, default: '0' },
     { name: 'tags', type: 'text[]', notNull: false, default: 'array[]' },
     { name: 'createdAt', type: 'timestamp(3)', notNull: true, default: 'current_timestamp' },
@@ -145,6 +146,8 @@ test('parses enums, tables, columns, indexes and foreign keys out of a migration
       columns: ['parentId'],
       refTable: 'Widget',
       refColumns: ['id'],
+      // Foreign-key actions are part of the constraint's identity and are parsed.
+      actions: 'ON DELETE CASCADE ON UPDATE CASCADE',
     },
   ]);
 });
@@ -297,7 +300,7 @@ const INVENTORY_MATCHING = {
       columns: [
         { name: 'id', type: 'text', notNull: true, default: null },
         { name: 'name', type: 'text', notNull: true, default: null },
-        { name: 'status', type: 'Status', notNull: true, default: `'draft'` },
+        { name: 'status', type: 'Status', notNull: true, default: `'DRAFT'` },
         { name: 'quantity', type: 'integer', notNull: true, default: '0' },
         { name: 'tags', type: 'text[]', notNull: false, default: 'array[]' },
         { name: 'createdAt', type: 'timestamp(3)', notNull: true, default: 'current_timestamp' },
@@ -309,7 +312,6 @@ const INVENTORY_MATCHING = {
   indexes: [
     { name: 'Widget_name_key', table: 'Widget', columns: ['name'], unique: true, method: 'btree', predicate: null },
     { name: 'Widget_parentId_idx', table: 'Widget', columns: ['parentId'], unique: false, method: 'btree' },
-    { name: 'Widget_pkey', table: 'Widget', columns: ['id'], unique: true, method: 'btree' },
   ],
   foreignKeys: [
     {
@@ -321,7 +323,8 @@ const INVENTORY_MATCHING = {
       actions: 'ON DELETE CASCADE ON UPDATE CASCADE',
     },
   ],
-  primaryKeys: [{ table: 'Widget', columns: ['id'] }],
+  // Names are part of a primary key's identity; readInventory always supplies one.
+  primaryKeys: [{ name: 'Widget_pkey', table: 'Widget', columns: ['id'] }],
   migrationBookkeeping: { present: false, applied: [] },
 };
 
@@ -371,14 +374,11 @@ test("Prisma's own bookkeeping table does not count as drift", () => {
 
 test('a database that matches the migration is reported as identical', () => {
   const migration = parseMigration(MIGRATION_SQL);
+  // readInventory excludes the btree index behind a primary key, unique or exclusion
+  // constraint from `indexes`; the primary key is compared via `primaryKeys` instead.
   const comparison = compareInventory(migration, INVENTORY_MATCHING);
-  // The implicit btree index behind the primary key is not in the migration.
-  assert.deepEqual(comparison.indexesOnlyInDb.map((index) => index.name), ['Widget_pkey']);
-  const withoutImplicitPk = {
-    ...INVENTORY_MATCHING,
-    indexes: INVENTORY_MATCHING.indexes.filter((index) => index.name !== 'Widget_pkey'),
-  };
-  assert.equal(compareInventory(migration, withoutImplicitPk).identical, true);
+  assert.deepEqual(comparison.indexesOnlyInDb, []);
+  assert.equal(comparison.identical, true);
 });
 
 test('reports additive drift, extra objects and in-place changes in both directions', () => {
@@ -404,7 +404,7 @@ test('reports additive drift, extra objects and in-place changes in both directi
         columns: [
           { name: 'id', type: 'text', notNull: true, default: null },
           { name: 'name', type: 'text', notNull: false, default: null }, // was NOT NULL
-          { name: 'status', type: 'text', notNull: true, default: `'draft'` }, // was enum
+          { name: 'status', type: 'text', notNull: true, default: `'DRAFT'` }, // was enum
           { name: 'quantity', type: 'integer', notNull: true, default: '1' }, // default changed
           { name: 'tags', type: 'text[]', notNull: false, default: 'array[]' },
           { name: 'createdAt', type: 'timestamp(3)', notNull: true, default: 'current_timestamp' },
@@ -437,7 +437,8 @@ test('decides between clean, baseline, already-applied and drift', () => {
   const matching = { ...INVENTORY_MATCHING, indexes: INVENTORY_MATCHING.indexes.filter((i) => i.name !== 'Widget_pkey') };
   const baselineDecision = decide(migration, matching, compareInventory(migration, matching));
   assert.equal(baselineDecision.verdict, 'baseline');
-  assert.match(baselineDecision.commands[0], /migrate resolve --applied 20260101000000_init/);
+  // The tool prints no migration command: the action after a baseline is a reviewed decision.
+  assert.deepEqual(baselineDecision.commands, []);
 
   const applied = {
     ...matching,
@@ -478,13 +479,18 @@ test('decides between clean, baseline, already-applied and drift', () => {
 });
 
 test('reads the target out of both TCP and unix-socket connection strings', () => {
+  // The host is bare; the port and role are separate fields (credentials never appear).
   assert.deepEqual(describeTarget('postgresql://u:p@localhost:5432/flowops_staging_clone'), {
-    host: 'localhost:5432',
+    host: 'localhost',
+    port: 5432,
     database: 'flowops_staging_clone',
+    role: 'u',
   });
   assert.deepEqual(describeTarget('postgresql://postgres:@/flowops_rehearsal?host=/tmp/dev-pg/data'), {
     host: '/tmp/dev-pg/data',
+    port: null,
     database: 'flowops_rehearsal',
+    role: 'postgres',
   });
 });
 
@@ -500,7 +506,9 @@ test('a bare localhost URL (no userinfo, no port) is read as local, not "unknown
   // reported the host as "unknown", so the inspector refused a URL the harness accepted.
   assert.deepEqual(describeTarget('postgresql://localhost/flowops_test_rehearsal'), {
     host: 'localhost',
+    port: null,
     database: 'flowops_test_rehearsal',
+    role: '',
   });
   assert.doesNotThrow(() => assertDisposableTarget('postgresql://localhost/flowops_test_rehearsal'));
 });
@@ -514,7 +522,8 @@ test('IPv6 loopback is local with or without a port, and credentials never appea
     assert.doesNotThrow(() => assertDisposableTarget(url));
     assert.ok(!JSON.stringify(describeTarget(url)).includes(secret));
   }
-  assert.equal(describeTarget(`postgresql://u:${secret}@[::1]:5432/okay_clone`).host, '[::1]:5432');
+  assert.equal(describeTarget(`postgresql://u:${secret}@[::1]:5432/okay_clone`).host, '::1');
+  assert.equal(describeTarget(`postgresql://u:${secret}@[::1]:5432/okay_clone`).port, 5432);
 });
 
 test('refuses anything that is not unmistakably a disposable clone', () => {
@@ -578,11 +587,7 @@ test('a set of migrations is recorded only when every name is in the ledger', ()
   partial.migrationBookkeeping = { present: true, readable: true, applied: ['20240101120000_init'] };
   const partialDecision = decide(migration, partial, compareInventory(migration, partial));
   assert.equal(partialDecision.verdict, 'baseline');
-  assert.deepEqual(partialDecision.commands, [
-    'npx prisma migrate resolve --applied 20240101120000_init',
-    'npx prisma migrate resolve --applied 20240201120000_more',
-    'npx prisma migrate deploy',
-  ]);
+  assert.deepEqual(partialDecision.commands, []);
 
   const full = structuredClone(inventory);
   full.migrationBookkeeping = {
@@ -593,7 +598,7 @@ test('a set of migrations is recorded only when every name is in the ledger', ()
   assert.equal(decide(migration, full, compareInventory(migration, full)).verdict, 'already-applied');
 });
 
-test('a set that the database is behind is additive drift with a resolve-then-deploy path', () => {
+test('a set that the database is behind is additive drift and emits no migration command', () => {
   const migration = {
     ...parseMigration(MIGRATION_SQL),
     path: '/repo/prisma/migrations/20240101120000_init/migration.sql',
@@ -610,10 +615,7 @@ test('a set that the database is behind is additive drift with a resolve-then-de
   const decision = decide(migration, behind, compareInventory(migration, behind));
   assert.equal(decision.verdict, 'drift');
   assert.equal(decision.additive, true);
-  assert.deepEqual(decision.commands, [
-    'npx prisma migrate resolve --applied 20240101120000_init',
-    'npx prisma migrate deploy',
-  ]);
+  assert.deepEqual(decision.commands, []);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -702,6 +704,8 @@ describe('safetyChecks require representative fixture rows', () => {
     const calls = [];
     const client = {
       async query(sql) {
+        // checkedQuery wraps each check in SAVEPOINT/RELEASE; only the checks themselves are recorded.
+        if (!sql.startsWith('SELECT')) return { rows: [] };
         calls.push(sql);
         return { rows: [{ count: '0' }] };
       },
@@ -722,16 +726,20 @@ describe('safetyChecks require representative fixture rows', () => {
     assert.equal(findings.length, 1);
     assert.equal(findings[0].severity, 'unknown');
     assert.match(findings[0].detail, /no applicable row/);
-    assert.match(calls[0], /SELECT COUNT\(\*\)::text AS count FROM public\."events"/);
-    assert.doesNotMatch(calls[0], /reltuples/);
+    // Duplicates are counted first; applicability (the rows the index would cover) second.
+    assert.match(calls[0], /GROUP BY/);
+    assert.match(calls[1], /SELECT COUNT\(\*\)::text AS count FROM "public"\."events"/);
+    assert.doesNotMatch(calls[1], /reltuples/);
   });
 
   test('partial unique indexes filter to qualifying, non-NULL keys', async () => {
     const calls = [];
     const client = {
       async query(sql) {
+        // checkedQuery wraps each check in SAVEPOINT/RELEASE; only the checks themselves are recorded.
+        if (!sql.startsWith('SELECT')) return { rows: [] };
         calls.push(sql);
-        return { rows: [{ count: calls.length === 1 ? '2' : '0' }] };
+        return { rows: [{ count: sql.includes('GROUP BY') ? '0' : '2' }] };
       },
     };
     const findings = await safetyChecks(
@@ -755,14 +763,17 @@ describe('safetyChecks require representative fixture rows', () => {
 
     assert.deepEqual(findings, []);
     assert.match(calls[0], /WHERE \("status" = 'SUCCESS'\) AND "externalId" IS NOT NULL/);
+    assert.match(calls[0], /GROUP BY "externalId" HAVING COUNT\(\*\) > 1/);
     assert.match(calls[1], /WHERE \("status" = 'SUCCESS'\) AND "externalId" IS NOT NULL/);
-    assert.match(calls[1], /GROUP BY "externalId" HAVING COUNT\(\*\) > 1/);
+    assert.doesNotMatch(calls[1], /GROUP BY/);
   });
 
   test('NULLS NOT DISTINCT indexes retain NULLs in the duplicate check', async () => {
     const calls = [];
     const client = {
       async query(sql) {
+        // checkedQuery wraps each check in SAVEPOINT/RELEASE; only the checks themselves are recorded.
+        if (!sql.startsWith('SELECT')) return { rows: [] };
         calls.push(sql);
         return { rows: [{ count: calls.length === 1 ? '2' : '0' }] };
       },
@@ -792,6 +803,8 @@ describe('safetyChecks require representative fixture rows', () => {
     const calls = [];
     const client = {
       async query(sql) {
+        // checkedQuery wraps each check in SAVEPOINT/RELEASE; only the checks themselves are recorded.
+        if (!sql.startsWith('SELECT')) return { rows: [] };
         calls.push(sql);
         return { rows: [{ count: '0' }] };
       },
@@ -822,7 +835,7 @@ describe('safetyChecks require representative fixture rows', () => {
   test('an empty table is unknown when adding NOT NULL', async () => {
     const client = {
       async query() {
-        return { rows: [{ total: '0', nulls: '0' }] };
+        return { rows: [{ count: '0' }] };
       },
     };
     const findings = await safetyChecks(
@@ -953,9 +966,16 @@ describe('parseVerdict reads the report the tool actually writes', () => {
     const report = (findings) =>
       renderReport({
         target: describeTarget('postgresql://u:p@localhost:5432/flowops_test_rehearsal'),
-        migrationPath: path.join(HERE, 'fixture.sql'),
-        migrationNames: ['pending'],
-        inventory: EMPTY_INVENTORY,
+        migration: { path: path.join(HERE, 'fixture.sql'), names: ['pending'] },
+        // The summary inspectDatabase writes: counts and a ledger, not the raw arrays.
+        inventory: {
+          tables: 0,
+          enums: 0,
+          indexes: 0,
+          foreignKeys: 0,
+          primaryKeys: 0,
+          ledger: { present: false, readable: false, records: 0 },
+        },
         comparison,
         decision: { verdict: 'drift', summary: 'Fixture report.', commands: [] },
         findings,
@@ -990,3 +1010,78 @@ describe('parseVerdict reads the report the tool actually writes', () => {
     assert.equal(malformed.valid, false);
   });
 });;
+
+test('a multi-clause ALTER TABLE is split, so no ADD COLUMN after the first is lost', () => {
+  // Prisma writes several ADD COLUMN clauses in one statement (see 20261012180000_driver_modes_duties).
+  const migration = parseMigration(`
+CREATE TABLE "drivers" ("id" TEXT NOT NULL, CONSTRAINT "drivers_pkey" PRIMARY KEY ("id"));
+ALTER TABLE "drivers" ADD COLUMN "defaultMode" TEXT,
+                      ADD COLUMN "allowedModes" TEXT[],
+                      ADD COLUMN "label" TEXT NOT NULL DEFAULT 'a, b';
+`);
+  const table = migration.tables.find((candidate) => candidate.name === 'drivers');
+  assert.deepEqual(
+    table.columns.map((column) => column.name),
+    ['id', 'defaultMode', 'allowedModes', 'label'],
+  );
+  assert.equal(table.columns[3].default, normalizeDefault("'a, b'"));
+  assert.equal(table.columns[3].notNull, true);
+});
+
+test('an inline CREATE TABLE foreign key wrapped over two lines is parsed, and literal spacing survives', () => {
+  const migration = parseMigration(`
+CREATE TABLE "companies" ("id" TEXT NOT NULL, CONSTRAINT "companies_pkey" PRIMARY KEY ("id"));
+CREATE TABLE "rungs" (
+    "id" TEXT NOT NULL,
+    "networkId" TEXT NOT NULL,
+    "title" TEXT NOT NULL DEFAULT 'It''s  Mixed CASE',
+    CONSTRAINT "rungs_pkey" PRIMARY KEY ("id"),
+    CONSTRAINT "rungs_networkId_fkey" FOREIGN KEY ("networkId") REFERENCES "companies"("id")
+        ON DELETE CASCADE ON UPDATE CASCADE
+);
+`);
+  assert.deepEqual(migration.unsupported, []);
+  assert.deepEqual(migration.foreignKeys, [
+    {
+      name: 'rungs_networkId_fkey',
+      table: 'rungs',
+      columns: ['networkId'],
+      refTable: 'companies',
+      refColumns: ['id'],
+      actions: 'ON DELETE CASCADE ON UPDATE CASCADE',
+    },
+  ]);
+  const title = migration.tables.find((table) => table.name === 'rungs').columns.find((column) => column.name === 'title');
+  assert.equal(title.default, "'It''s  Mixed CASE'");
+});
+
+test('identifiers longer than 63 bytes compare as PostgreSQL stores them', async () => {
+  const { pgIdentifier, parseMigration, compareInventory } = await import('./migrate-rehearsal.mjs');
+  const long = 'terminal_truck_window_changes_companyId_appointmentId_version_idx_extra_long';
+  assert.equal(pgIdentifier(long).length, 63);
+  // Two-byte characters: the cut backs up to a character boundary, so no byte is split.
+  assert.equal(pgIdentifier('é'.repeat(40)), 'é'.repeat(31));
+
+  const migration = parseMigration(`CREATE TABLE "t" ("a" TEXT);\nCREATE INDEX "${long}" ON "t"("a");`);
+  assert.equal(migration.indexes[0].name, pgIdentifier(long));
+  const inventory = {
+    tables: [{ name: 't', rowEstimate: 0, columns: [{ name: 'a', type: 'text', notNull: false, default: null }] }],
+    enums: [],
+    indexes: [{ name: pgIdentifier(long), table: 't', columns: ['a'], unique: false, method: 'btree', predicate: null }],
+    foreignKeys: [],
+    primaryKeys: [],
+    migrationBookkeeping: { present: false, applied: [] },
+  };
+  assert.equal(compareInventory(migration, inventory).identical, true);
+});
+
+test('composing the history cannot fuse two files that lack a final semicolon', async () => {
+  const { composeHistory, parseMigration } = await import('./migrate-rehearsal.mjs');
+  const composed = composeHistory([
+    { name: 'a', bytes: Buffer.from('CREATE TABLE "a" ("x" TEXT)') },
+    { name: 'b', bytes: Buffer.from('CREATE TABLE "b" ("y" TEXT);\n') },
+  ]);
+  const parsed = parseMigration(composed);
+  assert.deepEqual(parsed.tables.map((table) => table.name), ['a', 'b']);
+  assert.deepEqual(parsed.unsupported, []);
+});
