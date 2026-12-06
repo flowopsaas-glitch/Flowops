@@ -101,6 +101,8 @@ back, and the decision rules are at the end of this document.
 | `drift` | The target is behind and/or holds objects the migration does not know about. | A *reviewed* delta migration. If the report says *additive*, resolve the baseline and add that delta. Otherwise plan a data-preserving alteration for the objects that differ. |
 | *any* verdict with a `blocking` or an `unknown` finding | The clone's existing rows contradict the migration, or the check could not be run. | **Stop.** Prepare a remediation and backfill plan; do not apply. This outranks the verdict — a clean structural diff is not a pass while either severity is present. |
 
+Two ledger findings are `unknown` and stop the review even when the structure matches. (1) A migration in the history whose checksum in `_prisma_migrations` differs from its file. Prisma's line-ending variants and its legacy unpadded checksums are accepted. (2) A migration in the history with no ledger row while the ledger exists: `migrate deploy` would run it again. The migration under review is exempt from (2), because it may still be pending. A database with no ledger table is not held for either reason.
+
 The report also lists, in both directions: tables, enums, columns, indexes,
 foreign keys and primary keys, plus everything that differs *in place* (column
 type, nullability, default, enum values, index names). Those are the items that
