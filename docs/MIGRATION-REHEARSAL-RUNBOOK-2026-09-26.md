@@ -304,3 +304,40 @@ the staging-clone rehearsal report · backfill dry-run reports (with the review 
 approved each one) · a rollback plan · database-owner approval · security sign-off ·
 pilot results · and the production go/no-go decision. None of these is waived by a
 green CI run.
+
+## Read-only ledger check before a deploy
+
+Before any deploy, check that production's migration ledger records the checksum of every
+released migration file on `main`. The check reads an export and never connects to a database.
+It writes nothing. Run the export on the production host with `SELECT` only:
+
+```bash
+COMPOSE="docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml"
+$COMPOSE exec -T postgres psql -U flowops -d flowops -At -F $'\t' -c \
+  "SELECT migration_name, checksum, finished_at IS NOT NULL, rolled_back_at IS NOT NULL
+     FROM _prisma_migrations ORDER BY started_at" > /tmp/ledger.tsv
+```
+
+Keep the export outside the repository (`/tmp`), so it cannot be committed. Then, in a checkout of the commit being deployed, run:
+
+```bash
+cd backend
+npm run migrations:ledger:check -- --migrations-dir prisma/migrations --ledger /tmp/ledger.tsv \
+  --pending 20261203120000_webhook_endpoint_soft_delete
+```
+
+Read the result line by line:
+
+| Status | Meaning | Action |
+| --- | --- | --- |
+| `MATCH` | The latest record has this file's checksum and finished. | None. |
+| `PENDING` | The migration under review has no row yet. | Expected before its deploy. |
+| `CHANGED` | The recorded checksum is not this file: the file changed after it was applied. | **Stop.** Find the version production applied before any deploy. |
+| `MISSING` | A released migration has no ledger row, so `migrate deploy` would run it again. | **Stop.** |
+| `UNFINISHED` | The latest record never finished, or was rolled back. | **Stop.** Resolve it as the deploy runbook describes. |
+| `DUPLICATE` | Two completed records exist for one migration. | **Stop.** |
+| `NOT IN REPO` | Production has a migration this checkout does not have. | **Stop.** Check you are deploying the right commit. |
+
+Exit code 0 means every migration is recorded with its checksum. Exit code 1 means at least one
+problem, and exit code 2 means a usage or input error. The export contains migration names,
+checksums and two flags; it holds no row data. Delete `/tmp/ledger.tsv` once the review is done.
