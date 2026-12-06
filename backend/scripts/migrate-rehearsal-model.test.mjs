@@ -213,6 +213,14 @@ describe('row-level security and policies (history side)', () => {
     assert.equal(parsed.indexes.some((index) => index.name === 'W_x_idx'), false);
   });
 
+  test('DROP INDEX names are case-sensitive, as PostgreSQL quoted identifiers are', () => {
+    const parsed = parseMigration(
+      `CREATE TABLE \"t\" (\"id\" TEXT NOT NULL);\nCREATE INDEX \"W_x_idx\" ON \"t\"(\"id\");\nDROP INDEX \"W_X_IDX\";`,
+    );
+    assert.equal(parsed.unsupported.length, 1);
+    assert.match(parsed.unsupported[0], /W_X_IDX/);
+  });
+
   test('DROP INDEX matches a name longer than 63 bytes, as CREATE INDEX stored it', () => {
     const name = `W_${'x'.repeat(70)}_idx`;
     const parsed = parseMigration(

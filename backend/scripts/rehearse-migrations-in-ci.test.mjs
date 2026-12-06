@@ -9,6 +9,7 @@ import {
   quoteIdentifier,
   releasedBoundary,
   rehearsalUrl,
+  inspectOutcome,
   resolveRevision,
 } from './rehearse-migrations-in-ci.mjs';
 
@@ -193,5 +194,41 @@ describe('the revision under test (PR head, not the merge commit)', () => {
     assert.throws(() => resolveRevision({ REHEARSAL_REVISION: 'not-a-sha' }, local), /40-character/);
     assert.throws(() => resolveRevision({ GITHUB_SHA: 'short', GITHUB_EVENT_NAME: 'push' }, local), /40-character/);
     assert.throws(() => resolveRevision({}, () => ''), /full SHA/);
+  });
+});
+
+describe('the gate on the inspector result', () => {
+  const clean = { exitCode: 0, verdict: 'drift', findingCount: 0, valid: true };
+
+  test('a drift report with no findings and a zero exit passes', () => {
+    assert.deepEqual(inspectOutcome(clean), { exitCode: 0, messages: [] });
+  });
+
+  test('unknown is refused even with zero findings and a zero exit', () => {
+    const outcome = inspectOutcome({ ...clean, verdict: 'unknown' });
+    assert.equal(outcome.exitCode, 1);
+    assert.equal(outcome.messages.length, 1);
+    assert.match(outcome.messages[0], /could not verify this history/);
+  });
+
+  test('unknown keeps a non-zero inspector exit code', () => {
+    assert.equal(inspectOutcome({ ...clean, exitCode: 2, verdict: 'unknown' }).exitCode, 2);
+  });
+
+  test('findings with a zero exit are a contradiction, and fail', () => {
+    const outcome = inspectOutcome({ ...clean, findingCount: 2 });
+    assert.equal(outcome.exitCode, 1);
+    assert.match(outcome.messages[0], /2 blocking or unverifiable finding\(s\) but exited 0/);
+  });
+
+  test('an invalid report fails even with a zero exit', () => {
+    const outcome = inspectOutcome({ ...clean, valid: false });
+    assert.equal(outcome.exitCode, 1);
+    assert.match(outcome.messages[0], /incomplete or unrecognized/);
+  });
+
+  test('a non-zero inspector exit is never turned into a pass', () => {
+    assert.equal(inspectOutcome({ ...clean, exitCode: 3 }).exitCode, 3);
+    assert.equal(inspectOutcome({ ...clean, exitCode: 1, findingCount: 1 }).exitCode, 1);
   });
 });
