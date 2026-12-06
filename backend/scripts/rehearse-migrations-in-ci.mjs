@@ -553,25 +553,14 @@ async function main() {
     const parsed = parseVerdict(report);
     verdict = parsed.verdict;
     findingCount = parsed.count;
-    if (!parsed.valid) {
-      console.error('::error::The migration inspector report is incomplete or unrecognized.');
-      inspectExitCode = inspectExitCode || 1;
-    }
-    // `unknown` can arrive with zero findings (the constructs were unmodelled, not failed),
-    // so it is refused on its own. A reviewer must read the report before this can pass.
-    if (verdict === 'unknown') {
-      console.error(
-        '::error::The inspector could not verify this history: it holds constructs it does not model ' +
-          '(see the "Unsupported" section of the report). The rehearsal cannot pass automatically.',
-      );
-      inspectExitCode = inspectExitCode || 1;
-    }
-    if (inspectExitCode === 0 && findingCount > 0) {
-      console.error(
-        `::error::The inspector reported ${findingCount} blocking or unverifiable finding(s) but exited 0.`,
-      );
-      inspectExitCode = 1;
-    }
+    const outcome = inspectOutcome({
+      exitCode: inspectExitCode,
+      verdict,
+      findingCount,
+      valid: parsed.valid,
+    });
+    for (const message of outcome.messages) console.error(message);
+    inspectExitCode = outcome.exitCode;
 
     if (inspectExitCode === 0 && dataState !== 'seeded') {
       const reason =
@@ -677,6 +666,36 @@ async function main() {
 function workflowAnnotation(level, title, message) {
   const escape = (value) => String(value).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
   return `::${level} title=${escape(title)}::${escape(message)}`;
+}
+
+/**
+ * What the inspector result means for the gate. Pure, so the rules are tested directly.
+ *   - An invalid report fails, whatever the exit code.
+ *   - `unknown` fails on its own. It can arrive with zero findings (constructs the inspector
+ *     does not model), and a reviewer must read the report before the rehearsal can pass.
+ *   - A zero exit that still reports findings is a contradiction, and fails.
+ */
+export function inspectOutcome({ exitCode, verdict, findingCount, valid }) {
+  const messages = [];
+  let code = exitCode;
+  if (!valid) {
+    messages.push('::error::The migration inspector report is incomplete or unrecognized.');
+    code = code || 1;
+  }
+  if (verdict === 'unknown') {
+    messages.push(
+      '::error::The inspector could not verify this history: it holds constructs it does not model ' +
+        '(see the "Unsupported" section of the report). The rehearsal cannot pass automatically.',
+    );
+    code = code || 1;
+  }
+  if (code === 0 && findingCount > 0) {
+    messages.push(
+      `::error::The inspector reported ${findingCount} blocking or unverifiable finding(s) but exited 0.`,
+    );
+    code = 1;
+  }
+  return { exitCode: code, messages };
 }
 
 /**

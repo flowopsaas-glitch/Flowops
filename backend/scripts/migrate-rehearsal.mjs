@@ -862,9 +862,12 @@ function applyStatement(state, ctx, rawText) {
     return;
   }
 
-  if ((match = /^DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?"([^"]+)"$/i.exec(text))) {
-    const position = state.indexes.findIndex((candidate) => candidate.name === match[1]);
+  if ((match = /^DROP\s+INDEX\s+(IF\s+EXISTS\s+)?"([^"]+)"$/i.exec(text))) {
+    const position = state.indexes.findIndex((candidate) => candidate.name === match[2]);
     if (position !== -1) state.indexes.splice(position, 1);
+    // Without IF EXISTS, PostgreSQL fails the migration when the index is absent. Silently
+    // skipping it here would let the rehearsal pass a migration that cannot run.
+    else if (!match[1]) unsupported(`DROP INDEX "${match[2]}" names an index the history does not hold`);
     return;
   }
 

@@ -192,6 +192,44 @@ describe('row-level security and policies (history side)', () => {
     assert.match(parsed.unsupported[0], /policy expression/);
   });
 
+  // DROP INDEX used to be skipped silently when the named index was not in the parsed
+  // state. PostgreSQL fails that statement at migrate time, so the rehearsal must not
+  // pass it. DROP POLICY has always behaved this way; DROP INDEX now matches it.
+  test('DROP INDEX of an index the history never created is unsupported, not skipped', () => {
+    const parsed = parseMigration(`DROP INDEX \"W_missing_idx\";`);
+    assert.equal(parsed.unsupported.length, 1);
+    assert.match(parsed.unsupported[0], /DROP INDEX \"W_missing_idx\"/);
+  });
+
+  test('DROP INDEX IF EXISTS of a missing index is fine: the database has nothing to drop', () => {
+    assert.deepEqual(parseMigration(`DROP INDEX IF EXISTS \"W_missing_idx\";`).unsupported, []);
+  });
+
+  test('DROP INDEX removes the index it names, so it is no longer declared', () => {
+    const parsed = parseMigration(
+      `CREATE TABLE \"W\" (\"id\" TEXT NOT NULL);\nCREATE INDEX \"W_x_idx\" ON \"W\"(\"id\");\nDROP INDEX \"W_x_idx\";`,
+    );
+    assert.deepEqual(parsed.unsupported, []);
+    assert.equal(parsed.indexes.some((index) => index.name === 'W_x_idx'), false);
+  });
+
+  test('DROP INDEX names are case-sensitive, as PostgreSQL quoted identifiers are', () => {
+    const parsed = parseMigration(
+      `CREATE TABLE \"t\" (\"id\" TEXT NOT NULL);\nCREATE INDEX \"W_x_idx\" ON \"t\"(\"id\");\nDROP INDEX \"W_X_IDX\";`,
+    );
+    assert.equal(parsed.unsupported.length, 1);
+    assert.match(parsed.unsupported[0], /W_X_IDX/);
+  });
+
+  test('DROP INDEX matches a name longer than 63 bytes, as CREATE INDEX stored it', () => {
+    const name = `W_${'x'.repeat(70)}_idx`;
+    const parsed = parseMigration(
+      `CREATE TABLE \"W\" (\"id\" TEXT NOT NULL);\nCREATE INDEX \"${name}\" ON \"W\"(\"id\");\nDROP INDEX \"${name}\";`,
+    );
+    assert.deepEqual(parsed.unsupported, []);
+    assert.equal(parsed.indexes.length, 0);
+  });
+
   test('a policy created twice is unsupported', () => {
     const parsed = parseMigration(`CREATE POLICY "p" ON "W" USING (a = 1);\nCREATE POLICY "p" ON "W" USING (a = 1);`);
     assert.equal(parsed.unsupported.length, 1);
