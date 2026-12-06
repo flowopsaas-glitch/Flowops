@@ -9,11 +9,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import pg from "pg";
 import {
   parseMigration,
   compareInventory,
   decide,
+  ledgerChecksumsFor,
   ledgerFindings,
   safetyChecks,
   readInventory,
@@ -678,4 +680,63 @@ test("duplicate catalog index signatures are unknown, not collapsed to one match
       (o) => o.kind === "duplicate-index-signature",
     ),
   );
+});
+
+// The ledger's checksums cover the whole history, and accept Prisma's line-ending rule.
+const sha256Hex = (text) => createHash("sha256").update(text).digest("hex");
+const LF_SQL = 'CREATE TABLE "W" ("id" TEXT NOT NULL);\n';
+const CRLF_SQL = LF_SQL.replace(/\n/g, "\r\n");
+
+test("a checksum is accepted with its line endings swapped, as Prisma accepts it", () => {
+  assert.ok(ledgerChecksumsFor(Buffer.from(LF_SQL)).includes(sha256Hex(CRLF_SQL)));
+  assert.ok(ledgerChecksumsFor(Buffer.from(CRLF_SQL)).includes(sha256Hex(LF_SQL)));
+  assert.equal(ledgerChecksumsFor(Buffer.from(LF_SQL)).length, 2);
+});
+
+test("a migration recorded with CRLF endings is not reported as changed", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: { "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)) },
+  };
+  const i = withLedger([record({ checksum: sha256Hex(CRLF_SQL) })]);
+  assert.deepEqual(ledgerFindings(m, i), []);
+});
+
+test("a released migration whose file changed after it was applied is HOLD evidence", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: {
+      "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)),
+      "20260101000000_released": ledgerChecksumsFor(Buffer.from("SELECT 2;")),
+    },
+  };
+  const i = withLedger([
+    record({ migration_name: "20260101000000_released", checksum: sha256Hex("SELECT 1;") }),
+  ]);
+  const findings = ledgerFindings(m, i);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].target, "20260101000000_released");
+  assert.match(findings[0].detail, /changed after it was applied/);
+  assert.equal(decide(m, i, compareInventory(m, i)).verdict, "unknown");
+});
+
+test("a pending migration recorded with the wrong checksum is HOLD evidence", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: { "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)) },
+  };
+  const i = withLedger([record({ checksum: "f".repeat(64) })]);
+  assert.equal(ledgerFindings(m, i).length, 1);
+  assert.equal(decide(m, i, compareInventory(m, i)).verdict, "unknown");
+});
+
+test("a database holding only ledger rows is never clean (the ledger is not an empty target)", () => {
+  const m = migration();
+  const i = withLedger([record({})]);
+  i.tables = [];
+  i.enums = [];
+  i.indexes = [];
+  i.foreignKeys = [];
+  i.primaryKeys = [];
+  assert.notEqual(decide(m, i, compareInventory(m, i)).verdict, "clean");
 });

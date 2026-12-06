@@ -1429,6 +1429,18 @@ export async function readInventory(client) {
 const ledgerSucceeded = (record) => record.finished_at != null && record.rolled_back_at == null;
 
 /**
+ * Prisma accepts a migration's checksum with its line endings either as written or
+ * swapped (schema-engine checksum.rs), because git can change them. The same three
+ * forms are accepted here, so a migration applied from a CRLF checkout is not reported
+ * as changed. Returns every accepted SHA-256 hex digest.
+ */
+export function ledgerChecksumsFor(bytes) {
+  const text = Buffer.from(bytes).toString('utf8');
+  const forms = [text, text.replace(/\r\n/g, '\n'), text.replace(/\n/g, '\r\n')];
+  return [...new Set(forms.map((form) => createHash('sha256').update(form).digest('hex')))];
+}
+
+/**
  * Evidence in the ledger that must be resolved before anyone trusts a verdict.
  * Returns an array of `migration-ledger` findings; empty means the ledger holds
  * nothing against the history.
@@ -1473,8 +1485,16 @@ export function ledgerFindings(migration, inventory) {
     if (last.applied_steps_count === undefined || last.applied_steps_count === null) {
       findings.push(finding(name, 'the ledger record is missing applied_steps_count.'));
     }
-    if (name === thisName && migration.sha256 && last.checksum !== migration.sha256) {
-      findings.push(finding(name, 'the ledger checksum does not match the migration file under review.'));
+    const expected = migration.checksumsByName?.[name] ?? (name === thisName && migration.sha256 ? [migration.sha256] : null);
+    if (expected && !expected.includes(last.checksum)) {
+      findings.push(
+        finding(
+          name,
+          name === thisName
+            ? 'the ledger checksum does not match the migration file under review.'
+            : 'the ledger checksum does not match the migration file in the history: the file changed after it was applied.',
+        ),
+      );
     }
   }
   return findings;
@@ -1747,7 +1767,11 @@ export function unsupportedItems(migration, inventory) {
 export function decide(migration, inventory, comparison) {
   // Any object the model compares makes the target non-empty. A target with only a
   // function or a policy is not "empty", so it cannot read as clean.
+  // The ledger is bookkeeping, not schema, but its presence makes the target non-empty: a
+  // database holding only ledger rows must not read as "creates everything from scratch"
+  // (clean). Removing this line would turn such a database into a false clean.
   const hasObjects =
+    inventory.migrationBookkeeping?.present === true ||
     inventory.tables.length > 0 ||
     inventory.enums.length > 0 ||
     (inventory.functions ?? []).length > 0 ||
@@ -2213,11 +2237,11 @@ export async function inspectDatabase(client, migration, options) {
         independentlyVerifiedByTool: false,
       },
       inventory: {
-        tables: inventory.tables.length,
+        tables: inventory.tables.filter((table) => table.name !== LEDGER_TABLE).length,
         enums: inventory.enums.length,
         indexes: inventory.indexes.length,
         foreignKeys: inventory.foreignKeys.length,
-        primaryKeys: inventory.primaryKeys.length,
+        primaryKeys: inventory.primaryKeys.filter((pk) => pk.table !== LEDGER_TABLE).length,
         policies: inventory.policies?.length ?? 0,
         functions: inventory.functions?.length ?? 0,
         rowSecurityTables: inventory.rowSecurity?.length ?? 0,
@@ -2737,6 +2761,12 @@ export async function main(argv, env = process.env) {
     ...parsed,
     path: options.migrationPath,
     sha256,
+    checksumsByName: Object.fromEntries(
+      (history ?? [{ name: path.basename(path.dirname(options.migrationPath)), bytes }]).map((entry) => [
+        entry.name,
+        ledgerChecksumsFor(entry.bytes),
+      ]),
+    ),
     statementCount: splitStatements(sql).length,
     ...(history
       ? {
