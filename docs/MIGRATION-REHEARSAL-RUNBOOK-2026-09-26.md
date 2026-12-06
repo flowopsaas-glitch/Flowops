@@ -101,6 +101,8 @@ back, and the decision rules are at the end of this document.
 | `drift` | The target is behind and/or holds objects the migration does not know about. | A *reviewed* delta migration. If the report says *additive*, resolve the baseline and add that delta. Otherwise plan a data-preserving alteration for the objects that differ. |
 | *any* verdict with a `blocking` or an `unknown` finding | The clone's existing rows contradict the migration, or the check could not be run. | **Stop.** Prepare a remediation and backfill plan; do not apply. This outranks the verdict — a clean structural diff is not a pass while either severity is present. |
 
+Two ledger findings are `unknown` and stop the review even when the structure matches. (1) A migration in the history whose checksum in `_prisma_migrations` differs from its file. Prisma's line-ending variants and its legacy unpadded checksums are accepted. (2) A migration in the history with no ledger row while the ledger exists: `migrate deploy` would run it again. The migration under review is exempt from (2), because it may still be pending. A database with no ledger table is not held for either reason.
+
 The report also lists, in both directions: tables, enums, columns, indexes,
 foreign keys and primary keys, plus everything that differs *in place* (column
 type, nullability, default, enum values, index names). Those are the items that
@@ -302,3 +304,46 @@ the staging-clone rehearsal report · backfill dry-run reports (with the review 
 approved each one) · a rollback plan · database-owner approval · security sign-off ·
 pilot results · and the production go/no-go decision. None of these is waived by a
 green CI run.
+
+## Read-only ledger check before a deploy
+
+Before any deploy, check that production's migration ledger records the checksum of every
+released migration file on `main`. The check reads an export and never connects to a database.
+It writes nothing. Run the export on the production host with `SELECT` only:
+
+```bash
+COMPOSE="docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml"
+$COMPOSE exec -T postgres psql -U flowops -d flowops -At -F $'\t' -c \
+  "SELECT migration_name, checksum, finished_at IS NOT NULL, rolled_back_at IS NOT NULL
+     FROM _prisma_migrations ORDER BY started_at" > /tmp/ledger.tsv
+```
+
+Keep the export outside the repository (`/tmp`), so it cannot be committed.
+
+The check needs only `node` (version 18 or later). It needs no npm and no `node_modules`. Run it from the root of a checkout of the commit being deployed, and use the same commit's `backend/prisma/migrations`. The production host itself may have neither npm nor the script, so the usual route is to copy the export off the host, run the check on a workstation, and then delete the export on the host:
+
+```bash
+# on the workstation, in a checkout of the commit being deployed
+scp <host>:/tmp/ledger.tsv ./ledger.tsv
+node backend/scripts/check-ledger-checksums.mjs --migrations-dir backend/prisma/migrations \
+  --ledger ./ledger.tsv --pending 20261203120000_webhook_endpoint_soft_delete
+rm ./ledger.tsv
+```
+
+Then delete the export on the host: `ssh <host> rm /tmp/ledger.tsv`. Do not check out a different branch on the production host to run the script.
+
+Read the result line by line:
+
+| Status | Meaning | Action |
+| --- | --- | --- |
+| `MATCH` | The latest record has this file's checksum and finished. | None. |
+| `PENDING` | The migration named by `--pending` has no row, and no later migration has one. | Expected before its deploy. Pass only the migration you are deploying. If a later migration is recorded, the check reports `MISSING` instead. |
+| `CHANGED` | The recorded checksum is not this file: the file changed after it was applied. | **Stop.** Find the version production applied before any deploy. |
+| `MISSING` | A released migration has no ledger row, so `migrate deploy` would run it again. | **Stop.** |
+| `UNFINISHED` | The latest record never finished, or was rolled back. | **Stop.** Resolve it as the deploy runbook describes. |
+| `DUPLICATE` | Two completed records exist for one migration. | **Stop.** |
+| `NOT IN REPO` | Production has a migration this checkout does not have. | **Stop.** Check you are deploying the right commit. |
+
+Exit code 0 means every migration is recorded with its checksum. Exit code 1 means at least one
+problem, and exit code 2 means a usage or input error. The export contains migration names,
+checksums and two flags; it holds no row data. Delete the export once the review is done, on the host and on the workstation.

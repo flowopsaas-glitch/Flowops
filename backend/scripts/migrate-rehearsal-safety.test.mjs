@@ -9,11 +9,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import pg from "pg";
 import {
   parseMigration,
   compareInventory,
   decide,
+  buildMigration,
+  ledgerChecksumsFor,
   ledgerFindings,
   safetyChecks,
   readInventory,
@@ -678,4 +681,157 @@ test("duplicate catalog index signatures are unknown, not collapsed to one match
       (o) => o.kind === "duplicate-index-signature",
     ),
   );
+});
+
+// The ledger's checksums cover the whole history, and accept Prisma's line-ending rule.
+const sha256Hex = (text) => createHash("sha256").update(text).digest("hex");
+const LF_SQL = 'CREATE TABLE "W" ("id" TEXT NOT NULL);\n';
+const CRLF_SQL = LF_SQL.replace(/\n/g, "\r\n");
+
+test("a checksum is accepted with its line endings swapped, as Prisma accepts it", () => {
+  assert.ok(ledgerChecksumsFor(Buffer.from(LF_SQL)).includes(sha256Hex(CRLF_SQL)));
+  assert.ok(ledgerChecksumsFor(Buffer.from(CRLF_SQL)).includes(sha256Hex(LF_SQL)));
+  // The bytes as written are accepted too, so an exact match never depends on the rule above.
+  assert.ok(ledgerChecksumsFor(Buffer.from(LF_SQL)).includes(sha256Hex(LF_SQL)));
+});
+
+test("a migration recorded with CRLF endings is not reported as changed", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: { "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)) },
+  };
+  const i = withLedger([record({ checksum: sha256Hex(CRLF_SQL) })]);
+  assert.deepEqual(ledgerFindings(m, i), []);
+});
+
+test("a released migration whose file changed after it was applied is HOLD evidence", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: {
+      "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)),
+      "20260101000000_released": ledgerChecksumsFor(Buffer.from("SELECT 2;")),
+    },
+  };
+  const i = withLedger([
+    record({ migration_name: "20260101000000_released", checksum: sha256Hex("SELECT 1;") }),
+  ]);
+  const findings = ledgerFindings(m, i);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].target, "20260101000000_released");
+  assert.match(findings[0].detail, /changed after it was applied/);
+  assert.equal(decide(m, i, compareInventory(m, i)).verdict, "unknown");
+});
+
+test("a pending migration recorded with the wrong checksum is HOLD evidence", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: { "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)) },
+  };
+  const i = withLedger([record({ checksum: "f".repeat(64) })]);
+  assert.equal(ledgerFindings(m, i).length, 1);
+  assert.equal(decide(m, i, compareInventory(m, i)).verdict, "unknown");
+});
+
+test("a database holding only ledger rows is never clean (the ledger is not an empty target)", () => {
+  const m = migration();
+  const i = withLedger([record({})]);
+  i.tables = [];
+  i.enums = [];
+  i.indexes = [];
+  i.foreignKeys = [];
+  i.primaryKeys = [];
+  assert.notEqual(decide(m, i, compareInventory(m, i)).verdict, "clean");
+});
+
+test("a ledger name that is an Object.prototype key is judged, not a crash", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: { "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)) },
+  };
+  for (const name of ["constructor", "toString", "__proto__"]) {
+    const i = withLedger([record({ migration_name: name })]);
+    assert.doesNotThrow(() => ledgerFindings(m, i), name);
+  }
+});
+
+test("a checksum written without zero-padding is accepted, as Prisma accepts it (format_checksum_old)", () => {
+  // SHA-256 of this script has a byte below 0x10, so its unpadded form is shorter than 64.
+  const bytes = Buffer.from("SELECT 2;");
+  const digest = createHash("sha256").update(bytes).digest();
+  assert.ok([...digest].some((byte) => byte < 16), "fixture must contain a leading-zero byte");
+  const legacy = [...digest].map((byte) => byte.toString(16)).join("");
+  assert.ok(legacy.length < 64);
+  const m = {
+    ...migration(),
+    checksumsByName: { "20260926130650_init": ledgerChecksumsFor(bytes) },
+  };
+  assert.deepEqual(ledgerFindings(m, withLedger([record({ checksum: legacy })])), []);
+});
+
+test("a released migration with no ledger row is HOLD evidence: migrate deploy would run it again", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: {
+      "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)),
+      "20260101000000_released": ledgerChecksumsFor(Buffer.from("SELECT 2;")),
+    },
+  };
+  // The ledger holds only the migration under review (with its real checksum); the released one is missing.
+  const i = withLedger([record({ checksum: sha256Hex(LF_SQL) })]);
+  const findings = ledgerFindings(m, i);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].target, "20260101000000_released");
+  assert.match(findings[0].detail, /no ledger row/);
+  assert.equal(decide(m, i, compareInventory(m, i)).verdict, "unknown");
+});
+
+test("the migration under review without a ledger row is not HOLD (it may still be pending)", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: { "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)) },
+  };
+  assert.deepEqual(ledgerFindings(m, withLedger([])), []);
+});
+
+test("an absent ledger does not hold released migrations: there is nothing to compare with", () => {
+  const m = {
+    ...migration(),
+    checksumsByName: {
+      "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)),
+      "20260101000000_released": ledgerChecksumsFor(Buffer.from("SELECT 2;")),
+    },
+  };
+  assert.deepEqual(ledgerFindings(m, matching()), []);
+});
+
+test("the CLI record carries a checksum set for every migration in the history", () => {
+  const parsed = parseMigration(SQL);
+  const bytes = Buffer.from(LF_SQL);
+  const history = [
+    { name: "20260101000000_released", bytes: Buffer.from("SELECT 2;") },
+    { name: "20260926130650_init", bytes },
+  ];
+  const m = buildMigration({
+    parsed,
+    migrationPath: "/fixture/20260926130650_init/migration.sql",
+    sha256: sha256Hex(LF_SQL),
+    sql: history.map((h) => h.bytes.toString("utf8")).join("\n"),
+    bytes,
+    history,
+  });
+  assert.deepEqual(Object.keys(m.checksumsByName), ["20260101000000_released", "20260926130650_init"]);
+  assert.ok(m.checksumsByName["20260101000000_released"].includes(sha256Hex("SELECT 2;")));
+});
+
+test("the CLI record without a history checks only the file under review", () => {
+  const bytes = Buffer.from(LF_SQL);
+  const m = buildMigration({
+    parsed: parseMigration(SQL),
+    migrationPath: "/fixture/20260926130650_init/migration.sql",
+    sha256: sha256Hex(LF_SQL),
+    sql: LF_SQL,
+    bytes,
+    history: null,
+  });
+  assert.deepEqual(Object.keys(m.checksumsByName), ["20260926130650_init"]);
 });

@@ -1429,12 +1429,35 @@ export async function readInventory(client) {
 const ledgerSucceeded = (record) => record.finished_at != null && record.rolled_back_at == null;
 
 /**
+ * Prisma accepts a migration's checksum with its line endings either as written or
+ * swapped (schema-engine checksum.rs), because git can change them. The same three
+ * forms are accepted here, so a migration applied from a CRLF checkout is not reported
+ * as changed. Returns every accepted SHA-256 hex digest.
+ */
+export function ledgerChecksumsFor(bytes) {
+  const buffer = Buffer.from(bytes);
+  const text = buffer.toString('utf8');
+  // The bytes as written come first: that is the digest the CLI pins with --migration-sha256.
+  const scripts = [buffer, text, text.replace(/\r\n/g, '\n'), text.replace(/\n/g, '\r\n')];
+  const digests = new Set();
+  for (const script of scripts) {
+    const digest = createHash('sha256').update(script).digest();
+    digests.add(digest.toString('hex'));
+    // Prisma also accepts checksums written before zero-padding was fixed: each byte
+    // unpadded, so a leading zero nibble shortens the string (format_checksum_old, prisma-engines#1887).
+    digests.add([...digest].map((byte) => byte.toString(16)).join(''));
+  }
+  return [...digests];
+}
+
+/**
  * Evidence in the ledger that must be resolved before anyone trusts a verdict.
  * Returns an array of `migration-ledger` findings; empty means the ledger holds
  * nothing against the history.
  *
  * HOLD cases: unreadable, unfinished, rolled back, duplicate successes, missing
- * metadata, and (for the migration under review) a checksum that does not match.
+ * metadata, a checksum that does not match (for every migration in the history), and a
+ * migration in the history with no ledger row (except the migration under review, which may be pending).
  * Only the LATEST record per name is judged, so an earlier rolled-back attempt
  * followed by a completed success is not evidence against it.
  */
@@ -1473,9 +1496,31 @@ export function ledgerFindings(migration, inventory) {
     if (last.applied_steps_count === undefined || last.applied_steps_count === null) {
       findings.push(finding(name, 'the ledger record is missing applied_steps_count.'));
     }
-    if (name === thisName && migration.sha256 && last.checksum !== migration.sha256) {
-      findings.push(finding(name, 'the ledger checksum does not match the migration file under review.'));
+    // Own properties only: a ledger name such as "constructor" must not reach Object.prototype.
+    const known = migration.checksumsByName ?? {};
+    const expected = Object.hasOwn(known, name)
+      ? known[name]
+      : name === thisName && migration.sha256
+        ? [migration.sha256]
+        : null;
+    if (expected && !expected.includes(last.checksum)) {
+      findings.push(
+        finding(
+          name,
+          name === thisName
+            ? 'the ledger checksum does not match the migration file under review.'
+            : 'the ledger checksum does not match the migration file in the history: the file changed after it was applied.',
+        ),
+      );
     }
+  }
+  // A migration in the history with no ledger row is not recorded as applied: `migrate deploy`
+  // would run it again. The migration under review is exempt, because it may still be pending.
+  for (const name of Object.keys(migration.checksumsByName ?? {})) {
+    if (name === thisName || groups.has(name)) continue;
+    findings.push(
+      finding(name, 'the migration is in the history but has no ledger row, so migrate deploy would run it again.'),
+    );
   }
   return findings;
 }
@@ -1747,7 +1792,11 @@ export function unsupportedItems(migration, inventory) {
 export function decide(migration, inventory, comparison) {
   // Any object the model compares makes the target non-empty. A target with only a
   // function or a policy is not "empty", so it cannot read as clean.
+  // The ledger is bookkeeping, not schema, but its presence makes the target non-empty: a
+  // database holding only ledger rows must not read as "creates everything from scratch"
+  // (clean). Removing this line would turn such a database into a false clean.
   const hasObjects =
+    inventory.migrationBookkeeping?.present === true ||
     inventory.tables.length > 0 ||
     inventory.enums.length > 0 ||
     (inventory.functions ?? []).length > 0 ||
@@ -2213,11 +2262,11 @@ export async function inspectDatabase(client, migration, options) {
         independentlyVerifiedByTool: false,
       },
       inventory: {
-        tables: inventory.tables.length,
+        tables: inventory.tables.filter((table) => table.name !== LEDGER_TABLE).length,
         enums: inventory.enums.length,
         indexes: inventory.indexes.length,
         foreignKeys: inventory.foreignKeys.length,
-        primaryKeys: inventory.primaryKeys.length,
+        primaryKeys: inventory.primaryKeys.filter((pk) => pk.table !== LEDGER_TABLE).length,
         policies: inventory.policies?.length ?? 0,
         functions: inventory.functions?.length ?? 0,
         rowSecurityTables: inventory.rowSecurity?.length ?? 0,
@@ -2676,6 +2725,31 @@ export function reportPathsFor(markdownPath) {
   };
 }
 
+/**
+ * The migration record an inspection runs against. Exported so the tests exercise the same
+ * construction the CLI uses: `checksumsByName` feeds the ledger check for every migration.
+ */
+export function buildMigration({ parsed, migrationPath, sha256, sql, bytes, history }) {
+  return {
+    ...parsed,
+    path: migrationPath,
+    sha256,
+    checksumsByName: Object.fromEntries(
+      (history ?? [{ name: path.basename(path.dirname(migrationPath)), bytes }]).map((entry) => [
+        entry.name,
+        ledgerChecksumsFor(entry.bytes),
+      ]),
+    ),
+    statementCount: splitStatements(sql).length,
+    ...(history
+      ? {
+          appliedNames: history.map((entry) => entry.name),
+          historySha256: createHash('sha256').update(sql).digest('hex'),
+        }
+      : {}),
+  };
+}
+
 /** Write the markdown and JSON reports, private and never overwriting. */
 export function writeReports(report, markdownPath) {
   const { jsonPath } = reportPathsFor(markdownPath);
@@ -2733,18 +2807,7 @@ export async function main(argv, env = process.env) {
         },
       )
     : parseMigration(sql);
-  const migration = {
-    ...parsed,
-    path: options.migrationPath,
-    sha256,
-    statementCount: splitStatements(sql).length,
-    ...(history
-      ? {
-          appliedNames: history.map((entry) => entry.name),
-          historySha256: createHash('sha256').update(sql).digest('hex'),
-        }
-      : {}),
-  };
+  const migration = buildMigration({ parsed, migrationPath: options.migrationPath, sha256, sql, bytes, history });
 
   // `pg` is CommonJS: accept either export shape.
   const pg = await import('pg');
