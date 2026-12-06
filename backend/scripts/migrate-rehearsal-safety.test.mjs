@@ -234,7 +234,7 @@ test("unsupported migration statements and partial indexes cannot be silently ac
     ...migration(),
     ...parseMigration(
       SQL +
-        '\nCREATE VIEW "secret" AS SELECT 1;\nCREATE INDEX "partial" ON "Widget"("code") WHERE "code" IS NOT NULL;',
+        '\nCREATE VIEW "secret" AS SELECT 1;\nCREATE INDEX "partial" ON "Widget"("code") WHERE "code" ~ \'^A\';',
     ),
   };
   assert.equal(m.unsupported.length, 2);
@@ -491,7 +491,7 @@ test("unsupported index expressions are retained as unknown rather than filtered
           {
             indexname: "partial",
             indexdef:
-              'CREATE INDEX partial ON public."Widget" USING btree ("code") WHERE "code" IS NOT NULL',
+              'CREATE INDEX partial ON public."Widget" USING btree ("code") WHERE "code" ~ \'^A\'',
           },
         ]
       : undefined,

@@ -61,9 +61,11 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { describeTarget } from './migrate-rehearsal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BACKEND_ROOT = path.resolve(HERE, '..');
@@ -193,7 +195,7 @@ export function releasedBoundary(allNames, baseline) {
     throw new Error(
       `prisma/rehearsal-baseline.json is missing or has no "lastReleasedMigration". ` +
         'It exists so the rehearsal knows which migrations are already live and which are ' +
-        'under review. Generate it with --write-baseline once a release is confirmed.',
+        'under review. Write it by hand, as the comment in that file describes, once a release is confirmed.',
     );
   }
   const name = baseline.lastReleasedMigration;
@@ -204,6 +206,71 @@ export function releasedBoundary(allNames, baseline) {
     );
   }
   return allNames.indexOf(name) + 1;
+}
+
+/**
+ * The inspector's arguments. The history is every migration up to the last one under
+ * review (`--migrations-dir`), and that last file is the one the checksum names.
+ * Expected host, database and role are read from the same URL the clone uses, so the
+ * inspector refuses if the URL it receives names a different target.
+ */
+export function inspectArgs({ url, rehearsalDatabase, pendingFile, pendingSha256, migrationsDir, baselinePath, reportPath, revision }) {
+  const target = describeTarget(url);
+  return [
+    path.join(BACKEND_ROOT, 'scripts', 'migrate-rehearsal.mjs'),
+    '--mode', 'inspect',
+    '--i-have-a-clone',
+    '--migration', pendingFile,
+    '--migration-sha256', pendingSha256,
+    '--migrations-dir', migrationsDir,
+    // The released baseline and its pins decide which data statements are recorded.
+    '--baseline', baselinePath,
+    '--report', reportPath,
+    '--source-revision', revision,
+    '--migration-revision', revision,
+    '--expected-host', target.host,
+    '--expected-database', rehearsalDatabase,
+    '--expected-role', target.role,
+    '--clone-source', 'released baseline plus seeded fixture rows (rehearsal harness)',
+    '--fail-on-blocking',
+  ];
+}
+
+/**
+ * The commit under test, as a full SHA. The order is deliberate:
+ *  1. REHEARSAL_REVISION, which the workflow sets to the PR head SHA. This is the
+ *     reviewed commit.
+ *  2. GITHUB_SHA, but only off a pull request. On `pull_request` events GITHUB_SHA
+ *     is GitHub's synthetic merge commit, not the reviewed head, so it is refused.
+ *  3. Locally, HEAD.
+ * A malformed value is an error, never a silent fallback.
+ */
+export function resolveRevision(env, gitHead) {
+  const sha = (value) => (typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value.trim()) ? value.trim().toLowerCase() : null);
+  if (env.REHEARSAL_REVISION !== undefined && env.REHEARSAL_REVISION !== '') {
+    const explicit = sha(env.REHEARSAL_REVISION);
+    if (!explicit) throw new Error('REHEARSAL_REVISION must be a full 40-character Git SHA.');
+    return explicit;
+  }
+  if (env.GITHUB_EVENT_NAME === 'pull_request' || env.GITHUB_EVENT_NAME === 'pull_request_target') {
+    throw new Error(
+      'On a pull request GITHUB_SHA is the merge commit, not the reviewed head. Set REHEARSAL_REVISION to the PR head SHA.',
+    );
+  }
+  if (env.GITHUB_SHA !== undefined && env.GITHUB_SHA !== '') {
+    const fromCi = sha(env.GITHUB_SHA);
+    if (!fromCi) throw new Error('GITHUB_SHA is not a full 40-character Git SHA.');
+    return fromCi;
+  }
+  const local = sha(gitHead());
+  if (!local) throw new Error('git rev-parse HEAD did not return a full SHA.');
+  return local;
+}
+
+function gitRevision() {
+  return resolveRevision(process.env, () =>
+    execFileSync('git', ['rev-parse', 'HEAD'], { cwd: BACKEND_ROOT, encoding: 'utf8' }),
+  );
 }
 
 function run(command, args, options = {}) {
@@ -450,13 +517,19 @@ async function main() {
     console.log('\n── Inspecting the pending migrations against the fixture rows ──');
     let inspectExitCode = 0;
     try {
-      run('node', [
-        path.join(BACKEND_ROOT, 'scripts', 'migrate-rehearsal.mjs'),
-        '--url', url,
-        '--report', childReportPath,
-        '--i-have-a-clone',
-        '--fail-on-blocking',
-      ]);
+      // The inspector gets the connection string from the environment, never argv.
+      const pendingName = underReview[underReview.length - 1];
+      const pendingFile = path.join(MIGRATIONS_DIR, pendingName, 'migration.sql');
+      run('node', inspectArgs({
+        url,
+        rehearsalDatabase,
+        pendingFile,
+        pendingSha256: createHash('sha256').update(readFileSync(pendingFile)).digest('hex'),
+        migrationsDir: MIGRATIONS_DIR,
+        baselinePath: BASELINE_FILE,
+        reportPath: childReportPath,
+        revision: gitRevision(),
+      }), { env: { ...process.env, REHEARSAL_DATABASE_URL: url } });
     } catch (error) {
       inspectExitCode = error.status ?? 1;
     }
@@ -482,6 +555,15 @@ async function main() {
     findingCount = parsed.count;
     if (!parsed.valid) {
       console.error('::error::The migration inspector report is incomplete or unrecognized.');
+      inspectExitCode = inspectExitCode || 1;
+    }
+    // `unknown` can arrive with zero findings (the constructs were unmodelled, not failed),
+    // so it is refused on its own. A reviewer must read the report before this can pass.
+    if (verdict === 'unknown') {
+      console.error(
+        '::error::The inspector could not verify this history: it holds constructs it does not model ' +
+          '(see the "Unsupported" section of the report). The rehearsal cannot pass automatically.',
+      );
       inspectExitCode = inspectExitCode || 1;
     }
     if (inspectExitCode === 0 && findingCount > 0) {
@@ -612,8 +694,8 @@ export function parseVerdict(report) {
   const blocking = section('Blocking findings');
   const unverifiable = section('Could not be verified');
   const countFindings = (body) => {
-    // renderReport's capped() emits `- **finding**` bullets plus an explicit
-    // `- …and N more`; count both so annotations agree with the full report.
+    // renderReport lists every finding as `- **finding**`. The `- …and N more` form is
+    // still counted, so a report from an older renderer is not read as clean.
     const shown = (body.match(/^- \*\*/gm) ?? []).length;
     const hidden = [...body.matchAll(/^- …and (\d+) more$/gm)].reduce(
       (total, match) => total + Number(match[1]),

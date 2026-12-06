@@ -12,7 +12,25 @@
     "names a migration that does not exist the rehearsal run fails loudly.",
     "",
     "UPDATE IT when a release is confirmed live. Advancing it does not change any",
-    "migration; it changes what future rehearsals assume about the world."
+    "migration; it changes what future rehearsals assume about the world.",
+    "",
+    "releasedDataSha256 pins the SHA-256 of each live migration whose data statements",
+    "(UPDATE, INSERT, WITH ... DML) the rehearsal records as history instead of replaying,",
+    "because they already ran wherever the migration was applied. If a pinned file changes,",
+    "or a live migration with data is not pinned, its data statements are unsupported again",
+    "and the verdict is unknown. Editing a live migration is therefore visible, not silent.",
+    "",
+    "When you advance lastReleasedMigration, run: npm run migrations:rehearsal:pins",
+    "It lists any live migration with recorded data that has no pin. Add the missing pins",
+    "with: npm run migrations:rehearsal:pins -- --write. --write only adds; a changed file",
+    "or a stale pin is reported for a reviewed edit by hand."
   ],
-  "lastReleasedMigration": "20261123090000_afcfta_compliance_outage_resilience"
+  "lastReleasedMigration": "20261123090000_afcfta_compliance_outage_resilience",
+  "releasedDataSha256": {
+    "20261015110000_integrity_hardening": "12f958bf473a87f93a43e3dad8187273e0674554f65c9394273e69f8f67d12e1",
+    "20261111090000_rail_network_escalation_ladder": "29ffcb5f712c1c258c8c563c3ee275af75e74853f6f77c317ad4efff0bfd703d",
+    "20261113090000_unique_business_references": "e37b6ee1e875a99409a525640bc450c346b24dec375f315eb09ae953dfd8311d",
+    "20261115090000_booking_requests_tenant_scope": "1c9703bce7a9cd1ea044713d104c04a2d8a16d6f89e9ce07582f3062446fa215",
+    "20261119090000_partial_unique_integrity": "bb6b6ee448ae6863519e9fe33dcc5eaa7fe838c3e018a31258cbcc942b8cc5e4"
+  }
 }

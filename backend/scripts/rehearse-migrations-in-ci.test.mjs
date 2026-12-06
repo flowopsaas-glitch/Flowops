@@ -9,6 +9,7 @@ import {
   quoteIdentifier,
   releasedBoundary,
   rehearsalUrl,
+  resolveRevision,
 } from './rehearse-migrations-in-ci.mjs';
 
 describe('rehearsal database target is a distinct disposable database', () => {
@@ -131,5 +132,66 @@ describe('seed evidence excludes Prisma bookkeeping and rejects partial failures
 
   test('an unmeasured count is distinct from an empty or successful seed', () => {
     assert.equal(classifySeedResult({ seedSucceeded: true, rows: null, measured: false }), 'unmeasured');
+  });
+});
+
+test('the inspector is called with the URL in the environment, never on the command line, and every required flag', async () => {
+  const { inspectArgs } = await import('./rehearse-migrations-in-ci.mjs');
+  const { parseOptions } = await import('./migrate-rehearsal.mjs');
+  const url = 'postgresql://inspector:synthetic-pw@localhost:5432/flowops_clone_rehearsal';
+  const args = inspectArgs({
+    url,
+    rehearsalDatabase: 'flowops_clone_rehearsal',
+    pendingFile: '/repo/backend/prisma/migrations/20261203120000_x/migration.sql',
+    pendingSha256: 'a'.repeat(64),
+    migrationsDir: '/repo/backend/prisma/migrations',
+    baselinePath: '/repo/backend/prisma/rehearsal-baseline.json',
+    reportPath: '/tmp/report.md.123.tmp',
+    revision: 'b'.repeat(40),
+  });
+
+  assert.ok(!args.includes('--url'));
+  assert.equal(args[args.indexOf('--baseline') + 1], '/repo/backend/prisma/rehearsal-baseline.json');
+  assert.ok(!JSON.stringify(args).includes('synthetic-pw'));
+  assert.equal(args[args.indexOf('--migrations-dir') + 1], '/repo/backend/prisma/migrations');
+  assert.equal(args[args.indexOf('--expected-role') + 1], 'inspector');
+  assert.equal(args[args.indexOf('--expected-host') + 1], 'localhost');
+
+  // The real parser accepts exactly what the harness passes, given the same environment.
+  const parsed = parseOptions(args.slice(1), { REHEARSAL_DATABASE_URL: url });
+  assert.equal(parsed.mode, 'inspect');
+  assert.equal(parsed.migrationsDir, '/repo/backend/prisma/migrations');
+  assert.equal(parsed.target.database, 'flowops_clone_rehearsal');
+});
+
+describe('the revision under test (PR head, not the merge commit)', () => {
+  const HEAD = 'a'.repeat(40);
+  const MERGE = 'b'.repeat(40);
+  const local = () => HEAD;
+
+  test('REHEARSAL_REVISION wins, on a pull request and elsewhere', () => {
+    assert.equal(resolveRevision({ REHEARSAL_REVISION: HEAD, GITHUB_SHA: MERGE, GITHUB_EVENT_NAME: 'pull_request' }, local), HEAD);
+    assert.equal(resolveRevision({ REHEARSAL_REVISION: HEAD.toUpperCase() }, local), HEAD);
+  });
+
+  test('on a pull request, GITHUB_SHA (the merge commit) is refused, never used', () => {
+    assert.throws(
+      () => resolveRevision({ GITHUB_SHA: MERGE, GITHUB_EVENT_NAME: 'pull_request' }, local),
+      /merge commit, not the reviewed head/,
+    );
+  });
+
+  test('on a push, GITHUB_SHA is the pushed commit and is used', () => {
+    assert.equal(resolveRevision({ GITHUB_SHA: MERGE, GITHUB_EVENT_NAME: 'push' }, local), MERGE);
+  });
+
+  test('locally, HEAD is used', () => {
+    assert.equal(resolveRevision({}, local), HEAD);
+  });
+
+  test('a malformed value is an error, never a silent fallback', () => {
+    assert.throws(() => resolveRevision({ REHEARSAL_REVISION: 'not-a-sha' }, local), /40-character/);
+    assert.throws(() => resolveRevision({ GITHUB_SHA: 'short', GITHUB_EVENT_NAME: 'push' }, local), /40-character/);
+    assert.throws(() => resolveRevision({}, () => ''), /full SHA/);
   });
 });
