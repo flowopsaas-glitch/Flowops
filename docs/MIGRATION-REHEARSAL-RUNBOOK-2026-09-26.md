@@ -318,13 +318,19 @@ $COMPOSE exec -T postgres psql -U flowops -d flowops -At -F $'\t' -c \
      FROM _prisma_migrations ORDER BY started_at" > /tmp/ledger.tsv
 ```
 
-Keep the export outside the repository (`/tmp`), so it cannot be committed. Then, in a checkout of the commit being deployed, run:
+Keep the export outside the repository (`/tmp`), so it cannot be committed.
+
+The check needs only `node` (version 18 or later). It needs no npm and no `node_modules`. Run it from the root of a checkout of the commit being deployed, and use the same commit's `backend/prisma/migrations`. The production host itself may have neither npm nor the script, so the usual route is to copy the export off the host, run the check on a workstation, and then delete the export on the host:
 
 ```bash
-cd backend
-npm run migrations:ledger:check -- --migrations-dir prisma/migrations --ledger /tmp/ledger.tsv \
-  --pending 20261203120000_webhook_endpoint_soft_delete
+# on the workstation, in a checkout of the commit being deployed
+scp <host>:/tmp/ledger.tsv ./ledger.tsv
+node backend/scripts/check-ledger-checksums.mjs --migrations-dir backend/prisma/migrations \
+  --ledger ./ledger.tsv --pending 20261203120000_webhook_endpoint_soft_delete
+rm ./ledger.tsv
 ```
+
+Then delete the export on the host: `ssh <host> rm /tmp/ledger.tsv`. Do not check out a different branch on the production host to run the script.
 
 Read the result line by line:
 
@@ -340,4 +346,4 @@ Read the result line by line:
 
 Exit code 0 means every migration is recorded with its checksum. Exit code 1 means at least one
 problem, and exit code 2 means a usage or input error. The export contains migration names,
-checksums and two flags; it holds no row data. Delete `/tmp/ledger.tsv` once the review is done.
+checksums and two flags; it holds no row data. Delete the export once the review is done, on the host and on the workstation.
