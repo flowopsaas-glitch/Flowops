@@ -78,14 +78,14 @@ export function checkLedger({ migrations, rows, pending = null }) {
   for (const migration of migrations) {
     const records = byName.get(migration.name) ?? [];
     if (records.length === 0) {
-      results.push({
-        name: migration.name,
-        status: migration.name === pending ? 'PENDING' : 'MISSING',
-        detail:
-          migration.name === pending
-            ? 'not recorded yet; expected while the migration is not deployed'
-            : 'no ledger row: migrate deploy would run this migration again',
-      });
+      // A pending migration has no row and nothing after it has one. If a later migration is
+      // recorded, this one was skipped: it is MISSING whatever --pending says.
+      const laterRecorded = rows.some((r) => r.name > migration.name);
+      const isPending = migration.name === pending && !laterRecorded;
+      let detail = 'no ledger row: migrate deploy would run this migration again';
+      if (isPending) detail = 'not recorded yet; expected while the migration is not deployed';
+      else if (migration.name === pending) detail = 'no ledger row, but a later migration is recorded, so it was skipped and is not pending';
+      results.push({ name: migration.name, status: isPending ? 'PENDING' : 'MISSING', detail });
       continue;
     }
     const latest = records[records.length - 1];
@@ -150,7 +150,12 @@ export function runCheck(argv, out = console.log) {
     name,
     bytes: readFileSync(path.join(dir, name, 'migration.sql')),
   }));
-  const results = checkLedger({ migrations, rows, pending: values.get('--pending') ?? null });
+  const pending = values.get('--pending') ?? null;
+  if (pending !== null && !migrations.some((m) => m.name === pending)) {
+    out(`--pending names no migration in ${dir}: ${pending}. Pass only the migration you are deploying.`);
+    return 2;
+  }
+  const results = checkLedger({ migrations, rows, pending });
 
   out(`Ledger export: ${rows.length} record(s) for ${new Set(rows.map((r) => r.name)).size} migration name(s).`);
   out(`Repository: ${migrations.length} migration(s) in ${dir}.`);

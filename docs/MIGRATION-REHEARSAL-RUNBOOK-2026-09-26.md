@@ -337,7 +337,7 @@ Read the result line by line:
 | Status | Meaning | Action |
 | --- | --- | --- |
 | `MATCH` | The latest record has this file's checksum and finished. | None. |
-| `PENDING` | The migration under review has no row yet. | Expected before its deploy. |
+| `PENDING` | The migration named by `--pending` has no row, and no later migration has one. | Expected before its deploy. Pass only the migration you are deploying. If a later migration is recorded, the check reports `MISSING` instead. |
 | `CHANGED` | The recorded checksum is not this file: the file changed after it was applied. | **Stop.** Find the version production applied before any deploy. |
 | `MISSING` | A released migration has no ledger row, so `migrate deploy` would run it again. | **Stop.** |
 | `UNFINISHED` | The latest record never finished, or was rolled back. | **Stop.** Resolve it as the deploy runbook describes. |

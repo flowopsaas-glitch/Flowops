@@ -151,3 +151,47 @@ test('runCheck: an empty export is reported as such and every migration is MISSI
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('--pending cannot hide a skipped migration: a later recorded row makes the named one MISSING', () => {
+  // The init row is missing while the later migrations are recorded. Naming init as pending
+  // must not exempt it: it was skipped, not waiting to be deployed.
+  const migrations = [m('20260101000000_init', LF), m('20260102000000_later', 'SELECT 3;')];
+  const rows = [row('20260102000000_later', sha('SELECT 3;'))];
+  const results = checkLedger({ migrations, rows, pending: '20260101000000_init' });
+  assert.deepEqual(results.map((r) => [r.name, r.status]), [
+    ['20260101000000_init', 'MISSING'],
+    ['20260102000000_later', 'MATCH'],
+  ]);
+});
+
+test('runCheck: --pending that names no migration in the repository exits 2', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ledger-pending-'));
+  try {
+    mkdirSync(path.join(dir, '20260101000000_a'));
+    writeFileSync(path.join(dir, '20260101000000_a', 'migration.sql'), LF);
+    const ledger = path.join(dir, 'ledger.tsv');
+    writeFileSync(ledger, `20260101000000_a\t${sha(LF)}\tt\tf\n`);
+    const out = [];
+    assert.equal(runCheck(['--migrations-dir', dir, '--ledger', ledger, '--pending', '20269999000000_typo'], (l) => out.push(l)), 2);
+    assert.match(out.join('\n'), /names no migration in/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runCheck: a released migration named as --pending is not exempt, so the run exits 1', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ledger-wrongpending-'));
+  try {
+    mkdirSync(path.join(dir, '20260101000000_init'));
+    mkdirSync(path.join(dir, '20260102000000_later'));
+    writeFileSync(path.join(dir, '20260101000000_init', 'migration.sql'), LF);
+    writeFileSync(path.join(dir, '20260102000000_later', 'migration.sql'), 'SELECT 3;');
+    const ledger = path.join(dir, 'ledger.tsv');
+    writeFileSync(ledger, `20260102000000_later\t${sha('SELECT 3;')}\tt\tf\n`);
+    const out = [];
+    assert.equal(runCheck(['--migrations-dir', dir, '--ledger', ledger, '--pending', '20260101000000_init'], (l) => out.push(l)), 1);
+    assert.match(out.join('\n'), /MISSING\s+20260101000000_init/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
