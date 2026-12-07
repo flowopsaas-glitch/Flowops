@@ -741,7 +741,15 @@ describe('AiDiagnosticsController tenant scoping', () => {
     const { prisma, ctrl } = make();
     await ctrl.getSystemHealth(user);
     expect(prisma.auditLog.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { companyId: 'co1' }, take: 50 }),
+      expect.objectContaining({
+        where: {
+          OR: [
+            { companyId: 'co1' },
+            { companyId: null, metadata: { path: ['companyId'], equals: 'co1' } },
+          ],
+        },
+        take: 50,
+      }),
     );
   });
 

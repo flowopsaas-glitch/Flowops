@@ -2054,10 +2054,10 @@ model AuditLog {
   targetName String?
   metadata   Json?
   ip         String?
-  // The company the row is about. DATABASE-DERIVED from metadata.companyId (a GENERATED column,
-  // migration 20261207092000): the application must never write it. Rows with no company (owner and
-  // platform actions) are NULL and are readable only on the platform client.
-  companyId  String? @default(dbgenerated("app_audit_company(metadata)"))
+  // The company the row is about, written from metadata.companyId by AuditService.record. Rows written
+  // before the column existed are NULL and are read through metadata (migration 20261207092000). Owner and
+  // platform rows have no company and are readable only on the platform client.
+  companyId  String?
   createdAt  DateTime @default(now())
 
   @@index([createdAt])

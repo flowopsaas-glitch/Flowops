@@ -87,7 +87,7 @@ const SHARED_GUARD_SHAPE = 'app_tenant_guard_shared("companyId")';
 
 /** The two statements that make up audit_logs' split policy. Both must be present. */
 const AUDIT_TRAIL_SPLIT_SHAPE: RegExp[] = [
-  /CREATE POLICY "tenant_isolation" ON "audit_logs"\s+FOR SELECT\s+USING \(app_tenant_guard\("companyId"\)\);/,
+  /CREATE POLICY "tenant_isolation" ON "audit_logs"\s+FOR SELECT\s+USING \(app_tenant_guard\(COALESCE\("companyId", app_audit_company\("metadata"\)\)\)\);/,
   /CREATE POLICY "audit_insert" ON "audit_logs"\s+FOR INSERT\s+WITH CHECK \(true\);/,
 ];
 
@@ -161,7 +161,7 @@ describe('RLS tenant isolation — policy coverage', () => {
       .map((m) => ({ name: m[1], body: m[2] }));
     expect(statements.map((x) => x.name).sort()).toEqual(['audit_insert', 'tenant_isolation']);
     const select = statements.find((x) => x.name === 'tenant_isolation')!.body;
-    expect(select).toMatch(/^\s+FOR SELECT\s+USING \(app_tenant_guard\("companyId"\)\)\s*$/);
+    expect(select).toMatch(/^\s+FOR SELECT\s+USING \(app_tenant_guard\(COALESCE\("companyId", app_audit_company\("metadata"\)\)\)\)\s*$/);
     const insert = statements.find((x) => x.name === 'audit_insert')!.body;
     expect(insert).toMatch(/^\s+FOR INSERT\s+WITH CHECK \(true\)\s*$/);
     expect(sql).toMatch(/ALTER TABLE "audit_logs" ENABLE ROW LEVEL SECURITY;/);

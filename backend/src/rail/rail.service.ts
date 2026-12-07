@@ -754,10 +754,14 @@ export class RailService {
     const row = await this.prisma.withTenant(companyId, (tx) =>
       tx.auditLog.findFirst({
         where: {
-          companyId,
           action: RAIL_AUDIT_ACTION.HANDOFF_READINESS_APPROVED,
           targetType: RAIL_AUDIT_TARGET.LEG,
           targetId: legId,
+          // A row written before companyId existed has it NULL; it belongs to this company by metadata.
+          OR: [
+            { companyId },
+            { companyId: null, metadata: { path: ['companyId'], equals: companyId } },
+          ],
         },
         orderBy: { createdAt: 'desc' },
       }),

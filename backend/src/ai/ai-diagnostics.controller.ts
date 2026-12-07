@@ -53,7 +53,13 @@ export class AiDiagnosticsController {
     // The tenant context is what the audit_logs SELECT policy checks. Without it the read returns nothing.
     return this.prisma.withTenant(user.companyId, (tx) =>
       tx.auditLog.findMany({
-        where: { companyId: user.companyId },
+        // Rows written before companyId existed have it NULL; they are this company's by metadata.
+        where: {
+          OR: [
+            { companyId: user.companyId },
+            { companyId: null, metadata: { path: ['companyId'], equals: user.companyId } },
+          ],
+        },
         orderBy: { createdAt: 'desc' },
         take: 50,
       }),
