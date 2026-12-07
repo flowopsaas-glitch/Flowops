@@ -396,4 +396,30 @@ describe('InvoicesService (financial integrity)', () => {
       expect(where.id).toBe('inv1');
     });
   });
+
+  describe('getProofBoard', () => {
+    it('bills each waybill from its invoice line, read in the same tenant transaction', async () => {
+      // invoice_items is tenant-scoped through its parents. A read after the tenant
+      // transaction closes runs without app.company_id and sees no lines, so every
+      // waybill would look unbilled. The line must come from the same read.
+      const txWaybills = jest.fn().mockResolvedValue([
+        { id: 'w1', trackingNumber: 'WB-1', senderName: 'S', recipientName: 'R', totalAmount: 100, electronicPods: [], invoiceItem: { id: 'it1' } },
+        { id: 'w2', trackingNumber: 'WB-2', senderName: 'S', recipientName: 'R', totalAmount: 100, electronicPods: [], invoiceItem: null },
+      ]);
+      const tx = { waybill: { findMany: txWaybills } };
+      (prisma as any).withTenant = jest.fn(async (_companyId: string, cb: (c: any) => unknown) => cb(tx));
+      const outsideRead = jest.fn().mockResolvedValue([]);
+      (prisma as any).invoiceItem = { findMany: outsideRead };
+
+      const { rows } = await svc.getProofBoard('co1');
+      const road = rows.filter((r) => r.mode === 'ROAD');
+
+      expect(road.map((r) => [r.ref, r.money])).toEqual([
+        ['WB-1', 'INVOICED'],
+        ['WB-2', 'UNBILLED'],
+      ]);
+      expect(txWaybills.mock.calls[0][0].include.invoiceItem).toBeDefined();
+      expect(outsideRead).not.toHaveBeenCalled();
+    });
+  });
 });

@@ -13,6 +13,9 @@
 #   ./deploy/rls-provision.sh --init-env    # also generate Phase 2 URLs into .env if absent
 #   ./deploy/rls-provision.sh --grant-only  # re-apply GRANTS/defaults after prisma migrate deploy
 #   ./deploy/rls-provision.sh --check       # read-only posture check against live postgres + .env
+#   ./deploy/rls-provision.sh --grant-only --revoke-platform
+#                                           # ALSO revoke flowops_app from the 4 platform and 4
+#                                           # credential tables. Production needs explicit approval.
 #
 set -euo pipefail
 
@@ -36,17 +39,19 @@ die()  { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
 MODE="apply"
 INIT_ENV=false
+REVOKE_PLATFORM=false
 for arg in "$@"; do
   case "$arg" in
     --apply) MODE="apply" ;;
     --grant-only) MODE="grant-only" ;;
     --check) MODE="check" ;;
     --init-env) INIT_ENV=true ;;
+    --revoke-platform) REVOKE_PLATFORM=true ;;
     --help|-h)
       sed -n '1,20p' "$0"
       exit 0
       ;;
-    *) die "Unknown flag: $arg (use --apply, --init-env, --grant-only, or --check)" ;;
+    *) die "Unknown flag: $arg (use --apply, --init-env, --grant-only, --check, or --revoke-platform)" ;;
   esac
 done
 
@@ -220,7 +225,13 @@ run_psql_stdin() {
 
 if [[ "$MODE" != "check" ]]; then
   log "Applying Phase-2 RLS roles & table grants (backend/scripts/rls-roles.sql)"
-  run_psql_stdin -f - < "$RLS_SQL" >/dev/null \
+  {
+    if [[ "$REVOKE_PLATFORM" == "true" ]]; then
+      log "Revoke requested: flowops_app loses the platform and credential tables"
+      echo "SET flowops.platform_revoke = 'on';"
+    fi
+    cat "$RLS_SQL"
+  } | run_psql_stdin -f - >/dev/null \
     || die "Failed executing backend/scripts/rls-roles.sql against postgres"
   ok "rls-roles.sql applied (roles, app.rls_strict defaults, grants, default privileges)"
 

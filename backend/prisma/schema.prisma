@@ -2054,12 +2054,17 @@ model AuditLog {
   targetName String?
   metadata   Json?
   ip         String?
+  // The company the row is about, written from metadata.companyId by AuditService.record. Rows written
+  // before the column existed are NULL and are read through metadata (migration 20261207092000). Owner and
+  // platform rows have no company and are readable only on the platform client.
+  companyId  String?
   createdAt  DateTime @default(now())
 
   @@index([createdAt])
   @@index([actorId])
   @@index([targetId])
   @@index([action])
+  @@index([companyId, createdAt])
   @@map("audit_logs")
 }
 

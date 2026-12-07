@@ -225,7 +225,9 @@ test('the real tree: tenant tables come from the schema, and the scan is sane', 
   // (migration 20261121090000) added one tenant model (FxRateSnapshot).
   // 146 -> 148 on 2026-11-23: AfCFTA compliance & power-outage resilience
   // (migration 20261123090000) added AfcftaComplianceRecord & PowerOutageEvent.
-  assert.equal(r.summary.tenantTables, 148);
+  // 148 -> 149 on 2026-12-07: audit_logs gained a companyId column (migration 20261207092000),
+  // so AuditLog is a tenant model. Its owner rows keep companyId NULL and are read on the platform client.
+  assert.equal(r.summary.tenantTables, 149);
   assert.ok(r.summary.operations > 1000, `expected a large tree, got ${r.summary.operations}`);
   assert.equal(
     r.summary.contextualised + r.summary.bare + r.summary.exempt + r.summary.identity,

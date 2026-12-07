@@ -3,11 +3,22 @@
  * return the id of the audit_logs row (so an occurrence report can point at it) — `null` means "the write failed".
  */
 import { Logger } from '@nestjs/common';
-import { AuditService } from './audit.service';
+import { AuditService, auditCompanyId } from './audit.service';
 import { RAIL_AUDIT_ACTION, RailActor, railAuditEntry, railSystemAuditEntry, recordRailAudit } from '../rail/rail-audit';
 import { UserRole } from '@prisma/client';
 
-const make = (create: jest.Mock) => new AuditService({ auditLog: { create } } as any);
+// The application client: a tenant context is a transaction that carries the same delegate.
+const appPrisma = (create: jest.Mock, findMany: jest.Mock = jest.fn()) => {
+  const tenantTx = { auditLog: { create, findMany } };
+  const withTenant = jest.fn(async (_companyId: string, fn: (tx: any) => unknown) => fn(tenantTx));
+  return {
+    auditLog: { create, findMany },
+    withTenant,
+    // Mirrors PrismaService.scoped: use the caller's transaction if given, else open a tenant context.
+    scoped: jest.fn(async (companyId: string, tx: any, fn: (db: any) => unknown) => (tx ? fn(tx) : withTenant(companyId, fn))),
+  };
+};
+const make = (create: jest.Mock) => new AuditService(appPrisma(create) as any);
 
 afterEach(() => jest.restoreAllMocks());
 
@@ -26,10 +37,10 @@ describe('AuditService.record', () => {
     await make(create).record({ action: 'bare' });
     expect(create.mock.calls[0][0].data).toEqual({
       action: 'rail.test', actorType: 'tenant', actorId: 'u1', actorEmail: 'a@b.co', targetType: 'rail_occurrence_report', targetId: 'o1', targetName: 'OR-1',
-      metadata: { companyId: 'A' }, ip: '10.0.0.1',
+      metadata: { companyId: 'A' }, ip: '10.0.0.1', companyId: 'A',
     });
     expect(create.mock.calls[1][0].data).toEqual({
-      action: 'bare', actorType: 'owner', actorId: null, actorEmail: null, targetType: null, targetId: null, targetName: null, metadata: undefined, ip: null,
+      action: 'bare', actorType: 'owner', actorId: null, actorEmail: null, targetType: null, targetId: null, targetName: null, metadata: undefined, ip: null, companyId: null,
     });
   });
 
@@ -44,6 +55,42 @@ describe('AuditService.record', () => {
     await expect(make(jest.fn().mockResolvedValue(undefined)).record({ action: 'a' })).resolves.toBeNull();
     await expect(make(jest.fn().mockResolvedValue({})).record({ action: 'a' })).resolves.toBeNull();
     await expect(make(jest.fn().mockResolvedValue({ id: null })).record({ action: 'a' })).resolves.toBeNull();
+  });
+});
+
+describe('AuditService: which client writes and reads (audit_logs is tenant-scoped on the application role)', () => {
+  it("a tenant row is written inside that company's context, and nowhere else", async () => {
+    const create = jest.fn().mockResolvedValue({ id: 'al-t' });
+    const prisma = appPrisma(create);
+    await new AuditService(prisma as any).record({ action: 'x.y', metadata: { companyId: 'A' } });
+    expect(prisma.withTenant).toHaveBeenCalledWith('A', expect.any(Function));
+  });
+
+  it('an owner or platform row (no company) goes to the platform client, not a tenant context', async () => {
+    const appCreate = jest.fn();
+    const platformCreate = jest.fn().mockResolvedValue({ id: 'al-p' });
+    const prisma = appPrisma(appCreate);
+    const platform = { auditLog: { create: platformCreate } };
+    await expect(new AuditService(prisma as any, platform as any).record({ action: 'owner.x' })).resolves.toBe('al-p');
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+    expect(appCreate).not.toHaveBeenCalled();
+    expect(platformCreate.mock.calls[0][0].data.companyId).toBeNull();
+  });
+
+  it('a blank or non-string companyId is not a company', () => {
+    expect(auditCompanyId({ companyId: '   ' })).toBeNull();
+    expect(auditCompanyId({ companyId: 7 })).toBeNull();
+    expect(auditCompanyId({ companyId: 'A' })).toBe('A');
+    expect(auditCompanyId(null)).toBeNull();
+  });
+
+  it("the owner list runs on the platform client, which reads every tenant's rows", async () => {
+    const appFind = jest.fn().mockResolvedValue([]);
+    const platformFind = jest.fn().mockResolvedValue([{ id: 'al-1' }]);
+    const svc = new AuditService(appPrisma(jest.fn(), appFind) as any, { auditLog: { findMany: platformFind } } as any);
+    await expect(svc.list({ targetId: 'co1', limit: 20 })).resolves.toEqual([{ id: 'al-1' }]);
+    expect(platformFind).toHaveBeenCalledWith(expect.objectContaining({ where: { targetId: 'co1' }, take: 20 }));
+    expect(appFind).not.toHaveBeenCalled();
   });
 });
 

@@ -92,10 +92,75 @@ $$;
 
 GRANT USAGE ON SCHEMA public TO flowops_app, flowops_platform;
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public
-  TO flowops_app, flowops_platform;
+-- Tables and views in public, except the eight platform and credential tables once the
+-- revoke below has been recorded on this database. Those eight go to flowops_platform
+-- only. The names are the same as the revoke's; a unit test pins both lists to
+-- tools/cross-tenant/table-classification.json.
+DO $$
+DECLARE
+  t RECORD;
+  revoked BOOLEAN := current_setting('flowops.platform_revoked', true) IS NOT DISTINCT FROM 'on';
+BEGIN
+  FOR t IN
+    SELECT c.relname AS name
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public'
+       AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  LOOP
+    IF revoked AND t.name IN ('objectives', 'key_results', 'mrr_snapshots', 'platform_alerts',
+                              'owner_users', 'owner_refresh_tokens', 'refresh_tokens', 'driver_refresh_tokens') THEN
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO flowops_platform', t.name);
+    ELSE
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO flowops_app, flowops_platform', t.name);
+    END IF;
+  END LOOP;
+END
+$$;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public
   TO flowops_app, flowops_platform;
+-- The application role never reads the platform-owner or credential tables. The
+-- grant above is broad, so take those back here. This is the revoke itself, not a
+-- copy of one. It lives in this file, not in a Prisma migration, because the
+-- migration rehearsal gate does not model GRANT or REVOKE and refuses them. This
+-- file is re-run to converge a cluster. The eight names are the platform and credential
+-- entries of tools/cross-tenant/table-classification.json; D16 fails if any is readable.
+-- Guarded per table, so a cluster where the tables do not exist yet still runs.
+--
+-- OFF BY DEFAULT. The revoke runs only when the session sets
+-- flowops.platform_revoke = 'on'. deploy/rls-provision.sh sets it only with
+-- --revoke-platform. Without the gate, the routine --grant-only run after every
+-- migrate would revoke production as a side effect.
+--
+-- RECORDED ON THE DATABASE. Once the revoke has run, it sets
+-- flowops.platform_revoked = 'on' on this database (ALTER DATABASE, so it survives
+-- sessions and migrations). From then on a routine run grants the eight tables to
+-- flowops_platform only, so it cannot silently restore the application role's access.
+-- Undoing the revoke is a deliberate manual GRANT, never a side effect of this file.
+--
+-- DEPLOY ORDER: run with the gate on only after the code that moves these reads
+-- off flowops_app is live (owner login via JwtOwnerStrategy, commit 4d7f0cd; OKR
+-- via okr.service, commit 556d727). Before that, the owner console breaks.
+DO $$
+DECLARE
+  t TEXT;
+BEGIN
+  IF current_setting('flowops.platform_revoke', true) IS DISTINCT FROM 'on' THEN
+    RAISE NOTICE 'platform/credential revoke skipped (flowops.platform_revoke is not on)';
+    RETURN;
+  END IF;
+  FOREACH t IN ARRAY ARRAY[
+    'objectives', 'key_results', 'mrr_snapshots', 'platform_alerts',
+    'owner_users', 'owner_refresh_tokens', 'refresh_tokens', 'driver_refresh_tokens'
+  ] LOOP
+    IF to_regclass('public.' || quote_ident(t)) IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON TABLE public.%I FROM flowops_app', t);
+    END IF;
+  END LOOP;
+  -- Record the revoke on the database, so a later routine run cannot undo it.
+  EXECUTE format('ALTER DATABASE %I SET flowops.platform_revoked = ''on''', current_database());
+END
+$$;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public
   TO flowops_app, flowops_platform;
 

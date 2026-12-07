@@ -621,7 +621,13 @@ export class InvoicesService {
     const waybills = await this.prisma.withTenant(companyId, (tx) =>
       tx.waybill.findMany({
         where: { companyId, status: 'DELIVERED', totalAmount: { gt: 0 } },
-        include: { electronicPods: { orderBy: { capturedAt: 'desc' }, take: 1 } },
+        // invoiceItem is read inside the same tenant transaction. A separate read
+        // after it closes would run without app.company_id, where the invoice_items
+        // policy returns no rows and every waybill would look unbilled.
+        include: {
+          electronicPods: { orderBy: { capturedAt: 'desc' }, take: 1 },
+          invoiceItem: { select: { id: true } },
+        },
         orderBy: { createdAt: 'desc' },
         take: 25,
       }),
@@ -630,9 +636,7 @@ export class InvoicesService {
       const pod = wb.electronicPods?.[0];
       const state = epodState(pod ? { status: pod.status, disputeResolution: (pod as any).disputeResolution } : null);
       const held = !isBillableProof(state);
-      const billed = (wb as any).invoiceItem
-        ? true
-        : await this.safeFind('invoiceItem', { where: { waybillId: wb.id }, take: 1 }).then((r) => r.length > 0);
+      const billed = wb.invoiceItem != null;
       const cls = classifyRow({ billed, proofHeld: held, holdReason: holdReason(state) });
       rows.push({
         mode: 'ROAD',

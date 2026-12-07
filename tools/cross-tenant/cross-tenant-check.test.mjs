@@ -401,9 +401,14 @@ test('every classified table has a valid category, a real reason, and a unique n
   }
 });
 
-test('the only known isolation gaps are the two documented ones (changing this list is a deliberate edit)', () => {
+test('no isolation gap is left in the classification (adding one is a deliberate edit)', () => {
+  // companies was a gap until its tenant-root policy; invoice_items until its parent-aware policy;
+  // audit_logs until its companyId column and split policy. All three are protected by RLS now.
   const gaps = CLASSIFICATION.tables.filter((t) => t.category === 'gap').map((t) => t.table).sort();
-  assert.deepEqual(gaps, ['audit_logs', 'companies']);
+  assert.deepEqual(gaps, []);
+  assert.equal(CLASSIFICATION.byName.get('audit_logs'), undefined);
+  assert.equal(CLASSIFICATION.byName.get('companies'), undefined);
+  assert.equal(CLASSIFICATION.byName.get('invoice_items'), undefined);
 });
 
 test('D16 covers every platform and credential table, and no child or reference table', () => {
@@ -412,7 +417,6 @@ test('D16 covers every platform and credential table, and no child or reference 
     assert.equal(restricted.includes(t.table), t.category === 'platform' || t.category === 'credential', `${t.table} (${t.category})`);
   }
   for (const name of ['owner_users', 'mrr_snapshots', 'platform_alerts', 'objectives']) assert.ok(restricted.includes(name), name);
-  assert.equal(CLASSIFICATION.byName.get('invoice_items').category, 'child');
 });
 
 test('a missing, malformed or inconsistent classification file is a configuration error, not a crash', () => {

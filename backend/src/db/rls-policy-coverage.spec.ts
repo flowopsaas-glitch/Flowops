@@ -59,15 +59,37 @@ const SHARED_ROW_POLICY_TABLES = new Set([
   'rail_schedule_rows',
 ]);
 
+/**
+ * audit_logs is split by command, not one standard policy: a tenant reads its own rows, the
+ * application role may INSERT for any company, and no UPDATE or DELETE policy exists, so the
+ * trail cannot be changed by either role. The shape is pinned in its own test. See 20261207092000.
+ */
+const AUDIT_TRAIL_TABLE = 'audit_logs';
+
 const PARENT_DELEGATED_POLICY_TABLES = new Set([
   // A rung has no companyId of its own; its policy checks the parent network's.
   // This is real isolation (not the companyId-less false security warned about
   // below) because visibility is derived from a guarded parent row.
   'rail_escalation_rungs',
+  // A line has no companyId of its own. Its invoice and, when it has one, its
+  // waybill must both be visible to the caller. See 20261207091000.
+  'invoice_items',
 ]);
+
+/**
+ * The tenant root. A row of companies IS the tenant, so its policy is keyed by its
+ * own id rather than a companyId column. See 20261207090000_companies_tenant_root_rls.
+ */
+const TENANT_ROOT_POLICY_TABLES = new Set(['companies']);
 
 /** The shared-row clause: shared rows visible to all, own rows visible to owner. */
 const SHARED_GUARD_SHAPE = 'app_tenant_guard_shared("companyId")';
+
+/** The two statements that make up audit_logs' split policy. Both must be present. */
+const AUDIT_TRAIL_SPLIT_SHAPE: RegExp[] = [
+  /CREATE POLICY "tenant_isolation" ON "audit_logs"\s+FOR SELECT\s+USING \(app_tenant_guard\(COALESCE\("companyId", app_audit_company\("metadata"\)\)\)\);/,
+  /CREATE POLICY "audit_insert" ON "audit_logs"\s+FOR INSERT\s+WITH CHECK \(true\);/,
+];
 
 /**
  * The CREATE POLICY statement currently in force for `table`.
@@ -134,6 +156,18 @@ function appTenantGuardShared(
 describe('RLS tenant isolation — policy coverage', () => {
   const sql = rlsMigrationSql();
 
+  it('audit_logs: tenant SELECT only, INSERT for any company, and no UPDATE or DELETE policy', () => {
+    const statements = [...sql.matchAll(/CREATE POLICY "([^"]+)" ON "audit_logs"([\s\S]*?);/g)]
+      .map((m) => ({ name: m[1], body: m[2] }));
+    expect(statements.map((x) => x.name).sort()).toEqual(['audit_insert', 'tenant_isolation']);
+    const select = statements.find((x) => x.name === 'tenant_isolation')!.body;
+    expect(select).toMatch(/^\s+FOR SELECT\s+USING \(app_tenant_guard\(COALESCE\("companyId", app_audit_company\("metadata"\)\)\)\)\s*$/);
+    const insert = statements.find((x) => x.name === 'audit_insert')!.body;
+    expect(insert).toMatch(/^\s+FOR INSERT\s+WITH CHECK \(true\)\s*$/);
+    expect(sql).toMatch(/ALTER TABLE "audit_logs" ENABLE ROW LEVEL SECURITY;/);
+    expect(sql).toMatch(/ALTER TABLE "audit_logs" FORCE ROW LEVEL SECURITY;/);
+  });
+
   it('defines the app_tenant() and app_tenant_guard() helpers the policies bind to', () => {
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION app_tenant\(\) RETURNS TEXT/);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION app_tenant_guard\("companyId" TEXT\) RETURNS BOOLEAN/);
@@ -153,7 +187,8 @@ describe('RLS tenant isolation — policy coverage', () => {
       const shared = new RegExp(
         `CREATE POLICY "tenant_isolation" ON "${table}"\\s+USING \\(${SHARED_GUARD_SHAPE.replace(/[()"]/g, '\\$&')}\\)`,
       ).test(sql);
-      const policy = standard || (shared && SHARED_ROW_POLICY_TABLES.has(table));
+      const auditSplit = table === AUDIT_TRAIL_TABLE && AUDIT_TRAIL_SPLIT_SHAPE.every((re) => re.test(sql));
+      const policy = standard || (shared && SHARED_ROW_POLICY_TABLES.has(table)) || auditSplit;
       if (!enabled || !forced || !policy) missing.push(`${table} (enable=${enabled}, force=${forced}, policy=${policy})`);
     }
     expect(missing).toEqual([]);
@@ -164,10 +199,41 @@ describe('RLS tenant isolation — policy coverage', () => {
     const policyTables = [...sql.matchAll(/CREATE POLICY "tenant_isolation" ON "([^"]+)"/g)].map((m) => m[1]);
     // Exactly one policy per tenant table, nothing more (a policy on a table
     // without companyId would filter EVERYTHING on app_tenant() — false security).
-    expect(new Set(policyTables).size).toBe(tables.size + PARENT_DELEGATED_POLICY_TABLES.size);
+    expect(new Set(policyTables).size).toBe(
+      tables.size + PARENT_DELEGATED_POLICY_TABLES.size + TENANT_ROOT_POLICY_TABLES.size,
+    );
     for (const t of policyTables) {
-      expect(tables.has(t) || PARENT_DELEGATED_POLICY_TABLES.has(t)).toBe(true);
+      expect(tables.has(t) || PARENT_DELEGATED_POLICY_TABLES.has(t) || TENANT_ROOT_POLICY_TABLES.has(t)).toBe(true);
     }
+  });
+
+  it('companies is keyed by its own id; invoice_items is keyed by both parents; both are enforced', () => {
+    // The statement in force (the last CREATE POLICY), read to its terminating ");" so
+    // the parent-aware clause is not cut short.
+    const statement = (table: string): string => {
+      const re = new RegExp(`CREATE POLICY "tenant_isolation" ON "${table}"[\\s\\S]*?\\);`, 'g');
+      const found = [...sql.matchAll(re)].map((m) => m[0]);
+      expect(found.length).toBeGreaterThan(0);
+      return found[found.length - 1];
+    };
+    for (const table of ['companies', 'invoice_items']) {
+      expect(sql).toMatch(new RegExp(`ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;`));
+      expect(sql).toMatch(new RegExp(`ALTER TABLE "${table}" FORCE ROW LEVEL SECURITY;`));
+    }
+    const root = statement('companies');
+    expect(root).toMatch(/USING \(app_tenant_guard\("id"\)\)/);
+    expect(root).toMatch(/WITH CHECK \(app_tenant_guard\("id"\)\)/);
+
+    // The policy is a plain call to one function, as app_tenant_guard is. The rule
+    // itself lives in that function: the invoice must be visible, and the waybill,
+    // when set, must be visible. Pinning both keeps a future edit from weakening one.
+    const child = statement('invoice_items');
+    for (const clause of ['USING', 'WITH CHECK']) {
+      expect(child).toMatch(new RegExp(`${clause} \\(app_invoice_item_visible\\("invoiceId", "waybillId"\\)\\)`));
+    }
+    const fn = sql.slice(sql.indexOf('CREATE OR REPLACE FUNCTION app_invoice_item_visible'));
+    expect(fn).toMatch(/SELECT EXISTS \(SELECT 1 FROM "invoices" i WHERE i\."id" = "invoiceId"\)/);
+    expect(fn).toMatch(/"waybillId" IS NULL\s+OR EXISTS \(SELECT 1 FROM "waybills" w WHERE w\."id" = "waybillId"\)/);
   });
 
   it('uses the shared-row clause on exactly the allowlisted tables, and nowhere else', () => {

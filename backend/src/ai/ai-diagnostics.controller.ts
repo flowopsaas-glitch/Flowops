@@ -42,20 +42,25 @@ export class AiDiagnosticsController {
   /**
    * 📜 Fetch operational intelligence audit trail metrics — for THIS tenant only.
    *
-   * AuditLog has no companyId column; tenant-attributed entries (e.g. the Rail
-   * audit trail) carry it in `metadata.companyId`, which is what we filter on.
-   * Owner/platform entries have no such key and are therefore never returned.
+   * audit_logs.companyId is the tenant's column (set from metadata.companyId on write). Rows written
+   * before the column existed are NULL and are matched through metadata (migration 20261207092000, which
+   * does not backfill). The row policy keeps this read to the caller's company. Rows with a company are
+   * index-driven; the legacy rows are matched through metadata and are not, until they are backfilled.
+   * Owner/platform entries have companyId NULL and are never returned.
    */
   @Get('logs')
   @Roles(...AI_OPERATIONAL_ROLES)
   async getSystemHealth(@CurrentUser() user: AuthenticatedUser) {
-    // AuditLog carries no companyId column — the tenant lives in
-    // `metadata.companyId` — so an RLS policy cannot see it. Opening the tenant
-    // context still names the company for the audit trail and keeps this read
-    // consistent with every other tenant-scoped query in the codebase.
+    // The tenant context is what the audit_logs SELECT policy checks. Without it the read returns nothing.
     return this.prisma.withTenant(user.companyId, (tx) =>
       tx.auditLog.findMany({
-        where: { metadata: { path: ['companyId'], equals: user.companyId } },
+        // Rows written before companyId existed have it NULL; they are this company's by metadata.
+        where: {
+          OR: [
+            { companyId: user.companyId },
+            { companyId: null, metadata: { path: ['companyId'], equals: user.companyId } },
+          ],
+        },
         orderBy: { createdAt: 'desc' },
         take: 50,
       }),
