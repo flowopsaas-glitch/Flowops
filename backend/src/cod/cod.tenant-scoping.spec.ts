@@ -319,8 +319,9 @@ describe('CodGuardianService — each comparison reads both of its sides togethe
 
     // No read is allowed outside a context. The tenant row used to be the one
     // exception, on the reasoning that RLS does not apply to the tenant itself.
-    // The companies policy now applies (id = the tenant), so the company read
-    // runs inside withTenant like every other read in this report.
+    // The company read now runs inside withTenant like every other read in this
+    // report, so it is already covered when a companies policy (id = the tenant)
+    // is added. Until that policy exists the row is not protected at the database.
     expect(prisma.__unscoped).toEqual([]);
   });
 

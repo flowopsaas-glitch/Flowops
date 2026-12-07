@@ -79,4 +79,4 @@ Under a `companies` policy of `id = app_tenant()`, `withTenant(companyId)` reads
 
 ## Scanner coverage gap
 
-`scripts/tenant-context-coverage.mjs` reports 0 findings for the `company` model. Its scope is tenant-owned models, and `companies` is the tenant root, so the scanner cannot flag a `companies` read without context. The AST pass above is the check that covers it. Consider adding a `company` rule to the scanner before the policy lands.
+`scripts/tenant-context-coverage.mjs` reports 0 findings for the `company` model. Its scope is tenant-owned models, and `companies` is the tenant root, so the scanner cannot flag a `companies` read without context. The AST pass above covers it. It is now enforced by `scripts/company-context-guard.mjs`, which runs as part of `release:safety:test`. It fails on any bare app-client `company` access outside a tenant callback. A planted regression was confirmed to fail it.
