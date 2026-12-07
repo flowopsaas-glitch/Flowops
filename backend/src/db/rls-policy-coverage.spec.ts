@@ -64,7 +64,16 @@ const PARENT_DELEGATED_POLICY_TABLES = new Set([
   // This is real isolation (not the companyId-less false security warned about
   // below) because visibility is derived from a guarded parent row.
   'rail_escalation_rungs',
+  // A line has no companyId of its own. Its invoice and, when it has one, its
+  // waybill must both be visible to the caller. See 20261207091000.
+  'invoice_items',
 ]);
+
+/**
+ * The tenant root. A row of companies IS the tenant, so its policy is keyed by its
+ * own id rather than a companyId column. See 20261207090000_companies_tenant_root_rls.
+ */
+const TENANT_ROOT_POLICY_TABLES = new Set(['companies']);
 
 /** The shared-row clause: shared rows visible to all, own rows visible to owner. */
 const SHARED_GUARD_SHAPE = 'app_tenant_guard_shared("companyId")';
@@ -164,9 +173,35 @@ describe('RLS tenant isolation — policy coverage', () => {
     const policyTables = [...sql.matchAll(/CREATE POLICY "tenant_isolation" ON "([^"]+)"/g)].map((m) => m[1]);
     // Exactly one policy per tenant table, nothing more (a policy on a table
     // without companyId would filter EVERYTHING on app_tenant() — false security).
-    expect(new Set(policyTables).size).toBe(tables.size + PARENT_DELEGATED_POLICY_TABLES.size);
+    expect(new Set(policyTables).size).toBe(
+      tables.size + PARENT_DELEGATED_POLICY_TABLES.size + TENANT_ROOT_POLICY_TABLES.size,
+    );
     for (const t of policyTables) {
-      expect(tables.has(t) || PARENT_DELEGATED_POLICY_TABLES.has(t)).toBe(true);
+      expect(tables.has(t) || PARENT_DELEGATED_POLICY_TABLES.has(t) || TENANT_ROOT_POLICY_TABLES.has(t)).toBe(true);
+    }
+  });
+
+  it('companies is keyed by its own id; invoice_items is keyed by both parents; both are enforced', () => {
+    // The statement in force (the last CREATE POLICY), read to its terminating ");" so
+    // the parent-aware clause is not cut short.
+    const statement = (table: string): string => {
+      const re = new RegExp(`CREATE POLICY "tenant_isolation" ON "${table}"[\\s\\S]*?\\);`, 'g');
+      const found = [...sql.matchAll(re)].map((m) => m[0]);
+      expect(found.length).toBeGreaterThan(0);
+      return found[found.length - 1];
+    };
+    for (const table of ['companies', 'invoice_items']) {
+      expect(sql).toMatch(new RegExp(`ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;`));
+      expect(sql).toMatch(new RegExp(`ALTER TABLE "${table}" FORCE ROW LEVEL SECURITY;`));
+    }
+    const root = statement('companies');
+    expect(root).toMatch(/USING \(app_tenant_guard\("id"\)\)/);
+    expect(root).toMatch(/WITH CHECK \(app_tenant_guard\("id"\)\)/);
+
+    const child = statement('invoice_items');
+    for (const clause of ['USING', 'WITH CHECK']) {
+      expect(child).toMatch(new RegExp(`${clause} \\(\\s*EXISTS \\(SELECT 1 FROM "invoices" i WHERE i\\."id" = "invoice_items"\\."invoiceId"\\)`));
+      expect(child).toMatch(/"invoice_items"\."waybillId" IS NULL\s+OR EXISTS \(SELECT 1 FROM "waybills" w WHERE w\."id" = "invoice_items"\."waybillId"\)/);
     }
   });
 

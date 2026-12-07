@@ -63,11 +63,18 @@ function fakePg(mode = 'correct') {
         return ok([]);
       }
       if (q.startsWith('SELECT cc.relname AS child')) {
-        return ok(mode === 'child-leak' ? [{ child: 'invoice_items', fkcol: 'invoiceId', parent: 'invoices', pkcol: 'id' }] : []);
+        if (mode === 'unreadable-child') {
+          return ok([
+            { child: 'driver_refresh_tokens', fkcol: 'driverId', parent: 'drivers', pkcol: 'id', childReadable: false, parentReadable: true },
+          ]);
+        }
+        return ok(mode === 'child-leak'
+          ? [{ child: 'invoice_items', fkcol: 'invoiceId', parent: 'invoices', pkcol: 'id', childReadable: true, parentReadable: true }]
+          : []);
       }
       if (q.startsWith('SELECT c.relname AS child, a1.attname AS fkcol')) {
         return ok(mode === 'child-leak-2'
-          ? [{ child: 'bin_locations', fkcol: 'zoneId', mid: 'warehouse_zones', midpk: 'id', midfk: 'warehouseId', grand: 'warehouses', grandpk: 'id' }]
+          ? [{ child: 'bin_locations', fkcol: 'zoneId', mid: 'warehouse_zones', midpk: 'id', midfk: 'warehouseId', grand: 'warehouses', grandpk: 'id', childReadable: true, midReadable: true, grandReadable: true }]
           : []);
       }
       const childCount = q.match(/^SELECT count\(\*\)::int AS n FROM "([a-z_]+)" ch/);
@@ -228,4 +235,13 @@ test('a classification entry that is no longer unprotected is reported without f
   const d14 = results.find((r) => r.id === 'D14');
   assert.equal(d14.status, 'PASS');
   assert.match(d14.detail, /no longer unprotected, so the file needs pruning/);
+});
+
+test('a child table the application role cannot read is not run, is named in D15, and does not fail it', async () => {
+  // driver_refresh_tokens is revoked from the application role (D16). Running a query against it
+  // would error, so D15 must skip it. It must not pass silently: the detail names it.
+  const { results, fake } = await runDb('unreadable-child');
+  assert.equal(statusOf(results, 'D15'), 'PASS');
+  assert.match(results.find((r) => r.id === 'D15').detail, /not readable by the application role, so not run: driver_refresh_tokens/);
+  assert.deepEqual(fake.store.rows, fake.initial, 'no write survived');
 });

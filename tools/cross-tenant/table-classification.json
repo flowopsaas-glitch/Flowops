@@ -7,11 +7,6 @@
       "reason": "Shared across tenants: no companyId and no RLS, and flowops_app reads and writes it directly. Tenant reads filter on metadata.companyId in application code (ai-diagnostics.controller.ts, rail.service.ts), so the database enforces nothing. Needs a company column with RLS, or a revoke plus a platform-side reader."
     },
     {
-      "table": "companies",
-      "category": "gap",
-      "reason": "The tenant root. No RLS, so any session on flowops_app reads every company row, including bankAccountNumber, email and vatNumber, whatever the tenant context. Verified on a scratch database with no tenant context. Needs an RLS policy that allows only the tenant's own company, plus a platform path for owner administration."
-    },
-    {
       "table": "bin_locations",
       "category": "child",
       "reason": "Warehouse bin. Reaches the tenant through warehouse_zones, then warehouses (companyId). Two hops, so D15 checks it through the depth-2 chain query."
@@ -60,11 +55,6 @@
       "table": "intermodal_legs",
       "category": "child",
       "reason": "Leg of rail_consignments (companyId, RLS). D15 checks the consignmentId edge."
-    },
-    {
-      "table": "invoice_items",
-      "category": "child",
-      "reason": "Line of invoices (companyId, RLS). D15 currently FAILS: an invoice_items row is visible to one tenant when its invoice belongs to another. Fix the invoice_items policy or the invoice linkage before this can pass."
     },
     {
       "table": "manifest_waybills",

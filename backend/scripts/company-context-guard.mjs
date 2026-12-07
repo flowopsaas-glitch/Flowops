@@ -1,11 +1,13 @@
 /**
- * Guard: no bare access to the `companies` table.
+ * Guard: no bare app-client access to a table whose policy needs tenant context.
  *
  * `companies` is the tenant root, so the tenant-context scanner does not track
  * it (its scope is tenant-owned models). That left 41 app-client reads running
- * with no app.company_id, which a companies RLS policy would turn into empty
- * results. This guard closes the gap at the source: a `company` read or write
- * on the app client must sit inside a `withTenant`, `scoped`, or `$transaction`
+ * with no app.company_id, which the companies policy would turn into empty
+ * results. `invoiceItem` (invoice_items) is the same kind of case: it has no
+ * companyId, so its policy reads the parent invoice and waybill, and a read
+ * outside a tenant context returns nothing. Both are guarded at the source: an
+ * app-client access must sit inside a `withTenant`, `scoped`, or `$transaction`
  * callback, or use a client the caller passed in as a parameter.
  *
  * Not allowed: `this.prisma.company.*` or a bare `prisma.company.*` outside a
@@ -23,6 +25,9 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 const TENANT_CALLEE = /(?:^|\.)(?:withTenant|scoped|\$transaction)$/;
+
+/** Models whose read needs a tenant context on the app client. */
+export const PROTECTED_MODELS = new Set(['company', 'invoiceItem']);
 
 function enclosingFunctionParams(node) {
   for (let p = node.parent; p; p = p.parent) {
@@ -48,7 +53,7 @@ export function findBareCompanyAccess(file, source) {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const hits = [];
   function visit(node) {
-    if (ts.isPropertyAccessExpression(node) && node.name.text === 'company' &&
+    if (ts.isPropertyAccessExpression(node) && PROTECTED_MODELS.has(node.name.text) &&
         ts.isPropertyAccessExpression(node.parent) && ts.isCallExpression(node.parent.parent) &&
         node.parent.parent.expression === node.parent) {
       const receiver = node.expression.getText(sf);
@@ -56,7 +61,7 @@ export function findBareCompanyAccess(file, source) {
       const isParam = receiver === 'prisma' && enclosingFunctionParams(node).has('prisma');
       if (isAppClient && !isParam && !insideTenantCallback(node)) {
         const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
-        hits.push({ file, line: line + 1, text: `${receiver}.company.${node.parent.name.text}` });
+        hits.push({ file, line: line + 1, text: `${receiver}.${node.name.text}.${node.parent.name.text}` });
       }
     }
     ts.forEachChild(node, visit);

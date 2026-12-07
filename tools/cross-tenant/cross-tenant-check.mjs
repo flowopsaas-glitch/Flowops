@@ -416,7 +416,9 @@ ORDER BY 1`;
 
 // Foreign keys from a table without companyId to a table with companyId (a child reached through a parent).
 const CHILD_EDGES_SQL = `
-SELECT cc.relname AS child, att.attname AS fkcol, pc.relname AS parent, patt.attname AS pkcol
+SELECT cc.relname AS child, att.attname AS fkcol, pc.relname AS parent, patt.attname AS pkcol,
+  has_table_privilege(current_user, cc.oid, 'SELECT') AS "childReadable",
+  has_table_privilege(current_user, pc.oid, 'SELECT') AS "parentReadable"
 FROM pg_constraint con
 JOIN pg_class cc ON cc.oid = con.conrelid
 JOIN pg_class pc ON pc.oid = con.confrelid
@@ -432,7 +434,10 @@ ORDER BY 1, 2`;
 // bin_locations -> warehouse_zones -> warehouses is the case in the schema today.
 const CHILD2_SQL = `
 SELECT c.relname AS child, a1.attname AS fkcol, m.relname AS mid, a4.attname AS midpk,
-       a2.attname AS midfk, g.relname AS grand, a3.attname AS grandpk
+       a2.attname AS midfk, g.relname AS grand, a3.attname AS grandpk,
+       has_table_privilege(current_user, c.oid, 'SELECT') AS "childReadable",
+       has_table_privilege(current_user, m.oid, 'SELECT') AS "midReadable",
+       has_table_privilege(current_user, g.oid, 'SELECT') AS "grandReadable"
 FROM pg_constraint k1
 JOIN pg_class c ON c.oid = k1.conrelid
 JOIN pg_class m ON m.oid = k1.confrelid
@@ -662,9 +667,26 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, classi
     });
 
     await results.run('D15', 'child tables: a tenant sees no rows whose parent belongs to another tenant', async () => {
-      const edges = (await client.query(CHILD_EDGES_SQL)).rows;
-      const chains = (await client.query(CHILD2_SQL)).rows;
-      if (!edges.length && !chains.length) return { detail: 'no child tables reached through a tenant parent' };
+      // A table the application role cannot read cannot show it a row, so it cannot leak.
+      // Those edges are not run, because the query would error. Their absence is reported,
+      // and D16 is the check that the grant is really gone.
+      const allEdges = (await client.query(CHILD_EDGES_SQL)).rows;
+      const allChains = (await client.query(CHILD2_SQL)).rows;
+      const unreadable = new Set();
+      const edges = allEdges.filter((e) => {
+        if (e.childReadable && e.parentReadable) return true;
+        unreadable.add(e.child);
+        return false;
+      });
+      const chains = allChains.filter((e) => {
+        if (e.childReadable && e.midReadable && e.grandReadable) return true;
+        unreadable.add(e.child);
+        return false;
+      });
+      const notRun = unreadable.size
+        ? `; ${unreadable.size} child table(s) not readable by the application role, so not run: ${[...unreadable].sort().join(', ')}`
+        : '';
+      if (!edges.length && !chains.length) return { detail: `no child tables reached through a tenant parent${notRun}` };
       const leaks = [];
       for (const [label, companyId] of [['A', companyA], ['B', companyB]]) {
         for (const e of edges) {
@@ -690,7 +712,7 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, classi
       if (leaks.length) {
         return { status: 'FAIL', detail: `${leaks.length} child leak(s): ${leaks.slice(0, 10).join('; ')}` };
       }
-      return { detail: `${edges.length} child relation(s) and ${chains.length} two-hop chain(s) checked for both tenants` };
+      return { detail: `${edges.length} child relation(s) and ${chains.length} two-hop chain(s) checked for both tenants${notRun}` };
     });
 
     await results.run('D16', 'least privilege: the application role cannot read platform or credential tables', async () => {

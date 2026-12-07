@@ -57,6 +57,13 @@ test('any other read error is still fatal', () => {
   assert.throws(() => scanTree('src', readFile), /denied/);
 });
 
+test('a bare invoiceItem read is reported, and a read inside withTenant is not', () => {
+  const bareHits = bare(`class S { async g(id: string) { return this.prisma.invoiceItem.findFirst({ where: { id } }); } }`);
+  assert.equal(bareHits.length, 1);
+  assert.equal(bareHits[0].text, 'this.prisma.invoiceItem.findFirst');
+  assert.deepEqual(bare(`class S { g(id: string) { return this.prisma.withTenant(id, (tx) => tx.invoiceItem.findFirst({})); } }`), []);
+});
+
 test('the real backend tree has no bare companies access', () => {
   const hits = scanTree('src');
   assert.deepEqual(hits.map((h) => `${h.file}:${h.line} ${h.text}`), []);
