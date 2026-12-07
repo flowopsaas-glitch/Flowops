@@ -24,10 +24,22 @@ import ts from 'typescript';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
-const TENANT_CALLEE = /(?:^|\.)(?:withTenant|scoped|\$transaction)$/;
+// Tenant context is established only by withTenant or scoped. A bare $transaction on the
+// app client does NOT set app.company_id, so it is not tenant context.
+const TENANT_CALLEE = /(?:^|\.)(?:withTenant|scoped)$/;
+const APP_TX_CALLEE = /^(?:this\.prisma|prisma)\.\$transaction$/;
+const ANY_TX_CALLEE = /\.\$transaction$/;
+const QUERY_METHOD = /^(?:findMany|findFirst|findFirstOrThrow|findUnique|findUniqueOrThrow|create|createMany|update|updateMany|upsert|delete|deleteMany|count|aggregate|groupBy)$/;
 
-/** Models whose read needs a tenant context on the app client. */
-export const PROTECTED_MODELS = new Set(['company', 'invoiceItem']);
+/**
+ * Models whose app-client access needs a tenant context. `company` and `invoiceItem` are
+ * tenant-scoped by their policies; `auditLog` is scoped to the company its row names, so a
+ * read outside a context returns nothing and a write needs the same context to return its row.
+ */
+export const PROTECTED_MODELS = new Set(['company', 'invoiceItem', 'auditLog']);
+
+/** Relations that reach a protected table through a parent query (`include` / `select`). */
+const PROTECTED_RELATIONS = new Set(['company', 'invoiceItem']);
 
 function enclosingFunctionParams(node) {
   for (let p = node.parent; p; p = p.parent) {
@@ -48,20 +60,67 @@ function insideTenantCallback(node) {
   return false;
 }
 
-/** Returns [{ file, line, text }] for every bare app-client company access in `source`. */
+/** Which helper opened the transaction a `tx` identifier came from: 'tenant', 'app-tx', 'other-tx' or 'none'. */
+function transactionOrigin(node) {
+  for (let p = node.parent; p; p = p.parent) {
+    if (ts.isCallExpression(p)) {
+      const callee = p.expression.getText();
+      if (TENANT_CALLEE.test(callee)) return 'tenant';
+      if (APP_TX_CALLEE.test(callee)) return 'app-tx';
+      if (ANY_TX_CALLEE.test(callee)) return 'other-tx';
+    }
+  }
+  return 'none';
+}
+
+/** True when `receiver` (the text before `.<model>`) is the app client, or a transaction opened on it. */
+function isAppClient(receiver, node) {
+  if (receiver === 'this.prisma') return true;
+  if (receiver === 'prisma') return !enclosingFunctionParams(node).has('prisma'); // a passed-in client is the caller's to scope
+  if (/^[a-z_]\w*$/.test(receiver)) return transactionOrigin(node) === 'app-tx';
+  return false;
+}
+
+/** The nearest enclosing query call (`<receiver>.<model>.<method>(...)`), or null. */
+function enclosingQueryCall(node) {
+  for (let p = node.parent; p; p = p.parent) {
+    if (ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression) &&
+        QUERY_METHOD.test(p.expression.name.text) && ts.isPropertyAccessExpression(p.expression.expression)) {
+      return p;
+    }
+  }
+  return null;
+}
+
+/** Returns [{ file, line, text }] for every bare app-client access to a protected model, or a protected relation. */
 export function findBareCompanyAccess(file, source) {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const hits = [];
+  const lineOf = (n) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
   function visit(node) {
+    // Direct access: <receiver>.<protectedModel>.<method>(...)
     if (ts.isPropertyAccessExpression(node) && PROTECTED_MODELS.has(node.name.text) &&
         ts.isPropertyAccessExpression(node.parent) && ts.isCallExpression(node.parent.parent) &&
         node.parent.parent.expression === node.parent) {
       const receiver = node.expression.getText(sf);
-      const isAppClient = receiver === 'this.prisma' || receiver === 'prisma';
-      const isParam = receiver === 'prisma' && enclosingFunctionParams(node).has('prisma');
-      if (isAppClient && !isParam && !insideTenantCallback(node)) {
-        const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
-        hits.push({ file, line: line + 1, text: `${receiver}.${node.name.text}.${node.parent.name.text}` });
+      if (isAppClient(receiver, node) && !insideTenantCallback(node)) {
+        hits.push({ file, line: lineOf(node), text: `${receiver}.${node.name.text}.${node.parent.name.text}` });
+      }
+    }
+    // Relation include/select: <query>({ include: { company: ... } }) on the app client.
+    if (ts.isPropertyAssignment(node) && PROTECTED_RELATIONS.has(node.name.getText(sf)) &&
+        ts.isObjectLiteralExpression(node.parent) && ts.isPropertyAssignment(node.parent.parent) &&
+        ['include', 'select'].includes(node.parent.parent.name.getText(sf))) {
+      const query = enclosingQueryCall(node);
+      if (query) {
+        const model = query.expression.expression;
+        const receiver = model.expression.getText(sf);
+        if (isAppClient(receiver, node) && !insideTenantCallback(node)) {
+          hits.push({
+            file, line: lineOf(node),
+            text: `${receiver}.${model.name.text}.${query.expression.name.text} include.${node.name.getText(sf)}`,
+          });
+        }
       }
     }
     ts.forEachChild(node, visit);

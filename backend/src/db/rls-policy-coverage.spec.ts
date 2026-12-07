@@ -59,6 +59,13 @@ const SHARED_ROW_POLICY_TABLES = new Set([
   'rail_schedule_rows',
 ]);
 
+/**
+ * audit_logs is split by command, not one standard policy: a tenant reads its own rows, the
+ * application role may INSERT for any company, and no UPDATE or DELETE policy exists, so the
+ * trail cannot be changed by either role. The shape is pinned in its own test. See 20261207092000.
+ */
+const AUDIT_TRAIL_TABLE = 'audit_logs';
+
 const PARENT_DELEGATED_POLICY_TABLES = new Set([
   // A rung has no companyId of its own; its policy checks the parent network's.
   // This is real isolation (not the companyId-less false security warned about
@@ -77,6 +84,12 @@ const TENANT_ROOT_POLICY_TABLES = new Set(['companies']);
 
 /** The shared-row clause: shared rows visible to all, own rows visible to owner. */
 const SHARED_GUARD_SHAPE = 'app_tenant_guard_shared("companyId")';
+
+/** The two statements that make up audit_logs' split policy. Both must be present. */
+const AUDIT_TRAIL_SPLIT_SHAPE: RegExp[] = [
+  /CREATE POLICY "tenant_isolation" ON "audit_logs"\s+FOR SELECT\s+USING \(app_tenant_guard\("companyId"\)\);/,
+  /CREATE POLICY "audit_insert" ON "audit_logs"\s+FOR INSERT\s+WITH CHECK \(true\);/,
+];
 
 /**
  * The CREATE POLICY statement currently in force for `table`.
@@ -143,6 +156,18 @@ function appTenantGuardShared(
 describe('RLS tenant isolation — policy coverage', () => {
   const sql = rlsMigrationSql();
 
+  it('audit_logs: tenant SELECT only, INSERT for any company, and no UPDATE or DELETE policy', () => {
+    const statements = [...sql.matchAll(/CREATE POLICY "([^"]+)" ON "audit_logs"([\s\S]*?);/g)]
+      .map((m) => ({ name: m[1], body: m[2] }));
+    expect(statements.map((x) => x.name).sort()).toEqual(['audit_insert', 'tenant_isolation']);
+    const select = statements.find((x) => x.name === 'tenant_isolation')!.body;
+    expect(select).toMatch(/^\s+FOR SELECT\s+USING \(app_tenant_guard\("companyId"\)\)\s*$/);
+    const insert = statements.find((x) => x.name === 'audit_insert')!.body;
+    expect(insert).toMatch(/^\s+FOR INSERT\s+WITH CHECK \(true\)\s*$/);
+    expect(sql).toMatch(/ALTER TABLE "audit_logs" ENABLE ROW LEVEL SECURITY;/);
+    expect(sql).toMatch(/ALTER TABLE "audit_logs" FORCE ROW LEVEL SECURITY;/);
+  });
+
   it('defines the app_tenant() and app_tenant_guard() helpers the policies bind to', () => {
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION app_tenant\(\) RETURNS TEXT/);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION app_tenant_guard\("companyId" TEXT\) RETURNS BOOLEAN/);
@@ -162,7 +187,8 @@ describe('RLS tenant isolation — policy coverage', () => {
       const shared = new RegExp(
         `CREATE POLICY "tenant_isolation" ON "${table}"\\s+USING \\(${SHARED_GUARD_SHAPE.replace(/[()"]/g, '\\$&')}\\)`,
       ).test(sql);
-      const policy = standard || (shared && SHARED_ROW_POLICY_TABLES.has(table));
+      const auditSplit = table === AUDIT_TRAIL_TABLE && AUDIT_TRAIL_SPLIT_SHAPE.every((re) => re.test(sql));
+      const policy = standard || (shared && SHARED_ROW_POLICY_TABLES.has(table)) || auditSplit;
       if (!enabled || !forced || !policy) missing.push(`${table} (enable=${enabled}, force=${forced}, policy=${policy})`);
     }
     expect(missing).toEqual([]);

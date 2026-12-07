@@ -51,7 +51,7 @@ for arg in "$@"; do
       sed -n '1,20p' "$0"
       exit 0
       ;;
-    *) die "Unknown flag: $arg (use --apply, --init-env, --grant-only, or --check)" ;;
+    *) die "Unknown flag: $arg (use --apply, --init-env, --grant-only, --check, or --revoke-platform)" ;;
   esac
 done
 

@@ -228,7 +228,7 @@ function makeDb() {
     const row = {
       id: id('aud'), action: 'handoff.readiness_approved', targetType: 'rail_intermodal_leg', targetId: legId,
       actorType: 'tenant', actorId: 'u-mgr', actorEmail: 'mgr@flowops.test', createdAt: new Date(),
-      metadata: { module: 'rail', companyId, fingerprint },
+      metadata: { module: 'rail', companyId, fingerprint }, companyId,
     };
     db.auditRows.push(row);
     return row;
@@ -277,7 +277,9 @@ function makeService(opts: { entitled?: boolean } = {}) {
   // the handoff approval lookup reads back — mirror that here.
   const audit = {
     record: jest.fn(async (entry: any) => {
-      harness.db.auditRows.push({ id: `aud-${harness.db.auditRows.length + 1}`, createdAt: new Date(), ...entry });
+      // The column the tenant policy and the readiness lookup use, set as AuditService.record sets it.
+      const companyId = typeof entry.metadata?.companyId === 'string' && entry.metadata.companyId.trim() !== '' ? entry.metadata.companyId : null;
+      harness.db.auditRows.push({ id: `aud-${harness.db.auditRows.length + 1}`, createdAt: new Date(), ...entry, companyId });
     }),
   };
   const svc = new RailService(harness.prisma as any, billing as any, audit as any);

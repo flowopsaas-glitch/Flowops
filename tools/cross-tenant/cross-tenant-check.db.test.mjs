@@ -56,6 +56,14 @@ function fakePg(mode = 'correct') {
       if (q.startsWith("SELECT current_setting('app.rls_strict'")) {
         return ok([{ s: mode === 'rls-off' ? 'off' : 'on' }]);
       }
+      if (q === 'SELECT 1 FROM "driver_refresh_tokens" LIMIT 1') {
+        if (mode === 'unreadable-child') {
+          const denied = new Error('permission denied for table driver_refresh_tokens');
+          denied.code = '42501';
+          throw denied;
+        }
+        if (mode === 'unreadable-child-leaks') return ok([{ '?column?': 1 }], 1);
+      }
       if (q.startsWith('SELECT c.relname AS "table"')) return ok(tables);
       if (q.startsWith('SELECT c.relname AS "unprotected"')) {
         if (mode === 'unclassified') return ok([{ unprotected: 'audit_logs' }]);
@@ -63,9 +71,14 @@ function fakePg(mode = 'correct') {
         return ok([]);
       }
       if (q.startsWith('SELECT cc.relname AS child')) {
-        if (mode === 'unreadable-child') {
+        if (mode === 'unreadable-child' || mode === 'unreadable-child-leaks') {
           return ok([
             { child: 'driver_refresh_tokens', fkcol: 'driverId', parent: 'drivers', pkcol: 'id', childReadable: false, parentReadable: true },
+          ]);
+        }
+        if (mode === 'unreadable-parent') {
+          return ok([
+            { child: 'driver_refresh_tokens', fkcol: 'driverId', parent: 'drivers', pkcol: 'id', childReadable: true, parentReadable: false },
           ]);
         }
         return ok(mode === 'child-leak'
@@ -192,13 +205,10 @@ test('a table missing from the classification file is named, and RLS_EXEMPT_TABL
   assert.equal(statusOf(classified.results, 'D14'), 'PASS');
 });
 
-test('a gap table (audit_logs) fails D14 and RLS_EXEMPT_TABLES cannot clear it', async () => {
+test('an unprotected table that is not classified fails D14 (audit_logs is protected now, so it is not in this list)', async () => {
   const open = await runDb('unclassified');
   assert.equal(statusOf(open.results, 'D14'), 'FAIL');
-  assert.match(open.results.find((r) => r.id === 'D14').detail, /audit_logs \(gap: cannot be cleared by RLS_EXEMPT_TABLES\)/);
-  const attempted = await runDb('unclassified', { RLS_EXEMPT_TABLES: 'audit_logs' });
-  assert.equal(statusOf(attempted.results, 'D14'), 'FAIL');
-  assert.equal(attempted.verdict.code, 1);
+  assert.match(open.results.find((r) => r.id === 'D14').detail, /audit_logs \(not classified\)/);
 });
 
 test('a table that is not exempt and has RLS disabled fails coverage and names the table', async () => {
@@ -237,11 +247,24 @@ test('a classification entry that is no longer unprotected is reported without f
   assert.match(d14.detail, /no longer unprotected, so the file needs pruning/);
 });
 
-test('a child table the application role cannot read is not run, is named in D15, and does not fail it', async () => {
-  // driver_refresh_tokens is revoked from the application role (D16). Running a query against it
-  // would error, so D15 must skip it. It must not pass silently: the detail names it.
+test('a child table the application role cannot read is PROVEN denied (42501 as each tenant), so D15 passes on evidence, not on a skip', async () => {
   const { results, fake } = await runDb('unreadable-child');
   assert.equal(statusOf(results, 'D15'), 'PASS');
-  assert.match(results.find((r) => r.id === 'D15').detail, /not readable by the application role, so not run: driver_refresh_tokens/);
+  const detail = results.find((r) => r.id === 'D15').detail;
+  assert.match(detail, /1 child table\(s\) denied to flowops_app .*42501.*driver_refresh_tokens/);
+  assert.doesNotMatch(detail, /not run/, 'nothing may be described as not run');
   assert.deepEqual(fake.store.rows, fake.initial, 'no write survived');
+});
+
+test('a child the catalogue calls unreadable, but a read returns rows, is a D15 FAIL: the privilege view and the database disagree', async () => {
+  const { results, verdict } = await runDb('unreadable-child-leaks');
+  assert.equal(statusOf(results, 'D15'), 'FAIL');
+  assert.match(results.find((r) => r.id === 'D15').detail, /driver_refresh_tokens is not readable by flowops_app, but a read as A succeeded/);
+  assert.equal(verdict.code, 1);
+});
+
+test('a readable child whose parent the role cannot read cannot be proven isolated, so D15 FAILS rather than passes', async () => {
+  const { results } = await runDb('unreadable-parent');
+  assert.equal(statusOf(results, 'D15'), 'FAIL');
+  assert.match(results.find((r) => r.id === 'D15').detail, /parent not readable by flowops_app/);
 });

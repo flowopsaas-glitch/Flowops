@@ -73,3 +73,39 @@ test('the --check CLI passes on this tree (the gate CI relies on)', () => {
   const r = spawnSync(process.execPath, ['scripts/company-context-guard.mjs', '--check'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr || r.stdout);
 });
+
+// Added with the audit_logs policy and the relation-include rule.
+test('a bare $transaction on the app client is NOT tenant context: its company read is reported', () => {
+  const hits = bare(`class S { g() { return this.prisma.$transaction(async (tx) => tx.company.create({})); } }`);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].text, 'tx.company.create');
+});
+
+test('a $transaction on the platform client, with a company read inside, is allowed', () => {
+  assert.deepEqual(bare(`class S { g() { return this.platform.$transaction(async (tx) => tx.company.findMany({})); } }`), []);
+});
+
+test('a relation include of company on a bare app-client query is reported', () => {
+  const hits = bare(`class S { g(id: string) { return this.prisma.user.findFirst({ where: { id }, include: { company: { select: { name: true } } } }); } }`);
+  assert.equal(hits.length, 1);
+  assert.match(hits[0].text, /include\.company/);
+});
+
+test('a relation include of company inside withTenant (tx) is allowed, including nested under another include', () => {
+  assert.deepEqual(bare(`class S { g(id: string) { return this.prisma.withTenant(id, (tx) => tx.refreshToken.findUnique({ where: { token: \x27t\x27 }, include: { user: { include: { company: true } } } })); } }`), []);
+});
+
+test('a relation include of company on the platform client is allowed', () => {
+  assert.deepEqual(bare(`class S { g(id: string) { return this.platform.user.findFirst({ where: { id }, include: { company: true } }); } }`), []);
+});
+
+test('a relation include of company inside a bare app $transaction is reported', () => {
+  const hits = bare(`class S { g(id: string) { return this.prisma.$transaction(async (tx) => tx.user.findFirst({ where: { id }, include: { company: true } })); } }`);
+  assert.equal(hits.length, 1);
+});
+
+test('an auditLog read on the app client outside a tenant context is reported; inside withTenant it is not', () => {
+  assert.equal(bare(`class S { g() { return this.prisma.auditLog.findFirst({ where: { action: \x27a\x27 } }); } }`).length, 1);
+  assert.deepEqual(bare(`class S { g(id: string) { return this.prisma.withTenant(id, (tx) => tx.auditLog.findFirst({ where: { companyId: id } })); } }`), []);
+  assert.deepEqual(bare(`class S { g() { return this.platform.auditLog.findMany({}); } }`), []);
+});

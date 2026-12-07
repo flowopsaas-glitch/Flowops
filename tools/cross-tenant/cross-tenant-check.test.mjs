@@ -401,11 +401,12 @@ test('every classified table has a valid category, a real reason, and a unique n
   }
 });
 
-test('the only known isolation gap is audit_logs (changing this list is a deliberate edit)', () => {
-  // companies was a gap until its tenant-root policy; invoice_items until its parent-aware policy.
-  // Both are now protected by RLS, so neither is classified any more.
+test('no isolation gap is left in the classification (adding one is a deliberate edit)', () => {
+  // companies was a gap until its tenant-root policy; invoice_items until its parent-aware policy;
+  // audit_logs until its companyId column and split policy. All three are protected by RLS now.
   const gaps = CLASSIFICATION.tables.filter((t) => t.category === 'gap').map((t) => t.table).sort();
-  assert.deepEqual(gaps, ['audit_logs']);
+  assert.deepEqual(gaps, []);
+  assert.equal(CLASSIFICATION.byName.get('audit_logs'), undefined);
   assert.equal(CLASSIFICATION.byName.get('companies'), undefined);
   assert.equal(CLASSIFICATION.byName.get('invoice_items'), undefined);
 });

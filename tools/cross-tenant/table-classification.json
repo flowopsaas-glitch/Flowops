@@ -2,11 +2,6 @@
   "_about": "Every public table with no companyId column and no row-level security. D14 requires each one to be classified here. Categories: child = tenant data reached through a parent (D15 checks the parent edge); reference = shared read-only catalogue with no tenant data; platform = platform-owner data that the application role must not read (D16 checks it); credential = session or credential data that the application role must not read (D16 checks it); gap = a known isolation defect that cannot be cleared by RLS_EXEMPT_TABLES. Hand-written from the migrations and the code paths named in each reason, and verified against a scratch database built from the same migrations. Keep it in step with the schema: D14 reports entries that are no longer unprotected.",
   "tables": [
     {
-      "table": "audit_logs",
-      "category": "gap",
-      "reason": "Shared across tenants: no companyId and no RLS, and flowops_app reads and writes it directly. Tenant reads filter on metadata.companyId in application code (ai-diagnostics.controller.ts, rail.service.ts), so the database enforces nothing. Needs a company column with RLS, or a revoke plus a platform-side reader."
-    },
-    {
       "table": "bin_locations",
       "category": "child",
       "reason": "Warehouse bin. Reaches the tenant through warehouse_zones, then warehouses (companyId). Two hops, so D15 checks it through the depth-2 chain query."
@@ -169,22 +164,22 @@
     {
       "table": "objectives",
       "category": "platform",
-      "reason": "Platform-owner OKRs. okr.service.ts reads and writes them through the application role, so this grant cannot be revoked until that code moves to the platform client."
+      "reason": "Platform-owner OKRs. okr.service.ts reads and writes them only through the platform client (moved in 556d727), so the application role's grant is removed by the D16 platform revoke."
     },
     {
       "table": "key_results",
       "category": "platform",
-      "reason": "Key results of objectives. okr.service.ts reads and writes them through the application role (nested under objectives), so the same move is needed first."
+      "reason": "Key results of objectives. okr.service.ts reads and writes them only through the platform client (moved in 556d727), so the application role's grant is removed by the D16 platform revoke."
     },
     {
       "table": "mrr_snapshots",
       "category": "platform",
-      "reason": "Platform MRR history. perTenant holds tenant names and revenue. Written and read only through the platform client (owner.service.ts). flowops_app has SELECT (verified on a scratch database). No application-role code path found."
+      "reason": "Platform MRR history. perTenant holds tenant names and revenue. Written and read only through the platform client (owner.service.ts). No application-role code path found, so the D16 platform revoke removes the application role's SELECT."
     },
     {
       "table": "platform_alerts",
       "category": "platform",
-      "reason": "Platform alerts with tenantId and tenantName. Read and written only through the platform client (alerting.service.ts, platform-protection.service.ts). No application-role code path found, so the app role's grant can be revoked once the checker confirms it."
+      "reason": "Platform alerts with tenantId and tenantName. Read and written only through the platform client (alerting.service.ts, platform-protection.service.ts). No application-role code path found, so the D16 platform revoke removes the application role's grant."
     },
     {
       "table": "owner_users",

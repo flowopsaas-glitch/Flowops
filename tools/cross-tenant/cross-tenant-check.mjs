@@ -667,27 +667,52 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, classi
     });
 
     await results.run('D15', 'child tables: a tenant sees no rows whose parent belongs to another tenant', async () => {
-      // A table the application role cannot read cannot show it a row, so it cannot leak.
-      // Those edges are not run, because the query would error. Their absence is reported,
-      // and D16 is the check that the grant is really gone.
+      // Every edge is decided, none is skipped. A child table the application role cannot read
+      // is not queried for rows (that query would error). Instead the denial is PROVEN: a real
+      // read as each tenant must fail with SQLSTATE 42501 (insufficient_privilege). If it
+      // succeeds, the privilege view and the database disagree, and that is a FAIL.
       const allEdges = (await client.query(CHILD_EDGES_SQL)).rows;
       const allChains = (await client.query(CHILD2_SQL)).rows;
-      const unreadable = new Set();
-      const edges = allEdges.filter((e) => {
-        if (e.childReadable && e.parentReadable) return true;
-        unreadable.add(e.child);
-        return false;
-      });
-      const chains = allChains.filter((e) => {
-        if (e.childReadable && e.midReadable && e.grandReadable) return true;
-        unreadable.add(e.child);
-        return false;
-      });
-      const notRun = unreadable.size
-        ? `; ${unreadable.size} child table(s) not readable by the application role, so not run: ${[...unreadable].sort().join(', ')}`
-        : '';
-      if (!edges.length && !chains.length) return { detail: `no child tables reached through a tenant parent${notRun}` };
       const leaks = [];
+      const denied = new Set();
+      const unprovable = [];
+
+      // A table is decided by a real read, not by the privilege catalogue alone.
+      const proveDenied = async (table) => {
+        for (const [label, companyId] of [['A', companyA], ['B', companyB]]) {
+          let error = null;
+          try {
+            await inTx(companyId, () => client.query(`SELECT 1 FROM ${ident(table)} LIMIT 1`));
+          } catch (e) {
+            error = e;
+          }
+          if (!error || error.code !== '42501') {
+            leaks.push(`${table} is not readable by ${expectRole}, but a read as ${label} ${error ? `failed with ${error.code}, not 42501` : 'succeeded'}`);
+            return;
+          }
+        }
+        denied.add(table);
+      };
+
+      const edges = [];
+      for (const e of allEdges) {
+        if (e.childReadable && e.parentReadable) { edges.push(e); continue; }
+        if (!e.childReadable) { await proveDenied(e.child); continue; }
+        // A readable child whose parent the role cannot read: the join cannot be evaluated, so
+        // the isolation claim is not provable here. Reported as a failure, never a pass.
+        unprovable.push(`${e.child}.${e.fkcol} -> ${e.parent} (parent not readable by ${expectRole})`);
+      }
+      const chains = [];
+      for (const e of allChains) {
+        if (e.childReadable && e.midReadable && e.grandReadable) { chains.push(e); continue; }
+        if (!e.childReadable) { await proveDenied(e.child); continue; }
+        unprovable.push(`${e.child}.${e.fkcol} -> ${e.mid} -> ${e.grand} (intermediate or grandparent not readable by ${expectRole})`);
+      }
+
+      if (!edges.length && !chains.length && !denied.size && !unprovable.length && !leaks.length) {
+        return { detail: 'no child tables reached through a tenant parent' };
+      }
+      if (unprovable.length) leaks.push(...unprovable);
       for (const [label, companyId] of [['A', companyA], ['B', companyB]]) {
         for (const e of edges) {
           const sql = `SELECT count(*)::int AS n FROM ${ident(e.child)} ch
@@ -710,9 +735,12 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, classi
         }
       }
       if (leaks.length) {
-        return { status: 'FAIL', detail: `${leaks.length} child leak(s): ${leaks.slice(0, 10).join('; ')}` };
+        return { status: 'FAIL', detail: `${leaks.length} child leak(s) or unprovable edge(s): ${leaks.slice(0, 10).join('; ')}` };
       }
-      return { detail: `${edges.length} child relation(s) and ${chains.length} two-hop chain(s) checked for both tenants${notRun}` };
+      const deniedNote = denied.size
+        ? `; ${denied.size} child table(s) denied to ${expectRole} (a read as each tenant fails with 42501, so no row can leak): ${[...denied].sort().join(', ')}`
+        : '';
+      return { detail: `${edges.length} child relation(s) and ${chains.length} two-hop chain(s) checked for both tenants${deniedNote}` };
     });
 
     await results.run('D16', 'least privilege: the application role cannot read platform or credential tables', async () => {

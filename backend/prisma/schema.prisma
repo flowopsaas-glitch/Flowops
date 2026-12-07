@@ -2054,12 +2054,16 @@ model AuditLog {
   targetName String?
   metadata   Json?
   ip         String?
+  // The company the row is about, set from metadata.companyId when it is written. Rows with no
+  // company (owner and platform actions) keep NULL and are readable only on the platform client.
+  companyId  String?
   createdAt  DateTime @default(now())
 
   @@index([createdAt])
   @@index([actorId])
   @@index([targetId])
   @@index([action])
+  @@index([companyId, createdAt])
   @@map("audit_logs")
 }
 

@@ -749,14 +749,19 @@ export class RailService {
 
   /** Latest readiness approval for a leg, read from the immutable audit trail. */
   private async findHandoffApproval(companyId: string, legId: string) {
-    const row = await this.prisma.auditLog.findFirst({
-      where: {
-        action: RAIL_AUDIT_ACTION.HANDOFF_READINESS_APPROVED,
-        targetType: RAIL_AUDIT_TARGET.LEG,
-        targetId: legId,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+    // Read inside the tenant's context: audit_logs is readable only for the company it names.
+    // Outside a context the application role sees no rows, so readiness would never be found.
+    const row = await this.prisma.withTenant(companyId, (tx) =>
+      tx.auditLog.findFirst({
+        where: {
+          companyId,
+          action: RAIL_AUDIT_ACTION.HANDOFF_READINESS_APPROVED,
+          targetType: RAIL_AUDIT_TARGET.LEG,
+          targetId: legId,
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
     if (!row) return null;
     const metadata = (row.metadata ?? {}) as Record<string, any>;
     // Defence in depth: an audit row for another tenant must never satisfy a

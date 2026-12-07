@@ -34,14 +34,15 @@
  * have been obtained from withTenant". True in this codebase, with three
  * holes:
  *
- *  - `$transaction` hands out a transaction client with NO app.company_id.
+ *  - `$transaction` on the application client hands out a transaction client with NO
+ *    app.company_id. The guard does not count it as tenant context.
  *  - `const db = tx ?? this.prisma` is typed a transaction client and on one
  *    of its two branches is the bare one.
  *  - `find(this.prisma)` passes the bare one as an argument.
  *
- * The last two are the same trap in two spellings, and both are in the tree:
- * rail-network#rungs passes this.prisma on its no-tenant branch, which is the
- * branch its policy entry exists to describe.
+ * The last two are the same trap in two spellings. The live instance is
+ * rail-network#rungs, which passes this.prisma on its no-tenant branch: the branch
+ * its policy entry exists to describe.
  */
 export function callerTxIsTenantBound(receiver, methodText) {
   if (/\$transaction\s*\(/.test(methodText)) return false;
@@ -51,6 +52,11 @@ export function callerTxIsTenantBound(receiver, methodText) {
 }
 
 export const PLATFORM_SCOPE = [
+  {
+    file: 'src/audit/audit.service.ts',
+    reason:
+      'The audit trail. Owner and platform rows (companyId NULL) belong to no tenant, so record() writes them on the platform client, and list() is the owner console\'s cross-company read on the same client. Tenant rows are written inside withTenant(companyId). Owner-only: a tenant JWT cannot reach list().',
+  },
   {
     file: 'src/owner/owner.service.ts',
     reason:
@@ -174,9 +180,9 @@ export const PLATFORM_MODELS = [
   'refreshToken',
   'driverRefreshToken',
   'ownerRefreshToken',
-  // Platform-wide audit trail. actorType records who acted; there is no tenant
-  // to attribute it to, because the actor is often the platform owner.
-  'auditLog',
+  // auditLog is NOT exempt. Tenant rows carry companyId and are read and written inside withTenant;
+  // owner and platform rows (companyId NULL) are read on the platform client, which is not row-scoped.
+  // With it exempt, a bare app-client auditLog read was invisible here. The scan now finds none.
   // Per-user preferences, keyed by userId @unique. There is no companyId on
   // the row — the user carries the tenant, not the preference.
   'notificationPreference',
@@ -462,12 +468,6 @@ export const METHOD_SCOPE = [
     reason:
       'A WooCommerce webhook arrives with a source string and no tenant context. The company must be found by that source.',
   },
-  {
-    file: 'src/audit/audit.service.ts',
-    method: 'list',
-    reason:
-      'AuditLog has no companyId column — it is the platform-wide immutable trail of owner actions (approve, suspend, plan change, impersonate). Its only caller is owner.service.ts, behind the owner surface; a tenant JWT cannot reach it. The tenant-facing trail is AuditTrailService, which is scoped.',
-  },
 
   // ── Resolving a tenant before one is known ────────────────────────────────
   {
@@ -480,12 +480,6 @@ export const METHOD_SCOPE = [
   // ── Private continuations of an already-scoped operation ─────────────────
   // These never receive a tenant because their caller already did the scoped
   // read and is handing them a row it owns.
-  {
-    file: 'src/rail/rail.service.ts',
-    method: 'findHandoffApproval',
-    reason:
-      'Reads AuditLog, which has no companyId column — it is the platform-wide immutable trail, so there is no tenant column to filter on. The key is targetId = legId, and every caller resolves that leg with companyId before asking for its approvals. The boundary is enforced one call up, not here.',
-  },
 
   // ── Platform sweeps: cross-tenant, and NOT Phase 2 safe ──────────────────
   //
