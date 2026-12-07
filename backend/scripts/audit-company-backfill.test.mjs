@@ -15,6 +15,7 @@ import pg from 'pg';
 import {
   DEFAULTS,
   RETRYABLE_SQLSTATES,
+  applyBackfill,
   backfill,
   buildBatchSql,
   isRetryable,
@@ -127,6 +128,30 @@ test('backfill: maxBatches pauses the run with a resume point', async () => {
   const r = await backfill(client, { ...DEFAULTS, batch: 5, maxBatches: 1, sleepMs: 0 }, { sleep: async () => {}, log: () => {} });
   assert.equal(r.status, 'paused');
   assert.equal(r.checkpoint, 'bftest-10');
+});
+
+test('applyBackfill: nothing to backfill means no batch is ever started', async () => {
+  const sqls = [];
+  const client = { query: async (sql) => { sqls.push(sql); return { rows: [] }; } };
+  const r = await applyBackfill(client, { to_backfill: 0 }, { ...DEFAULTS, sleepMs: 0 }, { sleep: async () => {}, log: () => {} });
+  assert.equal(r.status, 'complete');
+  assert.equal(r.skipped, true);
+  assert.equal(sqls.length, 0, 'no SQL at all: the table is not walked');
+});
+
+test('applyBackfill: something to backfill delegates to the batch walk', async () => {
+  const sqls = [];
+  const client = {
+    query: async (sql) => {
+      sqls.push(sql);
+      if (/^\s*(BEGIN|COMMIT|ROLLBACK|SET LOCAL)/.test(sql)) return { rows: [] };
+      return { rows: [{ last_id: 'bftest-3', scanned: 0, updated: 0 }] };
+    },
+  };
+  const r = await applyBackfill(client, { to_backfill: 5 }, { ...DEFAULTS, sleepMs: 0 }, { sleep: async () => {}, log: () => {} });
+  assert.equal(r.status, 'complete');
+  assert.equal(r.skipped, undefined);
+  assert.ok(sqls.some((q) => /^\s*BEGIN/.test(q)), 'the walk ran');
 });
 
 // ── integration (real database) ─────────────────────────────────────────────────

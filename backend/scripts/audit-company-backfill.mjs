@@ -34,7 +34,9 @@
  *     Exit 0 only when no legacy row with a company remains. Rows written by
  *     an old app version during the job can appear after it passed them, so re-run the job after
  *     the code that writes companyId is live everywhere.
- *   - Ctrl-C finishes the current batch, then stops with the resume id printed.
+ *   - Ctrl-C finishes the current batch, then stops with the resume id printed. A second Ctrl-C stops
+ *     at once; the batch in flight rolls back, so nothing is left half-applied.
+ *   - If the count finds nothing to backfill, the batch walk is skipped (no table scan, no pauses).
  *
  * USAGE
  *   BACKFILL_DATABASE_URL=postgres://<owner-or-bypassrls-role>@<direct-host>/<db> \
@@ -171,6 +173,17 @@ export async function runBatch(client, afterId, batchSize, opts) {
 }
 
 /**
+ * The apply step. When the count finds nothing to backfill, the batch walk is skipped: it would scan
+ * the whole table, pausing between batches, for no change. Verification still runs afterwards.
+ */
+export async function applyBackfill(client, before, opts, io = {}) {
+  if (before.to_backfill === 0) {
+    return { status: 'complete', skipped: true, checkpoint: opts.fromId, batches: 0, scanned: 0, updated: 0 };
+  }
+  return backfill(client, opts, io);
+}
+
+/**
  * Run batches until the table is exhausted, a stop is requested, or maxBatches is reached.
  * Retries retryable errors with exponential backoff. The checkpoint never moves on failure.
  */
@@ -250,24 +263,32 @@ async function main(argv) {
       if (before.to_backfill === 0) log('nothing to backfill.');
       return 0;
     }
-    if (before.to_backfill === 0 && !opts.fromId) {
-      log('nothing to backfill; verifying.');
-    }
-
+    // First signal: finish the current batch, then stop. Second signal: exit now. Each batch is one
+    // transaction, so a batch in flight rolls back on disconnect and the last printed checkpoint is safe.
     let stop = false;
-    const onInt = () => {
-      stop = true;
-      log('stop requested; finishing the current batch');
+    let signals = 0;
+    const onSignal = (name) => () => {
+      signals += 1;
+      if (signals === 1) {
+        stop = true;
+        log(`${name}: finishing the current batch. Send it again to stop now.`);
+        return;
+      }
+      log('second signal: exiting now. The batch in flight rolls back; resume from the last checkpoint printed above.');
+      process.exit(3);
     };
+    const onInt = onSignal('SIGINT');
+    const onTerm = onSignal('SIGTERM');
     process.on('SIGINT', onInt);
-    process.on('SIGTERM', onInt);
+    process.on('SIGTERM', onTerm);
     let result;
     try {
-      result = await backfill(client, opts, { shouldStop: () => stop });
+      result = await applyBackfill(client, before, opts, { shouldStop: () => stop });
     } finally {
       process.off('SIGINT', onInt);
-      process.off('SIGTERM', onInt);
+      process.off('SIGTERM', onTerm);
     }
+    if (result.skipped) log('nothing to backfill: skipped the batch walk, verifying.');
     log(`run ${result.status}: batches ${result.batches}, scanned ${result.scanned}, updated ${result.updated}, checkpoint ${result.checkpoint ?? '(none)'}`);
     if (result.status === 'failed') {
       log(`failed: ${result.error}. Resume with --from-id=${result.checkpoint ?? '<none>'} after fixing the cause.`);
