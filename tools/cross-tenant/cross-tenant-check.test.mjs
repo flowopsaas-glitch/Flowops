@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   ConfigError,
   SetupError,
@@ -12,10 +16,9 @@ import {
   tamperToken,
   validateConfig,
   verdictFor,
-  CLASSIFICATION,
-  CLASSIFIED,
   CATEGORIES,
-  DEFAULT_CREDENTIAL_TABLES,
+  loadClassification,
+  restrictedTables,
 } from './cross-tenant-check.mjs';
 
 /**
@@ -386,6 +389,8 @@ test('verdictFor: failure beats skips, skips are never a clean pass, INFO lines 
 
 // ---------------------------------------------------------------- classification file
 
+const CLASSIFICATION = loadClassification();
+
 test('every classified table has a valid category, a real reason, and a unique name', () => {
   const names = CLASSIFICATION.tables.map((t) => t.table);
   assert.equal(new Set(names).size, names.length, 'duplicate table names');
@@ -402,11 +407,23 @@ test('the only known isolation gaps are the two documented ones (changing this l
 });
 
 test('D16 covers every platform and credential table, and no child or reference table', () => {
+  const restricted = restrictedTables(CLASSIFICATION);
   for (const t of CLASSIFICATION.tables) {
-    const inD16 = DEFAULT_CREDENTIAL_TABLES.includes(t.table);
-    assert.equal(inD16, t.category === 'platform' || t.category === 'credential', `${t.table} (${t.category})`);
+    assert.equal(restricted.includes(t.table), t.category === 'platform' || t.category === 'credential', `${t.table} (${t.category})`);
   }
-  assert.ok(DEFAULT_CREDENTIAL_TABLES.includes('owner_users'));
-  assert.ok(DEFAULT_CREDENTIAL_TABLES.includes('mrr_snapshots'));
-  assert.equal(CLASSIFIED.get('invoice_items').category, 'child');
+  for (const name of ['owner_users', 'mrr_snapshots', 'platform_alerts', 'objectives']) assert.ok(restricted.includes(name), name);
+  assert.equal(CLASSIFICATION.byName.get('invoice_items').category, 'child');
+});
+
+test('a missing, malformed or inconsistent classification file is a configuration error, not a crash', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'xt-class-'));
+  const write = (name, body) => { const p = join(dir, name); writeFileSync(p, body); return pathToFileURL(p); };
+  const reason = 'A reason long enough to explain the decision for this table in review.';
+  assert.throws(() => loadClassification(pathToFileURL(join(dir, 'absent.json'))), ConfigError);
+  assert.throws(() => loadClassification(write('bad.json', '{not json')), ConfigError);
+  assert.throws(() => loadClassification(write('noarray.json', '{}')), ConfigError);
+  assert.throws(() => loadClassification(write('category.json', JSON.stringify({ tables: [{ table: 'x', category: 'public', reason }] }))), /unknown category/);
+  assert.throws(() => loadClassification(write('dupe.json', JSON.stringify({ tables: [{ table: 'x', category: 'child', reason }, { table: 'x', category: 'child', reason }] }))), /listed twice/);
+  assert.throws(() => loadClassification(write('short.json', JSON.stringify({ tables: [{ table: 'x', category: 'child', reason: 'short' }] }))), /needs a reason/);
+  assert.throws(() => loadClassification(write('name.json', JSON.stringify({ tables: [{ table: 'x; DROP', category: 'child', reason }] }))), /bad table name/);
 });

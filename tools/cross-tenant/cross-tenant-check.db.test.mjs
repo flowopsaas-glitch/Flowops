@@ -212,3 +212,20 @@ test('connecting as the wrong role is caught before any isolation claim is made'
   assert.equal(statusOf(out.results, 'D01'), 'FAIL');
   assert.equal(out.verdict.code, 1);
 });
+
+test('CREDENTIAL_TABLES adds to the D16 list and cannot narrow it', async () => {
+  // owner_users is readable in this fake. Naming only another table must not hide it.
+  const narrowed = await runDb('credential-grant', { CREDENTIAL_TABLES: 'refresh_tokens' });
+  assert.equal(statusOf(narrowed.results, 'D16'), 'FAIL');
+  // An extra table is added to the default set. The default still applies.
+  const added = await runDb('platform-grant', { CREDENTIAL_TABLES: 'legacy_table' });
+  assert.equal(statusOf(added.results, 'D16'), 'FAIL');
+  assert.match(added.results.find((r) => r.id === 'D16').detail, /mrr_snapshots/);
+});
+
+test('a classification entry that is no longer unprotected is reported without failing D14', async () => {
+  const { results } = await runDb('correct');
+  const d14 = results.find((r) => r.id === 'D14');
+  assert.equal(d14.status, 'PASS');
+  assert.match(d14.detail, /no longer unprotected, so the file needs pruning/);
+});

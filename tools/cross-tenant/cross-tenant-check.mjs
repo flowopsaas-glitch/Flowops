@@ -450,19 +450,45 @@ WHERE k1.contype = 'f' AND array_length(k1.conkey, 1) = 1
   AND EXISTS (SELECT 1 FROM pg_attribute x WHERE x.attrelid = g.oid AND x.attname = 'companyId' AND NOT x.attisdropped)
 ORDER BY 1, 2`;
 
-// Credential and session tables outside tenant scope. The application role should not be able to read them.
-// Override with CREDENTIAL_TABLES (comma-separated).
-// The classification file is the source of record for every table with no companyId and no RLS.
-// Read it from beside this script, so the copied checker and its file always travel together.
-export const CLASSIFICATION = JSON.parse(readFileSync(new URL('./table-classification.json', import.meta.url), 'utf8'));
-export const CLASSIFIED = new Map(CLASSIFICATION.tables.map((t) => [t.table, t]));
+// Every table with no companyId and no RLS is classified in table-classification.json. The file is
+// read when a run starts, never at import: a missing or malformed file is a configuration error
+// (exit 2), not a crash. The path sits beside this script, so the copied checker and its file travel together.
 export const CATEGORIES = ['child', 'reference', 'platform', 'credential', 'gap'];
 // Categories D14 accepts. child is accepted because D15 checks the parent edge; gap is never accepted.
 const RESOLVED_CATEGORIES = new Set(['child', 'reference', 'platform', 'credential']);
-// D16 covers every platform-owner and credential table: the application role must not read either.
-export const DEFAULT_CREDENTIAL_TABLES = CLASSIFICATION.tables
-  .filter((t) => t.category === 'platform' || t.category === 'credential')
-  .map((t) => t.table);
+const CLASSIFICATION_URL = new URL('./table-classification.json', import.meta.url);
+
+export function loadClassification(url = CLASSIFICATION_URL) {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(url, 'utf8'));
+  } catch (error) {
+    throw new ConfigError(`table-classification.json cannot be read: ${error.message}`);
+  }
+  if (!raw || !Array.isArray(raw.tables)) throw new ConfigError('table-classification.json has no "tables" array');
+  const seen = new Set();
+  for (const t of raw.tables) {
+    if (!t || typeof t.table !== 'string' || !/^[a-z_]+$/.test(t.table)) {
+      throw new ConfigError(`table-classification.json: bad table name ${JSON.stringify(t?.table)}`);
+    }
+    if (seen.has(t.table)) throw new ConfigError(`table-classification.json: ${t.table} is listed twice`);
+    seen.add(t.table);
+    if (!CATEGORIES.includes(t.category)) {
+      throw new ConfigError(`table-classification.json: ${t.table} has unknown category ${JSON.stringify(t.category)}`);
+    }
+    if (typeof t.reason !== 'string' || t.reason.trim().length < 40) {
+      throw new ConfigError(`table-classification.json: ${t.table} needs a reason that explains the decision`);
+    }
+  }
+  return { tables: raw.tables, byName: new Map(raw.tables.map((t) => [t.table, t])) };
+}
+
+/** D16 scope from the file: every platform and credential table. The application role must read neither. */
+export function restrictedTables(classification) {
+  return classification.tables
+    .filter((t) => t.category === 'platform' || t.category === 'credential')
+    .map((t) => t.table);
+}
 
 const CREDENTIAL_PRIV_SQL = `
 SELECT t.relname AS "tbl", has_table_privilege(current_user, t.oid, 'SELECT') AS can_read
@@ -473,7 +499,7 @@ ORDER BY 1`;
 
 const ident = (name) => '"' + String(name).replace(/"/g, '""') + '"';
 
-async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, credentialTables = DEFAULT_CREDENTIAL_TABLES }) {
+async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, classification, restricted }) {
   let Client;
   try {
     const mod = pgModule ?? (await import('pg'));
@@ -611,7 +637,7 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, creden
       const open = [];
       const counts = {};
       for (const t of names) {
-        const c = CLASSIFIED.get(t);
+        const c = classification.byName.get(t);
         if (c) {
           if (c.category === 'gap') {
             open.push(`${t} (gap: cannot be cleared by RLS_EXEMPT_TABLES)`);
@@ -628,7 +654,11 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, creden
         return { status: 'FAIL', detail: `${open.length} table(s) with no companyId and no RLS, not resolved: ${open.slice(0, 20).join(', ')}` };
       }
       const summary = Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(', ');
-      return { detail: `${names.length} unprotected table(s) resolved: ${summary || 'none'}` };
+      const stale = classification.tables.map((t) => t.table).filter((n) => !names.includes(n));
+      const note = stale.length
+        ? `; ${stale.length} classified table(s) are no longer unprotected, so the file needs pruning: ${stale.slice(0, 20).join(', ')}`
+        : '';
+      return { detail: `${names.length} unprotected table(s) resolved: ${summary || 'none'}${note}` };
     });
 
     await results.run('D15', 'child tables: a tenant sees no rows whose parent belongs to another tenant', async () => {
@@ -649,7 +679,7 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, creden
         for (const e of chains) {
           const sql = `SELECT count(*)::int AS n FROM ${ident(e.child)} ch
             WHERE ch.${ident(e.fkcol)} IS NOT NULL
-              AND EXISTS (SELECT 1 FROM ${ident(e.mid)} m WHERE m.${ident(e.midpk)} = ch.${ident(e.fkcol)})
+              AND EXISTS (SELECT 1 FROM ${ident(e.mid)} m WHERE m.${ident(e.midpk)} = ch.${ident(e.fkcol)} AND m.${ident(e.midfk)} IS NOT NULL)
               AND NOT EXISTS (SELECT 1 FROM ${ident(e.mid)} m JOIN ${ident(e.grand)} g ON g.${ident(e.grandpk)} = m.${ident(e.midfk)}
                               WHERE m.${ident(e.midpk)} = ch.${ident(e.fkcol)})`;
           const r = await inTx(companyId, () => client.query(sql));
@@ -664,7 +694,7 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, creden
     });
 
     await results.run('D16', 'least privilege: the application role cannot read platform or credential tables', async () => {
-      const names = credentialTables;
+      const names = restricted;
       const r = await client.query(CREDENTIAL_PRIV_SQL, [names]);
       const readable = r.rows.filter((x) => x.can_read).map((x) => x.tbl);
       if (readable.length) {
@@ -688,6 +718,7 @@ export async function runCheck(env, { fetchImpl = fetch, pgModule = null, log = 
   const results = new Results();
   const probes = (env.PROBE_PATHS ? env.PROBE_PATHS.split(',') : DEFAULT_PROBES).map((p) => p.trim()).filter(Boolean);
   const exempt = new Set((env.RLS_EXEMPT_TABLES ?? '').split(',').map((s) => s.trim()).filter(Boolean));
+  const classification = loadClassification();
   const cleanup = { tokenA: null, tokenB: null, owned: { A: [], B: [] } };
   const http = env.BASE_URL ? makeHttp(env.BASE_URL.replace(/\/+$/, ''), fetchImpl) : null;
   let ids = null;
@@ -704,10 +735,10 @@ export async function runCheck(env, { fetchImpl = fetch, pgModule = null, log = 
         companyA: env.XT_COMPANY_A,
         companyB: env.XT_COMPANY_B,
       };
-      const credentialTables = env.CREDENTIAL_TABLES
-        ? env.CREDENTIAL_TABLES.split(',').map((x) => x.trim()).filter(Boolean)
-        : DEFAULT_CREDENTIAL_TABLES;
-      await dbLayer({ url: env.DATABASE_URL_APP, expectRole: env.DB_APP_ROLE || 'flowops_app', ids: dbIds, results, pgModule, exempt, credentialTables });
+      // CREDENTIAL_TABLES adds to the file's list. It cannot narrow D16.
+      const extra = (env.CREDENTIAL_TABLES ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+      const restricted = [...new Set([...restrictedTables(classification), ...extra])];
+      await dbLayer({ url: env.DATABASE_URL_APP, expectRole: env.DB_APP_ROLE || 'flowops_app', ids: dbIds, results, pgModule, exempt, classification, restricted });
       log('DB layer complete');
     }
   } finally {
