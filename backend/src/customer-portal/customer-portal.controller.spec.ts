@@ -216,10 +216,12 @@ describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
     });
 
     expect(res.success).toBe(true);
-    expect(h.bareOps).toEqual(['company.findUnique']);
-    expect(h.txOps).toEqual(['collection.create']);
-    expect(h.tenantsOpened).toEqual([CO_A]);
-    expect(h.events).toEqual(['geo:inTx=false', `tx:enter:${CO_A}`, `tx:exit:${CO_A}`]);
+    // The company check now runs in its own tenant context, before the geocode.
+    // Nothing is read on the bare client.
+    expect(h.bareOps).toEqual([]);
+    expect(h.txOps).toEqual(['company.findUnique', 'collection.create']);
+    expect(h.tenantsOpened).toEqual([CO_A, CO_A]);
+    expect(h.events).toEqual([`tx:enter:${CO_A}`, `tx:exit:${CO_A}`, 'geo:inTx=false', `tx:enter:${CO_A}`, `tx:exit:${CO_A}`]);
     expect(h.collections[0].companyId).toBe(CO_A);
     expect(h.collections[0].pickupLat).toBe(-26.2041);
   });
@@ -252,7 +254,8 @@ describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
       }),
     ).rejects.toThrow(NotFoundException);
     expect(h.collections).toHaveLength(0);
-    expect(h.tenantsOpened).toEqual([]);
+    // The company lookup is the only read, and it runs inside its own tenant.
+    expect(h.tenantsOpened).toEqual([CO_A]);
   });
 
   it('rate-limits public lookup and booking routes via @Throttle', () => {

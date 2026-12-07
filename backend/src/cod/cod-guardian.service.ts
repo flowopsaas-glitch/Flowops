@@ -32,6 +32,7 @@ import { ConfigService } from '@nestjs/config';
  *    → Fastest/slowest settlers → identify patterns
  */
 import { Money } from '../common/money.util';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 export interface DriverCashRisk {
   driverId: string;
@@ -82,6 +83,7 @@ export class CodGuardianService {
     private prisma: PrismaService,
     private config: ConfigService,
     private readonly cronLock: CronLockService,
+  private readonly platform: PlatformPrismaService,
   ) {
     this.LOCK_BALANCE_THRESHOLD = parseFloat(config.get('COD_LOCK_BALANCE', '5000'));
     this.LOCK_HOURS_THRESHOLD = parseFloat(config.get('COD_LOCK_HOURS', '48'));
@@ -97,7 +99,7 @@ export class CodGuardianService {
     const __cronResult = await this.cronLock.run('cod:cash-position', 1800 * 1000, async () => {
       this.logger.log('💰 CASH FLOW GUARDIAN: Running daily cash position report...');
 
-      const companies = await this.prisma.company.findMany({
+      const companies = await this.platform.company.findMany({
         where: { isActive: true },
         select: { id: true, name: true, brandName: true },
       });
@@ -121,10 +123,10 @@ export class CodGuardianService {
   // ══════════════════════════════════════════════════════════════════════════
 
   async generateCashPosition(companyId: string): Promise<CashPositionReport> {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { name: true, brandName: true },
-    });
+    }));
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);

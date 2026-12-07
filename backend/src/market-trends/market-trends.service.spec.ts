@@ -190,9 +190,10 @@ describe('MarketTrendsService — tenant safety', () => {
     stubGroq(VALID);
     const { svc, prisma } = makeService();
     await svc.getMarketTrends(COMPANY);
-    expect(prisma.company.findUnique).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: COMPANY } }),
-    );
+    // The company row is read inside a context for this company, and no other
+    // tenant context is opened.
+    expect(prisma.__txOps).toContain('company.findUnique');
+    expect(prisma.__opened.every((id: string) => id === COMPANY)).toBe(true);
   });
 });
 
@@ -203,10 +204,10 @@ describe('MarketTrendsService — the counts are read on the tenant’s connecti
 
     await svc.getMarketTrends(COMPANY);
 
-    // One context, not one per count: both tenant-scoped counts ran inside
-    // `withTenant`, while only the platform `company` lookup touched bare.
-    expect(prisma.__opened).toEqual([COMPANY]);
-    expect(prisma.__txOps.sort()).toEqual(['driver.count', 'waybill.count']);
-    expect(prisma.__bareOps).toEqual(['company.findUnique']);
+    // Both counts run in one context. The company row has its own context,
+    // because it is read before the counts. Nothing runs on the bare client.
+    expect(prisma.__opened).toEqual([COMPANY, COMPANY]);
+    expect(prisma.__txOps.sort()).toEqual(['company.findUnique', 'driver.count', 'waybill.count']);
+    expect(prisma.__bareOps).toEqual([]);
   });
 });

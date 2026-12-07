@@ -19,10 +19,10 @@ export class GeocodingController {
   ) {}
 
   private async companyCountry(companyId: string): Promise<string | undefined> {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { country: true },
-    });
+    }));
     return company?.country ?? undefined;
   }
 

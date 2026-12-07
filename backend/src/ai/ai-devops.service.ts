@@ -6,6 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { isAiSelfRepairAllowed } from './ai-security.policy';
 import * as fs from 'fs/promises';
 import * as path from 'path';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 /** Result of an auto-repair attempt. `blocked` is set when a safety gate refused to run. */
 export interface RepairResult {
@@ -28,6 +29,7 @@ export class AiDevOpsService {
     private readonly aiService: AiService,
     private readonly prisma: PrismaService,
     private readonly intel: CompetitiveIntelligenceService,
+  private readonly platform: PlatformPrismaService,
   ) {}
 
   /**
@@ -59,7 +61,7 @@ export class AiDevOpsService {
 
     const companies = companyId
       ? [{ id: companyId }]
-      : await this.prisma.company.findMany({ where: { isActive: true }, select: { id: true } });
+      : await this.platform.company.findMany({ where: { isActive: true }, select: { id: true } });
 
     for (const c of companies) {
       for (const idea of ideas) {

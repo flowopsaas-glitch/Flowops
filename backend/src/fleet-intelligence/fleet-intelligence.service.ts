@@ -2,6 +2,7 @@ import { CronLockService } from '../common/cron-lock/cron-lock.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 /**
  * Fleet Intelligence — Tactical Network Balancing AI
@@ -28,6 +29,7 @@ export class FleetIntelligenceService {
 
   constructor(private readonly prisma: PrismaService,
     private readonly cronLock: CronLockService,
+  private readonly platform: PlatformPrismaService,
   ) {}
 
   // ── Scheduled daily analysis ────────────────────────────────────────────────
@@ -35,7 +37,7 @@ export class FleetIntelligenceService {
   async dailySweep() {
     const __cronResult = await this.cronLock.run('fleet-intel:sweep', 3600 * 1000, async () => {
       this.logger.log('🧠 Fleet Intelligence: Starting daily network analysis...');
-      const companies = await this.prisma.company.findMany({ select: { id: true } });
+      const companies = await this.platform.company.findMany({ select: { id: true } });
       for (const co of companies) {
         try {
           await this.generateReport(co.id);

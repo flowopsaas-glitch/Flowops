@@ -540,12 +540,6 @@ export const METHOD_SCOPE = [
     method: 'getPreferences',
     reason: 'Reads the calling user’s own preferences. NotificationPreference is keyed by a unique userId and holds no companyId.',
   },
-  {
-    file: 'src/companies/companies.service.ts',
-    method: 'update',
-    reason:
-      'Ownership is enforced in the controller: it rejects id !== user.companyId and passes user.companyId, never the URL id. Verified against companies.controller.ts.',
-  },
 
   // ── Token-gated public surfaces ─────────────────────────────────────────
   {

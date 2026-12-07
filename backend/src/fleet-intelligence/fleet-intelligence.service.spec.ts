@@ -72,7 +72,7 @@ function makeHarness() {
   prisma.withTenant = (_c: string, fn: (tx: any) => unknown) => fn(prisma);
   prisma.scoped = (_c: string, tx: any, fn: (cl: any) => unknown) =>
     tx ? fn(tx) : prisma.withTenant(_c, fn);
-  return { prisma, svc: new FleetIntelligenceService(prisma, cronLockStub()) };
+  return { prisma, svc: new FleetIntelligenceService(prisma, cronLockStub(), prisma as any) };
 }
 
 /** A waybill addressed so that extractZone() yields `zone`. */

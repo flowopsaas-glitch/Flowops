@@ -147,7 +147,7 @@ function makeHarness(opts: { entitled?: boolean } = {}) {
     tx: { waybill: txWaybill, company },
     billing,
     creds,
-    svc: new EcommerceService(prisma, config, billing, creds),
+    svc: new EcommerceService(prisma, config, billing, creds, prisma as any),
     /** Make the next create() fail as though another request took the number. */
     collideOnce: (winner?: any) => {
       raceHook = () => {

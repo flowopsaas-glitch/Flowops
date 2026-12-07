@@ -199,10 +199,10 @@ export class CollectionsService {
     // then geocode fallback. Upgrades the raw address to its canonical form so
     // all downstream systems (routing, tracking, reports) use consistent data.
     if (data.pickupAddress && (data.pickupLat == null || data.pickupLng == null)) {
-      const company = await this.prisma.company.findUnique({
+      const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
         where: { id: companyId },
         select: { country: true },
-      });
+      }));
       const country = company?.country ?? undefined;
 
       // Try smart resolution first (AddressBook + fuzzy + geocode)
@@ -292,10 +292,10 @@ export class CollectionsService {
 
     // Re-geocode when the pickup address changes (and caller didn't pass coords).
     if (data.pickupAddress && data.pickupLat == null && data.pickupLng == null) {
-      const company = await this.prisma.company.findUnique({
+      const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
         where: { id: companyId },
         select: { country: true },
-      });
+      }));
       const point = await this.geo.geocode(data.pickupAddress, company?.country ?? undefined);
       if (point) {
         data.pickupLat = point.lat;

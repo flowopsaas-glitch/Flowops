@@ -142,10 +142,10 @@ export class WhatsAppService {
    * connected number is surfaced.
    */
   async getSettings(companyId: string) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { whatsappNumber: true },
-    });
+    }));
     const cfg = await this.getConfig(companyId);
     return {
       mode: this.isSendable(cfg) ? ('business_api' as const) : ('click_to_chat' as const),

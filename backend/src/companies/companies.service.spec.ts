@@ -96,7 +96,8 @@ describe('company logo upload security', () => {
       // validation path it exists to cover.
       hasPublicBase: jest.fn().mockReturnValue(true),
     };
-    const prisma = { company: { update: jest.fn().mockResolvedValue({ id: 'company-a' }) } };
+    const prisma: any = { company: { update: jest.fn().mockResolvedValue({ id: 'company-a' }) } };
+    prisma.withTenant = jest.fn(async (_companyId: string, fn: any) => fn(prisma));
     const service = new CompaniesService(prisma as any, storage as any, {} as any);
     const file = makeJpeg();
 

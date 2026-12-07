@@ -3,6 +3,7 @@ import { cronLockStub } from '../testing/cron-lock-double';
 import { Test } from '@nestjs/testing';
 import { InvoicesService } from './invoices.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { EventsGateway } from '../gateway/events.gateway';
 import { EmailService } from '../email/email.service';
 import { PaystackService } from '../paystack/paystack.service';
@@ -33,6 +34,7 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
   const notificationCreate = jest.fn().mockResolvedValue({ id: 'notification-1' });
 
   const tx = {
+    company: { findUnique: jest.fn().mockResolvedValue({ id: 'co1', name: 'Acme' }) },
     $executeRaw: jest.fn(async () => 0),
     $queryRaw: jest.fn((strings: TemplateStringsArray) => {
       if (strings[0].includes('pg_advisory_xact_lock')) {
@@ -102,6 +104,7 @@ describe('InvoicesService (financial integrity)', () => {
       providers: [
         InvoicesService,
         { provide: PrismaService, useValue: prisma },
+        { provide: PlatformPrismaService, useValue: prisma },
         { provide: EventsGateway, useValue: {} },
         { provide: EmailService, useValue: {} },
         { provide: PaystackService, useValue: {} },

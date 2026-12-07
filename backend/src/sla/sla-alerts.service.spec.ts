@@ -170,6 +170,7 @@ function makeHarness(seed: {
     email as any,
     config as any,
     cronLockStub(),
+    prisma as any,
   );
 
   return {

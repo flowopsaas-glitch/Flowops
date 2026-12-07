@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import { BillingService } from '../billing/billing.service';
 import { IntegrationCredentialService } from '../integrations/integration-credential.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 /**
  * Converts e-commerce orders from Shopify / WooCommerce into FlowOps waybills.
@@ -24,6 +25,7 @@ export class EcommerceService {
     private config: ConfigService,
     private billing: BillingService,
     private creds: IntegrationCredentialService,
+  private readonly platform: PlatformPrismaService,
   ) {}
 
   // ── Company resolution ────────────────────────────────────────────────────
@@ -34,7 +36,7 @@ export class EcommerceService {
     const viaDb = await this.creds.resolveCompanyByRef('shopify', shopDomain);
     if (viaDb) return viaDb;
     // 2) Legacy env fallback: compare SHOPIFY_DOMAIN_<id> across companies.
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       where: { isActive: true },
       select: { id: true },
     });
@@ -51,7 +53,7 @@ export class EcommerceService {
     const viaDb = await this.creds.resolveCompanyByRef('woocommerce', source);
     if (viaDb) return viaDb;
     // 2) Legacy env fallback.
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       where: { isActive: true },
       select: { id: true },
     });

@@ -45,6 +45,7 @@ function makeHarness(hasWhiteLabel = false) {
         return { id: where.id, ...data };
       }),
     },
+    withTenant: jest.fn(async (_companyId: string, fn: any) => fn(prisma)),
   };
   const billing = {
     hasFeature: jest.fn(async (_companyId: string, feature: string) =>

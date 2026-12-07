@@ -434,7 +434,7 @@ export class DriverSafetyService {
   async seedDefaultZones(companyId: string, countryCode?: string) {
     // Resolve the tenant's country if not provided
     if (!countryCode) {
-      const company = await this.prisma.company.findUnique({ where: { id: companyId }, select: { country: true } });
+      const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({ where: { id: companyId }, select: { country: true } }));
       countryCode = company?.country ?? 'ZA';
     }
 

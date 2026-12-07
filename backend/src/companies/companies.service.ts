@@ -49,7 +49,7 @@ export class CompaniesService {
   // ── Current tenant company ──────────────────────────────────────────
 
   async getMyCompany(companyId: string) {
-    return this.prisma.company.findUniqueOrThrow({ where: { id: companyId } });
+    return this.prisma.withTenant(companyId, (tx) => tx.company.findUniqueOrThrow({ where: { id: companyId } }));
   }
 
   /**
@@ -81,7 +81,7 @@ export class CompaniesService {
 
     await this.assertWhiteLabelAllowed(companyId, safe);
 
-    return this.prisma.company.update({ where: { id: companyId }, data: safe });
+    return this.prisma.withTenant(companyId, (tx) => tx.company.update({ where: { id: companyId }, data: safe }));
   }
 
   async uploadLogo(companyId: string, file: Express.Multer.File) {
@@ -115,7 +115,7 @@ export class CompaniesService {
     const key = `logos/${companyId}/${uuid()}.${extensionByMime[safeMime]}`;
     await this.storage.upload(key, file.buffer, safeMime);
     const logoUrl = this.storage.publicFileUrl(key);
-    await this.prisma.company.update({ where: { id: companyId }, data: { logoUrl } });
+    await this.prisma.withTenant(companyId, (tx) => tx.company.update({ where: { id: companyId }, data: { logoUrl } }));
     return { logoUrl };
   }
 
@@ -123,7 +123,7 @@ export class CompaniesService {
     companyId: string,
     dto: { slaWarningMinutes?: number; slaBreachMinutes?: number; slaEscalateMinutes?: number },
   ) {
-    return this.prisma.company.update({ where: { id: companyId }, data: dto });
+    return this.prisma.withTenant(companyId, (tx) => tx.company.update({ where: { id: companyId }, data: dto }));
   }
 
   async addAdmin(companyId: string, dto: any) {
@@ -158,7 +158,7 @@ export class CompaniesService {
   // reads/updates remain, with ownership enforced in the controller.
 
   async findOne(id: string) {
-    return this.prisma.company.findUniqueOrThrow({ where: { id } });
+    return this.prisma.withTenant(id, (tx) => tx.company.findUniqueOrThrow({ where: { id } }));
   }
 
   async update(id: string, data: any) {
@@ -175,7 +175,7 @@ export class CompaniesService {
     // re-branding that updateMyCompany charges for was free via this route.
     const safe = pickAllowed(data, COMPANY_SELF_EDITABLE_FIELDS);
     await this.assertWhiteLabelAllowed(id, safe);
-    return this.prisma.company.update({ where: { id }, data: safe });
+    return this.prisma.withTenant(id, (tx) => tx.company.update({ where: { id }, data: safe }));
   }
 
 
@@ -291,18 +291,18 @@ export class CompaniesService {
     // We use a simple update since the Company model doesn't have a dedicated
     // onboardingComplete column yet — we'll store it in the JSON featureOverrides
     // field as a non-feature flag. This avoids a schema migration.
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { featureOverrides: true },
-    });
+    }));
     const overrides = (company?.featureOverrides as Record<string, any>) ?? {};
     overrides._onboardingComplete = true;
     overrides._onboardingCompletedAt = new Date().toISOString();
 
-    await this.prisma.company.update({
+    await this.prisma.withTenant(companyId, (tx) => tx.company.update({
       where: { id: companyId },
       data: { featureOverrides: overrides },
-    });
+    }));
 
     return { success: true, message: 'Onboarding marked as complete. Welcome to FlowOps!' };
   }

@@ -6,6 +6,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
 import { EmailService } from '../email/email.service';
 import { ConfigService } from '@nestjs/config';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 const escapeHtml = (s: unknown): string =>
   String(s ?? '')
@@ -31,6 +32,7 @@ export class SlaAlertsService {
     private email: EmailService,
     private config: ConfigService,
     private readonly cronLock: CronLockService,
+  private readonly platform: PlatformPrismaService,
   ) {}
 
   @Cron('*/10 * * * *') // Every 10 minutes
@@ -46,7 +48,7 @@ export class SlaAlertsService {
   }
 
   async evaluate() {
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       where: { isActive: true },
       select: { id: true, name: true, slaWarningMinutes: true, slaBreachMinutes: true, slaEscalateMinutes: true, whatsappNumber: true, email: true },
     });

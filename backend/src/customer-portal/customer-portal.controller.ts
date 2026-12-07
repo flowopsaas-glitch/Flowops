@@ -34,7 +34,7 @@ export class CustomerPortalController {
   @Throttle({ default: { limit: 60, ttl: 60_000 } })
   async getBranding(@Param('companyId') companyId: string) {
     const id = this.requireCompanyId(companyId);
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(id, (tx) => tx.company.findUnique({
       where: { id },
       select: {
         id: true, name: true, tradingName: true, brandName: true,
@@ -42,7 +42,7 @@ export class CustomerPortalController {
         portalBrandName: true, portalLogoUrl: true, phone: true, email: true,
         whatsappNumber: true,
       },
-    });
+    }));
     if (!company) throw new NotFoundException('Company not found');
     return {
       companyId: company.id,
@@ -173,10 +173,10 @@ export class CustomerPortalController {
     }
 
     // Verify company exists and is active
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(id, (tx) => tx.company.findUnique({
       where: { id },
       select: { id: true, isActive: true, country: true },
-    });
+    }));
     if (!company || company.isActive === false) throw new NotFoundException('Company not found');
 
     // Geocode pickup address strictly outside DB transaction / withTenant

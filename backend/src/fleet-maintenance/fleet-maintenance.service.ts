@@ -7,6 +7,7 @@ import { Cron } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { GROQ_MODEL } from '../ai/groq-model';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 // ── Service type intervals (defaults for SA/African fleet operations) ──────
 const SERVICE_INTERVALS: Record<string, { km: number; days: number }> = {
@@ -32,6 +33,7 @@ export class FleetMaintenanceService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly cronLock: CronLockService,
+  private readonly platform: PlatformPrismaService,
   ) {}
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -42,7 +44,7 @@ export class FleetMaintenanceService {
   async dailyMaintenanceSweep() {
     const __cronResult = await this.cronLock.run('fleet-maint:sweep', 3600 * 1000, async () => {
       this.logger.log('🔧 Fleet Maintenance AI: Starting daily predictive sweep...');
-      const companies = await this.prisma.company.findMany({
+      const companies = await this.platform.company.findMany({
         where: { isActive: true },
         select: { id: true },
       });

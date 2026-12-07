@@ -3,6 +3,7 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 // SA vehicle emission factors (kg CO2 per km) — source: DEA National GHG Inventory
 const EMISSION_FACTORS: Record<string, number> = {
@@ -19,6 +20,7 @@ export class EsgService {
 
   constructor(private prisma: PrismaService,
     private readonly cronLock: CronLockService,
+  private readonly platform: PlatformPrismaService,
   ) {}
 
   /** Daily cron: recompute current month's carbon report for all active companies. */
@@ -32,7 +34,7 @@ export class EsgService {
   }
 
   async computeAll() {
-    const companies = await this.prisma.company.findMany({
+    const companies = await this.platform.company.findMany({
       where: { isActive: true },
       select: { id: true },
     });
