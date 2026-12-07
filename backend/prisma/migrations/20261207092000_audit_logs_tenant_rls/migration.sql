@@ -23,10 +23,15 @@
 -- Deploy note: ADD COLUMN ... GENERATED STORED rewrites audit_logs under an ACCESS EXCLUSIVE lock for
 -- the duration of the rewrite. Run it in a maintenance window sized to the table.
 
-ALTER TABLE "audit_logs" ADD COLUMN "companyId" TEXT GENERATED ALWAYS AS (
-  CASE WHEN jsonb_typeof("metadata"->'companyId') = 'string' AND btrim("metadata"->>'companyId') <> ''
-       THEN "metadata"->>'companyId' END
-) STORED;
+-- The rule lives in one IMMUTABLE function. Prisma reads the generated expression back as a
+-- default, so a function call keeps that default a single short string that schema.prisma can match.
+CREATE OR REPLACE FUNCTION app_audit_company(metadata JSONB) RETURNS TEXT
+  LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN jsonb_typeof(metadata->'companyId') = 'string' AND btrim(metadata->>'companyId') <> ''
+              THEN metadata->>'companyId' END
+$$;
+
+ALTER TABLE "audit_logs" ADD COLUMN "companyId" TEXT GENERATED ALWAYS AS (app_audit_company("metadata")) STORED;
 
 CREATE INDEX "audit_logs_companyId_createdAt_idx" ON "audit_logs"("companyId", "createdAt");
 
