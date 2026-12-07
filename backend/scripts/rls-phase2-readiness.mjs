@@ -85,12 +85,25 @@ function enclosingMethod(lines, idx) {
 }
 
 const findings = loadFindings();
-const bare = findings.filter((f) => f.class === 'bare');
+// The spread-audit fixture is written and deleted by a parallel test, so it is not
+// production code and is not part of the readiness picture. Reading it mid-run threw
+// ENOENT in CI (test 35) when the fixture was removed between scan and read.
+const bare = findings.filter((f) => f.class === 'bare' && !f.file.includes('__spread-audit-fixture__'));
 
 // Cache file contents — the same file is hit many times.
 const cache = new Map();
 const linesOf = (rel) => {
-  if (!cache.has(rel)) cache.set(rel, readFileSync(join(BACKEND, rel), 'utf8').split('\n'));
+  if (!cache.has(rel)) {
+    // A file that vanishes mid-run is no longer part of the tree: skip it, do not crash.
+    let text;
+    try {
+      text = readFileSync(join(BACKEND, rel), 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT') text = '';
+      else throw error;
+    }
+    cache.set(rel, text.split('\n'));
+  }
   return cache.get(rel);
 };
 
