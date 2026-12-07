@@ -645,7 +645,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          for f in backend/rehearsal-report.md backend/rehearsal-report.md.*; do
+          for f in "$GITHUB_WORKSPACE/backend/rehearsal-report.md" "$PWD/rehearsal-report.md"; do
             [ -f "$f" ] || continue
             echo "diagnostic file: $f"
             awk '/^## Unsupported/{on=1;n=0;next} /^## /{on=0} on && NF && n<10 {print; n++}' "$f" | while IFS= read -r line; do echo "::error title=diag-unsupported::${line:0:400}"; done
