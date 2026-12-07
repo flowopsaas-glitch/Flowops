@@ -1,6 +1,6 @@
 # Production Readiness Evidence Matrix
 
-Status: Phase 0 (read-only preflight) plus Phase 1 scope. Written from the checkout on branch `arena/21ba8359-flowops` at `7fa81e2`. Re-verify after every change. Older audit documents in `docs/` are not evidence for this matrix.
+Status: Phase 0 (read-only preflight) plus Phase 1 scope. Written from the checkout on branch `arena/21ba8359-flowops`. File and line citations refer to `7fa81e2` unless a row says otherwise; this PR's changes are listed in the rows marked FIXED-local. Re-verify after every change. Older audit documents in `docs/` are not evidence for this matrix.
 
 Executive decision: **NO-GO** against the readiness criteria in the mission. Reason: one P0 is open (a private SSH key in git history), and most P0 items are closed only at source level. The live site continues to run; this decision is about the production-readiness bar, not the site's current availability.
 

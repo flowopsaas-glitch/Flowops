@@ -29,13 +29,15 @@ import { resolveIntegrationDatabaseUrl } from './support/env';
 
 jest.setTimeout(180_000);
 
+// This suite sets the flowops_app password on the database it runs against. It must
+// only ever run against a disposable database (see resolveIntegrationDatabaseUrl).
 const APP_PASSWORD = 'flowops_app_rls_negative_pw';
 const RUN = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const PREFIX = `rlsneg-${RUN}`;
 const TENANT_A = `${PREFIX}-A`;
 const TENANT_B = `${PREFIX}-B`;
 
-/** Tables with FORCE RLS and a tenant policy on companyId (checked in control 3). */
+/** Tables with FORCE RLS and a tenant policy on companyId. Checked by the control cases below. */
 const PROTECTED = [
   'users',
   'drivers',
@@ -215,17 +217,16 @@ describe('tenant isolation at the PostgreSQL role layer (flowops_app)', () => {
     await app.connect();
 
     // Parents first, then the tested rows, so every foreign key is satisfied.
-    const seed = async (table: string, row: Row) => insertRow(table, row);
     for (const t of ['A', 'B'] as const) {
       const co = t === 'A' ? TENANT_A : TENANT_B;
-      await seed('companies', { id: co, name: `RLS negative ${t}`, updatedAt: new Date() });
-      await seed('drivers', fixture('drivers', parent(t, 'drv'), co));
-      await seed('waybills', fixture('waybills', parent(t, 'wb'), co));
-      await seed('warehouses', fixture('warehouses', parent(t, 'wh'), co));
-      await seed('warehouse_zones', { id: parent(t, 'zone'), warehouseId: parent(t, 'wh'), name: 'z', code: `Z-${t}` });
-      await seed('bin_locations', { id: parent(t, 'bin'), zoneId: parent(t, 'zone'), code: `B-${t}` });
-      await seed('pick_orders', fixture('pick_orders', parent(t, 'po'), co));
-      await seed('pick_order_lines', { id: parent(t, 'pol'), pickOrderId: parent(t, 'po'), sku: 'SKU', requestedQty: 1 });
+      await insertRow('companies', { id: co, name: `RLS negative ${t}`, updatedAt: new Date() });
+      await insertRow('drivers', fixture('drivers', parent(t, 'drv'), co));
+      await insertRow('waybills', fixture('waybills', parent(t, 'wb'), co));
+      await insertRow('warehouses', fixture('warehouses', parent(t, 'wh'), co));
+      await insertRow('warehouse_zones', { id: parent(t, 'zone'), warehouseId: parent(t, 'wh'), name: 'z', code: `Z-${t}` });
+      await insertRow('bin_locations', { id: parent(t, 'bin'), zoneId: parent(t, 'zone'), code: `B-${t}` });
+      await insertRow('pick_orders', fixture('pick_orders', parent(t, 'po'), co));
+      await insertRow('pick_order_lines', { id: parent(t, 'pol'), pickOrderId: parent(t, 'po'), sku: 'SKU', requestedQty: 1 });
     }
     for (const table of PROTECTED) {
       await insertRow(table, fixture(table, victimId(table), TENANT_B));

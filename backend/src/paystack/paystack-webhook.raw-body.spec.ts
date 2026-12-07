@@ -1,14 +1,16 @@
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHmac } from 'crypto';
 import { HTTP_BOOTSTRAP_OPTIONS } from '../common/http-bootstrap-options';
 import { PaystackController } from './paystack.controller';
 import { PaystackService } from './paystack.service';
 
 /**
- * Drives the real Paystack webhook controller over HTTP. The service is
- * stubbed, but its signature rule matches the production one: HMAC-SHA512 over
- * the raw bytes, compared with timingSafeEqual.
+ * Drives the real Paystack webhook controller over HTTP and the real
+ * PaystackService signature and IP checks (verifyWebhookSignature and
+ * verifyWebhookIp). Only the downstream event handler is stubbed, and the
+ * Prisma and config dependencies are minimal stubs. So a change to the
+ * production verifier fails these tests, not a copy of it.
  */
 
 const SECRET = 'whsec-test-not-real';
@@ -19,22 +21,18 @@ function sign(bytes: string | Buffer): string {
   return createHmac('sha512', SECRET).update(bytes).digest('hex');
 }
 
-function verifyAgainst(raw: Buffer, signature: string): boolean {
-  const expected = Buffer.from(sign(raw));
-  const given = Buffer.from(signature ?? '');
-  return expected.length === given.length && timingSafeEqual(expected, given);
-}
-
 async function boot(options: Record<string, unknown>) {
-  const handleWebhookEvent = jest.fn(async () => undefined);
-  const svc = {
-    verifyWebhookIp: () => true,
-    verifyWebhookSignature: (raw: Buffer, sig: string) => verifyAgainst(raw, sig),
-    handleWebhookEvent,
+  const config = {
+    get: (key: string, fallback?: unknown) => (key === 'PAYSTACK_SECRET_KEY' ? SECRET : fallback),
   };
+  const realService = new PaystackService({} as any, config as any);
+  const handleWebhookEvent = jest
+    .spyOn(realService, 'handleWebhookEvent')
+    .mockResolvedValue(undefined as any);
+
   const moduleRef = await Test.createTestingModule({
     controllers: [PaystackController],
-    providers: [{ provide: PaystackService, useValue: svc }],
+    providers: [{ provide: PaystackService, useValue: realService }],
   }).compile();
   const app: INestApplication = moduleRef.createNestApplication(options);
   await app.listen(0, '127.0.0.1');
@@ -76,6 +74,17 @@ describe('Paystack webhook signature over the raw body', () => {
     const { app, post, handleWebhookEvent } = await boot({ ...HTTP_BOOTSTRAP_OPTIONS });
     try {
       const res = await post(EVENT_BODY, 'ab'.repeat(64));
+      expect(res.status).toBe(401);
+      expect(handleWebhookEvent).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects a signature of the wrong length without throwing', async () => {
+    const { app, post, handleWebhookEvent } = await boot({ ...HTTP_BOOTSTRAP_OPTIONS });
+    try {
+      const res = await post(EVENT_BODY, 'short');
       expect(res.status).toBe(401);
       expect(handleWebhookEvent).not.toHaveBeenCalled();
     } finally {

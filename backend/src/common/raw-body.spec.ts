@@ -48,7 +48,7 @@ async function post(url: string, body: string): Promise<{ hasRaw: boolean; rawBa
 }
 
 describe('raw request body for webhook signature verification', () => {
-  it('control: without rawBody the provider bytes are not available (current production gap)', async () => {
+  it('control: without the rawBody option the provider bytes are not available', async () => {
     const { app, url } = await boot({});
     try {
       const out = await post(url, PROVIDER_BODY);

@@ -1,8 +1,10 @@
 # Tenant Authorization Matrix
 
-Status: Phase 1 artefact, generated from source. Not yet a verified control.
+Status: Phase 1 artefact. Totals are generated from source; per-route rows are a hand-reviewed reading. Not yet a verified control.
 
-Generated with `node scripts/rbac-inventory.mjs --format json` (static scan; no server, no database) on branch `arena/21ba8359-flowops` at `7fa81e2`. Regenerate after any controller change.
+Totals were reproduced at `69ef9ea` with `node scripts/rbac-inventory.mjs --format json` (static scan; no server, no database): 1001 routes, 814 ROLES, 90 PUBLIC, 68 OWNER_ONLY, 29 ANY_AUTHENTICATED, 0 NONE.
+
+**Limits of this document.** The per-route tables were written by a local script that is not in this repository. The "Own authentication (source)" and "Test status" columns are hand-annotated, so the per-route rows cannot be regenerated from the repository yet. Treat them as a reviewed reading of the source at `7fa81e2`. No production route decorator changed between `7fa81e2` and `69ef9ea`, so the totals still hold.
 
 ## What this proves and what it does not
 

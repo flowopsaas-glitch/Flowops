@@ -14,8 +14,10 @@
 --
 -- Each helper is SECURITY INVOKER (the default), so its subqueries run with the
 -- caller's RLS. With no tenant context and rls_strict on, the parent's policy
--- refuses, the EXISTS is false, and the row is hidden. The platform role
--- (rls_strict off) is unaffected, as for invoice_items in 20261207091000.
+-- refuses, the EXISTS is false, and the row is hidden. With no tenant context,
+-- the platform role (rls_strict off) sees the rows, as it does on every other
+-- tenant table. If the platform role sets a tenant context, it is limited to
+-- that tenant, the same as any other caller (see invoice_items, 20261207091000).
 --
 -- Deploy: every app read and write of these tables is already inside
 -- withTenant() (warehouse-management and warehouse-analytics services), so no
@@ -33,9 +35,9 @@
 --   ALTER TABLE "warehouse_zones" DISABLE ROW LEVEL SECURITY;
 --   DROP FUNCTION app_pick_order_line_visible(TEXT);
 --   DROP FUNCTION app_bin_location_visible(TEXT);
---   DROP FUNCTION app_warehouse_zone_visible(TEXT);
+--   DROP FUNCTION app_warehouse_visible(TEXT);
 
-CREATE OR REPLACE FUNCTION app_warehouse_zone_visible("warehouseId" TEXT) RETURNS BOOLEAN
+CREATE OR REPLACE FUNCTION app_warehouse_visible("warehouseId" TEXT) RETURNS BOOLEAN
 STABLE
 LANGUAGE sql
 AS $$
@@ -50,7 +52,7 @@ AS $$
     SELECT 1
       FROM "warehouse_zones" z
      WHERE z."id" = "zoneId"
-       AND app_warehouse_zone_visible(z."warehouseId")
+       AND app_warehouse_visible(z."warehouseId")
   )
 $$;
 
@@ -65,8 +67,8 @@ ALTER TABLE "warehouse_zones" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "warehouse_zones" FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY "tenant_isolation" ON "warehouse_zones"
-  USING (app_warehouse_zone_visible("warehouseId"))
-  WITH CHECK (app_warehouse_zone_visible("warehouseId"));
+  USING (app_warehouse_visible("warehouseId"))
+  WITH CHECK (app_warehouse_visible("warehouseId"));
 
 ALTER TABLE "bin_locations" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "bin_locations" FORCE ROW LEVEL SECURITY;

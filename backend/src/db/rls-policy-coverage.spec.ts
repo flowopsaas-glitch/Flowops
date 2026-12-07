@@ -217,7 +217,7 @@ describe('RLS tenant isolation — policy coverage', () => {
     // through a STABLE helper (the same shape as invoice_items). A permissive or
     // missing helper here would expose every zone, bin and pick line to every tenant.
     const expected: Array<[string, string]> = [
-      ['warehouse_zones', 'app_warehouse_zone_visible("warehouseId")'],
+      ['warehouse_zones', 'app_warehouse_visible("warehouseId")'],
       ['bin_locations', 'app_bin_location_visible("zoneId")'],
       ['pick_order_lines', 'app_pick_order_line_visible("pickOrderId")'],
     ];
@@ -230,7 +230,7 @@ describe('RLS tenant isolation — policy coverage', () => {
       expect(re.test(sql)).toBe(true);
     }
     // Each helper is defined, and is not permissive (no bare TRUE).
-    for (const fn of ['app_warehouse_zone_visible', 'app_bin_location_visible', 'app_pick_order_line_visible']) {
+    for (const fn of ['app_warehouse_visible', 'app_bin_location_visible', 'app_pick_order_line_visible']) {
       const def = new RegExp(`CREATE OR REPLACE FUNCTION ${fn}\\([^)]*\\) RETURNS BOOLEAN\\s+STABLE\\s+LANGUAGE sql\\s+AS \\$\\$([\\s\\S]*?)\\$\\$;`).exec(sql);
       expect(def).not.toBeNull();
       expect(def![1]).toMatch(/EXISTS/);
