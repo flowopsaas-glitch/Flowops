@@ -65,6 +65,7 @@ function makeHarness() {
       const tx = {
         collection: makeModel('collection', collections, true),
         waybill: makeModel('waybill', waybills, true),
+        company: { findUnique: jest.fn(async () => { events.push('company.findUnique'); return { country: 'za' }; }) },
       };
       try {
         return await fn(tx);
@@ -116,9 +117,12 @@ describe('GeocodingController — backfill tenant isolation & tx lifecycle', () 
     expect(out).toEqual({ scanned: 1, updated: 1 });
     expect(h.prisma.__collections[0]).toMatchObject({ pickupLat: -26.2041, pickupLng: 28.0473 });
     expect(h.prisma.__collections[1]).toMatchObject({ pickupLat: null, pickupLng: null });
-    expect(h.prisma.__opened).toEqual([COMPANY, COMPANY]);
+    expect(h.prisma.__opened).toEqual([COMPANY, COMPANY, COMPANY]);
     expect(h.prisma.__bareOps).toEqual([]);
     expect(h.prisma.__events).toEqual([
+      `withTenant:enter:${COMPANY}`,
+      'company.findUnique',
+      `withTenant:exit:${COMPANY}`,
       `withTenant:enter:${COMPANY}`,
       'collection.findMany',
       `withTenant:exit:${COMPANY}`,
@@ -149,7 +153,7 @@ describe('GeocodingController — backfill tenant isolation & tx lifecycle', () 
     const out = await h.controller.backfillWaybills({ companyId: COMPANY }, '1');
 
     expect(out).toEqual({ scanned: 1, updated: 0 });
-    expect(h.prisma.__opened).toEqual([COMPANY, COMPANY]);
+    expect(h.prisma.__opened).toEqual([COMPANY, COMPANY, COMPANY]);
     expect(h.prisma.__bareOps).toEqual([]);
     expect(h.prisma.__waybills.find((w: any) => w.id === 'w-victim')?.recipientLat).toBeNull();
   });

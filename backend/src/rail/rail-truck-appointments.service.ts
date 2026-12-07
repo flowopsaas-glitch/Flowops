@@ -292,7 +292,7 @@ export class RailTruckAppointmentsService {
 
   /** Hours before window start inside which changes are "late changes". */
   async changeCutoffHours(companyId: string): Promise<number> {
-    return readGateCutoffHours(this.prisma, companyId);
+    return this.prisma.withTenant(companyId, (tx) => readGateCutoffHours(tx, companyId));
   }
 
   // ── Counterparty shared view (haulier / terminal) ──────────────────────

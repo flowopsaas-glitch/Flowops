@@ -10,6 +10,7 @@ import { classifyRow, epodState, holdReason, isBillableProof } from '../billing/
 import { EventsGateway } from '../gateway/events.gateway';
 import { EmailService } from '../email/email.service';
 import { PaystackService } from '../paystack/paystack.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 @Injectable()
 export class InvoicesService {
@@ -21,6 +22,7 @@ export class InvoicesService {
     private email: EmailService,
     @Inject(forwardRef(() => PaystackService)) private paystack: PaystackService,
     private readonly cronLock: CronLockService,
+  private readonly platform: PlatformPrismaService,
   ) {}
 
   /** Realtime emits are best-effort — they must never break invoicing. */
@@ -326,10 +328,10 @@ export class InvoicesService {
 
   async generateInvoiceHtml(id: string, companyId: string): Promise<string> {
     const inv = await this.findOne(id, companyId);
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { name: true, tradingName: true, email: true, phone: true, address: true, city: true, vatNumber: true, logoUrl: true, primaryColor: true, bankName: true, bankAccountHolder: true, bankAccountNumber: true, bankBranchCode: true, bankAccountType: true },
-    });
+    }));
 
     const fmt = (v?: number | null) =>
       `ZAR ${(v ?? 0).toLocaleString('en-ZA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -935,7 +937,7 @@ export class InvoicesService {
   @Cron('0 2 1 * *', { name: 'auto-monthly-invoicing' })
   async autoGenerateMonthlyInvoices(): Promise<{ generated: number; skipped: number }> {
     const __cronResult = await this.cronLock.run('invoices:auto-monthly', 3600 * 1000, async () => {
-      const companies = await this.prisma.company.findMany({
+      const companies = await this.platform.company.findMany({
         where: { isActive: true },
         select: { id: true, name: true, tradingName: true },
       });
@@ -965,10 +967,10 @@ export class InvoicesService {
    * is the only path that touches every tenant).
    */
   async autoGenerateForCompany(companyId: string) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { id: true, name: true, tradingName: true },
-    });
+    }));
     if (!company) throw new NotFoundException('Company not found');
 
     const invoice = await this.generateMonthlyInvoiceForCompany(company);

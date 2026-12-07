@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaService } from '../prisma/prisma.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 /**
  * OKR service — Objectives & Key Results for FlowOps itself (owner strategic
@@ -8,7 +8,7 @@ import { PrismaService } from '../prisma/prisma.service';
  */
 @Injectable()
 export class OkrService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly platform: PlatformPrismaService) {}
 
   // ── Progress maths ──────────────────────────────────────────────────────────
 
@@ -47,7 +47,7 @@ export class OkrService {
   // ── Queries ───────────────────────────────────────────────────────────────
 
   async list(quarter?: string) {
-    const objectives = await this.prisma.objective.findMany({
+    const objectives = await this.platform.objective.findMany({
       where: quarter ? { quarter } : {},
       include: { keyResults: { orderBy: { sortOrder: 'asc' } } },
       orderBy: [{ quarter: 'desc' }, { sortOrder: 'asc' }, { createdAt: 'asc' }],
@@ -64,7 +64,7 @@ export class OkrService {
   }
 
   async get(id: string) {
-    const obj = await this.prisma.objective.findUnique({
+    const obj = await this.platform.objective.findUnique({
       where: { id },
       include: { keyResults: { orderBy: { sortOrder: 'asc' } } },
     });
@@ -82,7 +82,7 @@ export class OkrService {
     status?: string;
     sortOrder?: number;
   }) {
-    const obj = await this.prisma.objective.create({
+    const obj = await this.platform.objective.create({
       data: {
         title: body.title,
         description: body.description ?? null,
@@ -103,13 +103,13 @@ export class OkrService {
       if (body[k] !== undefined) data[k] = body[k];
     }
     if (body.status !== undefined) data.status = body.status;
-    await this.prisma.objective.update({ where: { id }, data });
+    await this.platform.objective.update({ where: { id }, data });
     return this.get(id);
   }
 
   async deleteObjective(id: string) {
     await this.get(id);
-    await this.prisma.objective.delete({ where: { id } });
+    await this.platform.objective.delete({ where: { id } });
     return { deleted: true };
   }
 
@@ -124,7 +124,7 @@ export class OkrService {
     sortOrder?: number;
   }) {
     await this.get(objectiveId);
-    await this.prisma.keyResult.create({
+    await this.platform.keyResult.create({
       data: {
         objectiveId,
         title: body.title,
@@ -139,7 +139,7 @@ export class OkrService {
   }
 
   async updateKeyResult(krId: string, body: any) {
-    const kr = await this.prisma.keyResult.findUnique({ where: { id: krId } });
+    const kr = await this.platform.keyResult.findUnique({ where: { id: krId } });
     if (!kr) throw new NotFoundException('Key result not found');
     const data: any = {};
     for (const k of ['title', 'startValue', 'targetValue', 'currentValue', 'sortOrder']) {
@@ -147,14 +147,14 @@ export class OkrService {
     }
     if (body.unit !== undefined) data.unit = body.unit;
     if (body.status !== undefined) data.status = body.status;
-    await this.prisma.keyResult.update({ where: { id: krId }, data });
+    await this.platform.keyResult.update({ where: { id: krId }, data });
     return this.get(kr.objectiveId);
   }
 
   async deleteKeyResult(krId: string) {
-    const kr = await this.prisma.keyResult.findUnique({ where: { id: krId } });
+    const kr = await this.platform.keyResult.findUnique({ where: { id: krId } });
     if (!kr) throw new NotFoundException('Key result not found');
-    await this.prisma.keyResult.delete({ where: { id: krId } });
+    await this.platform.keyResult.delete({ where: { id: krId } });
     return this.get(kr.objectiveId);
   }
 }

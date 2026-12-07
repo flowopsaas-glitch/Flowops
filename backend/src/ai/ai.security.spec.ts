@@ -426,7 +426,7 @@ describe('AiService.systemRepairAudit', () => {
 // ═══════════════════════════════════════════════════════════════════════════════
 describe('AiDevOpsService.repairScript (fail-closed self-repair)', () => {
   const saved = { NODE_ENV: process.env.NODE_ENV, ALLOW: process.env.ALLOW_AI_SELF_REPAIR };
-  const makeService = () => new AiDevOpsService({} as any, {} as any, {} as any);
+  const makeService = () => new AiDevOpsService({} as any, {} as any, {} as any, {} as any);
 
   /** Every spawned process fails immediately, so a permitted run aborts at its first git call. */
   const failingSpawn = () =>

@@ -51,10 +51,10 @@ export class MarketTrendsService {
     const groqApiKey = this.config.get<string>('GROQ_API_KEY');
 
     // Gather company context for personalized insights
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { name: true, plan: true, city: true, country: true },
-    });
+    }));
 
     // ONE tenant context for both counts so they share `app.company_id` and a
     // single pooled connection instead of opening two contexts (dispatched
@@ -85,10 +85,10 @@ export class MarketTrendsService {
       };
     }
 
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { name: true, plan: true, city: true },
-    });
+    }));
 
     const prompt = `You are a South African logistics market analyst for ${company?.name || 'a courier company'}.
 ${context ? `Additional context: ${context}` : ''}

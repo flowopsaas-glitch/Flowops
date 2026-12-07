@@ -251,7 +251,7 @@ function makeHarness(groqApiKey?: string) {
   const config: any = {
     get: jest.fn((key: string) => (key === 'GROQ_API_KEY' ? groqApiKey : undefined)),
   };
-  const service = new FleetMaintenanceService(prisma, config, cronLockStub());
+  const service = new FleetMaintenanceService(prisma, config, cronLockStub(), prisma as any);
   return { service, prisma, rows, drivers };
 }
 

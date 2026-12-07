@@ -150,7 +150,7 @@ function makeHarness(opts: {
     notifications,
     staffNotifications,
     emits,
-    svc: new AutopilotService(prisma, billing, clawLogic, config, gateway, notifications as any, cronLockStub()),
+    svc: new AutopilotService(prisma, billing, clawLogic, config, gateway, notifications as any, cronLockStub(), prisma as any),
   };
 }
 

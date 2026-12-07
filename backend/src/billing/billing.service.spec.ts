@@ -53,7 +53,7 @@ function makePrisma(over: { pending?: any[]; plan?: string; company?: any } = {}
 
   const withTenant = jest.fn(async (companyId: string, fn: any) => {
     tenants.push(companyId);
-    return fn(tx);
+    return fn({ ...tx, company: prisma.company });
   });
 
   const prisma: any = {

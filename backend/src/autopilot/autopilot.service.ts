@@ -7,6 +7,7 @@ import { BillingService } from '../billing/billing.service';
 import { ClawLogicEngine } from '../ai/claw-logic.engine';
 import { EventsGateway } from '../gateway/events.gateway';
 import { NotificationsService } from '../notifications/notifications.service';
+import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -49,6 +50,7 @@ export class AutopilotService {
     private readonly gateway: EventsGateway,
     private readonly notifications: NotificationsService,
     private readonly cronLock: CronLockService,
+  private readonly platform: PlatformPrismaService,
   ) {}
 
   // ── Feature gating ─────────────────────────────────────────────────────────
@@ -83,10 +85,10 @@ export class AutopilotService {
   // ── Config ───────────────────────────────────────────────────────────────────
 
   async getConfig(companyId: string) {
-    const c = (await this.prisma.company.findUnique({
+    const c = (await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { autopilotEnabled: true, autopilotAggression: true } as any,
-    })) as any;
+    }))) as any;
     const available = await this.billing.hasFeature(companyId, 'clawAutopilot');
     return {
       available,
@@ -107,7 +109,7 @@ export class AutopilotService {
       }
       data.autopilotAggression = a;
     }
-    await this.prisma.company.update({ where: { id: companyId }, data });
+    await this.prisma.withTenant(companyId, (tx) => tx.company.update({ where: { id: companyId }, data }));
     return this.getConfig(companyId);
   }
 
@@ -116,10 +118,10 @@ export class AutopilotService {
   /** Read-only scan: surface every operational signal for the tenant. */
   async detectSignals(companyId: string): Promise<OpsSignal[]> {
     await this.assertEntitled(companyId);
-    const company = (await this.prisma.company.findUnique({
+    const company = (await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { slaWarningMinutes: true, slaBreachMinutes: true } as any,
-    })) as any;
+    }))) as any;
     const slaWarn = company?.slaWarningMinutes ?? 30;
     const slaBreach = company?.slaBreachMinutes ?? 60;
 
@@ -275,10 +277,10 @@ export class AutopilotService {
    */
   async run(companyId: string, auto = true) {
     await this.assertEntitled(companyId);
-    const cfg = (await this.prisma.company.findUnique({
+    const cfg = (await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { autopilotAggression: true } as any,
-    })) as any;
+    }))) as any;
     const override = cfg?.autopilotAggression ?? null;
 
     const signals = await this.detectSignals(companyId);
@@ -481,7 +483,7 @@ export class AutopilotService {
     const __cronResult = await this.cronLock.run('autopilot:sweep', 3600 * 1000, async () => {
       let companies: { id: string }[] = [];
       try {
-        companies = (await this.prisma.company.findMany({
+        companies = (await this.platform.company.findMany({
           where: { isActive: true, autopilotEnabled: true } as any,
           select: { id: true },
         })) as any;

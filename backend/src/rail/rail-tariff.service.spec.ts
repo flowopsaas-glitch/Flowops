@@ -604,7 +604,7 @@ describe('Generate Invoice Draft', () => {
         invoiceDraft: h.drafts,
         invoice: { count: jest.fn().mockResolvedValue(0), create: jest.fn(async ({ data }: any) => { created.push(data); return { id: 'inv-1', ...data }; }) },
       };
-      const invoices = new InvoicesService(invoicesPrisma as any, {} as any, {} as any, {} as any, cronLockStub());
+      const invoices = new InvoicesService(invoicesPrisma as any, {} as any, {} as any, {} as any, cronLockStub(), invoicesPrisma as any);
       const invoice: any = await invoices.finalizeDraft(`rail-draft-${calc.id}`, 'A');
       expect(invoice.id).toBe('inv-1');
       expect(created[0]).toMatchObject({ clientName: 'Seriti Resources', companyId: 'A', subtotal: 898, tax: 134.7, total: 1032.7 }); // 898 + 15 %

@@ -107,7 +107,7 @@ function makeHarness() {
     __bareOps: bareOps,
   };
 
-  return { prisma, svc: new EsgService(prisma, cronLockStub()) };
+  return { prisma, svc: new EsgService(prisma, cronLockStub(), prisma as any) };
 }
 
 const seedDriver = (h: any, vehicleType: string, over: any = {}) =>

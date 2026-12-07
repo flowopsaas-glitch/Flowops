@@ -225,7 +225,7 @@ export class SupportService {
 
   private async planName(companyId: string): Promise<string> {
     try {
-      const c = await this.prisma.company.findUnique({ where: { id: companyId }, select: { plan: true } });
+      const c = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({ where: { id: companyId }, select: { plan: true } }));
       return String(c?.plan || 'enterprise');
     } catch { return 'enterprise'; }
   }

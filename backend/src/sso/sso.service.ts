@@ -627,7 +627,7 @@ export class SsoService implements OnModuleDestroy {
       throw new UnauthorizedException('No FlowOps account for this email and auto-provisioning is off');
     }
 
-    const company = await this.prisma.company.findUnique({ where: { id: companyId }, select: { isActive: true } });
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({ where: { id: companyId }, select: { isActive: true } }));
     if (!company?.isActive) throw new UnauthorizedException('Workspace is suspended');
 
     const passwordHash = await bcrypt.hash(randomBytes(24).toString('hex'), 12);

@@ -67,10 +67,10 @@ export class BillingService {
 
   /** Full entitlements + live usage for the current company (powers the UI). */
   async getEntitlements(companyId: string) {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { plan: true, trialEndsAt: true, featureOverrides: true, priceOverrideZar: true },
-    });
+    }));
     const planId = normalizePlan(company?.plan);
     const effective = this.effectivePlan(company?.plan ?? null, company?.trialEndsAt ?? null);
 
@@ -151,9 +151,9 @@ export class BillingService {
 
   /** True if the effective plan (incl. owner add-ons) includes a feature. */
   async hasFeature(companyId: string, feature: string): Promise<boolean> {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId }, select: { plan: true, trialEndsAt: true, featureOverrides: true },
-    });
+    }));
     const effective = this.effectivePlan(company?.plan ?? null, company?.trialEndsAt ?? null);
     // Expired accounts have NO features — forces upgrade
     if (effective === 'expired') return false;
@@ -178,9 +178,9 @@ export class BillingService {
    * automatically released if the connection drops.
    */
   async assertCanCreate(companyId: string, resource: Resource): Promise<void> {
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId }, select: { plan: true, trialEndsAt: true },
-    });
+    }));
     const effective = this.effectivePlan(company?.plan ?? null, company?.trialEndsAt ?? null);
 
     // EXPIRED: trial ended without upgrading → block ALL resource creation
@@ -291,10 +291,10 @@ export class BillingService {
       throw new BadRequestException(`Unknown plan "${requestedPlan}".`);
     }
 
-    const company = await this.prisma.company.findUnique({
+    const company = await this.prisma.withTenant(companyId, (tx) => tx.company.findUnique({
       where: { id: companyId },
       select: { name: true, plan: true },
-    });
+    }));
     if (!company) throw new BadRequestException('Company not found.');
 
     const currentPlan = company.plan ?? 'starter';

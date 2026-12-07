@@ -276,6 +276,7 @@ describe('CodGuardianService — each comparison reads both of its sides togethe
       prisma,
       { get: jest.fn(() => '5000') } as any,
       { run: jest.fn() } as any,
+      prisma as any,
     );
 
   const GUARDIAN_IMPLS = {
@@ -316,11 +317,12 @@ describe('CodGuardianService — each comparison reads both of its sides togethe
     // risk and nothing wrong.
     expect(prisma.__leaked).toEqual([]);
 
-    // Exactly one read is allowed outside a context, and it is named here so
-    // that adding another is a decision rather than an accident: `company` is
-    // the tenant itself rather than a row within one, so RLS does not apply to
-    // it and there is nothing to scope it against.
-    expect(prisma.__unscoped).toEqual(['company.findUnique']);
+    // No read is allowed outside a context. The tenant row used to be the one
+    // exception, on the reasoning that RLS does not apply to the tenant itself.
+    // The company read now runs inside withTenant like every other read in this
+    // report, so it is already covered when a companies policy (id = the tenant)
+    // is added. Until that policy exists the row is not protected at the database.
+    expect(prisma.__unscoped).toEqual([]);
   });
 
   it('reads the report header — wallets and both ledger movements — in ONE context', async () => {
