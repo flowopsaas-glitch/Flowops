@@ -198,11 +198,16 @@ describe('RLS tenant isolation — policy coverage', () => {
     expect(root).toMatch(/USING \(app_tenant_guard\("id"\)\)/);
     expect(root).toMatch(/WITH CHECK \(app_tenant_guard\("id"\)\)/);
 
+    // The policy is a plain call to one function, as app_tenant_guard is. The rule
+    // itself lives in that function: the invoice must be visible, and the waybill,
+    // when set, must be visible. Pinning both keeps a future edit from weakening one.
     const child = statement('invoice_items');
     for (const clause of ['USING', 'WITH CHECK']) {
-      expect(child).toMatch(new RegExp(`${clause} \\(\\s*EXISTS \\(SELECT 1 FROM "invoices" i WHERE i\\."id" = "invoice_items"\\."invoiceId"\\)`));
-      expect(child).toMatch(/"invoice_items"\."waybillId" IS NULL\s+OR EXISTS \(SELECT 1 FROM "waybills" w WHERE w\."id" = "invoice_items"\."waybillId"\)/);
+      expect(child).toMatch(new RegExp(`${clause} \\(app_invoice_item_visible\\("invoiceId", "waybillId"\\)\\)`));
     }
+    const fn = sql.slice(sql.indexOf('CREATE OR REPLACE FUNCTION app_invoice_item_visible'));
+    expect(fn).toMatch(/SELECT EXISTS \(SELECT 1 FROM "invoices" i WHERE i\."id" = "invoiceId"\)/);
+    expect(fn).toMatch(/"waybillId" IS NULL\s+OR EXISTS \(SELECT 1 FROM "waybills" w WHERE w\."id" = "waybillId"\)/);
   });
 
   it('uses the shared-row clause on exactly the allowlisted tables, and nowhere else', () => {

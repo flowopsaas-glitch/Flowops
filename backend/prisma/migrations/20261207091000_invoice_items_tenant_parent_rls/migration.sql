@@ -10,29 +10,28 @@
 --   - its waybill, when it has one. invoice_items.waybillId is a second edge
 --     to a tenant table, and a line must not point at another tenant's waybill.
 --
--- Nested EXISTS subqueries are evaluated with the caller's RLS. With no tenant
--- context and rls_strict on, the invoices policy refuses, the EXISTS is false,
--- and the row is hidden. The platform role (rls_strict off) is unaffected.
+-- The rule lives in one function, the same shape as app_tenant_guard, so the
+-- policy stays a plain call. The function is SECURITY INVOKER (the default), so
+-- its subqueries run with the caller's RLS. With no tenant context and rls_strict
+-- on, the invoices policy refuses, the EXISTS is false, and the row is hidden.
+-- The platform role (rls_strict off) is unaffected.
 --
 -- Deploy ORDER: the one app-client read of invoice_items outside a tenant
 -- context (InvoicesService.getProofBoard) is moved into the same withTenant as
--- its waybill query in this migration's PR. Deploy that code first.
+-- its waybill query in PR #679. Deploy that code first.
+
+CREATE OR REPLACE FUNCTION app_invoice_item_visible("invoiceId" TEXT, "waybillId" TEXT) RETURNS BOOLEAN
+STABLE
+LANGUAGE sql
+AS $$
+  SELECT EXISTS (SELECT 1 FROM "invoices" i WHERE i."id" = "invoiceId")
+     AND ("waybillId" IS NULL
+          OR EXISTS (SELECT 1 FROM "waybills" w WHERE w."id" = "waybillId"))
+$$;
 
 ALTER TABLE "invoice_items" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "invoice_items" FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY "tenant_isolation" ON "invoice_items"
-  USING (
-    EXISTS (SELECT 1 FROM "invoices" i WHERE i."id" = "invoice_items"."invoiceId")
-    AND (
-      "invoice_items"."waybillId" IS NULL
-      OR EXISTS (SELECT 1 FROM "waybills" w WHERE w."id" = "invoice_items"."waybillId")
-    )
-  )
-  WITH CHECK (
-    EXISTS (SELECT 1 FROM "invoices" i WHERE i."id" = "invoice_items"."invoiceId")
-    AND (
-      "invoice_items"."waybillId" IS NULL
-      OR EXISTS (SELECT 1 FROM "waybills" w WHERE w."id" = "invoice_items"."waybillId")
-    )
-  );
+  USING (app_invoice_item_visible("invoiceId", "waybillId"))
+  WITH CHECK (app_invoice_item_visible("invoiceId", "waybillId"));
