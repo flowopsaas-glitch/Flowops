@@ -14,6 +14,7 @@ import { initSentry } from './common/sentry';
 import { startTracing, shutdownTracing, tracingConfig } from './observability/tracing';
 import { Logger as PinoLogger } from 'nestjs-pino';
 import { multipartAggregateLimitMiddleware } from './common/middleware/multipart-aggregate-limit.middleware';
+import { HTTP_BOOTSTRAP_OPTIONS } from './common/http-bootstrap-options';
 import {
   MIN_CREDENTIAL_LENGTH,
   productionSecretRejection,
@@ -37,8 +38,10 @@ async function bootstrap() {
   // bufferLogs holds every line emitted during module init until the pino
   // logger is installed below, so startup errors are structured like all the
   // rest instead of vanishing or arriving in two different formats.
+  // rawBody: keeps the exact request bytes for webhook signature checks. See
+  // common/http-bootstrap-options.ts.
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
-    bufferLogs: true,
+    ...HTTP_BOOTSTRAP_OPTIONS,
   });
 
   // Re-point Nest's Logger at pino. Every existing `new Logger(X).log(...)` in

@@ -6,6 +6,16 @@ import { Public } from '../common/decorators/public.decorator';
 import { EcommerceService } from './ecommerce.service';
 
 /**
+ * The HMAC is computed over the exact request bytes. Without them there is no
+ * valid signature to check, so the request is refused rather than checked over
+ * an empty buffer.
+ */
+function requireRawBody(req: RawBodyRequest<any>): Buffer {
+  if (!req.rawBody) throw new UnauthorizedException('Raw request body unavailable');
+  return req.rawBody;
+}
+
+/**
  * Receives inbound webhooks from Shopify and WooCommerce and converts
  * new orders into FlowOps waybills automatically.
  *
@@ -38,7 +48,7 @@ export class EcommerceController {
     const companyId = await this.svc.resolveCompanyByShop(shop);
     if (!companyId) throw new UnauthorizedException('Unknown Shopify shop domain');
 
-    if (!(await this.svc.verifyShopifySignature(req.rawBody ?? Buffer.alloc(0), signature, companyId))) {
+    if (!(await this.svc.verifyShopifySignature(requireRawBody(req), signature, companyId))) {
       throw new UnauthorizedException('Invalid Shopify webhook signature');
     }
 
@@ -56,7 +66,7 @@ export class EcommerceController {
     const companyId = await this.svc.resolveCompanyBySource(source);
     if (!companyId) throw new UnauthorizedException('Unknown WooCommerce source');
 
-    if (!(await this.svc.verifyWooCommerceSignature(req.rawBody ?? Buffer.alloc(0), signature, companyId))) {
+    if (!(await this.svc.verifyWooCommerceSignature(requireRawBody(req), signature, companyId))) {
       throw new UnauthorizedException('Invalid WooCommerce webhook signature');
     }
 
