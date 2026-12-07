@@ -12,9 +12,9 @@
  * tenant's own rows and that the role is configured as the runtime expects.
  * Without them, a denial could simply mean the harness is broken.
  *
- * KNOWN GAPS are written with `it.failing`. They assert the desired state and
- * are expected to fail today. When the gap is closed they start failing, which
- * is the signal to flip them to a normal test.
+ * WMS child tables (warehouse_zones, bin_locations, pick_order_lines) have no
+ * companyId of their own; they are checked through their parent chain (P0-08).
+ * Before migration 20261207093000 the denial tests for them fail.
  *
  * Prerequisites: a disposable PostgreSQL, the same as the other integration
  * specs (`INTEGRATION_DATABASE_URL` or `DATABASE_URL`, name ending in _test,
@@ -379,42 +379,143 @@ describe('tenant isolation at the PostgreSQL role layer (flowops_app)', () => {
     });
   });
 
-  // ── KNOWN GAPS: WMS child tables have no database policy ──
-  // Their tenant boundary exists only in application code. These tests are
-  // written as the desired state and are expected to fail until a policy (or
-  // another database-level control) is added.
+  // ── WMS child tables (P0-08): zones, bins and pick lines carry no companyId ──
+  // Before migration 20261207093000 these had no RLS, so every test below that
+  // expects a denial failed. They pass only when the parent chain is enforced.
 
-  describe('KNOWN GAP P0-08: WMS child tables are not protected in the database', () => {
-    it('control: tenant B can see its own bin location', async () => {
-      const n = await asTenant(app, TENANT_B, async (c) => {
-        const r = await c.query('SELECT count(*)::int AS n FROM bin_locations WHERE id = $1', [parent('B', 'bin')]);
-        return r.rows[0].n;
-      });
-      expect(n).toBe(1);
+  const WMS = [
+    { table: 'warehouse_zones', key: 'zone', update: "name = 'x'" },
+    { table: 'bin_locations', key: 'bin', update: "code = 'x'" },
+    { table: 'pick_order_lines', key: 'pol', update: '"requestedQty" = 99' },
+  ] as const;
+
+  describe('WMS child tables (P0-08): tenant isolation through the parent chain', () => {
+    it.each(WMS)('$table has FORCE RLS and a tenant policy', async ({ table }) => {
+      const r = await admin.query(
+        `SELECT c.relrowsecurity AS rls, c.relforcerowsecurity AS force,
+                (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid) AS policies
+           FROM pg_class c WHERE c.oid = $1::regclass`,
+        [`public.${table}`],
+      );
+      expect(r.rows[0]).toEqual({ rls: true, force: true, policies: 1 });
     });
 
-    it('control: tenant B can see its own pick order line', async () => {
-      const n = await asTenant(app, TENANT_B, async (c) => {
-        const r = await c.query('SELECT count(*)::int AS n FROM pick_order_lines WHERE id = $1', [parent('B', 'pol')]);
-        return r.rows[0].n;
-      });
-      expect(n).toBe(1);
+    it.each(WMS)('$table: own tenant sees its own row (control)', async ({ table, key }) => {
+      for (const t of ['A', 'B'] as const) {
+        const co = t === 'A' ? TENANT_A : TENANT_B;
+        const n = await asTenant(app, co, async (c) => {
+          const r = await c.query(`SELECT count(*)::int AS n FROM ${q(table)} WHERE id = $1`, [parent(t, key)]);
+          return r.rows[0].n;
+        });
+        expect(n).toBe(1);
+      }
     });
 
-    it.failing('tenant A cannot read tenant B bin locations (currently readable: the gap)', async () => {
-      const n = await asTenant(app, TENANT_A, async (c) => {
-        const r = await c.query('SELECT count(*)::int AS n FROM bin_locations WHERE id = $1', [parent('B', 'bin')]);
+    it.each(WMS)('$table: no tenant context sees nothing (fail closed)', async ({ table }) => {
+      const n = await asTenant(app, null, async (c) => {
+        const r = await c.query(`SELECT count(*)::int AS n FROM ${q(table)}`);
         return r.rows[0].n;
       });
       expect(n).toBe(0);
     });
 
-    it.failing('tenant A cannot read tenant B pick order lines (currently readable: the gap)', async () => {
+    it.each(WMS)('$table: tenant A cannot read tenant B row', async ({ table, key }) => {
       const n = await asTenant(app, TENANT_A, async (c) => {
-        const r = await c.query('SELECT count(*)::int AS n FROM pick_order_lines WHERE id = $1', [parent('B', 'pol')]);
+        const r = await c.query(`SELECT count(*)::int AS n FROM ${q(table)} WHERE id = $1`, [parent('B', key)]);
         return r.rows[0].n;
       });
       expect(n).toBe(0);
+    });
+
+    it.each(WMS)('$table: tenant A cannot update tenant B row (zero rows, unchanged)', async ({ table, key, update }) => {
+      const before = await tableChecksum(admin, table);
+      const rows = await asTenant(app, TENANT_A, async (c) => {
+        const r = await c.query(`UPDATE ${q(table)} SET ${update} WHERE id = $1`, [parent('B', key)]);
+        return r.rowCount;
+      });
+      expect(rows).toBe(0);
+      expect(await tableChecksum(admin, table)).toEqual(before);
+    });
+
+    it.each(WMS)('$table: tenant A cannot delete tenant B row (zero rows, unchanged)', async ({ table }) => {
+      // Dedicated rows: a delete must not remove the row the other tests rely on.
+      const id = `${PREFIX}-${table}-del-B`;
+      await seedWmsDeleteVictim(table, id);
+      const before = await tableChecksum(admin, table);
+      const rows = await asTenant(app, TENANT_A, async (c) => {
+        const r = await c.query(`DELETE FROM ${q(table)} WHERE id = $1`, [id]);
+        return r.rowCount;
+      });
+      expect(rows).toBe(0);
+      expect(await tableChecksum(admin, table)).toEqual(before);
+    });
+
+    it('warehouse_zones: tenant A cannot create a zone in tenant B warehouse', async () => {
+      const before = await tableChecksum(admin, 'warehouse_zones');
+      await expect(
+        asTenant(app, TENANT_A, async (c) => {
+          await c.query(
+            'INSERT INTO warehouse_zones (id, "warehouseId", name, code) VALUES ($1, $2, $3, $4)',
+            [`${PREFIX}-zone-x`, parent('B', 'wh'), 'z', 'X'],
+          );
+        }),
+      ).rejects.toMatchObject({ code: '42501' });
+      expect(await tableChecksum(admin, 'warehouse_zones')).toEqual(before);
+    });
+
+    it('bin_locations: tenant A cannot create a bin in tenant B zone', async () => {
+      const before = await tableChecksum(admin, 'bin_locations');
+      await expect(
+        asTenant(app, TENANT_A, async (c) => {
+          await c.query('INSERT INTO bin_locations (id, "zoneId", code) VALUES ($1, $2, $3)', [
+            `${PREFIX}-bin-x`, parent('B', 'zone'), 'X-1',
+          ]);
+        }),
+      ).rejects.toMatchObject({ code: '42501' });
+      expect(await tableChecksum(admin, 'bin_locations')).toEqual(before);
+    });
+
+    it('pick_order_lines: tenant A cannot create a line on tenant B pick order', async () => {
+      const before = await tableChecksum(admin, 'pick_order_lines');
+      await expect(
+        asTenant(app, TENANT_A, async (c) => {
+          await c.query(
+            'INSERT INTO pick_order_lines (id, "pickOrderId", sku, "requestedQty") VALUES ($1, $2, $3, $4)',
+            [`${PREFIX}-pol-x`, parent('B', 'po'), 'SKU', 1],
+          );
+        }),
+      ).rejects.toMatchObject({ code: '42501' });
+      expect(await tableChecksum(admin, 'pick_order_lines')).toEqual(before);
+    });
+
+    it('platform role (rls_strict off, no tenant) still sees every WMS row', async () => {
+      // The platform sweeps and admin reads depend on this. Run as the platform
+      // role inside a transaction, the way its client sets the GUC on each session.
+      await admin.query('BEGIN');
+      try {
+        await admin.query('SET LOCAL ROLE flowops_platform');
+        await admin.query("SET LOCAL app.rls_strict = 'off'");
+        const r = await admin.query(
+          `SELECT (SELECT count(*)::int FROM warehouse_zones WHERE id = $1) AS z,
+                  (SELECT count(*)::int FROM bin_locations WHERE id = $2) AS b,
+                  (SELECT count(*)::int FROM pick_order_lines WHERE id = $3) AS p`,
+          [parent('B', 'zone'), parent('B', 'bin'), parent('B', 'pol')],
+        );
+        expect(r.rows[0]).toEqual({ z: 1, b: 1, p: 1 });
+      } finally {
+        await admin.query('ROLLBACK');
+      }
     });
   });
+
+  /** Insert a tenant-B row that a delete test can remove, without touching the shared fixtures. */
+  async function seedWmsDeleteVictim(table: string, id: string): Promise<void> {
+    if (table === 'warehouse_zones') {
+      await insertRow(table, { id, warehouseId: parent('B', 'wh'), name: 'd', code: 'D' });
+    } else if (table === 'bin_locations') {
+      await insertRow(table, { id, zoneId: parent('B', 'zone'), code: `D-${RUN}` });
+    } else {
+      await insertRow(table, { id, pickOrderId: parent('B', 'po'), sku: 'SKU', requestedQty: 1 });
+    }
+  }
 });
