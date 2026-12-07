@@ -234,7 +234,8 @@ describe('RLS tenant isolation — policy coverage', () => {
       const def = new RegExp(`CREATE OR REPLACE FUNCTION ${fn}\\([^)]*\\) RETURNS BOOLEAN\\s+STABLE\\s+LANGUAGE sql\\s+AS \\$\\$([\\s\\S]*?)\\$\\$;`).exec(sql);
       expect(def).not.toBeNull();
       expect(def![1]).toMatch(/EXISTS/);
-      expect(def![1]).not.toMatch(/^\s*TRUE\s*$/i);
+      // No literal TRUE anywhere in the body, so no `... OR TRUE` escape hatch either.
+      expect(def![1]).not.toMatch(/\bTRUE\b/i);
     }
   });
 
