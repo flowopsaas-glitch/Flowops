@@ -1,0 +1,189 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { runCheck } from './cross-tenant-check.mjs';
+
+/**
+ * A fake `pg` module that models the database side of tenant isolation:
+ *   - rows are visible only when app.company_id matches (fail-closed with no context)
+ *   - WITH CHECK rejects moving a row to another company (SQLSTATE 42501)
+ *   - BEGIN/ROLLBACK restore a snapshot; COMMIT keeps the writes
+ *   - the tenant context is transaction-local: cleared on COMMIT and ROLLBACK
+ * `mode` injects one defect at a time so each check can be shown to catch its own leak.
+ * This is a MODEL of PostgreSQL behaviour. The real engine is exercised by the scratch-database run.
+ */
+function fakePg(mode = 'correct') {
+  const initial = [
+    { id: 'a1', companyId: 'co_A', name: 'Client A' },
+    { id: 'b1', companyId: 'co_B', name: 'Client B' },
+  ];
+  const store = { rows: structuredClone(initial) };
+  const state = { ctx: null, snapshot: null };
+  const tables = [
+    { table: 'clients', rls: mode !== 'no-rls-table', force: mode !== 'not-forced', policies: mode === 'no-policy' ? 0 : 1 },
+    { table: 'drivers', rls: mode !== 'no-rls-drivers', force: true, policies: 1 },
+  ];
+
+  const visible = () => {
+    if (mode === 'leak-read') return store.rows;
+    if (mode === 'no-ctx-open' && state.ctx === null) return store.rows;
+    if (state.ctx === null) return [];
+    if (mode === 'broken-owner' && state.ctx === 'co_A') return [];
+    return store.rows.filter((r) => r.companyId === state.ctx);
+  };
+  const ok = (rows = [], rowCount = rows.length) => ({ rows, rowCount });
+  const endTx = () => {
+    if (mode !== 'session-leak') state.ctx = null;
+  };
+
+  class Client {
+    async connect() {}
+    async end() {}
+    async query(sql, params = []) {
+      const q = sql.replace(/\s+/g, ' ').trim();
+      if (q === 'BEGIN') { state.snapshot = structuredClone(store.rows); return ok(); }
+      if (q === 'COMMIT') { state.snapshot = null; endTx(); return ok(); }
+      if (q === 'ROLLBACK') {
+        store.rows = state.snapshot ?? store.rows;
+        state.snapshot = null;
+        endTx();
+        return ok();
+      }
+      if (q.startsWith("SELECT set_config('app.company_id'")) { state.ctx = params[0]; return ok([{}], 1); }
+      if (q.startsWith("SELECT current_setting('app.company_id'")) return ok([{ c: state.ctx }]);
+      if (q.startsWith('SELECT current_user AS u')) {
+        return ok([{ u: 'flowops_app', rolsuper: false, rolbypassrls: mode === 'bypass' }]);
+      }
+      if (q.startsWith("SELECT current_setting('app.rls_strict'")) {
+        return ok([{ s: mode === 'rls-off' ? 'off' : 'on' }]);
+      }
+      if (q.startsWith('SELECT c.relname AS "table"')) return ok(tables);
+      if (q.startsWith('SELECT c.relname AS "unprotected"')) {
+        return ok(mode === 'unclassified' ? [{ unprotected: 'audit_logs' }] : []);
+      }
+      if (q.startsWith('SELECT cc.relname AS child')) {
+        return ok(mode === 'child-leak' ? [{ child: 'invoice_items', fkcol: 'invoiceId', parent: 'invoices', pkcol: 'id' }] : []);
+      }
+      if (q.startsWith('SELECT count(*)::int AS n FROM "invoice_items" ch')) return ok([{ n: 1 }]);
+      if (q.startsWith('SELECT t.relname AS "tbl"')) {
+        return ok(params[0].map((t) => ({ tbl: t, can_read: mode === 'credential-grant' && t === 'owner_users' })));
+      }
+      if (q === 'SELECT count(*)::int AS n FROM clients WHERE id = $1') {
+        return ok([{ n: visible().filter((r) => r.id === params[0]).length }]);
+      }
+      if (q === 'SELECT count(*)::int AS n FROM clients WHERE "companyId" = $1') {
+        return ok([{ n: visible().filter((r) => r.companyId === params[0]).length }]);
+      }
+      if (q === 'UPDATE clients SET "companyId" = $1 WHERE id = $2') {
+        const [newCompany, id] = params;
+        const targets = visible().filter((r) => r.id === id);
+        if (mode !== 'leak-check' && targets.some((r) => newCompany !== state.ctx)) {
+          const err = new Error('new row violates row-level security policy');
+          err.code = '42501';
+          throw err;
+        }
+        targets.forEach((r) => { r.companyId = newCompany; });
+        return ok([], targets.length);
+      }
+      if (q === 'UPDATE clients SET name = name WHERE id = $1') {
+        const targets = mode === 'leak-update'
+          ? store.rows.filter((r) => r.id === params[0])
+          : visible().filter((r) => r.id === params[0]);
+        return ok([], targets.length);
+      }
+      if (q === 'DELETE FROM clients WHERE id = $1') {
+        const targets = mode === 'leak-update'
+          ? store.rows.filter((r) => r.id === params[0])
+          : visible().filter((r) => r.id === params[0]);
+        store.rows = store.rows.filter((r) => !targets.includes(r));
+        return ok([], targets.length);
+      }
+      throw new Error(`fake pg: unexpected SQL: ${q}`);
+    }
+  }
+  return { pgModule: { Client }, store, initial };
+}
+
+const dbEnv = {
+  DATABASE_URL_APP: 'postgres://flowops_app@db.invalid/flowops',
+  DB_APP_ROLE: 'flowops_app',
+  XT_CLIENT_A: 'a1',
+  XT_CLIENT_B: 'b1',
+  XT_COMPANY_A: 'co_A',
+  XT_COMPANY_B: 'co_B',
+};
+
+const noFetch = async () => { throw new Error('the HTTP layer must not run in a DB-only test'); };
+
+async function runDb(mode, extraEnv = {}) {
+  const fake = fakePg(mode);
+  const out = await runCheck({ ...dbEnv, ...extraEnv }, { fetchImpl: noFetch, pgModule: fake.pgModule });
+  return { ...out, fake };
+}
+
+const statusOf = (results, id) => results.find((r) => r.id === id)?.status;
+const DB_IDS = ['D01', 'D02', 'D03', 'D04', 'D05', 'D06', 'D07', 'D08', 'D09', 'D10', 'D11', 'D12', 'D13', 'D14', 'D15', 'D16'];
+
+test('correct database: D01 to D13 all pass, none skipped, and rolled-back writes leave the data untouched', async () => {
+  const { results, verdict, fake } = await runDb('correct');
+  for (const id of DB_IDS) assert.equal(statusOf(results, id), 'PASS', `${id} should pass`);
+  assert.equal(verdict.code, 0);
+  assert.deepEqual(fake.store.rows, fake.initial, 'no write survived');
+});
+
+const DB_LEAKS = [
+  ['rls-off', ['D02'], 'the strict flag is off, so the role is not fail-closed'],
+  ['bypass', ['D01'], 'the application role has BYPASSRLS'],
+  ['no-ctx-open', ['D03'], 'with no tenant context, every row is visible'],
+  ['broken-owner', ['D04'], "the owner cannot see its own client (control fails, so the others mean nothing)"],
+  ['leak-read', ['D05', 'D06'], "tenant B reads tenant A's client, and lists A's rows by companyId"],
+  ['leak-check', ['D08'], 'tenant B moves a row into tenant A and WITH CHECK does not stop it'],
+  ['leak-update', ['D09', 'D10'], "tenant B updates and deletes tenant A's row"],
+  ['session-leak', ['D12', 'D13'], 'tenant context persists after COMMIT on a reused connection'],
+  ['no-rls-table', ['D11'], 'a tenant table has RLS disabled'],
+  ['not-forced', ['D11'], 'a tenant table has RLS enabled but not forced'],
+  ['no-policy', ['D11'], 'a tenant table has RLS enabled but no policy (default deny hides the gap)'],
+  ['unclassified', ['D14'], 'a table with no companyId and no RLS is not classified'],
+  ['child-leak', ['D15'], "a child table shows rows whose parent belongs to another tenant"],
+  ['credential-grant', ['D16'], 'the application role can read owner_users (credential table)'],
+];
+
+for (const [mode, expectedFailures, description] of DB_LEAKS) {
+  test(`${mode}: ${description}, and ${expectedFailures.join(', ')} fail`, async () => {
+    const { results, verdict } = await runDb(mode);
+    for (const id of expectedFailures) assert.equal(statusOf(results, id), 'FAIL', `${id} must fail for ${mode}`);
+    assert.equal(verdict.code, 1);
+  });
+}
+
+test('an exempt table (RLS_EXEMPT_TABLES) is listed by name and does not fail coverage', async () => {
+  const { results, verdict } = await runDb('no-rls-drivers', { RLS_EXEMPT_TABLES: 'drivers' });
+  assert.equal(statusOf(results, 'D11'), 'PASS');
+  assert.match(results.find((r) => r.id === 'D11').detail, /exempt by RLS_EXEMPT_TABLES: drivers/);
+  assert.equal(verdict.code, 0);
+});
+
+test('an unclassified table is listed by name, and classifying it in RLS_EXEMPT_TABLES clears D14', async () => {
+  const open = await runDb('unclassified');
+  assert.match(open.results.find((r) => r.id === 'D14').detail, /audit_logs/);
+  const classified = await runDb('unclassified', { RLS_EXEMPT_TABLES: 'audit_logs' });
+  assert.equal(statusOf(classified.results, 'D14'), 'PASS');
+});
+
+test('a table that is not exempt and has RLS disabled fails coverage and names the table', async () => {
+  const { results } = await runDb('no-rls-drivers');
+  assert.equal(statusOf(results, 'D11'), 'FAIL');
+  assert.match(results.find((r) => r.id === 'D11').detail, /drivers \(no RLS\)/);
+});
+
+test('a leaky database never reports PASS, even if only one check fails', async () => {
+  const { verdict } = await runDb('leak-update');
+  assert.equal(verdict.code, 1);
+  assert.match(verdict.label, /FAIL/);
+});
+
+test('connecting as the wrong role is caught before any isolation claim is made', async () => {
+  const fake = fakePg('correct');
+  const out = await runCheck({ ...dbEnv, DB_APP_ROLE: 'postgres' }, { fetchImpl: noFetch, pgModule: fake.pgModule });
+  assert.equal(statusOf(out.results, 'D01'), 'FAIL');
+  assert.equal(out.verdict.code, 1);
+});
