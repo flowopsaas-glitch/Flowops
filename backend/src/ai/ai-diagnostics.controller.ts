@@ -42,9 +42,10 @@ export class AiDiagnosticsController {
   /**
    * 📜 Fetch operational intelligence audit trail metrics — for THIS tenant only.
    *
-   * audit_logs.companyId is the tenant's column (set from metadata.companyId on write, and
-   * backfilled by the migration). The row policy keeps this read to the caller's company, and the
-   * explicit filter below names the same company, so the query uses the (companyId, createdAt) index.
+   * audit_logs.companyId is the tenant's column (set from metadata.companyId on write). Rows written
+   * before the column existed are NULL and are matched through metadata (migration 20261207092000, which
+   * does not backfill). The row policy keeps this read to the caller's company. Rows with a company are
+   * index-driven; the legacy rows are matched through metadata and are not, until they are backfilled.
    * Owner/platform entries have companyId NULL and are never returned.
    */
   @Get('logs')
