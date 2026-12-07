@@ -38,6 +38,25 @@ test('a string or comment that mentions the call is not a match', () => {
   assert.deepEqual(bare(`class S { g() { const s = "this.prisma.company.findUnique"; /* this.prisma.company.update */ return s; } }`), []);
 });
 
+test('a file that vanishes mid-scan is skipped, not fatal', () => {
+  // A parallel test removes its fixture under src/ while this scan runs.
+  // Simulate the removal: one file reads as ENOENT, the others are still read.
+  const seen = [];
+  const readFile = (p) => {
+    seen.push(p);
+    if (p.endsWith('__race__/probe.ts')) { const e = new Error('gone'); e.code = 'ENOENT'; throw e; }
+    return 'export const ok = 1;';
+  };
+  const hits = scanTree('src', readFile);
+  assert.deepEqual(hits, []);
+  assert.ok(seen.length > 1, 'the scan kept going past the vanished file');
+});
+
+test('any other read error is still fatal', () => {
+  const readFile = () => { const e = new Error('denied'); e.code = 'EACCES'; throw e; };
+  assert.throws(() => scanTree('src', readFile), /denied/);
+});
+
 test('the real backend tree has no bare companies access', () => {
   const hits = scanTree('src');
   assert.deepEqual(hits.map((h) => `${h.file}:${h.line} ${h.text}`), []);

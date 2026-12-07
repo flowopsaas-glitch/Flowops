@@ -65,20 +65,36 @@ export function findBareCompanyAccess(file, source) {
   return hits;
 }
 
+// Tests in this suite write temporary fixtures under src/ (for example
+// src/__spread-audit-fixture__/) and remove them when they finish. The suite
+// runs in parallel, so an entry can vanish between being listed and being
+// read. A vanished entry is not product code, so it is skipped. Any other
+// error still throws.
+const gone = (e) => e && e.code === 'ENOENT';
+
 function walk(dir, out = []) {
-  for (const f of readdirSync(dir)) {
+  let names;
+  try { names = readdirSync(dir); } catch (e) { if (gone(e)) return out; throw e; }
+  for (const f of names) {
     const p = join(dir, f);
-    if (statSync(p).isDirectory()) walk(p, out);
+    let isDir;
+    try { isDir = statSync(p).isDirectory(); } catch (e) { if (gone(e)) continue; throw e; }
+    if (isDir) walk(p, out);
     else if (p.endsWith('.ts') && !p.endsWith('.spec.ts')) out.push(p);
   }
   return out;
 }
 
-/** Scan a src tree. Used by the test; returns all hits. */
-export function scanTree(root) {
+/**
+ * Scan a src tree; returns every hit. `readFile` is injectable so the test can
+ * simulate a file that vanishes mid-scan.
+ */
+export function scanTree(root, readFile = (p) => readFileSync(p, 'utf8')) {
   const hits = [];
   for (const file of walk(root)) {
-    hits.push(...findBareCompanyAccess(relative(process.cwd(), file), readFileSync(file, 'utf8')));
+    let source;
+    try { source = readFile(file); } catch (e) { if (gone(e)) continue; throw e; }
+    hits.push(...findBareCompanyAccess(relative(process.cwd(), file), source));
   }
   return hits;
 }
