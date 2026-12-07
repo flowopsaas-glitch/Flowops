@@ -2054,8 +2054,9 @@ model AuditLog {
   targetName String?
   metadata   Json?
   ip         String?
-  // The company the row is about, set from metadata.companyId when it is written. Rows with no
-  // company (owner and platform actions) keep NULL and are readable only on the platform client.
+  // The company the row is about. DATABASE-DERIVED from metadata.companyId (a GENERATED column,
+  // migration 20261207092000): the application must never write it. Rows with no company (owner and
+  // platform actions) are NULL and are readable only on the platform client.
   companyId  String?
   createdAt  DateTime @default(now())
 

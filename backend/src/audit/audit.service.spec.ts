@@ -37,11 +37,13 @@ describe('AuditService.record', () => {
     await make(create).record({ action: 'bare' });
     expect(create.mock.calls[0][0].data).toEqual({
       action: 'rail.test', actorType: 'tenant', actorId: 'u1', actorEmail: 'a@b.co', targetType: 'rail_occurrence_report', targetId: 'o1', targetName: 'OR-1',
-      metadata: { companyId: 'A' }, ip: '10.0.0.1', companyId: 'A',
+      metadata: { companyId: 'A' }, ip: '10.0.0.1',
     });
+    expect(create.mock.calls[0][0].data).not.toHaveProperty('companyId');
     expect(create.mock.calls[1][0].data).toEqual({
-      action: 'bare', actorType: 'owner', actorId: null, actorEmail: null, targetType: null, targetId: null, targetName: null, metadata: undefined, ip: null, companyId: null,
+      action: 'bare', actorType: 'owner', actorId: null, actorEmail: null, targetType: null, targetId: null, targetName: null, metadata: undefined, ip: null,
     });
+    expect(create.mock.calls[1][0].data).not.toHaveProperty('companyId');
   });
 
   it('returns null — and does not throw — when the write fails, logging a warning', async () => {
@@ -74,7 +76,7 @@ describe('AuditService: which client writes and reads (audit_logs is tenant-scop
     await expect(new AuditService(prisma as any, platform as any).record({ action: 'owner.x' })).resolves.toBe('al-p');
     expect(prisma.withTenant).not.toHaveBeenCalled();
     expect(appCreate).not.toHaveBeenCalled();
-    expect(platformCreate.mock.calls[0][0].data.companyId).toBeNull();
+    expect(platformCreate.mock.calls[0][0].data).not.toHaveProperty('companyId');
   });
 
   it('a blank or non-string companyId is not a company', () => {

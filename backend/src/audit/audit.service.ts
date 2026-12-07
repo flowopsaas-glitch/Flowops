@@ -62,8 +62,8 @@ export class AuditService {
         targetName: entry.targetName ?? null,
         metadata: entry.metadata ?? undefined,
         ip: entry.ip ?? null,
-        companyId,
       };
+      // companyId is NOT written: the database derives it from metadata.companyId (generated column).
       const row = companyId
         ? await this.prisma.withTenant(companyId, (tx) => tx.auditLog.create({ data }))
         : await this.platform.auditLog.create({ data });
