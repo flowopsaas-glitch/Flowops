@@ -793,6 +793,39 @@ test("the migration under review without a ledger row is not HOLD (it may still 
   assert.deepEqual(ledgerFindings(m, withLedger([])), []);
 });
 
+test("every migration after the released boundary may be pending: no ledger row is not HOLD for them", () => {
+  // CI has three migrations under review. Only the last was exempt, so the two earlier pending
+  // migrations were reported as released-but-unrecorded and the verdict became unknown.
+  const m = {
+    ...migration(),
+    underReviewNames: ["20261203120000_webhook_endpoint_soft_delete", "20261207090000_companies_tenant_root_rls"],
+    checksumsByName: {
+      "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)),
+      "20261203120000_webhook_endpoint_soft_delete": ledgerChecksumsFor(Buffer.from("SELECT 3;")),
+      "20261207090000_companies_tenant_root_rls": ledgerChecksumsFor(Buffer.from("SELECT 4;")),
+    },
+  };
+  const i = withLedger([record({ checksum: sha256Hex(LF_SQL) })]);
+  assert.deepEqual(ledgerFindings(m, i), []);
+});
+
+test("a released migration with no ledger row stays HOLD even when later migrations are under review", () => {
+  // The exemption is for migrations after the released boundary only. A gap in released history
+  // is still evidence that migrate deploy would run it again.
+  const m = {
+    ...migration(),
+    underReviewNames: ["20261203120000_webhook_endpoint_soft_delete"],
+    checksumsByName: {
+      "20260926130650_init": ledgerChecksumsFor(Buffer.from(LF_SQL)),
+      "20260101000000_released": ledgerChecksumsFor(Buffer.from("SELECT 2;")),
+      "20261203120000_webhook_endpoint_soft_delete": ledgerChecksumsFor(Buffer.from("SELECT 3;")),
+    },
+  };
+  const i = withLedger([record({ checksum: sha256Hex(LF_SQL) })]);
+  const findings = ledgerFindings(m, i);
+  assert.deepEqual(findings.map((f) => f.target), ["20260101000000_released"]);
+});
+
 test("an absent ledger does not hold released migrations: there is nothing to compare with", () => {
   const m = {
     ...migration(),

@@ -1515,9 +1515,13 @@ export function ledgerFindings(migration, inventory) {
     }
   }
   // A migration in the history with no ledger row is not recorded as applied: `migrate deploy`
-  // would run it again. The migration under review is exempt, because it may still be pending.
+  // would run it again. Every migration under review is exempt, because it may still be
+  // pending. That is the file named by --migration plus any later migration after the
+  // released boundary. Naming only the last file here treated the earlier pending migrations
+  // as released, which failed CI with three migrations under review.
+  const underReview = new Set(migration.underReviewNames ?? []);
   for (const name of Object.keys(migration.checksumsByName ?? {})) {
-    if (name === thisName || groups.has(name)) continue;
+    if (name === thisName || underReview.has(name) || groups.has(name)) continue;
     findings.push(
       finding(name, 'the migration is in the history but has no ledger row, so migrate deploy would run it again.'),
     );
@@ -2729,11 +2733,12 @@ export function reportPathsFor(markdownPath) {
  * The migration record an inspection runs against. Exported so the tests exercise the same
  * construction the CLI uses: `checksumsByName` feeds the ledger check for every migration.
  */
-export function buildMigration({ parsed, migrationPath, sha256, sql, bytes, history }) {
+export function buildMigration({ parsed, migrationPath, sha256, sql, bytes, history, underReviewNames }) {
   return {
     ...parsed,
     path: migrationPath,
     sha256,
+    underReviewNames: underReviewNames ?? [],
     checksumsByName: Object.fromEntries(
       (history ?? [{ name: path.basename(path.dirname(migrationPath)), bytes }]).map((entry) => [
         entry.name,
@@ -2807,7 +2812,12 @@ export async function main(argv, env = process.env) {
         },
       )
     : parseMigration(sql);
-  const migration = buildMigration({ parsed, migrationPath: options.migrationPath, sha256, sql, bytes, history });
+  // Under review: every history entry after the released boundary, not only the file named by
+  // --migration. Without a baseline there is no boundary, so only that file is exempt, as before.
+  const underReviewNames = history && baseline
+    ? history.filter((entry) => entry.name > baseline.lastReleasedMigration).map((entry) => entry.name)
+    : [];
+  const migration = buildMigration({ parsed, migrationPath: options.migrationPath, sha256, sql, bytes, history, underReviewNames });
 
   // `pg` is CommonJS: accept either export shape.
   const pg = await import('pg');
