@@ -34,9 +34,9 @@ SKIP is never a pass. `STRICT=1` makes skips exit 1.
 | D03 to D10 | Fail-closed without context; cross-tenant read, write, WITH CHECK, update, delete |
 | D11 | Every table with `companyId` has RLS enabled, forced, and a policy |
 | D12, D13 | Context does not survive COMMIT on a reused connection, and is transaction-local |
-| D14 | Every table with no `companyId` and no RLS is classified in `RLS_EXEMPT_TABLES`, or it fails |
-| D15 | Child tables reached through a tenant parent: no rows visible whose parent belongs to another tenant |
-| D16 | The application role cannot read the credential tables in `CREDENTIAL_TABLES` |
+| D14 | Every table with no `companyId` and no RLS is classified in `table-classification.json` (categories `child`, `reference`, `platform`, `credential`), or it fails. A `gap` entry always fails |
+| D15 | Child tables reached through a tenant parent (one hop, or two hops through an unprotected table): no rows visible whose parent belongs to another tenant. Passes trivially for a child table with no rows |
+| D16 | The application role cannot read any `platform` or `credential` table (default from the classification file, or `CREDENTIAL_TABLES`) |
 
 ## Environment
 
@@ -50,8 +50,8 @@ SKIP is never a pass. `STRICT=1` makes skips exit 1.
 | `DB_APP_ROLE` | DB | Default `flowops_app` |
 | `XT_CLIENT_A`, `XT_CLIENT_B`, `XT_COMPANY_A`, `XT_COMPANY_B` | DB only | Required when there is no HTTP layer |
 | `PROBE_PATHS` | HTTP | Comma-separated list paths. Default `/clients,/drivers,/shipments,/invoices,/safety-incidents,/trip-documents` |
-| `RLS_EXEMPT_TABLES` | DB | Tables deliberately outside RLS. Each one is a decision, not a default |
-| `CREDENTIAL_TABLES` | DB | Default `owner_users,owner_refresh_tokens,refresh_tokens,driver_refresh_tokens` |
+| `RLS_EXEMPT_TABLES` | DB | Extra tables treated as classified, for tables missing from `table-classification.json`. Cannot clear a `gap` entry |
+| `CREDENTIAL_TABLES` | DB | Replaces the D16 list. Default: every `platform` and `credential` entry in `table-classification.json` (8 tables) |
 | `REPORT` | both | Path for a JSON report. Contains no secrets |
 | `STRICT` | both | `1` makes skips exit 1 |
 
@@ -66,7 +66,7 @@ The checker reads secrets from an env file, so they never go into chat or a shel
    ```bash
    mkdir -p /root/xt && cd /root/FlowOps
    git fetch origin arena/21ba8359-flowops
-   for f in cross-tenant-check.mjs cross-tenant-check.test.mjs cross-tenant-check.db.test.mjs; do
+   for f in cross-tenant-check.mjs cross-tenant-check.test.mjs cross-tenant-check.db.test.mjs table-classification.json; do
      git show FETCH_HEAD:tools/cross-tenant/$f > /root/xt/$f
    done
    ```
@@ -107,9 +107,11 @@ The checker reads secrets from an env file, so they never go into chat or a shel
 
 Some checks fail on the migrations as they stand. These are real findings, not checker faults. Exit code 1 is the expected result until they are resolved:
 
-- **D14**: 43 tables have no `companyId` and no RLS, and are not classified.
-- **D15**: `invoice_items` rows are visible across tenants through `invoices`.
-- **D16**: `flowops_app` can read `owner_users`, `owner_refresh_tokens`, `refresh_tokens`, and `driver_refresh_tokens`.
+- **D14**: two gap tables with no `companyId` and no RLS: `companies` (the tenant root; any tenant reads every company's bank account number) and `audit_logs` (every tenant's audit rows). They cannot be cleared by `RLS_EXEMPT_TABLES`. The other 41 are classified.
+- **D15**: `invoice_items` rows are visible across tenants through `invoices`. On a populated database, `warehouse_zones` rows of another tenant are visible too (zones have no RLS). The scratch run had no zone rows, so this showed only once a zone was planted.
+- **D16**: `flowops_app` can read eight platform and credential tables: `owner_users`, `owner_refresh_tokens`, `refresh_tokens`, `driver_refresh_tokens`, `objectives`, `key_results`, `mrr_snapshots`, and `platform_alerts`.
+
+Classification (`table-classification.json`): 32 `child` (tenant data through a parent), 1 `reference`, 4 `platform`, 4 `credential`, 2 `gap`. Each entry has a reason. Changing a `gap` to another category is a schema change, not a runbook edit. Revoking the app role's grant on a `platform` table can break a feature that still reads it through the app role: `objectives`, `key_results` and `platform_alerts` are read that way today.
 
 The HTTP layer is expected to pass if the tenant API enforces scope. Setup errors (exit 2) stop the run before anything else.
 
@@ -126,4 +128,4 @@ The HTTP layer is expected to pass if the tenant API enforces scope. Setup error
 node --test cross-tenant-check.test.mjs cross-tenant-check.db.test.mjs
 ```
 
-51 tests. The DB tests use a fake pg that models RLS, WITH CHECK and rollback. They are not a substitute for the scratch-database run.
+57 tests, including the classification file's consistency. The DB tests use a fake pg that models RLS, WITH CHECK, rollback and the two-hop chain. They are not a substitute for the scratch-database run.

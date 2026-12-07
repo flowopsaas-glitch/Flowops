@@ -6,6 +6,7 @@ import { JwtStrategy } from './jwt.strategy';
 import { JwtOwnerStrategy } from './jwt-owner.strategy';
 import { DriverAuthGuard } from '../../common/guards/driver-auth.guard';
 import { PrismaService } from '../../prisma/prisma.service';
+import { PlatformPrismaService } from '../../prisma/platform-prisma.service';
 
 /**
  * What a validated request identity may carry.
@@ -233,7 +234,7 @@ describe('request identity carries no credentials', () => {
     const makePrisma = (row: unknown) =>
       ({
         ownerUser: { findUnique: jest.fn().mockResolvedValue(row) },
-      }) as unknown as PrismaService;
+      }) as unknown as PlatformPrismaService;
 
     it('returns the owner without the password hash', async () => {
       const strategy = new JwtOwnerStrategy(config(), makePrisma(ownerRow()));

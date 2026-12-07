@@ -1,0 +1,220 @@
+{
+  "_about": "Every public table with no companyId column and no row-level security. D14 requires each one to be classified here. Categories: child = tenant data reached through a parent (D15 checks the parent edge); reference = shared read-only catalogue with no tenant data; platform = platform-owner data the application role must not read (D16 checks it); credential = session or credential data the application role must not read (D16 checks it); gap = a known isolation defect. A gap cannot be cleared by RLS_EXEMPT_TABLES: the schema has to change. Generated from the migration history, verified against a scratch database built from the same migrations.",
+  "tables": [
+    {
+      "table": "audit_logs",
+      "category": "gap",
+      "reason": "Shared across tenants with no companyId and no RLS. Tenant-scoped rows (actorEmail, ip, targetName, metadata) are readable by flowops_app with no tenant context. rail.service reads it through the app role. Needs a company column with RLS, or a read revoke plus a platform-side reader."
+    },
+    {
+      "table": "companies",
+      "category": "gap",
+      "reason": "The tenant root. No RLS, so flowops_app reads every company's row (bankAccountNumber, email, vatNumber) with no tenant context. Probed on scratch: tenant A's context returns tenant B's bank account number. Needs an RLS policy that only allows the tenant's own company, plus a platform path for owner admin."
+    },
+    {
+      "table": "bin_locations",
+      "category": "child",
+      "reason": "Warehouse bin. Reaches the tenant through warehouse_zones, then warehouses (companyId). Two hops, so D15 checks it through the depth-2 chain query."
+    },
+    {
+      "table": "cargo_lines",
+      "category": "child",
+      "reason": "Cargo line of shipment_files (companyId). D15 checks the fileId edge."
+    },
+    {
+      "table": "credit_note_items",
+      "category": "child",
+      "reason": "Line of credit_notes (companyId, RLS). D15 checks the creditNoteId edge."
+    },
+    {
+      "table": "cycle_count_lines",
+      "category": "child",
+      "reason": "Line of cycle_counts (companyId, RLS). D15 checks the cycleCountId edge."
+    },
+    {
+      "table": "debit_note_items",
+      "category": "child",
+      "reason": "Line of debit_notes (companyId, RLS). D15 checks the debitNoteId edge."
+    },
+    {
+      "table": "dock_slots",
+      "category": "child",
+      "reason": "Dock of warehouses (companyId, RLS). D15 checks the warehouseId edge."
+    },
+    {
+      "table": "driver_wallets",
+      "category": "child",
+      "reason": "Wallet of drivers (companyId, RLS). D15 checks the driverId edge."
+    },
+    {
+      "table": "email_attachments",
+      "category": "child",
+      "reason": "Attachment of email_hub_items (companyId, RLS). D15 checks the emailHubItemId edge."
+    },
+    {
+      "table": "goods_receipt_lines",
+      "category": "child",
+      "reason": "Line of goods_receipts (companyId, RLS). D15 checks the goodsReceiptId edge."
+    },
+    {
+      "table": "intermodal_legs",
+      "category": "child",
+      "reason": "Leg of rail_consignments (companyId, RLS). D15 checks the consignmentId edge."
+    },
+    {
+      "table": "invoice_items",
+      "category": "child",
+      "reason": "Line of invoices (companyId, RLS). D15 currently FAILS: an invoice_items row is visible to one tenant when its invoice belongs to another. Fix the invoice_items policy or the invoice linkage before this can pass."
+    },
+    {
+      "table": "manifest_waybills",
+      "category": "child",
+      "reason": "Join of manifests and waybills (both companyId, RLS). D15 checks both edges."
+    },
+    {
+      "table": "notification_preferences",
+      "category": "child",
+      "reason": "Preferences of users (companyId, RLS). D15 checks the userId edge."
+    },
+    {
+      "table": "pick_order_lines",
+      "category": "child",
+      "reason": "Line of pick_orders (companyId, RLS). D15 checks the pickOrderId edge."
+    },
+    {
+      "table": "rail_ancillary_services",
+      "category": "child",
+      "reason": "Rail ancillary catalogue. Rows with networkId belong to a tenant's rail network (companyId, RLS) and are checked by D15. networkId NULL rows are shared reference data."
+    },
+    {
+      "table": "rail_cancellation_codes",
+      "category": "child",
+      "reason": "Rail cancellation codes. networkId rows are tenant-owned and checked by D15. networkId NULL rows are shared reference data."
+    },
+    {
+      "table": "rail_consignment_events",
+      "category": "child",
+      "reason": "Event of rail_consignments (companyId, RLS). D15 checks the consignmentId edge."
+    },
+    {
+      "table": "rail_corridor_nodes",
+      "category": "child",
+      "reason": "Corridor nodes. networkId rows are tenant-owned and checked by D15. networkId NULL rows are shared reference data."
+    },
+    {
+      "table": "rail_handshake_deviations",
+      "category": "child",
+      "reason": "Deviation of rail_handshake_reports (companyId, RLS). D15 checks the reportId edge. The escalationRungId edge goes through rail_escalation_rungs, which has RLS but no companyId, so D15 does not check it. Not verified."
+    },
+    {
+      "table": "rail_tariff_schedules",
+      "category": "child",
+      "reason": "Tariff schedules. networkId rows are tenant-owned and checked by D15. networkId NULL rows are shared reference data."
+    },
+    {
+      "table": "rail_train_manifest_wagons",
+      "category": "child",
+      "reason": "Wagon of rail_train_manifests (companyId, RLS). D15 checks the manifestId edge."
+    },
+    {
+      "table": "return_items",
+      "category": "child",
+      "reason": "Item of returns (companyId, RLS). D15 checks the returnId edge."
+    },
+    {
+      "table": "shipment_charges",
+      "category": "child",
+      "reason": "Charge of shipment_files (companyId, RLS). D15 checks the fileId edge."
+    },
+    {
+      "table": "shipment_containers",
+      "category": "child",
+      "reason": "Container of shipment_files (companyId, RLS). D15 checks the fileId edge."
+    },
+    {
+      "table": "shipment_documents",
+      "category": "child",
+      "reason": "Document of shipment_files (companyId, RLS). D15 checks the fileId edge."
+    },
+    {
+      "table": "shipment_milestones",
+      "category": "child",
+      "reason": "Milestone of shipment_files (companyId, RLS). D15 checks the fileId edge."
+    },
+    {
+      "table": "vehicle_services",
+      "category": "child",
+      "reason": "Service record of drivers (companyId, RLS). D15 checks the driverId edge."
+    },
+    {
+      "table": "wagons",
+      "category": "child",
+      "reason": "Wagon of rail_consignments (companyId, RLS). D15 checks the consignmentId edge."
+    },
+    {
+      "table": "warehouse_zones",
+      "category": "child",
+      "reason": "Zone of warehouses (companyId, RLS). D15 checks the warehouseId edge. Zones have no RLS, so a zone of another tenant is visible to the app role. Probed on scratch with a planted zone: D15 fails. A populated production database is expected to fail the same way."
+    },
+    {
+      "table": "webhook_deliveries",
+      "category": "child",
+      "reason": "Delivery of webhook_endpoints (companyId, RLS). D15 checks the endpointId edge."
+    },
+    {
+      "table": "whatsapp_messages",
+      "category": "child",
+      "reason": "Message of whatsapp_threads (companyId, RLS). D15 checks the threadId edge."
+    },
+    {
+      "table": "workflow_databases",
+      "category": "child",
+      "reason": "Database of workflows (companyId, RLS). D15 checks the workflowId edge."
+    },
+    {
+      "table": "rail_yard_specs",
+      "category": "reference",
+      "reason": "Yard specifications seeded by unique code from the rail reference catalogue. No tenant data. Written only by the seeder."
+    },
+    {
+      "table": "objectives",
+      "category": "platform",
+      "reason": "Platform-owner OKRs. The owner console reads them through the application role (okr.service.ts), so revoking the app-role grant needs that code moved to the platform client first."
+    },
+    {
+      "table": "key_results",
+      "category": "platform",
+      "reason": "Key results of objectives. Platform-owner data. Same code path as objectives (okr.service.ts)."
+    },
+    {
+      "table": "mrr_snapshots",
+      "category": "platform",
+      "reason": "Platform MRR history. perTenant holds tenant names and revenue. Written by the owner service through the platform client. flowops_app can read it today (probed on scratch)."
+    },
+    {
+      "table": "platform_alerts",
+      "category": "platform",
+      "reason": "Platform alerts with tenantId and tenantName. Written by platform-protection through the platform client and by alerting.service through the application role, so that code needs moving first."
+    },
+    {
+      "table": "owner_users",
+      "category": "credential",
+      "reason": "Owner accounts with password hashes. JwtOwnerStrategy read them through the application role until this change. It now uses the platform client, so the app-role grant can be revoked after this lands."
+    },
+    {
+      "table": "owner_refresh_tokens",
+      "category": "credential",
+      "reason": "Owner refresh tokens. Read and written through the platform client (auth.service)."
+    },
+    {
+      "table": "refresh_tokens",
+      "category": "credential",
+      "reason": "User refresh tokens. Read and written through the platform client (auth.service)."
+    },
+    {
+      "table": "driver_refresh_tokens",
+      "category": "credential",
+      "reason": "Driver refresh tokens. Read and written through the platform client (auth.service and platform-protection)."
+    }
+  ]
+}

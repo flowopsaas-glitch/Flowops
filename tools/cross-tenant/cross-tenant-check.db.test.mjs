@@ -58,14 +58,28 @@ function fakePg(mode = 'correct') {
       }
       if (q.startsWith('SELECT c.relname AS "table"')) return ok(tables);
       if (q.startsWith('SELECT c.relname AS "unprotected"')) {
-        return ok(mode === 'unclassified' ? [{ unprotected: 'audit_logs' }] : []);
+        if (mode === 'unclassified') return ok([{ unprotected: 'audit_logs' }]);
+        if (mode === 'unlisted') return ok([{ unprotected: 'legacy_table' }]);
+        return ok([]);
       }
       if (q.startsWith('SELECT cc.relname AS child')) {
         return ok(mode === 'child-leak' ? [{ child: 'invoice_items', fkcol: 'invoiceId', parent: 'invoices', pkcol: 'id' }] : []);
       }
-      if (q.startsWith('SELECT count(*)::int AS n FROM "invoice_items" ch')) return ok([{ n: 1 }]);
+      if (q.startsWith('SELECT c.relname AS child, a1.attname AS fkcol')) {
+        return ok(mode === 'child-leak-2'
+          ? [{ child: 'bin_locations', fkcol: 'zoneId', mid: 'warehouse_zones', midpk: 'id', midfk: 'warehouseId', grand: 'warehouses', grandpk: 'id' }]
+          : []);
+      }
+      const childCount = q.match(/^SELECT count\(\*\)::int AS n FROM "([a-z_]+)" ch/);
+      if (childCount) {
+        const leaky = (mode === 'child-leak' && childCount[1] === 'invoice_items') || (mode === 'child-leak-2' && childCount[1] === 'bin_locations');
+        return ok([{ n: leaky ? 1 : 0 }]);
+      }
       if (q.startsWith('SELECT t.relname AS "tbl"')) {
-        return ok(params[0].map((t) => ({ tbl: t, can_read: mode === 'credential-grant' && t === 'owner_users' })));
+        return ok(params[0].map((t) => ({
+          tbl: t,
+          can_read: (mode === 'credential-grant' && t === 'owner_users') || (mode === 'platform-grant' && t === 'mrr_snapshots'),
+        })));
       }
       if (q === 'SELECT count(*)::int AS n FROM clients WHERE id = $1') {
         return ok([{ n: visible().filter((r) => r.id === params[0]).length }]);
@@ -144,6 +158,8 @@ const DB_LEAKS = [
   ['no-policy', ['D11'], 'a tenant table has RLS enabled but no policy (default deny hides the gap)'],
   ['unclassified', ['D14'], 'a table with no companyId and no RLS is not classified'],
   ['child-leak', ['D15'], "a child table shows rows whose parent belongs to another tenant"],
+  ['child-leak-2', ['D15'], 'a two-hop child (bin_locations via warehouse_zones) shows rows whose warehouse belongs to another tenant'],
+  ['platform-grant', ['D16'], 'the application role can read mrr_snapshots (platform table, per-tenant revenue)'],
   ['credential-grant', ['D16'], 'the application role can read owner_users (credential table)'],
 ];
 
@@ -162,11 +178,20 @@ test('an exempt table (RLS_EXEMPT_TABLES) is listed by name and does not fail co
   assert.equal(verdict.code, 0);
 });
 
-test('an unclassified table is listed by name, and classifying it in RLS_EXEMPT_TABLES clears D14', async () => {
-  const open = await runDb('unclassified');
-  assert.match(open.results.find((r) => r.id === 'D14').detail, /audit_logs/);
-  const classified = await runDb('unclassified', { RLS_EXEMPT_TABLES: 'audit_logs' });
+test('a table missing from the classification file is named, and RLS_EXEMPT_TABLES resolves it', async () => {
+  const open = await runDb('unlisted');
+  assert.match(open.results.find((r) => r.id === 'D14').detail, /legacy_table \(not classified\)/);
+  const classified = await runDb('unlisted', { RLS_EXEMPT_TABLES: 'legacy_table' });
   assert.equal(statusOf(classified.results, 'D14'), 'PASS');
+});
+
+test('a gap table (audit_logs) fails D14 and RLS_EXEMPT_TABLES cannot clear it', async () => {
+  const open = await runDb('unclassified');
+  assert.equal(statusOf(open.results, 'D14'), 'FAIL');
+  assert.match(open.results.find((r) => r.id === 'D14').detail, /audit_logs \(gap: cannot be cleared by RLS_EXEMPT_TABLES\)/);
+  const attempted = await runDb('unclassified', { RLS_EXEMPT_TABLES: 'audit_logs' });
+  assert.equal(statusOf(attempted.results, 'D14'), 'FAIL');
+  assert.equal(attempted.verdict.code, 1);
 });
 
 test('a table that is not exempt and has RLS disabled fails coverage and names the table', async () => {

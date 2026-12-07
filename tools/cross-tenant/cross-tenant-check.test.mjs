@@ -12,6 +12,10 @@ import {
   tamperToken,
   validateConfig,
   verdictFor,
+  CLASSIFICATION,
+  CLASSIFIED,
+  CATEGORIES,
+  DEFAULT_CREDENTIAL_TABLES,
 } from './cross-tenant-check.mjs';
 
 /**
@@ -378,4 +382,31 @@ test('verdictFor: failure beats skips, skips are never a clean pass, INFO lines 
   assert.equal(verdictFor(skipped, { STRICT: '1' }).code, 1);
   assert.equal(verdictFor([...pass, { id: 'CLEAN', status: 'INFO' }], {}).code, 0);
   assert.equal(verdictFor([{ id: 'CLEAN', status: 'INFO' }], {}).code, 3, 'no checks ran is not a pass');
+});
+
+// ---------------------------------------------------------------- classification file
+
+test('every classified table has a valid category, a real reason, and a unique name', () => {
+  const names = CLASSIFICATION.tables.map((t) => t.table);
+  assert.equal(new Set(names).size, names.length, 'duplicate table names');
+  for (const t of CLASSIFICATION.tables) {
+    assert.match(t.table, /^[a-z_]+$/, `table name ${t.table}`);
+    assert.ok(CATEGORIES.includes(t.category), `${t.table}: unknown category ${t.category}`);
+    assert.ok(t.reason.length >= 40, `${t.table}: reason is too short to explain the decision`);
+  }
+});
+
+test('the only known isolation gaps are the two documented ones (changing this list is a deliberate edit)', () => {
+  const gaps = CLASSIFICATION.tables.filter((t) => t.category === 'gap').map((t) => t.table).sort();
+  assert.deepEqual(gaps, ['audit_logs', 'companies']);
+});
+
+test('D16 covers every platform and credential table, and no child or reference table', () => {
+  for (const t of CLASSIFICATION.tables) {
+    const inD16 = DEFAULT_CREDENTIAL_TABLES.includes(t.table);
+    assert.equal(inD16, t.category === 'platform' || t.category === 'credential', `${t.table} (${t.category})`);
+  }
+  assert.ok(DEFAULT_CREDENTIAL_TABLES.includes('owner_users'));
+  assert.ok(DEFAULT_CREDENTIAL_TABLES.includes('mrr_snapshots'));
+  assert.equal(CLASSIFIED.get('invoice_items').category, 'child');
 });

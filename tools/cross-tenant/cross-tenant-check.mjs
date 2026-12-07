@@ -19,7 +19,7 @@
 // Secrets: passwords and tokens are read from the environment and never printed or written to REPORT.
 
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export class ConfigError extends Error {}
@@ -428,9 +428,41 @@ WHERE con.contype = 'f' AND array_length(con.conkey, 1) = 1
   AND NOT EXISTS (SELECT 1 FROM pg_attribute y WHERE y.attrelid = cc.oid AND y.attname = 'companyId' AND NOT y.attisdropped)
 ORDER BY 1, 2`;
 
+// Two-hop chains: child -> intermediate (no companyId, no RLS) -> grandparent with companyId.
+// bin_locations -> warehouse_zones -> warehouses is the case in the schema today.
+const CHILD2_SQL = `
+SELECT c.relname AS child, a1.attname AS fkcol, m.relname AS mid, a4.attname AS midpk,
+       a2.attname AS midfk, g.relname AS grand, a3.attname AS grandpk
+FROM pg_constraint k1
+JOIN pg_class c ON c.oid = k1.conrelid
+JOIN pg_class m ON m.oid = k1.confrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
+JOIN pg_constraint k2 ON k2.conrelid = m.oid AND k2.contype = 'f' AND array_length(k2.conkey, 1) = 1
+JOIN pg_class g ON g.oid = k2.confrelid
+JOIN pg_attribute a1 ON a1.attrelid = k1.conrelid AND a1.attnum = k1.conkey[1]
+JOIN pg_attribute a4 ON a4.attrelid = k1.confrelid AND a4.attnum = k1.confkey[1]
+JOIN pg_attribute a2 ON a2.attrelid = k2.conrelid AND a2.attnum = k2.conkey[1]
+JOIN pg_attribute a3 ON a3.attrelid = k2.confrelid AND a3.attnum = k2.confkey[1]
+WHERE k1.contype = 'f' AND array_length(k1.conkey, 1) = 1
+  AND NOT EXISTS (SELECT 1 FROM pg_attribute x WHERE x.attrelid = c.oid AND x.attname = 'companyId' AND NOT x.attisdropped)
+  AND NOT EXISTS (SELECT 1 FROM pg_attribute x WHERE x.attrelid = m.oid AND x.attname = 'companyId' AND NOT x.attisdropped)
+  AND NOT m.relrowsecurity
+  AND EXISTS (SELECT 1 FROM pg_attribute x WHERE x.attrelid = g.oid AND x.attname = 'companyId' AND NOT x.attisdropped)
+ORDER BY 1, 2`;
+
 // Credential and session tables outside tenant scope. The application role should not be able to read them.
 // Override with CREDENTIAL_TABLES (comma-separated).
-const DEFAULT_CREDENTIAL_TABLES = ['owner_users', 'owner_refresh_tokens', 'refresh_tokens', 'driver_refresh_tokens'];
+// The classification file is the source of record for every table with no companyId and no RLS.
+// Read it from beside this script, so the copied checker and its file always travel together.
+export const CLASSIFICATION = JSON.parse(readFileSync(new URL('./table-classification.json', import.meta.url), 'utf8'));
+export const CLASSIFIED = new Map(CLASSIFICATION.tables.map((t) => [t.table, t]));
+export const CATEGORIES = ['child', 'reference', 'platform', 'credential', 'gap'];
+// Categories D14 accepts. child is accepted because D15 checks the parent edge; gap is never accepted.
+const RESOLVED_CATEGORIES = new Set(['child', 'reference', 'platform', 'credential']);
+// D16 covers every platform-owner and credential table: the application role must not read either.
+export const DEFAULT_CREDENTIAL_TABLES = CLASSIFICATION.tables
+  .filter((t) => t.category === 'platform' || t.category === 'credential')
+  .map((t) => t.table);
 
 const CREDENTIAL_PRIV_SQL = `
 SELECT t.relname AS "tbl", has_table_privilege(current_user, t.oid, 'SELECT') AS can_read
@@ -573,18 +605,36 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, creden
       return c ? { status: 'FAIL', detail: `context persists after COMMIT (set to a value)` } : { detail: 'context cleared after COMMIT' };
     });
 
-    await results.run('D14', 'classification: every table without companyId has RLS, or is listed in RLS_EXEMPT_TABLES', async () => {
+    await results.run('D14', 'classification: every table without companyId has RLS, or is classified', async () => {
       const r = await client.query(UNPROTECTED_SQL);
-      const open = r.rows.map((x) => x.unprotected).filter((t) => !exempt.has(t));
-      if (open.length) {
-        return { status: 'FAIL', detail: `${open.length} table(s) with no companyId and no RLS, not classified: ${open.slice(0, 20).join(', ')}` };
+      const names = r.rows.map((x) => x.unprotected);
+      const open = [];
+      const counts = {};
+      for (const t of names) {
+        const c = CLASSIFIED.get(t);
+        if (c) {
+          if (c.category === 'gap') {
+            open.push(`${t} (gap: cannot be cleared by RLS_EXEMPT_TABLES)`);
+          } else if (RESOLVED_CATEGORIES.has(c.category)) {
+            counts[c.category] = (counts[c.category] ?? 0) + 1;
+          }
+        } else if (exempt.has(t)) {
+          counts.exempt = (counts.exempt ?? 0) + 1;
+        } else {
+          open.push(`${t} (not classified)`);
+        }
       }
-      return { detail: exempt.size ? `all unprotected tables are classified (${exempt.size} exempt)` : 'no unprotected tables' };
+      if (open.length) {
+        return { status: 'FAIL', detail: `${open.length} table(s) with no companyId and no RLS, not resolved: ${open.slice(0, 20).join(', ')}` };
+      }
+      const summary = Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(', ');
+      return { detail: `${names.length} unprotected table(s) resolved: ${summary || 'none'}` };
     });
 
     await results.run('D15', 'child tables: a tenant sees no rows whose parent belongs to another tenant', async () => {
       const edges = (await client.query(CHILD_EDGES_SQL)).rows;
-      if (!edges.length) return { detail: 'no child tables reached through a tenant parent' };
+      const chains = (await client.query(CHILD2_SQL)).rows;
+      if (!edges.length && !chains.length) return { detail: 'no child tables reached through a tenant parent' };
       const leaks = [];
       for (const [label, companyId] of [['A', companyA], ['B', companyB]]) {
         for (const e of edges) {
@@ -595,14 +645,25 @@ async function dbLayer({ url, expectRole, ids, results, pgModule, exempt, creden
           const n = r.rows[0].n;
           if (n > 0) leaks.push(`${e.child}.${e.fkcol} -> ${e.parent} visible to ${label}: ${n} row(s)`);
         }
+        // Two hops: the child's intermediate row is visible (it has no RLS), but its grandparent is not.
+        for (const e of chains) {
+          const sql = `SELECT count(*)::int AS n FROM ${ident(e.child)} ch
+            WHERE ch.${ident(e.fkcol)} IS NOT NULL
+              AND EXISTS (SELECT 1 FROM ${ident(e.mid)} m WHERE m.${ident(e.midpk)} = ch.${ident(e.fkcol)})
+              AND NOT EXISTS (SELECT 1 FROM ${ident(e.mid)} m JOIN ${ident(e.grand)} g ON g.${ident(e.grandpk)} = m.${ident(e.midfk)}
+                              WHERE m.${ident(e.midpk)} = ch.${ident(e.fkcol)})`;
+          const r = await inTx(companyId, () => client.query(sql));
+          const n = r.rows[0].n;
+          if (n > 0) leaks.push(`${e.child}.${e.fkcol} -> ${e.mid} -> ${e.grand} visible to ${label}: ${n} row(s)`);
+        }
       }
       if (leaks.length) {
         return { status: 'FAIL', detail: `${leaks.length} child leak(s): ${leaks.slice(0, 10).join('; ')}` };
       }
-      return { detail: `${edges.length} child relation(s) checked for both tenants` };
+      return { detail: `${edges.length} child relation(s) and ${chains.length} two-hop chain(s) checked for both tenants` };
     });
 
-    await results.run('D16', 'least privilege: the application role cannot read credential or session tables', async () => {
+    await results.run('D16', 'least privilege: the application role cannot read platform or credential tables', async () => {
       const names = credentialTables;
       const r = await client.query(CREDENTIAL_PRIV_SQL, [names]);
       const readable = r.rows.filter((x) => x.can_read).map((x) => x.tbl);
