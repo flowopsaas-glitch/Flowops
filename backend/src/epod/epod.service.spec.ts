@@ -96,12 +96,14 @@ function makeHarness(overrides: Row = {}) {
 }
 
 const DTO = { waybillId: 'wb-1', signatureUrl: 'https://cdn/sig.png', recipientName: 'T. Mokoena' };
+// A driver capture names the trip it was captured on. The default fixture's live trip is shp-1.
+const DRIVER_DTO = { ...DTO, shipmentId: 'shp-1' };
 
 describe('EpodService.capture — custody and state', () => {
   it('refuses a waybill from another tenant (not found, not a leak)', async () => {
     const { svc, prisma } = makeHarness();
     (prisma.waybill.findFirst as jest.Mock).mockResolvedValue(null);
-    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toThrow(NotFoundException);
+    await expect(svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' })).rejects.toThrow(NotFoundException);
   });
 
   it('refuses a driver who is not the driver the parcel is assigned to', async () => {
@@ -126,7 +128,7 @@ describe('EpodService.capture — custody and state', () => {
       { id: 'shp-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date('2026-11-08T08:00:00Z') },
     ]);
 
-    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ConflictException);
+    await expect(svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ConflictException);
     expect(tx.electronicPod.create).not.toHaveBeenCalled();
     expect(tx.shipment.updateMany).not.toHaveBeenCalled();
     expect(db.pods).toHaveLength(0);
@@ -142,15 +144,35 @@ describe('EpodService.capture — custody and state', () => {
       { id: 'shp-1', driverId: 'drv-1', status: 'FAILED', createdAt: new Date('2026-11-08T08:00:00Z') },
     ]);
 
-    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ConflictException);
+    await expect(svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ConflictException);
     expect(tx.electronicPod.create).not.toHaveBeenCalled();
     expect(tx.shipment.updateMany).not.toHaveBeenCalled();
     expect(db.pods).toHaveLength(0);
   });
 
+  it('a driver capture that names no trip is refused, and writes nothing', async () => {
+    const { svc, db, tx } = makeHarness();
+    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(BadRequestException);
+    expect(tx.electronicPod.create).not.toHaveBeenCalled();
+    expect(db.pods).toHaveLength(0);
+  });
+
+  it('a proof captured on an earlier trip of the same driver is refused (409), and writes nothing', async () => {
+    // The driver's device still names the shipment that was reattempted to them.
+    const { svc, db, tx } = makeHarness({
+      shipments: [
+        { id: 'shp-new', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date('2026-11-08T09:00:00Z') },
+        { id: 'shp-old', driverId: 'drv-1', status: 'FAILED', createdAt: new Date('2026-11-08T08:00:00Z') },
+      ],
+    });
+    await expect(svc.capture('co-1', { ...DTO, shipmentId: 'shp-old' }, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.electronicPod.create).not.toHaveBeenCalled();
+    expect(db.pods).toHaveLength(0);
+  });
+
   it('refuses to deliver a parcel that is not out for delivery', async () => {
     const { svc } = makeHarness({ status: 'PENDING' });
-    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toThrow(BadRequestException);
+    await expect(svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' })).rejects.toThrow(BadRequestException);
   });
 
   it('refuses — and AUDITS — a capture of a parcel that never went out for delivery', async () => {
@@ -159,7 +181,7 @@ describe('EpodService.capture — custody and state', () => {
     // audit row this refusal would leave no trace at all.
     const { svc, audit, tx } = makeHarness({ status: 'AT_DESTINATION_HUB' });
 
-    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toThrow(BadRequestException);
+    await expect(svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' })).rejects.toThrow(BadRequestException);
 
     expect(audit.record).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -182,7 +204,7 @@ describe('EpodService.capture — custody and state', () => {
   it('a parcel that failed its first attempt can be delivered on the retry visit', async () => {
     const { svc, audit, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
 
-    const pod = await svc.capture('co-1', DTO, { driverId: 'drv-1' });
+    const pod = await svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' });
 
     expect(pod.status).toBe('CAPTURED');
     expect(tx.waybill.updateMany).toHaveBeenCalled();
@@ -199,7 +221,7 @@ describe('EpodService.capture — custody and state', () => {
       status: 'FAILED_DELIVERY',
       shipments: [{ id: 'shp-1', driverId: 'drv-1', status: 'FAILED' }],
     });
-    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ForbiddenException);
     expect(tx.waybill.updateMany).not.toHaveBeenCalled();
     expect(tx.shipment.updateMany).not.toHaveBeenCalled();
   });
@@ -236,7 +258,7 @@ describe('EpodService.capture — atomicity and duplicates', () => {
   it('writes evidence, waybill, shipment and tracking event in ONE transaction', async () => {
     const { svc, tx } = makeHarness();
 
-    const pod = await svc.capture('co-1', DTO, { driverId: 'drv-1' });
+    const pod = await svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' });
 
     // The capture itself is one transaction: every write went through the same
     // client, and the delivery claim was attempted exactly once. (The reads
@@ -263,17 +285,17 @@ describe('EpodService.capture — atomicity and duplicates', () => {
 
   it('REGRESSION: a second ePOD for the same waybill is refused', async () => {
     const { svc } = makeHarness();
-    await svc.capture('co-1', DTO, { driverId: 'drv-1' });
+    await svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' });
 
-    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toThrow(ConflictException);
+    await expect(svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' })).rejects.toThrow(ConflictException);
   });
 
   it('REGRESSION: two concurrent captures — exactly one wins, the other gets a 409', async () => {
     const { svc, db, tx } = makeHarness();
 
     const results = await Promise.allSettled([
-      svc.capture('co-1', DTO, { driverId: 'drv-1' }),
-      svc.capture('co-1', DTO, { driverId: 'drv-1' }),
+      svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' }),
+      svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' }),
     ]);
 
     const fulfilled = results.filter((r) => r.status === 'fulfilled');
@@ -291,7 +313,7 @@ describe('EpodService.capture — atomicity and duplicates', () => {
     const { svc, prisma, db } = makeHarness();
     db.pods.push({ id: 'epod-9', waybillId: 'wb-1', companyId: 'co-1', status: 'CAPTURED' });
     expect((prisma.electronicPod.findFirst as jest.Mock).getMockImplementation()).toBeTruthy();
-    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toThrow(
+    await expect(svc.capture('co-1', DRIVER_DTO, { driverId: 'drv-1' })).rejects.toThrow(
       /already exists for this waybill/,
     );
   });

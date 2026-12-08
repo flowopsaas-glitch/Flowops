@@ -700,7 +700,7 @@ export class WaybillsService {
   async recordDelivery(
     id: string,
     companyId: string,
-    dto: { recipient: string; signatureBase64?: string; scannedCodes?: string | string[]; capturedAt?: string },
+    dto: { recipient: string; signatureBase64?: string; scannedCodes?: string | string[]; capturedAt?: string; shipmentId?: string },
     file?: Express.Multer.File,
     actor?: { userId?: string; role?: string },
   ) {
@@ -719,6 +719,12 @@ export class WaybillsService {
       }
     } else if (isDriverCaller) {
       throw new BadRequestException('capturedAt is required when a driver records a delivery');
+    }
+    // The trip the proof was captured on. The server checks it against the LIVE shipment
+    // under the lock. A device clock cannot be trusted for this, so identity is the check.
+    const shipmentId = typeof dto.shipmentId === 'string' && dto.shipmentId.trim() ? dto.shipmentId.trim() : null;
+    if (isDriverCaller && !shipmentId) {
+      throw new BadRequestException('shipmentId is required when a driver records a delivery: name the trip the proof was captured on');
     }
     if (file) FileUploadValidator.validate(file, { category: 'image', maxSize: 10 * 1024 * 1024 });
 
@@ -782,7 +788,7 @@ export class WaybillsService {
     //    This is a read, not a decision that holds: it is repeated under the lock
     //    below, which is what the write relies on. It exists so that a refused
     //    caller never causes an upload.
-    const caller = { isDriverCaller, userId: actor?.userId, recipient: dto.recipient, capturedAt };
+    const caller = { isDriverCaller, userId: actor?.userId, recipient: dto.recipient, capturedAt, shipmentId };
     const pre = await this.prisma.withTenant(companyId, (tx) =>
       this.decideDeliveryCustody(tx, id, companyId, caller));
     if (pre.kind === 'replay') {
@@ -904,7 +910,7 @@ export class WaybillsService {
     tx: Prisma.TransactionClient,
     id: string,
     companyId: string,
-    caller: { isDriverCaller: boolean; userId?: string; recipient: string; capturedAt: Date | null },
+    caller: { isDriverCaller: boolean; userId?: string; recipient: string; capturedAt: Date | null; shipmentId: string | null },
   ): Promise<{ kind: 'holder'; shipmentId: string } | { kind: 'replay' } | { kind: 'ops' }> {
     if (!caller.isDriverCaller) return { kind: 'ops' };
     const driver = caller.userId
@@ -913,6 +919,13 @@ export class WaybillsService {
     const rows = await findShipmentRows(tx, id, companyId);
     const live = pickLiveShipment(rows);
     if (driver && live && live.driverId === driver.id) {
+      // The proof must name the trip that holds the parcel now. A reattempt can hand
+      // the parcel back to the same driver on a new shipment; a proof from the old one is refused.
+      if (caller.shipmentId !== live.id) {
+        throw new ConflictException(
+          'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
+        );
+      }
       // A proof taken before this trip existed belongs to an earlier attempt. It is
       // refused here, so a queued capture cannot mark the new trip delivered.
       if (caller.capturedAt && live.createdAt && new Date(live.createdAt).getTime() > caller.capturedAt.getTime()) {
@@ -932,7 +945,8 @@ export class WaybillsService {
       waybill?.status === 'DELIVERED' &&
       waybill.podRecipient === caller.recipient &&
       newest?.status === 'DELIVERED' &&
-      newest.driverId === driver.id
+      newest.driverId === driver.id &&
+      newest.id === caller.shipmentId
     ) {
       return { kind: 'replay' };
     }

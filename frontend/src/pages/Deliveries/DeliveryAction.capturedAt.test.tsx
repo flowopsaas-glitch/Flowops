@@ -6,10 +6,11 @@ import DeliveryAction from "./DeliveryAction";
 // and the server refuses a driver's delivery without the time the proof was captured.
 // This screen must send that time with the signature.
 
-const { post } = vi.hoisted(() => ({
+const { post, get } = vi.hoisted(() => ({
   post: vi.fn(async (_url: string, _body: FormData) => ({ data: { ok: true } })),
+  get: vi.fn(async (_url: string) => ({ data: { shipments: [{ id: "shp-live", status: "IN_TRANSIT" }] } })),
 }));
-vi.mock("../../api/client", () => ({ api: { post } }));
+vi.mock("../../api/client", () => ({ api: { post, get } }));
 vi.mock("../../components/toast-context", () => ({ useToast: () => ({ showToast: vi.fn() }) }));
 vi.mock("../../components/Delivery/SignaturePad", () => ({
   default: ({ onSave }: { onSave: (sig: string) => void }) => (
@@ -18,11 +19,13 @@ vi.mock("../../components/Delivery/SignaturePad", () => ({
 }));
 
 describe("DeliveryAction sends the time the proof was captured", () => {
-  beforeEach(() => post.mockClear());
+  beforeEach(() => { post.mockClear(); get.mockClear(); });
 
   it("adds capturedAt to the delivery form, at the time of signing", async () => {
     const before = Date.now();
     render(<DeliveryAction waybillId="wb-9" waybillNumber="FO-9" onSuccess={() => {}} />);
+    // The trip is read when the screen opens, and named in the delivery.
+    await waitFor(() => expect(get).toHaveBeenCalledWith("/waybills/wb-9"));
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Thabo" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign" }));
 
@@ -33,5 +36,6 @@ describe("DeliveryAction sends the time the proof was captured", () => {
     const t = new Date(String(capturedAt)).getTime();
     expect(t).toBeGreaterThanOrEqual(before - 1000);
     expect(t).toBeLessThanOrEqual(Date.now() + 1000);
+    expect(fd.get("shipmentId")).toBe("shp-live");
   });
 });

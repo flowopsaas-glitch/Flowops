@@ -189,6 +189,17 @@ export class EpodService {
           'Only the driver assigned to this delivery (or an operations manager) may capture its proof of delivery.',
         );
       }
+      // The proof must name the trip it was captured on. A reattempt can give the parcel
+      // back to the same driver on a new shipment, so a proof from the old trip is refused.
+      // Identity, not the device clock, is the check.
+      if (!dto.shipmentId) {
+        throw new BadRequestException('shipmentId is required: name the trip the proof was captured on');
+      }
+      if (dto.shipmentId !== liveHolderId) {
+        throw new ConflictException(
+          'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
+        );
+      }
     }
 
     // ── Lifecycle: a parcel can only be delivered from a valid prior state ──

@@ -245,17 +245,20 @@ describe('createReattemptShipment — the reattempt is a NEW shipment linked to 
     expect(h.sink).not.toContain('shipment.create');
   });
 
-  it('closes a stale LIVE shipment as FAILED history, then creates the reattempt linked to it', async () => {
-    // A failed attempt recorded before failed attempts closed their shipment leaves
-    // it IN_TRANSIT on a FAILED_DELIVERY waybill. No driver is out, so it is stale.
+  it('refuses a reattempt while a LIVE shipment holds the waybill, and touches nothing', async () => {
+    // Covers a shipment ops assigned after the failure (it may never have failed), and an
+    // unrecorded failed attempt alike. Neither is closed here: ops reassign it instead.
     const h = harness();
-    h.shipments.push(live('sh-stale', 'wb-1', { driverId: 'drv-0', status: 'IN_TRANSIT' }));
+    h.shipments.push(live('sh-live', 'wb-1', { driverId: 'drv-0', status: 'IN_TRANSIT' }));
+    const before = h.shipments.map((s) => ({ ...s }));
 
-    const out = await createReattemptShipment(h.tx as any, { waybillId: 'wb-1', companyId: CO, driverId: 'drv-1', reason: REASON });
+    await expect(
+      createReattemptShipment(h.tx as any, { waybillId: 'wb-1', companyId: CO, driverId: 'drv-1', reason: REASON }),
+    ).rejects.toBeInstanceOf(ConflictException);
 
-    expect(h.shipments.find((s) => s.id === 'sh-stale')!.status).toBe('FAILED');
-    expect(out.reattemptOfId).toBe('sh-stale');
-    expect(h.shipments.find((s) => s.id === out.id)).toMatchObject({ driverId: 'drv-1', status: 'IN_TRANSIT' });
+    expect(h.shipments).toEqual(before);
+    expect(h.sink).not.toContain('shipment.create');
+    expect(h.sink).not.toContain('shipment.update');
   });
 
   it('refuses two LIVE shipments on one waybill, because there is no single holder to close', async () => {

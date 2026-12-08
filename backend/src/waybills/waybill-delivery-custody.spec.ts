@@ -84,10 +84,13 @@ function makeService(initialStatus: string, shipments: ShipRow[], onUpload?: (ke
 
 // Captured after every trip in these fixtures was created (1000, 2000, 3000).
 const CAPTURED_AT = new Date(5000).toISOString();
-const deliver = (svc: WaybillsService, userId: string, role = 'DRIVER') =>
-  svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', capturedAt: CAPTURED_AT }, undefined, { userId, role });
-const deliverWithProof = (svc: WaybillsService, userId: string) =>
-  svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', signatureBase64: PNG_1PX, capturedAt: CAPTURED_AT }, undefined, { userId, role: 'DRIVER' });
+// The trip the driver captured on. The live shipment in these fixtures is 's-new'.
+const LIVE_TRIP = 's-new';
+// Pass null for a call that names no trip (undefined would pick the default).
+const deliver = (svc: WaybillsService, userId: string, role = 'DRIVER', shipmentId: string | null = LIVE_TRIP) =>
+  svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', capturedAt: CAPTURED_AT, shipmentId: shipmentId ?? undefined }, undefined, { userId, role });
+const deliverWithProof = (svc: WaybillsService, userId: string, shipmentId: string | null = LIVE_TRIP) =>
+  svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', signatureBase64: PNG_1PX, capturedAt: CAPTURED_AT, shipmentId: shipmentId ?? undefined }, undefined, { userId, role: 'DRIVER' });
 
 describe('recordDelivery — only the driver who holds the parcel now may deliver it', () => {
   const failedA: ShipRow = { id: 's-failed', driverId: DRIVER_A, status: 'FAILED', createdAt: new Date(1000), waybillId: 'wb-1', companyId: CO };
@@ -123,7 +126,7 @@ describe('recordDelivery — only the driver who holds the parcel now may delive
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
     await deliver(h.svc, 'u-B');
     await expect(
-      h.svc.recordDelivery('wb-1', CO, { recipient: 'Someone Else', capturedAt: CAPTURED_AT }, undefined, { userId: 'u-B', role: 'DRIVER' }),
+      h.svc.recordDelivery('wb-1', CO, { recipient: 'Someone Else', capturedAt: CAPTURED_AT, shipmentId: LIVE_TRIP }, undefined, { userId: 'u-B', role: 'DRIVER' }),
     ).rejects.toThrow(ForbiddenException);
     expect(h.tx.waybill.updateMany).toHaveBeenCalledTimes(1);
   });
@@ -205,6 +208,27 @@ describe('recordDelivery — proof is checked before it is stored, and is never 
     expect(h.storage.delete).toHaveBeenCalledWith(h.storage.upload.mock.calls[0][0]);
   });
 
+  it('a driver delivery that names no trip is refused, and writes nothing', async () => {
+    const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
+    await expect(deliver(h.svc, 'u-B', 'DRIVER', null)).rejects.toBeInstanceOf(BadRequestException);
+    expect(h.tx.waybill.updateMany).not.toHaveBeenCalled();
+    expect(h.storage.upload).not.toHaveBeenCalled();
+  });
+
+  it('a proof for an earlier trip of the same driver is refused before any upload, and writes nothing', async () => {
+    // The driver captured on the trip that has since been reattempted to them. Their
+    // device still names the old shipment. Identity refuses it, so nothing is uploaded.
+    const shipments: ShipRow[] = [
+      { ...failedA },
+      { ...liveB, status: 'FAILED' },
+      { id: 's-again', driverId: DRIVER_B, status: 'IN_TRANSIT', createdAt: new Date(3000), waybillId: 'wb-1', companyId: CO },
+    ];
+    const h = makeService('OUT_FOR_DELIVERY', shipments);
+    await expect(deliverWithProof(h.svc, 'u-B', 's-new')).rejects.toBeInstanceOf(ConflictException);
+    expect(h.storage.upload).not.toHaveBeenCalled();
+    expect(h.tx.waybill.updateMany).not.toHaveBeenCalled();
+  });
+
   it('operations cannot replace the proof of a parcel that is already delivered', async () => {
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
     await deliver(h.svc, 'u-B');
@@ -216,7 +240,7 @@ describe('recordDelivery — proof is checked before it is stored, and is never 
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
     const earlier = new Date(1500).toISOString(); // the failed attempt's proof, sent after the reattempt went out
     await expect(
-      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', signatureBase64: PNG_1PX, capturedAt: earlier }, undefined, { userId: 'u-B', role: 'DRIVER' }),
+      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', signatureBase64: PNG_1PX, capturedAt: earlier, shipmentId: 's-new' }, undefined, { userId: 'u-B', role: 'DRIVER' }),
     ).rejects.toBeInstanceOf(ConflictException);
     expect(h.storage.upload).not.toHaveBeenCalled();
     expect(h.tx.waybill.updateMany).not.toHaveBeenCalled();
@@ -226,7 +250,7 @@ describe('recordDelivery — proof is checked before it is stored, and is never 
   it('a driver must say when the proof was captured', async () => {
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
     await expect(
-      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena' }, undefined, { userId: 'u-B', role: 'DRIVER' }),
+      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', shipmentId: LIVE_TRIP }, undefined, { userId: 'u-B', role: 'DRIVER' }),
     ).rejects.toBeInstanceOf(BadRequestException);
     expect(h.tx.waybill.updateMany).not.toHaveBeenCalled();
   });
@@ -235,14 +259,14 @@ describe('recordDelivery — proof is checked before it is stored, and is never 
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
     const future = new Date(Date.now() + 60 * 60_000).toISOString();
     await expect(
-      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', capturedAt: future }, undefined, { userId: 'u-B', role: 'DRIVER' }),
+      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', capturedAt: future, shipmentId: LIVE_TRIP }, undefined, { userId: 'u-B', role: 'DRIVER' }),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('a proof captured during the current trip is accepted', async () => {
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
     const during = new Date(2500).toISOString();
-    await h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', capturedAt: during }, undefined, { userId: 'u-B', role: 'DRIVER' });
+    await h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', capturedAt: during, shipmentId: LIVE_TRIP }, undefined, { userId: 'u-B', role: 'DRIVER' });
     expect(h.waybill.status).toBe('DELIVERED');
   });
 });

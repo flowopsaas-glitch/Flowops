@@ -232,9 +232,8 @@ export const REATTEMPT_REASON_MIN_LENGTH = 10;
  *
  * Caller contract: the waybill lock is held, the waybill is FAILED_DELIVERY (read
  * under that lock), the driver belongs to this tenant, and the driver has passed
- * the dispatch compliance gate. This function enforces the custody rules: a stale
- * LIVE shipment is closed as history, two LIVE shipments are refused, and a reason
- * is required.
+ * the dispatch compliance gate. This function enforces the custody rules: any LIVE
+ * shipment refuses the reattempt (409) and is left as it is, and a reason is required.
  */
 export async function createReattemptShipment(
   tx: Prisma.TransactionClient,
@@ -247,14 +246,14 @@ export async function createReattemptShipment(
     );
   }
 
-  // The waybill is FAILED_DELIVERY, checked under this lock by the caller, so no
-  // driver is out on it. A LIVE shipment here is a stale trip: the failed attempt
-  // it belonged to was recorded before failed attempts closed their shipment, so
-  // it still reads IN_TRANSIT. Close it as FAILED history, so that the reattempt
-  // is not refused by a parcel that is not out. Two LIVE shipments are refused.
-  const stale = await liveHolderToClose(tx, input.waybillId, input.companyId);
-  if (stale) {
-    await closeShipmentAsFailed(tx, stale, input.companyId);
+  // A LIVE shipment on the waybill is a trip someone holds: ops assigned it, or it
+  // is a failed attempt that was not recorded as failed. This path never closes it,
+  // because it may be a live trip that never failed. The reattempt is refused, and
+  // ops reassign that shipment. Repairing legacy rows is a separate, explicit step.
+  if (await findLiveShipment(tx, input.waybillId, input.companyId)) {
+    throw new ConflictException(
+      'This waybill already has a live shipment. Reassign that shipment instead of creating another.',
+    );
   }
 
   // The failed attempt being retried is the CURRENT shipment, which with no live

@@ -172,4 +172,21 @@ describe('offlinePod queue', () => {
     const fd = post.mock.calls[0][1] as FormData;
     expect(fd.get('capturedAt')).toBe('2026-11-07T17:30:00.000Z');
   });
+
+  it('sends the trip the proof was captured on, when the entry has one', async () => {
+    post.mockResolvedValueOnce({ data: { ok: true } });
+    queuePod({
+      waybillId: 'wb-trip',
+      waybillNumber: 'FO-TRIP',
+      recipient: 'Erin',
+      signatureDataUrl: PNG_DATA_URL,
+      capturedAt: '2026-11-08T08:00:00.000Z',
+      shipmentId: 'shp-42',
+    });
+
+    await syncPodQueue();
+
+    const fd = post.mock.calls[0][1] as FormData;
+    expect(fd.get('shipmentId')).toBe('shp-42');
+  });
 });

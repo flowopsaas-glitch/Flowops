@@ -159,7 +159,7 @@ export class DriverPortalController {
   @Post('pod')
   uploadPod(
     @Req() req: any,
-    @Body() body: { waybillId: string; signatureUrl?: string; imageUrl?: string; recipientName?: string; notes?: string },
+    @Body() body: { waybillId: string; shipmentId?: string; signatureUrl?: string; imageUrl?: string; recipientName?: string; notes?: string },
   ) {
     return this.svc.recordPod({ ...body, driverId: req.driver.id, companyId: req.driver.companyId } as any);
   }

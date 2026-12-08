@@ -203,6 +203,16 @@ export class RecordDeliveryDto {
   @MaxLength(40)
   capturedAt?: string;
 
+  /**
+   * The shipment (trip) the proof was captured on. Required for a driver. The server
+   * refuses the proof unless this is the shipment that holds the parcel when it is
+   * written, so a proof from an earlier trip cannot mark a reattempt delivered.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  shipmentId?: string;
+
   @IsOptional()
   @IsString()
   signatureBase64?: string;

@@ -379,7 +379,10 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
 
   it('refuses while a LIVE shipment already holds the waybill (ops reassign that one)', async () => {
     const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
-    tx.shipment.findFirst.mockResolvedValue({ id: 'shp-live', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-9', status: 'PENDING' });
+    // Honours the excluded id, as the database does: a query that excludes the live
+    // shipment finds nothing, so only a real second holder could be reported.
+    const liveHolder = { id: 'shp-live', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-9', status: 'PENDING', createdAt: new Date(1000) };
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not === liveHolder.id ? null : liveHolder));
 
     await expect(
       svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),

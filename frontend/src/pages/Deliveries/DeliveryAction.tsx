@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import SignaturePad from '../../components/Delivery/SignaturePad';
 import { useToast } from '../../components/toast-context';
 import { api } from '../../api/client';
@@ -13,7 +13,21 @@ interface DeliveryActionProps {
 const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumber, onSuccess }) => {
   const [recipient, setRecipient] = useState('');
   const [loading, setLoading] = useState(false);
+  // The live trip the screen opened on. A driver's delivery must name it; the server checks it.
+  const [liveShipmentId, setLiveShipmentId] = useState<string | null>(null);
   const { showToast } = useToast();
+
+  useEffect(() => {
+    let cancelled = false;
+    api.get(`/waybills/${waybillId}`)
+      .then((res) => {
+        const data = ((res as { data?: unknown })?.data ?? res) as { shipments?: { id?: string | number; status?: string }[] } | null;
+        const live = (data?.shipments ?? []).find((sh) => sh.status === 'PENDING' || sh.status === 'IN_TRANSIT');
+        if (!cancelled && live?.id != null) setLiveShipmentId(String(live.id));
+      })
+      .catch(() => { /* the delivery still goes; the server decides for a driver */ });
+    return () => { cancelled = true; };
+  }, [waybillId]);
 
   const handleDelivery = async (signatureBase64: string) => {
     if (!recipient.trim()) {
@@ -26,8 +40,10 @@ const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumbe
       const fd = new FormData();
       fd.append('recipient', recipient.trim());
       fd.append('signatureBase64', signatureBase64);
-      // The proof is taken now, at the signature. A driver's delivery must say so.
+      // The proof is taken now, at the signature, on the trip the screen opened on.
+      // A driver's delivery must say both; the server refuses a proof for another trip.
       fd.append('capturedAt', new Date().toISOString());
+      if (liveShipmentId) fd.append('shipmentId', liveShipmentId);
       await api.post(`/waybills/${waybillId}/deliver`, fd);
 
       showToast(`Success! Waybill ${waybillNumber} marked as Delivered.`, "success");

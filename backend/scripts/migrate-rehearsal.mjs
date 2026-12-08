@@ -775,6 +775,9 @@ function applyStatement(state, ctx, rawText) {
       unsupported(`Unsupported default for "${match[1]}"."${column.name}": ${column.default}`);
     }
     if (column.default !== null) columnsMayHoldValues.add(column);
+    // A generated column is computed for every existing row (GENERATED ALWAYS AS (...) STORED),
+    // so it holds a value even though its default is null. Its NULLs cannot be assumed.
+    if (/\bGENERATED\b/i.test(match[3])) columnsMayHoldValues.add(column);
     const table = ensureTable(match[1]);
     const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
     if (existing === -1) table.columns.push(column);

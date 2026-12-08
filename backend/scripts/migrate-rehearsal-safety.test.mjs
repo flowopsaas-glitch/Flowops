@@ -1095,6 +1095,24 @@ test("a new column retyped with USING may hold a value in existing rows, so the 
   assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
 });
 
+test("a new generated column holds a value in every existing row, so the clone is queried", async () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(
+      'ADD COLUMN "reattemptOfId" TEXT;',
+      'ADD COLUMN "reattemptOfId" TEXT GENERATED ALWAYS AS (999) STORED;',
+    ),
+  );
+  const i = cloneWithoutNewKey();
+  const c = compareInventory(m, i);
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")), "a generated column must not skip the query");
+  assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
+});
+
 test("a new column retyped WITHOUT USING keeps its NULLs, so the shortcut still applies", async () => {
   const m = newKeyMigration(
     NEW_KEY_SQL.replace(
