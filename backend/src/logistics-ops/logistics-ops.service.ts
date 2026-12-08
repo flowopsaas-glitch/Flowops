@@ -10,10 +10,14 @@ import { withCompanyId } from '../common/security/tenant.util';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
 import {
   REATTEMPT_REASON_MIN_LENGTH,
+  assertNoOtherLiveShipment,
   assertWaybillLocked,
   createReattemptShipment,
   findLiveShipment,
+  findShipmentRows,
+  isLiveShipment,
   lockWaybillForUpdate,
+  pickCurrentShipment,
 } from '../shipments/shipment-custody';
 
 /** Valid failed-delivery reason codes, mirrored from the Prisma enum for
@@ -222,6 +226,23 @@ export class LogisticsOpsService {
             type: 'STATUS_UPDATE',
           },
         });
+      }
+
+      // The shipment that was out on this attempt is now history. Without this
+      // step it stays IN_TRANSIT and LIVE, so the reattempt that follows is
+      // refused as "already has a live shipment". The claim above holds the
+      // waybill row lock, so no other writer can change custody between this
+      // read and the update. A second LIVE shipment is refused, not closed.
+      const holder = pickCurrentShipment(await findShipmentRows(tx, waybillId, companyId));
+      if (holder && isLiveShipment(holder.status)) {
+        await assertNoOtherLiveShipment(tx, waybillId, companyId, holder.id);
+        const closed = await tx.shipment.updateMany({
+          where: { id: holder.id, companyId, status: holder.status },
+          data: { status: 'FAILED' },
+        });
+        if (closed.count === 0) {
+          throw new ConflictException('The delivery changed while this failed attempt was recorded. Refresh and try again.');
+        }
       }
 
       return tx.waybill.findFirstOrThrow({ where: { id: waybillId, companyId } });

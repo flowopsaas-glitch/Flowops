@@ -1,4 +1,4 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { ShipmentsService } from './shipments.service';
 import { fakeWaybillLock, matchesWhere } from '../testing/where-matcher';
 
@@ -273,6 +273,47 @@ describe('ShipmentsService — what an update is allowed to write', () => {
     await h.svc.update('sh-1', COMPANY, { driverId: 'dr-1' });
 
     expect(h.compliance.assertDispatchable).not.toHaveBeenCalled();
+  });
+});
+
+describe('ShipmentsService — a reattempt chain stays on one waybill', () => {
+  const seedTwoWaybills = (h: any) => {
+    seedWaybill(h, 'wb-1', COMPANY);
+    seedWaybill(h, 'wb-2', COMPANY);
+  };
+
+  it('refuses to move a reattempt (a shipment with reattemptOfId) to another waybill', async () => {
+    const h = makeHarness();
+    seedTwoWaybills(h);
+    h.prisma.__shipments.push({
+      id: 'sh-child', companyId: COMPANY, waybillId: 'wb-1', status: 'IN_TRANSIT', driverId: null, reattemptOfId: 'sh-parent',
+    });
+
+    await expect(h.svc.update('sh-child', COMPANY, { waybillId: 'wb-2' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-child').waybillId).toBe('wb-1');
+  });
+
+  it('refuses to move a parent that a reattempt still points at', async () => {
+    const h = makeHarness();
+    seedTwoWaybills(h);
+    h.prisma.__shipments.push(
+      { id: 'sh-parent', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null },
+      { id: 'sh-child', companyId: COMPANY, waybillId: 'wb-1', status: 'IN_TRANSIT', driverId: null, reattemptOfId: 'sh-parent' },
+    );
+
+    await expect(h.svc.update('sh-parent', COMPANY, { waybillId: 'wb-2' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-parent').waybillId).toBe('wb-1');
+  });
+
+  it('still moves an unlinked shipment to another waybill, as before', async () => {
+    const h = makeHarness();
+    seedTwoWaybills(h);
+    h.prisma.__shipments.push({
+      id: 'sh-plain', companyId: COMPANY, waybillId: 'wb-1', status: 'PENDING', driverId: null, reattemptOfId: null,
+    });
+
+    await h.svc.update('sh-plain', COMPANY, { waybillId: 'wb-2' });
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-plain').waybillId).toBe('wb-2');
   });
 });
 

@@ -132,6 +132,22 @@ describe('EpodService.capture — custody and state', () => {
     expect(db.pods).toHaveLength(0);
   });
 
+  it('REGRESSION: a same-driver reattempt between the read and the write refuses the capture (409)', async () => {
+    // The failed trip (shp-1) and its reattempt (shp-3) both belong to drv-1. The
+    // driver is unchanged, so a driver-only check passes, and the POD would land
+    // on the new trip with evidence from the failed one. Identity must match.
+    const { svc, tx, db } = makeHarness() as any;
+    (tx.shipment.findMany as jest.Mock).mockResolvedValueOnce([
+      { id: 'shp-3', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date('2026-11-08T09:00:00Z') },
+      { id: 'shp-1', driverId: 'drv-1', status: 'FAILED', createdAt: new Date('2026-11-08T08:00:00Z') },
+    ]);
+
+    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.electronicPod.create).not.toHaveBeenCalled();
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(db.pods).toHaveLength(0);
+  });
+
   it('refuses to deliver a parcel that is not out for delivery', async () => {
     const { svc } = makeHarness({ status: 'PENDING' });
     await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toThrow(BadRequestException);

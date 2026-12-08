@@ -506,10 +506,14 @@ export class WaybillsService {
     // 'conflict' = the parcel moved between our read and our write, so this
     // scan lost the race and changed nothing. Reported distinctly so a
     // warehouse operator can re-scan rather than assume it applied.
+    // 'refused' = a custody rule stopped this parcel (a failed parcel with no
+    // driver holding it). It is reported with its reason, and the rest of the
+    // batch still runs, so the response always says what happened to each parcel.
     const results: Array<{
       trackingNumber: string;
-      result: 'updated' | 'notFound' | 'unchanged' | 'conflict';
+      result: 'updated' | 'notFound' | 'unchanged' | 'conflict' | 'refused';
       id?: string;
+      reason?: string;
     }> = [];
 
     for (const tn of unique) {
@@ -551,20 +555,38 @@ export class WaybillsService {
       // validated the jump against a status we read, which a concurrent scan
       // or driver-app delivery may already have moved past. Warehouse
       // handhelds genuinely do scan the same parcel twice.
+      const refused: { reason?: string } = {};
       const claimed = await this.prisma.withTenant(companyId, async (tx) => {
         // Same rule as update(): a failed parcel goes back out only with a
-        // driver holding it. A refusal aborts the batch, as an illegal
-        // transition does above, so the scan cannot put a holderless parcel
-        // out for delivery.
+        // driver holding it. Refused for this parcel only. The batch continues,
+        // because parcels already committed above must not be left unreported.
         if (targetStatus === 'OUT_FOR_DELIVERY' && waybill.status === 'FAILED_DELIVERY') {
           assertWaybillLocked(await lockWaybillForUpdate(tx, waybill.id, companyId));
-          await assertReattemptCustody(tx, waybill.id, companyId);
+          try {
+            await assertReattemptCustody(tx, waybill.id, companyId);
+          } catch (err) {
+            if (!(err instanceof ConflictException)) throw err;
+            refused.reason = err.message;
+            return null;
+          }
         }
         return tx.waybill.updateMany({
           where: { id: waybill.id, companyId, status: waybill.status },
           data: { status: targetStatus as any },
         });
       });
+      if (claimed === null) {
+        void this.audit.record({
+          action: 'waybill.custody_refused',
+          actorType: 'tenant',
+          targetType: 'waybill',
+          targetId: waybill.id,
+          targetName: waybill.trackingNumber,
+          metadata: { from: waybill.status, attempted: targetStatus, reason: 'no_driver_holds_parcel', source: 'waybills.batchScan' },
+        });
+        results.push({ trackingNumber: tn, result: 'refused', id: waybill.id, reason: refused.reason });
+        continue;
+      }
       if (claimed.count === 0) {
         results.push({ trackingNumber: tn, result: 'conflict', id: waybill.id });
         continue;
@@ -580,6 +602,7 @@ export class WaybillsService {
       updated:   results.filter((r) => r.result === 'updated').length,
       notFound:  results.filter((r) => r.result === 'notFound').length,
       unchanged: results.filter((r) => r.result === 'unchanged').length,
+      refused:   results.filter((r) => r.result === 'refused').length,
     };
   }
 
@@ -730,8 +753,25 @@ export class WaybillsService {
       podImageUrl = this.storage.publicFileUrl(key);
     }
 
-    const delivered = await this.prisma.withTenant(companyId, (tx) =>
-      tx.waybill.updateMany({
+    const isDriverCaller = String(actor?.role ?? '').toUpperCase() === 'DRIVER';
+    const delivered = await this.prisma.withTenant(companyId, async (tx) => {
+      // A driver may deliver only a parcel they HOLD now. findOne() above accepts
+      // any driver in the waybill's history, so a driver whose failed attempt was
+      // later reattempted by someone else could still write DELIVERED here. The
+      // holder is read under the waybill lock, so it cannot change before the
+      // write below. Only a LIVE shipment counts: a delivered or failed one is history.
+      if (isDriverCaller) {
+        assertWaybillLocked(await lockWaybillForUpdate(tx, id, companyId));
+        const driver = actor?.userId
+          ? await tx.driver.findFirst({ where: { userId: actor.userId, companyId, isActive: true }, select: { id: true } })
+          : null;
+        const holder = driver ? await findLiveShipment(tx, id, companyId) : null;
+        if (!driver || !holder || holder.driverId !== driver.id) {
+          throw new ForbiddenException('This waybill is not assigned to you');
+        }
+      }
+
+      await tx.waybill.updateMany({
         where: { id, companyId },
         data: {
           status: 'DELIVERED',
@@ -741,7 +781,15 @@ export class WaybillsService {
           ...(podImageUrl && { podImageUrl }),
           ...(scannedCodes.length && { podScannedCodes: scannedCodes }),
         },
-      }).then(() => tx.waybill.findFirst({ where: { id, companyId } })));
+      });
+      // The live shipment follows the waybill, as in PATCH and ePOD. Left IN_TRANSIT,
+      // it would still name a driver as holder of a parcel that is already delivered.
+      await tx.shipment.updateMany({
+        where: { waybillId: id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
+        data: { status: 'DELIVERED', deliveredAt: new Date() },
+      });
+      return tx.waybill.findFirst({ where: { id, companyId } });
+    });
     // Notify the customer their parcel was delivered + request rating.
     void this.notifications.notifyWaybillStatus(delivered);
     // Fire-and-forget: never let a Shopify push rejection become an

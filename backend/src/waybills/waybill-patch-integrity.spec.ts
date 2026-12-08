@@ -281,11 +281,28 @@ describe('WaybillsService — a reattempt needs a driver holding the parcel', ()
     expect(db.waybill.status).toBe('OUT_FOR_DELIVERY');
   });
 
-  it('batch scan to OUT_FOR_DELIVERY is refused for a failed parcel with no holder, and changes nothing', async () => {
+  it('batch scan to OUT_FOR_DELIVERY refuses a failed parcel with no holder, reports it, and changes nothing', async () => {
+    const { svc, db, audits } = makeHarness({ status: 'FAILED_DELIVERY' }, null);
+
+    const out = await svc.batchScan('co-1', ['FO26000001'], 'OUT_FOR_DELIVERY');
+
+    expect(out.results).toEqual([
+      expect.objectContaining({ trackingNumber: 'FO26000001', result: 'refused', reason: expect.stringMatching(/driver/i) }),
+    ]);
+    expect(out).toMatchObject({ updated: 0, refused: 1 });
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+    expect(audits.map((a: any) => a.action)).toContain('waybill.custody_refused');
+  });
+
+  it('a refused parcel does not stop the batch: parcels after it are still processed and reported', async () => {
+    // FO-MISSING is not in the harness, so it is reported as notFound. Reaching it
+    // proves the loop continued past the refusal instead of throwing.
     const { svc, db } = makeHarness({ status: 'FAILED_DELIVERY' }, null);
 
-    await expect(svc.batchScan('co-1', ['FO26000001'], 'OUT_FOR_DELIVERY')).rejects.toBeInstanceOf(ConflictException);
+    const out = await svc.batchScan('co-1', ['FO26000001', 'FO-MISSING'], 'OUT_FOR_DELIVERY');
 
+    expect(out.results.map((r: any) => r.result)).toEqual(['refused', 'notFound']);
+    expect(out).toMatchObject({ refused: 1, notFound: 1, updated: 0 });
     expect(db.waybill.status).toBe('FAILED_DELIVERY');
   });
 

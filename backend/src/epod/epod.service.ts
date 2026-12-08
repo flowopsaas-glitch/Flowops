@@ -148,7 +148,12 @@ export class EpodService {
     }
 
     // ── Chain of custody: who is allowed to capture this POD ────────────────
-    const assignedDriverId = pickCurrentShipment((waybill as any).shipments ?? [])?.driverId ?? null;
+    // The shipment is compared by identity as well as by driver. A reattempt can
+    // hand the parcel back to the SAME driver on a new shipment. A driver-only
+    // check would then pass, and this proof would be written to the new trip.
+    const assignedShipment = pickCurrentShipment((waybill as any).shipments ?? []);
+    const assignedShipmentId = assignedShipment?.id ?? null;
+    const assignedDriverId = assignedShipment?.driverId ?? null;
     const isOps = actor.role ? OPS_CAPTURE_ROLES.has(String(actor.role).toUpperCase()) : false;
 
     let callerDriverId: string | null = null;
@@ -246,8 +251,8 @@ export class EpodService {
       // holder read earlier, outside this transaction, may be stale: a
       // reassignment in between would record this POD against a driver who
       // no longer holds the parcel. assignDriver takes the same lock first.
-      const holderNow = pickCurrentShipment(await findShipmentRows(tx, dto.waybillId, companyId))?.driverId ?? null;
-      if (holderNow !== assignedDriverId) {
+      const holderNowRow = pickCurrentShipment(await findShipmentRows(tx, dto.waybillId, companyId));
+      if ((holderNowRow?.id ?? null) !== assignedShipmentId || (holderNowRow?.driverId ?? null) !== assignedDriverId) {
         throw new ConflictException(
           'The delivery was reassigned while this proof of delivery was being captured. Reload and capture again.',
         );
