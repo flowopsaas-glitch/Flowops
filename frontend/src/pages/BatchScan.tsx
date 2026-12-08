@@ -57,6 +57,7 @@ export default function BatchScan() {
     setProcessing(true);
     setResults([]);
     try {
+      const sent = new Set(queue);
       const raw = await api.post("/waybills/batch-scan", {
         trackingNumbers: queue,
         targetStatus,
@@ -74,7 +75,12 @@ export default function BatchScan() {
       const next = [entry, ...history].slice(0, 5);
       setHistory(next);
       localStorage.setItem("batchScanHistory", JSON.stringify(next));
-      setQueue([]);
+      // Parcels that were not sent, or changed under us, stay queued so the operator can
+      // fix the cause (for example, assign a driver) and scan them again. Everything else
+      // is done and leaves the queue.
+      const retry = new Set(r.filter((x) => x.result === "refused" || x.result === "conflict").map((x) => x.trackingNumber));
+      // Keep anything scanned while this request was in flight, and the parcels to retry.
+      setQueue((prev) => [...prev.filter((code) => !sent.has(code) || retry.has(code)), ...[...retry].filter((code) => !prev.includes(code))]);
     } catch (err) {
       console.error("Batch scan failed:", err?.message);
     } finally {

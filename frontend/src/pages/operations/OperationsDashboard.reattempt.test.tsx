@@ -2,6 +2,7 @@ import type { ComponentProps } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { ExceptionSlaPanel } from "./OperationsDashboard";
+import { recordExceptionAction } from "./exceptionAction";
 
 // The dashboard's Reattempt action must never post the one-click payload the
 // server refuses. It asks for a driver and a reason first, then sends both.
@@ -131,5 +132,64 @@ describe("Operations dashboard — reattempt needs a driver and a reason", () =>
     chooseReattempt();
     await waitFor(() => expect(screen.getByRole("option", { name: /Thabo M\./ })).toBeInTheDocument());
     expect(screen.queryByRole("option", { name: /Former driver/ })).not.toBeInTheDocument();
+  });
+});
+
+describe("Operations dashboard — a recorded action is never reported as refused", () => {
+  it("a failed queue refresh after the POST succeeded still resolves true, and says the action was recorded", async () => {
+    const post = vi.fn(async () => ({}));
+    const get = vi.fn(async () => { throw new Error("network down"); });
+    const setSla = vi.fn();
+    const setError = vi.fn();
+
+    const ok = await recordExceptionAction("wb-1", "REATTEMPT_CONFIRMED", { driverId: "drv-1", reason: "Gate code 4411 added" }, { post, get, setSla, setError });
+
+    expect(ok).toBe(true);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(setSla).not.toHaveBeenCalled();
+    expect(setError).toHaveBeenCalledWith(expect.stringMatching(/Action recorded/));
+  });
+
+  it("a refused POST resolves false and does not refresh", async () => {
+    const post = vi.fn(async () => { throw new Error("Choose the driver who will take the parcel back out"); });
+    const get = vi.fn(async () => ({}));
+    const setError = vi.fn();
+
+    const ok = await recordExceptionAction("wb-1", "REATTEMPT_CONFIRMED", undefined, { post, get, setSla: vi.fn(), setError });
+
+    expect(ok).toBe(false);
+    expect(get).not.toHaveBeenCalled();
+    expect(setError).toHaveBeenCalledWith("Choose the driver who will take the parcel back out");
+  });
+});
+
+describe("Operations dashboard — closing a reattempt form closes only its own", () => {
+  it("a success for one row does not close the form the operator opened on another row meanwhile", async () => {
+    const slaTwo = {
+      ...SLA,
+      openCount: 2,
+      watch: [
+        ...SLA.watch,
+        { ...SLA.watch[0], id: "wb-2", trackingNumber: "FO-8" },
+      ],
+    };
+    let resolveFirst: (value: boolean) => void = () => {};
+    const onAcknowledge = vi.fn(() => new Promise<boolean>((resolve) => { resolveFirst = resolve; }));
+    render(<ExceptionSlaPanel sla={slaTwo} onView={() => {}} onAcknowledge={onAcknowledge} acknowledging={null} />);
+
+    chooseReattempt();
+    await waitFor(() => expect(screen.getByRole("option", { name: /Thabo M\./ })).toBeInTheDocument());
+    fireEvent.change(screen.getByLabelText("Driver for the reattempt"), { target: { value: "drv-1" } });
+    fireEvent.change(screen.getByLabelText("Reason for the reattempt"), { target: { value: "Gate code 4411 added" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm reattempt" }));
+
+    // While the first action is in flight, the operator opens the form for FO-8.
+    fireEvent.change(screen.getByLabelText("Action for FO-8"), { target: { value: "REATTEMPT_CONFIRMED" } });
+    expect(await screen.findByText(/Reattempt: choose the driver/i)).toBeInTheDocument();
+
+    resolveFirst(true);
+    await waitFor(() => expect(onAcknowledge).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.getByText(/Reattempt: choose the driver/i)).toBeInTheDocument();
   });
 });

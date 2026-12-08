@@ -26,6 +26,7 @@ import {
   XAxis,
 } from "recharts";
 import { api } from "../../api/client";
+import { recordExceptionAction } from "./exceptionAction";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -191,17 +192,12 @@ export default function OperationsDashboard() {
   ): Promise<boolean> => {
     setAcknowledging(waybillId);
     try {
-      await api.post(`/waybills/${waybillId}/exception-action`, {
-        action,
-        note: `Action selected from operations exception queue: ${action}`,
-        ...(reattempt ? { reattempt } : {}),
+      return await recordExceptionAction<ExceptionSla>(waybillId, action, reattempt, {
+        post: (url, body) => api.post(url, body),
+        get: (url) => api.get(url),
+        setSla,
+        setError,
       });
-      const raw = await api.get("/operations/exception-sla");
-      setSla(raw?.data ?? raw);
-      return true;
-    } catch (e) {
-      setError(e?.message || "Could not record exception action");
-      return false;
     } finally {
       setAcknowledging(null);
     }
@@ -916,7 +912,8 @@ export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }:
                 onCancel={() => setReattemptFor(null)}
                 onConfirm={async (driverId, reason) => {
                   const ok = await onAcknowledge(w.id, "REATTEMPT_CONFIRMED", { driverId, reason });
-                  if (ok) setReattemptFor(null);
+                  // Close only the form that submitted. The operator may have opened another while this was in flight.
+                  if (ok) setReattemptFor((current) => (current === w.id ? null : current));
                   return ok;
                 }}
               />
