@@ -13,17 +13,15 @@ ALTER TABLE "shipments" ADD COLUMN "reattemptReason" TEXT;
 -- ON DELETE RESTRICT: a shipment that a reattempt points at cannot be deleted
 -- out from under it. Deleting history is not a reattempt's decision.
 --
--- Added NOT VALID, then validated. ADD CONSTRAINT ... NOT VALID checks new writes
--- without scanning existing rows. VALIDATE CONSTRAINT then checks existing rows
--- under SHARE UPDATE EXCLUSIVE, which does not block reads or writes. A validated
--- ADD CONSTRAINT would scan "shipments" under SHARE ROW EXCLUSIVE and block writes
--- for the whole scan. Every existing row has a NULL link, so validation can only
--- pass. The rehearsal tool accepts this form: it folds NOT VALID into the key and
--- runs the existing-row check for the key once VALIDATE names it.
+-- Added NOT VALID here, and validated in the NEXT migration folder. A key added
+-- and validated in one file would hold the ACCESS EXCLUSIVE lock from the ADD
+-- COLUMNs above for the whole validation scan of "shipments", which blocks reads
+-- and writes. Prisma runs each migration file as one statement batch, so each
+-- file is its own transaction. Splitting the file releases the lock between them.
+-- NOT VALID still checks every new write, so the key is enforced from this point on.
 ALTER TABLE "shipments" ADD CONSTRAINT "shipments_reattemptOfId_fkey"
   FOREIGN KEY ("reattemptOfId") REFERENCES "shipments"("id")
   ON DELETE RESTRICT ON UPDATE CASCADE NOT VALID;
-ALTER TABLE "shipments" VALIDATE CONSTRAINT "shipments_reattemptOfId_fkey";
 
 -- Deliberately no index on "reattemptOfId". A plain CREATE INDEX blocks writes
 -- on shipments for the whole build, and Prisma migration files run in one
