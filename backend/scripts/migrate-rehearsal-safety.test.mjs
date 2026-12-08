@@ -1077,3 +1077,49 @@ test("validated in a later file but the NOT VALID key is in no file: still unsup
   assert.ok(parsed.unsupported.some((message) => /does not follow a NOT VALID foreign key/.test(message)));
 });
 
+test("a new column retyped with USING may hold a value in existing rows, so the clone is queried", async () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(
+      'ADD COLUMN "reattemptOfId" TEXT;',
+      `ADD COLUMN "reattemptOfId" TEXT;\nALTER TABLE "Widget" ALTER COLUMN "reattemptOfId" TYPE TEXT USING 'missing'::text;`,
+    ),
+  );
+  const i = cloneWithoutNewKey();
+  const c = compareInventory(m, i);
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")), "a USING retype must not skip the query");
+  assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
+});
+
+test("a new column retyped WITHOUT USING keeps its NULLs, so the shortcut still applies", async () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(
+      'ADD COLUMN "reattemptOfId" TEXT;',
+      `ADD COLUMN "reattemptOfId" TEXT;\nALTER TABLE "Widget" ALTER COLUMN "reattemptOfId" TYPE TEXT;`,
+    ),
+  );
+  const i = cloneWithoutNewKey();
+  const c = compareInventory(m, i);
+  const client = fakeClient();
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.equal(client.calls.filter((sql) => sql.includes("reattemptOfId")).length, 0);
+  assert.equal(findings.filter((f) => f.kind === "foreign-key").length, 0);
+});
+
+test("the reattempt link as shipped parses with no unsupported statement, and its key is recorded on the new column", () => {
+  const dir = new URL("../prisma/migrations/", import.meta.url);
+  const entries = [
+    { name: "20261209090000_shipment_reattempt_link", sql: readFileSync(new URL("20261209090000_shipment_reattempt_link/migration.sql", dir), "utf8") },
+    { name: "20261209090100_shipment_reattempt_link_validate", sql: readFileSync(new URL("20261209090100_shipment_reattempt_link_validate/migration.sql", dir), "utf8") },
+  ];
+  const parsed = parseHistory(entries, { pendingName: "20261209090100_shipment_reattempt_link_validate" });
+  assert.deepEqual(parsed.unsupported, []);
+  const fk = parsed.foreignKeys.find((k) => k.name === "shipments_reattemptOfId_fkey");
+  assert.ok(fk, "the reattempt key is recorded");
+  assert.deepEqual(fk.columns, ["reattemptOfId"]);
+  assert.deepEqual(fk.refColumns, ["id"]);
+});

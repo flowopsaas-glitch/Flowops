@@ -774,7 +774,7 @@ function applyStatement(state, ctx, rawText) {
     if (column.default !== null && !isSupportedDefault(column.default)) {
       unsupported(`Unsupported default for "${match[1]}"."${column.name}": ${column.default}`);
     }
-    if (column.default !== null) columnsAddedWithDefault.add(column);
+    if (column.default !== null) columnsMayHoldValues.add(column);
     const table = ensureTable(match[1]);
     const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
     if (existing === -1) table.columns.push(column);
@@ -801,8 +801,10 @@ function applyStatement(state, ctx, rawText) {
       if (!isSupportedDefault(column.default)) {
         unsupported(`Unsupported default for "${table.name}"."${column.name}": ${column.default}`);
       }
-    } else if ((match = /^TYPE ([\s\S]+?)(?: USING [\s\S]*)?$/i.exec(clause))) {
+    } else if ((match = /^TYPE ([\s\S]+?)(?: USING ([\s\S]*))?$/i.exec(clause))) {
       column.type = normalizeType(match[1]);
+      // A USING expression is evaluated on every existing row, so it can turn a NULL into a value.
+      if (match[2] !== undefined) columnsMayHoldValues.add(column);
     } else {
       unsupported(`Unsupported ALTER COLUMN clause on "${table.name}"."${column.name}": ${clause.slice(0, 80)}`);
     }
@@ -1971,12 +1973,14 @@ function failureDetail(error) {
  * prove that every check ran.
  */
 /**
- * Columns that were added to an existing table WITH a DEFAULT. PostgreSQL writes that
- * default into every existing row, so those rows are not NULL. A later DROP DEFAULT
- * changes nothing already written. Keyed on the column object, which
- * truncateIdentifiers keeps (it renames in place).
+ * Columns whose EXISTING rows may hold a value, so they cannot be assumed NULL:
+ *  - added to an existing table WITH a DEFAULT. PostgreSQL writes that default into
+ *    every existing row. A later DROP DEFAULT changes nothing already written.
+ *  - retyped with `ALTER COLUMN ... TYPE ... USING <expr>`. The expression runs on
+ *    every existing row, so a NULL can become a value (`USING 'missing'`).
+ * Keyed on the column object, which truncateIdentifiers keeps (it renames in place).
  */
-const columnsAddedWithDefault = new WeakSet();
+const columnsMayHoldValues = new WeakSet();
 
 /**
  * True when the foreign key cannot be violated by existing rows because they hold NULL in
@@ -1996,7 +2000,7 @@ function newColumnLeavesKeyNull(fk, migration, comparison) {
     const declared = migration.tables
       .find((table) => table.name === fk.table)
       ?.columns.find((candidate) => candidate.name === column);
-    return declared !== undefined && !columnsAddedWithDefault.has(declared);
+    return declared !== undefined && !columnsMayHoldValues.has(declared);
   };
   const matchFull = /\bMATCH\s+FULL\b/i.test(fk.actions ?? '');
   return matchFull ? fk.columns.every(leavesNull) : fk.columns.some(leavesNull);
