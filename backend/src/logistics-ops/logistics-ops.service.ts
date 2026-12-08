@@ -7,6 +7,7 @@ import { guardTransition, isLegalTransition } from '../waybills/waybill-status.m
 import { WaybillStatus, FailedDeliveryReason, PrismaClient } from '@prisma/client';
 import { withCompanyId } from '../common/security/tenant.util';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
+import { findLiveShipment } from '../shipments/shipment-custody';
 
 /** Valid failed-delivery reason codes, mirrored from the Prisma enum for
  *  runtime validation of client-supplied codes. */
@@ -687,10 +688,10 @@ export class LogisticsOpsService {
       });
       if (stillHere.count === 0) return null;
 
-      const existing = await tx.shipment.findFirst({
-        where: { waybillId, companyId },
-        orderBy: { createdAt: 'desc' },
-      });
+      // The claim above is an UPDATE on this waybill row, so its row lock is
+      // held here. Only a LIVE shipment is handed over; a delivered or failed
+      // one is history and is never revived (see shipment-custody.ts).
+      const existing = await findLiveShipment(tx, waybillId, companyId);
 
       if (existing) {
         // Never overwrite a shipment that is already on the road.

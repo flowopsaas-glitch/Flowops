@@ -60,6 +60,9 @@ function makeHarness(overrides: Row = {}) {
       }),
     },
     shipment: {
+      // The capture reads the waybill's shipments in the tenant context to pick
+      // the CURRENT one (newest live, else newest). The fixture is that list.
+      findMany: jest.fn(async ({ where }: any) => (where.waybillId === waybill.id ? waybill.shipments : [])),
       updateMany: jest.fn(async ({ data }: any) => {
         db.shipmentStatus = data.status;
         return { count: 1 };
@@ -111,6 +114,22 @@ describe('EpodService.capture — custody and state', () => {
   it('refuses when the caller has no driver identity at all', async () => {
     const { svc } = makeHarness();
     await expect(svc.capture('co-1', DTO, { userId: 'someone' })).rejects.toThrow(ForbiddenException);
+  });
+
+  it('REGRESSION: a reassignment between the custody read and the write refuses the capture (409), writes nothing', async () => {
+    // Authorization sees drv-1 holding the parcel. Before the write, the parcel
+    // is reassigned to drv-2 (the in-transaction read returns drv-2). The POD
+    // must not be recorded against the driver who no longer holds it.
+    const { svc, tx, db } = makeHarness() as any;
+    (tx.shipment.findMany as jest.Mock).mockResolvedValueOnce([
+      { id: 'shp-2', driverId: 'drv-2', status: 'PENDING', createdAt: new Date('2026-11-08T09:00:00Z') },
+      { id: 'shp-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date('2026-11-08T08:00:00Z') },
+    ]);
+
+    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.electronicPod.create).not.toHaveBeenCalled();
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(db.pods).toHaveLength(0);
   });
 
   it('refuses to deliver a parcel that is not out for delivery', async () => {
@@ -193,8 +212,10 @@ describe('EpodService.capture — atomicity and duplicates', () => {
       }),
     );
     expect(tx.electronicPod.create).toHaveBeenCalled();
+    // The CURRENT shipment is delivered (shp-1, the only one here). Older
+    // shipments would be history and are not rewritten.
     expect(tx.shipment.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { waybillId: 'wb-1', companyId: 'co-1' } }),
+      expect.objectContaining({ where: { id: 'shp-1', companyId: 'co-1' } }),
     );
     expect(tx.trackingEvent.create).toHaveBeenCalled();
     expect(pod).toMatchObject({ waybillId: 'wb-1', driverId: 'drv-1', status: 'CAPTURED' });

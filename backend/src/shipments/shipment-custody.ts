@@ -1,0 +1,156 @@
+import { ConflictException, NotFoundException } from '@nestjs/common';
+import type { Prisma, ShipmentStatus } from '@prisma/client';
+
+/**
+ * Shipment custody: one definition of "which shipment is current" for a
+ * waybill, used by every writer and every reader that depends on it.
+ *
+ * Why this exists. `Shipment.waybillId` is not unique. The generic shipments
+ * API could attach a second shipment to a waybill, and each writer chose "the"
+ * shipment with a bare `findFirst` in its own way. A driver could then be
+ * shown a parcel on the dispatch board while the cost and POD checks named
+ * someone else.
+ *
+ * Rules:
+ *  - LIVE shipments are PENDING and IN_TRANSIT. DELIVERED and FAILED are history.
+ *  - A waybill has at most one LIVE shipment. Creating or moving a live shipment
+ *    onto a waybill that already has one is refused (409). Assignment writers
+ *    reuse the live shipment instead of creating another, and never revive a
+ *    delivered or failed one.
+ *  - The CURRENT shipment is the newest LIVE one. If none is live, it is the
+ *    newest shipment overall, so a delivered parcel still names the driver who
+ *    delivered it.
+ *  - A transaction that writes a waybill's shipments, or decides who holds the
+ *    waybill, first takes the waybill row lock (SELECT ... FOR UPDATE). The
+ *    decision and the write it authorises are then serialised per waybill.
+ *
+ * Still open (see docs/SHIPMENT_CUSTODY.md): a database partial unique index
+ * enforcing "one LIVE shipment per waybill". It is not added here because
+ * existing rows may already hold duplicates, and the migration would fail on
+ * them. That needs a read-only preflight first.
+ */
+
+export const LIVE_SHIPMENT_STATUSES = ['PENDING', 'IN_TRANSIT'] as const satisfies readonly ShipmentStatus[];
+
+export type ShipmentCustodyRow = {
+  id: string;
+  driverId: string | null;
+  status: ShipmentStatus;
+  createdAt: Date | string | null;
+};
+
+const SHIPMENT_CUSTODY_SELECT = { id: true, driverId: true, status: true, createdAt: true } as const;
+
+export function isLiveShipment(status: string | null | undefined): boolean {
+  return (LIVE_SHIPMENT_STATUSES as readonly string[]).includes(String(status));
+}
+
+function timeOf(value: Date | string | null | undefined): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'string') return Date.parse(value) || 0;
+  return 0;
+}
+
+/** Newest first; ties broken by id so the order is total and repeatable. */
+function newestFirst<T extends ShipmentCustodyRow>(rows: T[]): T[] {
+  return [...rows].sort(
+    (a, b) => timeOf(b.createdAt) - timeOf(a.createdAt) || b.id.localeCompare(a.id),
+  );
+}
+
+/** The newest LIVE shipment, or null. */
+export function pickLiveShipment<T extends ShipmentCustodyRow>(rows: T[]): T | null {
+  return newestFirst(rows.filter((r) => isLiveShipment(r.status)))[0] ?? null;
+}
+
+/** The current shipment: newest LIVE one, else the newest of any status. */
+export function pickCurrentShipment<T extends ShipmentCustodyRow>(rows: T[]): T | null {
+  return pickLiveShipment(rows) ?? newestFirst(rows)[0] ?? null;
+}
+
+/**
+ * Takes the row lock on one waybill for the rest of the transaction.
+ * Returns false when no such waybill exists in this tenant, so each caller can
+ * answer in its own words. Only call it inside `withTenant`.
+ */
+export async function lockWaybillForUpdate(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<boolean> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "waybills" WHERE "id" = ${waybillId} AND "companyId" = ${companyId} FOR UPDATE`;
+  return rows.length > 0;
+}
+
+/**
+ * Locks several waybills in a fixed (sorted) order, so two transactions that
+ * touch the same pair cannot deadlock. Returns false if any is missing.
+ */
+export async function lockWaybillsForUpdate(
+  tx: Prisma.TransactionClient,
+  waybillIds: string[],
+  companyId: string,
+): Promise<boolean> {
+  for (const id of [...new Set(waybillIds)].sort()) {
+    if (!(await lockWaybillForUpdate(tx, id, companyId))) return false;
+  }
+  return true;
+}
+
+/** Every shipment of a waybill in this tenant, newest first. */
+export async function findShipmentRows(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<ShipmentCustodyRow[]> {
+  return (await tx.shipment.findMany({
+    where: { waybillId, companyId },
+    select: SHIPMENT_CUSTODY_SELECT,
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  })) as ShipmentCustodyRow[];
+}
+
+/** The newest LIVE shipment of a waybill in this tenant, or null. */
+export async function findLiveShipment(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<ShipmentCustodyRow | null> {
+  return (await tx.shipment.findFirst({
+    where: { waybillId, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
+    select: SHIPMENT_CUSTODY_SELECT,
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  })) as ShipmentCustodyRow | null;
+}
+
+/**
+ * Refuses a write that would leave a second LIVE shipment on the waybill.
+ * `exceptShipmentId` is the shipment being updated, which is not "another".
+ * Call only after the waybill lock is held.
+ */
+export async function assertNoOtherLiveShipment(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+  exceptShipmentId?: string,
+): Promise<void> {
+  const other = await tx.shipment.findFirst({
+    where: {
+      waybillId,
+      companyId,
+      status: { in: [...LIVE_SHIPMENT_STATUSES] },
+      ...(exceptShipmentId ? { id: { not: exceptShipmentId } } : {}),
+    },
+    select: { id: true },
+  });
+  if (other) {
+    throw new ConflictException(
+      'This waybill already has a live shipment. Reassign that shipment instead of creating another.',
+    );
+  }
+}
+
+export function assertWaybillLocked(found: boolean): void {
+  if (!found) throw new NotFoundException('Waybill not found');
+}

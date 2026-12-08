@@ -6,6 +6,13 @@ import { pickAllowed } from '../common/pick-allowed.util';
 import { assertFleetDispatchAllowed } from '../fleet-maintenance/fleet-compliance';
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
+import {
+  assertNoOtherLiveShipment,
+  assertWaybillLocked,
+  isLiveShipment,
+  lockWaybillForUpdate,
+  lockWaybillsForUpdate,
+} from './shipment-custody';
 
 /** Client-writable Shipment fields (excludes id/companyId/timestamps). */
 const SHIPMENT_FIELDS = [
@@ -208,6 +215,14 @@ export class ShipmentsService {
     // to it — one boundary for the decision and the record of it.
     return this.prisma.withTenant(companyId, async (tx) => {
       await this.assertReferences(companyId, data, Boolean(data.driverId), tx);
+      // One live shipment per waybill. Lock the waybill first, so two creates
+      // cannot both see "no live shipment" and both insert one.
+      if (data.waybillId) {
+        assertWaybillLocked(await lockWaybillForUpdate(tx, data.waybillId, companyId));
+        if (isLiveShipment(data.status ?? 'PENDING')) {
+          await assertNoOtherLiveShipment(tx, data.waybillId, companyId);
+        }
+      }
       return tx.shipment.create({ data: { ...data, companyId } as any });
     });
   }
@@ -221,17 +236,36 @@ export class ShipmentsService {
     // targets `id` alone — safe only because of what the read above returned,
     // which is an argument about this code rather than a fact about the row.
     const updated = await this.prisma.withTenant(companyId, async (tx) => {
-      const owned = await tx.shipment.findFirst({
-        where: { id, companyId },
-        select: { id: true, driverId: true },
-      });
-      if (!owned) throw new NotFoundException('Shipment not found');
+      const select = { id: true, driverId: true, status: true, waybillId: true } as const;
+      const before = await tx.shipment.findFirst({ where: { id, companyId }, select });
+      if (!before) throw new NotFoundException('Shipment not found');
 
       // A driver change on this endpoint IS a dispatch: same references check
       // and same compliance policy as auto-dispatch. Re-setting the same
       // driver is a no-op, not a new dispatch.
-      const assigning = Boolean(data.driverId) && data.driverId !== owned.driverId;
+      const assigning = Boolean(data.driverId) && data.driverId !== before.driverId;
       await this.assertReferences(companyId, data, assigning, tx);
+
+      // Only a change to the waybill, the status or the driver affects custody.
+      // A position update (GPS) does not, so it skips the lock.
+      const touchesCustody = data.waybillId !== undefined || data.status !== undefined || data.driverId !== undefined;
+      if (!touchesCustody) return tx.shipment.update({ where: { id }, data });
+
+      // Lock every waybill this write touches, then read the shipment again
+      // under the lock. Otherwise a concurrent move could change waybillId
+      // between the read above and the lock.
+      const targetWaybillId = data.waybillId ?? before.waybillId;
+      assertWaybillLocked(await lockWaybillsForUpdate(tx, [before.waybillId, targetWaybillId], companyId));
+      const owned = await tx.shipment.findFirst({ where: { id, companyId }, select });
+      if (!owned) throw new NotFoundException('Shipment not found');
+
+      const resultingStatus = data.status ?? owned.status;
+      const movesOrRevives =
+        targetWaybillId !== owned.waybillId ||
+        (!isLiveShipment(owned.status) && isLiveShipment(resultingStatus));
+      if (isLiveShipment(resultingStatus) && movesOrRevives) {
+        await assertNoOtherLiveShipment(tx, targetWaybillId, companyId, id);
+      }
       return tx.shipment.update({ where: { id }, data });
     });
 

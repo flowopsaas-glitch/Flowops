@@ -1,5 +1,6 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { ShipmentsService } from './shipments.service';
+import { fakeWaybillLock, matchesWhere } from '../testing/where-matcher';
 
 /**
  * SHIPMENTS — the movement record tying a waybill to a driver.
@@ -16,8 +17,8 @@ import { ShipmentsService } from './shipments.service';
 const COMPANY = 'co-1';
 const VICTIM = 'co-2';
 
-const matches = (row: any, where: any) =>
-  Object.entries(where ?? {}).every(([k, v]) => (v === undefined ? true : row[k] === v));
+// Shared matcher: supports `in` / `not` and throws on anything it does not know.
+const matches = (row: any, where: any) => matchesWhere(row, where);
 
 function makeHarness() {
   const shipments: any[] = [];
@@ -87,7 +88,10 @@ function makeHarness() {
     },
   });
 
-  const txClient: any = wrapClient(txOps);
+  const txClient: any = {
+    ...wrapClient(txOps),
+    $queryRaw: fakeWaybillLock(() => waybills, txOps),
+  };
   const bareClient = wrapClient(bareOps);
   const prisma: any = {
     ...bareClient,
@@ -150,6 +154,18 @@ const seedWaybill = (h: any, id: string, companyId: string, over: any = {}) => {
   return row;
 };
 
+/**
+ * Seeds a shipment the way the database holds one: it always has a waybillId,
+ * and that waybill belongs to the same tenant. A row without a waybill cannot
+ * exist, so a fixture without one tests nothing real.
+ */
+const seedShipment = (h: any, row: { id: string; companyId: string; status: string; driverId: string | null }) => {
+  if (!h.prisma.__waybills.some((w: any) => w.id === 'wb-1' && w.companyId === row.companyId)) {
+    seedWaybill(h, 'wb-1', row.companyId);
+  }
+  h.prisma.__shipments.push({ waybillId: 'wb-1', ...row });
+};
+
 const seedDriver = (h: any, id: string, companyId: string, over: any = {}) => {
   const row = {
     id, companyId, currentKm: 1000, nextServiceKm: 20000,
@@ -190,7 +206,7 @@ describe('ShipmentsService — tenant scoping on the references', () => {
 
   it('cannot update another tenant’s shipment', async () => {
     const h = makeHarness();
-    h.prisma.__shipments.push({ id: 'sh-1', companyId: VICTIM, status: 'PENDING', driverId: null });
+    seedShipment(h, { id: 'sh-1', companyId: VICTIM, status: 'PENDING', driverId: null });
 
     await expect(h.svc.update('sh-1', COMPANY, { status: 'DELIVERED' })).rejects.toThrow(NotFoundException);
     expect(h.prisma.__shipments[0].status).toEqual('PENDING');
@@ -207,7 +223,7 @@ describe('ShipmentsService — what an update is allowed to write', () => {
   it('writes allowlisted fields', async () => {
     const h = makeHarness();
     seedWaybill(h, 'wb-1', COMPANY);
-    h.prisma.__shipments.push({ id: 'sh-1', companyId: COMPANY, status: 'PENDING', driverId: null });
+    seedShipment(h, { id: 'sh-1', companyId: COMPANY, status: 'PENDING', driverId: null });
 
     const out = await h.svc.update('sh-1', COMPANY, { status: 'IN_TRANSIT', driverId: null });
 
@@ -216,7 +232,7 @@ describe('ShipmentsService — what an update is allowed to write', () => {
 
   it('drops fields outside the allowlist', async () => {
     const h = makeHarness();
-    h.prisma.__shipments.push({ id: 'sh-1', companyId: COMPANY, status: 'PENDING', driverId: null });
+    seedShipment(h, { id: 'sh-1', companyId: COMPANY, status: 'PENDING', driverId: null });
 
     await h.svc.update('sh-1', COMPANY, {
       status: 'IN_TRANSIT', companyId: VICTIM, id: 'sh-999', createdAt: new Date(0),
@@ -230,7 +246,7 @@ describe('ShipmentsService — what an update is allowed to write', () => {
   it('applies the compliance check when the driver actually changes', async () => {
     const h = makeHarness();
     seedDriver(h, 'dr-2', COMPANY);
-    h.prisma.__shipments.push({ id: 'sh-1', companyId: COMPANY, status: 'PENDING', driverId: 'dr-1' });
+    seedShipment(h, { id: 'sh-1', companyId: COMPANY, status: 'PENDING', driverId: 'dr-1' });
 
     await h.svc.update('sh-1', COMPANY, { driverId: 'dr-2' });
 
@@ -252,7 +268,7 @@ describe('ShipmentsService — what an update is allowed to write', () => {
   it('does not treat re-setting the same driver as a new dispatch', async () => {
     const h = makeHarness();
     seedDriver(h, 'dr-1', COMPANY);
-    h.prisma.__shipments.push({ id: 'sh-1', companyId: COMPANY, status: 'PENDING', driverId: 'dr-1' });
+    seedShipment(h, { id: 'sh-1', companyId: COMPANY, status: 'PENDING', driverId: 'dr-1' });
 
     await h.svc.update('sh-1', COMPANY, { driverId: 'dr-1' });
 
@@ -307,9 +323,8 @@ describe('ShipmentsService — recalculateRisk', () => {
  */
 describe('ShipmentsService — tenant context on every operation', () => {
   const seed = (h: any, id = 'sh-1', companyId = COMPANY) => {
-    const row = { id, companyId, status: 'PENDING', waybillId: null, driverId: null };
-    h.prisma.__shipments.push(row);
-    return row;
+    seedShipment(h, { id, companyId, status: 'PENDING', driverId: null });
+    return h.prisma.__shipments[h.prisma.__shipments.length - 1];
   };
 
   it('lists inside a tenant context', async () => {
@@ -436,7 +451,10 @@ describe('ShipmentsService — tenant context on every operation', () => {
     await svc.findLive(COMPANY);
     await svc.health(COMPANY);
     await svc.findOne('sh-1', COMPANY);
-    await svc.create(COMPANY, { waybillId: 'wb-1' });
+    // A second LIVE shipment on wb-1 is refused now (one live per waybill), so
+    // this create targets a waybill that has none.
+    seedWaybill(h, 'wb-2', COMPANY);
+    await svc.create(COMPANY, { waybillId: 'wb-2' });
     await svc.update('sh-1', COMPANY, { status: 'IN_TRANSIT' });
     await svc.getRisk('wb-1', COMPANY);
 

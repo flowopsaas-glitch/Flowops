@@ -17,6 +17,12 @@ import { AuditService } from '../audit/audit.service';
 import { OutboxService } from '../webhooks/outbox.service';
 import { legalPredecessorStatuses } from '../waybills/waybill-status.machine';
 import {
+  findLiveShipment,
+  lockWaybillForUpdate,
+  pickCurrentShipment,
+  findShipmentRows,
+} from '../shipments/shipment-custody';
+import {
   DRIVE_MODE_CONFIG, DRIVER_MODES, canEndDuty, checkStartDuty, dutyMinutes, jobKindsForMode, JobKind,
 } from './driver-mode.rules';
 import { CollectionStatus, PrismaClient, TripCostType, type DriverMode } from '@prisma/client';
@@ -28,11 +34,6 @@ const CONFIRMABLE_COLLECTION_STATUSES: CollectionStatus[] = [
   CollectionStatus.ASSIGNED,
   CollectionStatus.IN_PROGRESS,
 ];
-
-/** Epoch ms for a Date (or a value Prisma returned as one); 0 when absent. */
-function toTime(value: unknown): number {
-  return value instanceof Date ? value.getTime() : 0;
-}
 
 @Injectable()
 export class DriverPortalService {
@@ -332,7 +333,10 @@ export class DriverPortalService {
 
         // Last-mile hand-over, if a compliant driver is available.
         if (eligibleDriverId) {
-          const existing = await tx.shipment.findFirst({ where: { waybillId, companyId } });
+          // The LIVE shipment only. The moved1 UPDATE above holds this waybill's
+          // row lock. A delivered or failed shipment is history: it is never
+          // revived, and a new live one is created instead.
+          const existing = await findLiveShipment(tx, waybillId, companyId);
           if (existing) {
             if (existing.driverId === eligibleDriverId && existing.status === 'PENDING') {
               // already staged for this driver — idempotent, nothing to do.
@@ -681,55 +685,50 @@ export class DriverPortalService {
       throw new BadRequestException('odometerKm must be a non-negative integer');
     }
 
-    let waybillId: string | null = null;
-    if (body?.waybillId) {
-      // Ownership, not just tenancy: a driver may attach a cost only to a
-      // waybill they currently hold. Every driver in a company shares the
-      // tenant, so a tenant-only check let one driver book fuel or tolls
-      // against another driver's trip and move its margin.
-      //
-      // "Currently hold" means either:
-      //   - the LATEST shipment on the waybill is theirs. A waybill can carry
-      //     several shipments over time; an earlier one does not make a driver
-      //     the current holder (same rule as EpodService.capture); or
-      //   - they drive a manifest that carries the waybill (linehaul leg).
-      //
-      // Not-found (not forbidden) for anything else, so the answer does not
-      // reveal whether the waybill exists. Trips reassigned away are refused;
-      // the office path reconciles those costs.
-      const waybill = await this.prisma.withTenant(companyId, (tx) =>
-        tx.waybill.findFirst({
-          where: { id: String(body.waybillId), companyId },
-          select: {
-            id: true,
-            shipments: {
-              select: { driverId: true, createdAt: true },
-              orderBy: { createdAt: 'desc' },
-              take: 1,
-            },
-            manifestWaybills: {
-              where: { manifest: { driverId, companyId } },
-              select: { manifest: { select: { driverId: true, companyId: true } } },
-              take: 1,
-            },
-          },
-        }),
-      );
-      const latestShipment = [...(waybill?.shipments ?? [])].sort(
-        (a: any, b: any) => toTime(b.createdAt) - toTime(a.createdAt),
-      )[0];
-      const holdsLatestShipment = latestShipment?.driverId === driverId;
-      const drivesCarryingManifest = (waybill?.manifestWaybills ?? []).some(
-        (mw: any) => mw.manifest?.driverId === driverId && mw.manifest?.companyId === companyId,
-      );
-      if (!waybill || (!holdsLatestShipment && !drivesCarryingManifest)) {
-        throw new NotFoundException('Waybill not found or not assigned to you');
+    // The ownership check and the ledger write run in ONE tenant transaction,
+    // under the waybill row lock. Read and write are one decision: a
+    // reassignment that commits first is seen by this check, and one that
+    // commits later waits for this write. Two transactions here would leave a
+    // window in which the holder changes between the check and the insert.
+    //
+    // "Currently hold" is defined once, in shipment-custody.ts: the CURRENT
+    // shipment (newest live one, else newest of any status) is this driver's,
+    // or this driver drives a manifest that carries the waybill (linehaul leg).
+    // Not-found (not forbidden) for anything else, so the answer does not reveal
+    // whether the waybill exists. Trips reassigned away are refused; the office
+    // path reconciles those costs.
+    const entry = await this.prisma.withTenant(companyId, async (tx) => {
+      let waybillId: string | null = null;
+      if (body?.waybillId) {
+        const candidateId = String(body.waybillId);
+        const locked = await lockWaybillForUpdate(tx, candidateId, companyId);
+        const waybill = locked
+          ? await tx.waybill.findFirst({
+              where: { id: candidateId, companyId },
+              select: {
+                id: true,
+                manifestWaybills: {
+                  where: { manifest: { driverId, companyId } },
+                  select: { manifest: { select: { driverId: true, companyId: true } } },
+                  take: 1,
+                },
+              },
+            })
+          : null;
+        const holder = waybill
+          ? pickCurrentShipment(await findShipmentRows(tx, waybill.id, companyId))
+          : null;
+        const holdsCurrentShipment = holder?.driverId === driverId;
+        const drivesCarryingManifest = (waybill?.manifestWaybills ?? []).some(
+          (mw: any) => mw.manifest?.driverId === driverId && mw.manifest?.companyId === companyId,
+        );
+        if (!waybill || (!holdsCurrentShipment && !drivesCarryingManifest)) {
+          throw new NotFoundException('Waybill not found or not assigned to you');
+        }
+        waybillId = waybill.id;
       }
-      waybillId = waybill.id;
-    }
 
-    const entry = await this.prisma.withTenant(companyId, (tx) =>
-      tx.tripCostEntry.create({
+      return tx.tripCostEntry.create({
         data: {
           companyId,
           driverId,
@@ -743,8 +742,8 @@ export class DriverPortalService {
           source: 'DRIVER_APP',
           createdBy: driverId,
         },
-      }),
-    );
+      });
+    });
 
     if (odometerKm != null) {
       // One tenant context: the odometer is only advanced if it is ahead of

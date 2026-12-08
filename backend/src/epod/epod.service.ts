@@ -16,6 +16,7 @@ import {
   illegalTransitionMessage,
   isLegalTransition,
 } from '../waybills/waybill-status.machine';
+import { findShipmentRows, pickCurrentShipment } from '../shipments/shipment-custody';
 
 /**
  * Is this a URL a customer can safely be shown?
@@ -121,10 +122,11 @@ export class EpodService {
       tx.waybill.findFirst({
         where: { id: dto.waybillId, companyId },
         include: {
+          // All shipments, newest first: the CURRENT one is chosen below (newest
+          // live, else newest overall), the same rule every other writer uses.
           shipments: {
-            select: { id: true, driverId: true, status: true },
-            orderBy: { createdAt: 'desc' },
-            take: 1,
+            select: { id: true, driverId: true, status: true, createdAt: true },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           },
         },
       }));
@@ -146,7 +148,7 @@ export class EpodService {
     }
 
     // ── Chain of custody: who is allowed to capture this POD ────────────────
-    const assignedDriverId = (waybill as any).shipments?.[0]?.driverId ?? null;
+    const assignedDriverId = pickCurrentShipment((waybill as any).shipments ?? [])?.driverId ?? null;
     const isOps = actor.role ? OPS_CAPTURE_ROLES.has(String(actor.role).toUpperCase()) : false;
 
     let callerDriverId: string | null = null;
@@ -240,6 +242,17 @@ export class EpodService {
         throw new ConflictException('This waybill was already marked delivered by another capture');
       }
 
+      // Re-check custody under the row lock the claim above just took. The
+      // holder read earlier, outside this transaction, may be stale: a
+      // reassignment in between would record this POD against a driver who
+      // no longer holds the parcel. assignDriver takes the same lock first.
+      const holderNow = pickCurrentShipment(await findShipmentRows(tx, dto.waybillId, companyId))?.driverId ?? null;
+      if (holderNow !== assignedDriverId) {
+        throw new ConflictException(
+          'The delivery was reassigned while this proof of delivery was being captured. Reload and capture again.',
+        );
+      }
+
       // 1. POD evidence.
       const epod = await tx.electronicPod.create({
         data: {
@@ -279,11 +292,16 @@ export class EpodService {
         },
       });
 
-      // 3. The linked shipment(s) — the dispatch board reads these.
-      await tx.shipment.updateMany({
-        where: { waybillId: dto.waybillId, companyId },
-        data: { status: 'DELIVERED', deliveredAt },
-      });
+      // 3. The CURRENT shipment is the one delivered; the dispatch board reads
+      //    it. Older shipments are history and are not rewritten. The waybill
+      //    UPDATE in step 2 holds this waybill's row lock here.
+      const current = pickCurrentShipment(await findShipmentRows(tx, dto.waybillId, companyId));
+      if (current) {
+        await tx.shipment.updateMany({
+          where: { id: current.id, companyId },
+          data: { status: 'DELIVERED', deliveredAt },
+        });
+      }
 
       // 4. Tracking event — the customer-visible timeline.
       await tx.trackingEvent.create({

@@ -2,6 +2,7 @@ import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
 import type { DriverComplianceSnapshot } from '../common/compliance/driver-compliance.policy';
+import { findLiveShipment } from '../shipments/shipment-custody';
 
 /**
  * AUTO-DISPATCH ENGINE — assignment that is safe to run concurrently.
@@ -313,16 +314,15 @@ export class AutoDispatchService {
           );
         }
 
-        // One active shipment per waybill. A PENDING shipment (e.g. the
-        // collecting driver's custody record) may be handed over to the
-        // assigned driver inside this transaction; an IN_TRANSIT shipment for a
-        // different driver is a genuine conflict and must be resolved
-        // deliberately, not overwritten by a background job.
-        const existing = await tx.shipment.findFirst({
-          where: { waybillId, companyId },
-          orderBy: { createdAt: 'desc' },
-          select: { id: true, driverId: true, status: true },
-        });
+        // One LIVE shipment per waybill (see shipment-custody.ts). The claim
+        // above is an UPDATE on this waybill row, which holds its row lock
+        // until commit, so the read below cannot race another writer.
+        // A PENDING shipment (e.g. the collecting driver's custody record) may
+        // be handed over to the assigned driver here; an IN_TRANSIT shipment
+        // for a different driver is a genuine conflict and must be resolved
+        // deliberately, not overwritten by a background job. A delivered or
+        // failed shipment is history and is never revived.
+        const existing = await findLiveShipment(tx, waybillId, companyId);
 
         if (
           existing &&
