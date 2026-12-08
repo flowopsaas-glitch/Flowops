@@ -529,9 +529,19 @@ describe('Logistics full-stack HTTP E2E (AppModule + PostgreSQL 16 + RLS split)'
     });
     expect(assignedUserRead.status).toBe(200);
 
-    const assignedUserDeliver = await apiReq(baseUrl, 'POST', `/api/v1/waybills/${wb2.id}/deliver`, {
+    // A driver's delivery must say when the proof was captured. Without it the server
+    // refuses, and nothing is written, so the parcel is still out for delivery.
+    const deliverWithoutCapture = await apiReq(baseUrl, 'POST', `/api/v1/waybills/${wb2.id}/deliver`, {
       token: driverUserA1Token,
       body: { recipient: 'Kagiso Receiver', scannedCodes: [wb2.trackingNumber] },
+    });
+    expect(deliverWithoutCapture.status).toBe(400);
+    const stillOut = await apiReq(baseUrl, 'GET', `/api/v1/waybills/${wb2.id}`, { token: dispatchAToken });
+    expect(stillOut.data.status).not.toBe('DELIVERED');
+
+    const assignedUserDeliver = await apiReq(baseUrl, 'POST', `/api/v1/waybills/${wb2.id}/deliver`, {
+      token: driverUserA1Token,
+      body: { recipient: 'Kagiso Receiver', scannedCodes: [wb2.trackingNumber], capturedAt: new Date().toISOString() },
     });
     expect([200, 201]).toContain(assignedUserDeliver.status);
     expect(assignedUserDeliver.data.status).toBe('DELIVERED');
