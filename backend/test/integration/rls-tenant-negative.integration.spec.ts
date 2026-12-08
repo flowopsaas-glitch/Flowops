@@ -18,19 +18,25 @@
  *
  * Prerequisites: a disposable PostgreSQL, the same as the other integration
  * specs (`INTEGRATION_DATABASE_URL` or `DATABASE_URL`, name ending in _test,
- * _ci, _ephemeral or _shadow). The suite creates its own rows, prefixed with a
- * per-run id, and removes them afterwards.
+ * _ci, _ephemeral or _shadow). The suite also runs scripts/rls-roles.sql, which
+ * creates or alters the cluster-wide flowops_app and flowops_platform roles,
+ * sets their attributes and the default privileges in schema public, and sets
+ * the flowops_app password. Because roles are cluster-wide, the suite refuses
+ * to run if the cluster holds any user database that is not disposable. The
+ * suite creates its own rows, prefixed with a per-run id, and removes them
+ * afterwards.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { Client } from 'pg';
-import { resolveIntegrationDatabaseUrl } from './support/env';
+import { assertDisposableCluster, resolveIntegrationDatabaseUrl } from './support/env';
 
 jest.setTimeout(180_000);
 
-// This suite sets the flowops_app password on the database it runs against. It must
-// only ever run against a disposable database (see resolveIntegrationDatabaseUrl).
+// This suite sets the flowops_app password. Roles belong to the cluster, so the change
+// reaches every database there. The suite therefore runs only on a cluster whose user
+// databases are all disposable (see assertDisposableCluster).
 const APP_PASSWORD = 'flowops_app_rls_negative_pw';
 const RUN = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const PREFIX = `rlsneg-${RUN}`;
@@ -202,6 +208,9 @@ describe('tenant isolation at the PostgreSQL role layer (flowops_app)', () => {
     admin = new Client({ connectionString: base });
     await admin.connect();
 
+    // Before any role change: refuse on a cluster that holds a non-disposable database.
+    await assertDisposableCluster(admin);
+
     // Roles and passwords, provisioned the way the runtime does.
     await admin.query(loadRlsRolesSql());
     await admin.query(`ALTER ROLE flowops_app PASSWORD '${APP_PASSWORD}'`);
@@ -367,6 +376,8 @@ describe('tenant isolation at the PostgreSQL role layer (flowops_app)', () => {
     it('insert: a row claiming tenant B is refused by WITH CHECK and nothing is written', async () => {
       const before = await tableChecksum(admin, table);
       const row = await copyOf(table, fixture(table, victimId(table), TENANT_B), `${PREFIX}-${table}-x`, TENANT_B);
+      // Registered before the attempt: if the policy regresses and the insert succeeds, afterAll still removes it.
+      created.push({ table, id: String(row.id) });
       await expect(
         asTenant(app, TENANT_A, async (c) => {
           const cols = Object.keys(row);
@@ -453,6 +464,7 @@ describe('tenant isolation at the PostgreSQL role layer (flowops_app)', () => {
 
     it('warehouse_zones: tenant A cannot create a zone in tenant B warehouse', async () => {
       const before = await tableChecksum(admin, 'warehouse_zones');
+      created.push({ table: 'warehouse_zones', id: `${PREFIX}-zone-x` });
       await expect(
         asTenant(app, TENANT_A, async (c) => {
           await c.query(
@@ -466,6 +478,7 @@ describe('tenant isolation at the PostgreSQL role layer (flowops_app)', () => {
 
     it('bin_locations: tenant A cannot create a bin in tenant B zone', async () => {
       const before = await tableChecksum(admin, 'bin_locations');
+      created.push({ table: 'bin_locations', id: `${PREFIX}-bin-x` });
       await expect(
         asTenant(app, TENANT_A, async (c) => {
           await c.query('INSERT INTO bin_locations (id, "zoneId", code) VALUES ($1, $2, $3)', [
@@ -478,6 +491,7 @@ describe('tenant isolation at the PostgreSQL role layer (flowops_app)', () => {
 
     it('pick_order_lines: tenant A cannot create a line on tenant B pick order', async () => {
       const before = await tableChecksum(admin, 'pick_order_lines');
+      created.push({ table: 'pick_order_lines', id: `${PREFIX}-pol-x` });
       await expect(
         asTenant(app, TENANT_A, async (c) => {
           await c.query(
