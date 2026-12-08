@@ -134,4 +134,42 @@ describe('offlinePod queue', () => {
     expect(rejected[0].status).toBe(422);
     expect(rejected[0].error).toBe('Already delivered');
   });
+
+  it('sends the time the proof was captured, not the time it is replayed', async () => {
+    post.mockResolvedValueOnce({ data: { ok: true } });
+    queuePod({
+      waybillId: 'wb-cap',
+      waybillNumber: 'FO-CAP',
+      recipient: 'Carol',
+      signatureDataUrl: PNG_DATA_URL,
+      capturedAt: '2026-11-08T08:00:00.000Z',
+    });
+
+    await syncPodQueue();
+
+    const fd = post.mock.calls[0][1] as FormData;
+    expect(fd.get('capturedAt')).toBe('2026-11-08T08:00:00.000Z');
+  });
+
+  it('falls back to the queue time for an entry queued before capturedAt existed', async () => {
+    post.mockResolvedValueOnce({ data: { ok: true } });
+    localStorage.setItem(
+      'flowops_pod_queue',
+      JSON.stringify([
+        {
+          id: 'pod_old',
+          waybillId: 'wb-old',
+          waybillNumber: 'FO-OLD',
+          recipient: 'Dan',
+          signatureDataUrl: PNG_DATA_URL,
+          queuedAt: '2026-11-07T17:30:00.000Z',
+        },
+      ]),
+    );
+
+    await syncPodQueue();
+
+    const fd = post.mock.calls[0][1] as FormData;
+    expect(fd.get('capturedAt')).toBe('2026-11-07T17:30:00.000Z');
+  });
 });

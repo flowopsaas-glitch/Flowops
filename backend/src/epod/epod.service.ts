@@ -16,7 +16,12 @@ import {
   illegalTransitionMessage,
   isLegalTransition,
 } from '../waybills/waybill-status.machine';
-import { findShipmentRows, pickCurrentShipment } from '../shipments/shipment-custody';
+import {
+  findShipmentRows,
+  LIVE_SHIPMENT_STATUSES,
+  pickCurrentShipment,
+  pickLiveShipment,
+} from '../shipments/shipment-custody';
 
 /**
  * Is this a URL a customer can safely be shown?
@@ -151,9 +156,18 @@ export class EpodService {
     // The shipment is compared by identity as well as by driver. A reattempt can
     // hand the parcel back to the SAME driver on a new shipment. A driver-only
     // check would then pass, and this proof would be written to the new trip.
-    const assignedShipment = pickCurrentShipment((waybill as any).shipments ?? []);
-    const assignedShipmentId = assignedShipment?.id ?? null;
-    const assignedDriverId = assignedShipment?.driverId ?? null;
+    // Custody is the LIVE holder only. A history-only shipment (delivered or failed)
+    // holds nothing: after a failed attempt the parcel has no holder until it is
+    // reattempted, so a capture against that trip is refused for drivers, and a
+    // capture by operations must not rewrite it.
+    const shipmentRows = ((waybill as any).shipments ?? []) as Array<{
+      id: string; driverId: string | null; status: string; createdAt: Date | string | null;
+    }>;
+    const liveHolder = pickLiveShipment(shipmentRows as any);
+    const liveHolderId = liveHolder?.id ?? null;
+    const liveHolderDriverId = liveHolder?.driverId ?? null;
+    // Attribution only, for an ops capture with no driver named: the newest trip, even if it is history.
+    const assignedDriverId = liveHolderDriverId ?? pickCurrentShipment(shipmentRows as any)?.driverId ?? null;
     const isOps = actor.role ? OPS_CAPTURE_ROLES.has(String(actor.role).toUpperCase()) : false;
 
     let callerDriverId: string | null = null;
@@ -170,7 +184,7 @@ export class EpodService {
 
     if (!isOps) {
       // Non-ops caller must be the assigned driver of this waybill.
-      if (!callerDriverId || !assignedDriverId || callerDriverId !== assignedDriverId) {
+      if (!callerDriverId || !liveHolderDriverId || callerDriverId !== liveHolderDriverId) {
         throw new ForbiddenException(
           'Only the driver assigned to this delivery (or an operations manager) may capture its proof of delivery.',
         );
@@ -251,8 +265,8 @@ export class EpodService {
       // holder read earlier, outside this transaction, may be stale: a
       // reassignment in between would record this POD against a driver who
       // no longer holds the parcel. assignDriver takes the same lock first.
-      const holderNowRow = pickCurrentShipment(await findShipmentRows(tx, dto.waybillId, companyId));
-      if ((holderNowRow?.id ?? null) !== assignedShipmentId || (holderNowRow?.driverId ?? null) !== assignedDriverId) {
+      const holderNowRow = pickLiveShipment(await findShipmentRows(tx, dto.waybillId, companyId));
+      if ((holderNowRow?.id ?? null) !== liveHolderId || (holderNowRow?.driverId ?? null) !== liveHolderDriverId) {
         throw new ConflictException(
           'The delivery was reassigned while this proof of delivery was being captured. Reload and capture again.',
         );
@@ -297,13 +311,13 @@ export class EpodService {
         },
       });
 
-      // 3. The CURRENT shipment is the one delivered; the dispatch board reads
-      //    it. Older shipments are history and are not rewritten. The waybill
-      //    UPDATE in step 2 holds this waybill's row lock here.
-      const current = pickCurrentShipment(await findShipmentRows(tx, dto.waybillId, companyId));
-      if (current) {
+      // 3. The LIVE holder is the one delivered; the dispatch board reads it.
+      //    Every other shipment is history and is never rewritten: a FAILED or
+      //    DELIVERED trip stays as it was. The re-check above has just confirmed
+      //    this is still the holder, under the lock the claim took.
+      if (liveHolderId) {
         await tx.shipment.updateMany({
-          where: { id: current.id, companyId },
+          where: { id: liveHolderId, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
           data: { status: 'DELIVERED', deliveredAt },
         });
       }

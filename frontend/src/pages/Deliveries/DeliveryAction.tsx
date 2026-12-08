@@ -26,6 +26,8 @@ const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumbe
       const fd = new FormData();
       fd.append('recipient', recipient.trim());
       fd.append('signatureBase64', signatureBase64);
+      // The proof is taken now, at the signature. A driver's delivery must say so.
+      fd.append('capturedAt', new Date().toISOString());
       await api.post(`/waybills/${waybillId}/deliver`, fd);
 
       showToast(`Success! Waybill ${waybillNumber} marked as Delivered.`, "success");

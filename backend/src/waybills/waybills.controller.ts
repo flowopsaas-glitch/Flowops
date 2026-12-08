@@ -255,7 +255,8 @@ export class WaybillsController {
   )
   @Post('waybills/:id/deliver')
   @UseInterceptors(uploadConcurrency, FileInterceptor('photo', {
-    limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 3, fieldSize: 1_400_000, parts: 4 },
+    // fields: signatureBase64, recipient, scannedCodes and capturedAt. parts counts both fields and the file.
+    limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 4, fieldSize: 1_400_000, parts: 5 },
   }))
   @ApiConsumes('multipart/form-data')
   deliver(

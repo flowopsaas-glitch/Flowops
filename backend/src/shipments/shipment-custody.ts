@@ -154,6 +154,40 @@ export async function assertNoOtherLiveShipment(
   }
 }
 
+/**
+ * The LIVE shipment that a waybill is taken off when its delivery fails, or null
+ * when there is none. Refuses (409) when there are two LIVE shipments, because
+ * then there is no single holder to close. Caller holds the waybill lock.
+ */
+export async function liveHolderToClose(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<ShipmentCustodyRow | null> {
+  const holder = await findLiveShipment(tx, waybillId, companyId);
+  if (!holder) return null;
+  await assertNoOtherLiveShipment(tx, waybillId, companyId, holder.id);
+  return holder;
+}
+
+/**
+ * Closes a shipment as FAILED history, compare-and-set on the status it was read
+ * with. Caller holds the waybill lock. Throws 409 if the row changed since it was read.
+ */
+export async function closeShipmentAsFailed(
+  tx: Prisma.TransactionClient,
+  holder: ShipmentCustodyRow,
+  companyId: string,
+): Promise<void> {
+  const closed = await tx.shipment.updateMany({
+    where: { id: holder.id, companyId, status: holder.status },
+    data: { status: 'FAILED' },
+  });
+  if (closed.count === 0) {
+    throw new ConflictException('The delivery changed while this failed attempt was recorded. Refresh and try again.');
+  }
+}
+
 export function assertWaybillLocked(found: boolean): void {
   if (!found) throw new NotFoundException('Waybill not found');
 }
@@ -196,9 +230,11 @@ export const REATTEMPT_REASON_MIN_LENGTH = 10;
  * It is created IN_TRANSIT with the driver who confirmed it, so the waybill can
  * move to OUT_FOR_DELIVERY in the same transaction and still have a holder.
  *
- * Caller contract: the waybill lock is held, the driver belongs to this tenant,
- * and the driver has passed the dispatch compliance gate. This function enforces
- * only the custody rules: one LIVE shipment per waybill, and a reason.
+ * Caller contract: the waybill lock is held, the waybill is FAILED_DELIVERY (read
+ * under that lock), the driver belongs to this tenant, and the driver has passed
+ * the dispatch compliance gate. This function enforces the custody rules: a stale
+ * LIVE shipment is closed as history, two LIVE shipments are refused, and a reason
+ * is required.
  */
 export async function createReattemptShipment(
   tx: Prisma.TransactionClient,
@@ -211,9 +247,15 @@ export async function createReattemptShipment(
     );
   }
 
-  // Refuses a second LIVE shipment. A reattempt must not silently stack a new
-  // trip on a parcel that already has a holder. Ops reassign that one instead.
-  await assertNoOtherLiveShipment(tx, input.waybillId, input.companyId);
+  // The waybill is FAILED_DELIVERY, checked under this lock by the caller, so no
+  // driver is out on it. A LIVE shipment here is a stale trip: the failed attempt
+  // it belonged to was recorded before failed attempts closed their shipment, so
+  // it still reads IN_TRANSIT. Close it as FAILED history, so that the reattempt
+  // is not refused by a parcel that is not out. Two LIVE shipments are refused.
+  const stale = await liveHolderToClose(tx, input.waybillId, input.companyId);
+  if (stale) {
+    await closeShipmentAsFailed(tx, stale, input.companyId);
+  }
 
   // The failed attempt being retried is the CURRENT shipment, which with no live
   // shipment is the newest of any status. Null if the waybill never had one.

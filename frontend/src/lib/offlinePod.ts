@@ -21,6 +21,8 @@ export type QueuedPod = {
   photoDataUrl?: string;
   /** Barcodes scanned at handover — the audit trail of exactly what was delivered. */
   scannedCodes?: string[];
+  /** When the proof was captured on the device (ISO). Older entries omit it; queuedAt is used then. */
+  capturedAt?: string;
   queuedAt: string;
 };
 
@@ -171,6 +173,9 @@ export async function syncPodQueue(): Promise<number> {
       }
       if (item.recipient) formData.append("recipient", item.recipient);
       if (item.scannedCodes?.length) formData.append("scannedCodes", JSON.stringify(item.scannedCodes));
+      // The time the proof was taken, not the time it is sent. The server refuses a
+      // proof taken before the current trip began.
+      formData.append("capturedAt", item.capturedAt ?? item.queuedAt);
       // Endpoint is /waybills/:id/deliver — NOT /complete (that route does not exist)
       await api.post(`/waybills/${item.waybillId}/deliver`, formData);
       synced++;

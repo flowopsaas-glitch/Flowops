@@ -192,6 +192,17 @@ export class RecordDeliveryDto {
   @MaxLength(200)
   recipient: string;
 
+  /**
+   * When the proof was captured on the device (ISO 8601). An offline capture is
+   * queued and sent later, so this is the proof's time, not the upload's. A proof
+   * captured before the live trip began belongs to an earlier attempt, and the
+   * service refuses it. Required for drivers.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  capturedAt?: string;
+
   @IsOptional()
   @IsString()
   signatureBase64?: string;

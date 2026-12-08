@@ -545,4 +545,27 @@ describe('LogisticsOpsService — failed attempt closes the shipment that was ou
     expect(rows.map((r) => r.status)).toEqual(['IN_TRANSIT', 'PENDING']);
     expect(harness.tx.shipment.updateMany).not.toHaveBeenCalled();
   });
+
+  it('REGRESSION: a reattempt that lands between the read and the lock refuses the failed attempt, and closes nothing', async () => {
+    // recordFailedAttempt read the waybill as OUT_FOR_DELIVERY, then a reattempt
+    // moved it on and opened a new trip, all before the lock was taken. Acting on
+    // that first read would close the new trip. The state is re-read under the lock.
+    const harness = makeHarness({ status: 'OUT_FOR_DELIVERY' });
+    const rows = shipmentStore(harness, [
+      { id: 'shp-out', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', reattemptOfId: null, createdAt: new Date(1000) },
+    ]);
+    const realLock = harness.tx.$queryRaw;
+    harness.tx.$queryRaw = jest.fn(async (strings: any, ...values: any[]) => {
+      harness.db.waybill.status = 'FAILED_DELIVERY';
+      rows.push({ id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT', reattemptOfId: 'shp-out', createdAt: new Date(3000) } as ShipRow);
+      return realLock(strings, ...values);
+    });
+
+    await expect(
+      harness.svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', reasonCode: 'CUSTOMER_NOT_HOME' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    expect(rows.find((s) => s.id === 'shp-out')!.status).toBe('IN_TRANSIT');
+    expect(rows.find((s) => s.id === 'shp-2')!.status).toBe('IN_TRANSIT');
+  });
 });

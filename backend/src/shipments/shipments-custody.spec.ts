@@ -44,6 +44,12 @@ function harness() {
         sink.push('shipment.findMany');
         return applyOrderBy(shipments.filter((s) => matchesWhere(s, where)), orderBy).map((s) => ({ ...s }));
       }),
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        sink.push('shipment.updateMany');
+        const hits = shipments.filter((s) => matchesWhere(s, where));
+        hits.forEach((s) => Object.assign(s, data));
+        return { count: hits.length };
+      }),
       create: jest.fn(async ({ data }: any) => {
         sink.push('shipment.create');
         const row = { id: `sh-${++seq}`, status: 'PENDING', createdAt: new Date(), ...data };
@@ -162,6 +168,22 @@ describe('PATCH /shipments/:id — custody changes are checked against the targe
     expect(out.currentLat).toBe(-26.2);
     expect(h.sink).not.toContain('waybill.lock');
   });
+
+  it('REGRESSION: a move that lands between the read and the lock refuses the PATCH and writes nothing', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1'));
+    const before = { ...h.shipments[0] };
+    const realLock = h.tx.$queryRaw;
+    h.tx.$queryRaw = jest.fn(async (strings: any, ...values: any[]) => {
+      // Another PATCH moves the shipment after this one read it and before this one locks.
+      h.shipments[0].waybillId = 'wb-2';
+      return realLock(strings, ...values);
+    });
+
+    await expect(h.svc.update('sh-1', CO, { status: 'DELIVERED' })).rejects.toBeInstanceOf(ConflictException);
+
+    expect(h.shipments[0]).toMatchObject({ waybillId: 'wb-2', status: before.status });
+  });
 });
 
 describe('assertReattemptCustody — a failed parcel goes back out only with a holder', () => {
@@ -223,13 +245,30 @@ describe('createReattemptShipment — the reattempt is a NEW shipment linked to 
     expect(h.sink).not.toContain('shipment.create');
   });
 
-  it('refuses while a LIVE shipment holds the waybill, and creates nothing', async () => {
+  it('closes a stale LIVE shipment as FAILED history, then creates the reattempt linked to it', async () => {
+    // A failed attempt recorded before failed attempts closed their shipment leaves
+    // it IN_TRANSIT on a FAILED_DELIVERY waybill. No driver is out, so it is stale.
     const h = harness();
-    h.shipments.push(live('sh-live', 'wb-1', { driverId: 'drv-1', status: 'PENDING' }));
+    h.shipments.push(live('sh-stale', 'wb-1', { driverId: 'drv-0', status: 'IN_TRANSIT' }));
+
+    const out = await createReattemptShipment(h.tx as any, { waybillId: 'wb-1', companyId: CO, driverId: 'drv-1', reason: REASON });
+
+    expect(h.shipments.find((s) => s.id === 'sh-stale')!.status).toBe('FAILED');
+    expect(out.reattemptOfId).toBe('sh-stale');
+    expect(h.shipments.find((s) => s.id === out.id)).toMatchObject({ driverId: 'drv-1', status: 'IN_TRANSIT' });
+  });
+
+  it('refuses two LIVE shipments on one waybill, because there is no single holder to close', async () => {
+    const h = harness();
+    h.shipments.push(
+      live('sh-a', 'wb-1', { driverId: 'drv-0', status: 'IN_TRANSIT' }),
+      live('sh-b', 'wb-1', { driverId: 'drv-2', status: 'PENDING' }),
+    );
     const before = h.shipments.length;
     await expect(
       createReattemptShipment(h.tx as any, { waybillId: 'wb-1', companyId: CO, driverId: 'drv-1', reason: REASON }),
     ).rejects.toBeInstanceOf(ConflictException);
     expect(h.shipments.length).toBe(before);
+    expect(h.shipments.filter((s) => s.status === 'FAILED')).toHaveLength(0);
   });
 });

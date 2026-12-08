@@ -10,14 +10,12 @@ import { withCompanyId } from '../common/security/tenant.util';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
 import {
   REATTEMPT_REASON_MIN_LENGTH,
-  assertNoOtherLiveShipment,
   assertWaybillLocked,
+  closeShipmentAsFailed,
   createReattemptShipment,
   findLiveShipment,
-  findShipmentRows,
-  isLiveShipment,
+  liveHolderToClose,
   lockWaybillForUpdate,
-  pickCurrentShipment,
 } from '../shipments/shipment-custody';
 
 /** Valid failed-delivery reason codes, mirrored from the Prisma enum for
@@ -187,6 +185,18 @@ export class LogisticsOpsService {
       : `Delivery attempt ${newAttemptCount}/${maxAttempts} failed: ${dto.reason}. Next attempt scheduled.`;
 
     const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      // Lock first, then re-read the state the checks above were made on. Those
+      // reads happened outside this transaction. An office PATCH or a reattempt
+      // can change custody in between without changing attemptCount, and this
+      // write would then close the new trip. Refuse rather than act on stale state.
+      assertWaybillLocked(await lockWaybillForUpdate(tx, waybillId, companyId));
+      const fresh = await tx.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: { status: true, attemptCount: true },
+      });
+      if (!fresh || fresh.status !== wb.status || (fresh.attemptCount ?? 0) !== attemptCount) {
+        throw new ConflictException('This delivery changed while the failed attempt was recorded. Refresh and try again.');
+      }
       // Optimistic concurrency on attemptCount: two drivers tapping "failed"
       // at once must not both increment from the same base. The loser retries
       // against fresh state instead of double-counting an attempt.
@@ -233,17 +243,8 @@ export class LogisticsOpsService {
       // refused as "already has a live shipment". The claim above holds the
       // waybill row lock, so no other writer can change custody between this
       // read and the update. A second LIVE shipment is refused, not closed.
-      const holder = pickCurrentShipment(await findShipmentRows(tx, waybillId, companyId));
-      if (holder && isLiveShipment(holder.status)) {
-        await assertNoOtherLiveShipment(tx, waybillId, companyId, holder.id);
-        const closed = await tx.shipment.updateMany({
-          where: { id: holder.id, companyId, status: holder.status },
-          data: { status: 'FAILED' },
-        });
-        if (closed.count === 0) {
-          throw new ConflictException('The delivery changed while this failed attempt was recorded. Refresh and try again.');
-        }
-      }
+      const holder = await liveHolderToClose(tx, waybillId, companyId);
+      if (holder) await closeShipmentAsFailed(tx, holder, companyId);
 
       return tx.waybill.findFirstOrThrow({ where: { id: waybillId, companyId } });
     });
@@ -334,6 +335,16 @@ export class LogisticsOpsService {
         // the shipment is rolled back with it, so the parcel is never out without a
         // holder.
         assertWaybillLocked(await lockWaybillForUpdate(tx, waybillId, companyId));
+        // The status checked above was read outside this transaction. Under the lock,
+        // the reattempt may only close a stale shipment on a waybill that is still
+        // failed. A waybill that someone else has already put back out keeps its holder.
+        const stillFailed = await tx.waybill.findFirst({
+          where: { id: waybillId, companyId, status: 'FAILED_DELIVERY' },
+          select: { id: true },
+        });
+        if (!stillFailed) {
+          throw new BadRequestException('This delivery was already actioned by someone else — reload the exception.');
+        }
         await this.assertReattemptDriver(tx, reattemptDriverId, companyId);
         reattemptShipment = await createReattemptShipment(tx, {
           waybillId,

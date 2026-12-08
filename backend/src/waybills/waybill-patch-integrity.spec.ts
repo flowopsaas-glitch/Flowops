@@ -54,6 +54,20 @@ const waybillRow = (over: Record<string, any> = {}) => ({
  * outcome — the mass-assignment bug lives in what gets written, not in what
  * gets returned.
  */
+/** Matches a shipment row against a Prisma where clause for the fields the custody code uses. */
+function shipmentMatches(row: Record<string, any>, where: Record<string, any> = {}): boolean {
+  if (where.id !== undefined) {
+    if (typeof where.id === 'string' ? row.id !== where.id : (where.id.not !== undefined && row.id === where.id.not)) return false;
+  }
+  if (where.waybillId !== undefined && row.waybillId !== where.waybillId) return false;
+  if (where.companyId !== undefined && row.companyId !== where.companyId) return false;
+  if (where.status !== undefined) {
+    const ok = typeof where.status === 'string' ? row.status === where.status : (where.status.in ?? []).includes(row.status);
+    if (!ok) return false;
+  }
+  return true;
+}
+
 function makeHarness(row: Record<string, any> = {}, shipment: Record<string, any> | null = null) {
   const db: { waybill: Record<string, any>; shipment: Record<string, any> | null } = { waybill: waybillRow(row), shipment };
   const writes: any[] = [];
@@ -93,12 +107,15 @@ function makeHarness(row: Record<string, any> = {}, shipment: Record<string, any
       }),
     },
     shipment: {
-      updateMany: jest.fn(async () => ({ count: 0 })),
-      // The live shipment the custody check reads. Only LIVE statuses match.
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        if (!db.shipment || !shipmentMatches(db.shipment, where)) return { count: 0 };
+        Object.assign(db.shipment, data);
+        writes.push({ kind: 'shipment.updateMany', where, data, count: 1 });
+        return { count: 1 };
+      }),
+      // The live shipment the custody check reads. Honours id (equal or not), waybillId and status (equal or in).
       findFirst: jest.fn(async ({ where }: any) => {
-        const live = db.shipment && (where?.status?.in ?? []).includes(db.shipment.status);
-        const sameWaybill = db.shipment && db.shipment.waybillId === where?.waybillId;
-        return live && sameWaybill ? { ...db.shipment } : null;
+        return db.shipment && shipmentMatches(db.shipment, where) ? { ...db.shipment } : null;
       }),
     },
     $transaction: jest.fn(async (fn: any) => fn(prisma)),
@@ -292,6 +309,19 @@ describe('WaybillsService — a reattempt needs a driver holding the parcel', ()
     expect(out).toMatchObject({ updated: 0, refused: 1 });
     expect(db.waybill.status).toBe('FAILED_DELIVERY');
     expect(audits.map((a: any) => a.action)).toContain('waybill.custody_refused');
+    // Tenant attribution: the audit query derives the tenant from metadata.companyId.
+    expect(audits.find((a: any) => a.action === 'waybill.custody_refused').metadata.companyId).toBe('co-1');
+  });
+
+  it('batch scan to FAILED_DELIVERY closes the LIVE shipment with the waybill, as PATCH does', async () => {
+    const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY' }, { ...holder, status: 'IN_TRANSIT' });
+
+    const out = await svc.batchScan('co-1', ['FO26000001'], 'FAILED_DELIVERY');
+
+    expect(out).toMatchObject({ updated: 1, refused: 0 });
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+    // The failed trip is history. Left IN_TRANSIT it would block the next reattempt.
+    expect(db.shipment!.status).toBe('FAILED');
   });
 
   it('a refused parcel does not stop the batch: parcels after it are still processed and reported', async () => {

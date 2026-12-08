@@ -6,7 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { EcommerceService } from '../ecommerce/ecommerce.service';
-import { WaybillStatus } from '@prisma/client';
+import { Prisma, WaybillStatus } from '@prisma/client';
 import { guardTransition } from './waybill-status.machine';
 import { v4 as uuid } from 'uuid';
 import { BillingService } from '../billing/billing.service';
@@ -21,8 +21,14 @@ import {
   assertReattemptCustody,
   assertWaybillLocked,
   findLiveShipment,
+  closeShipmentAsFailed,
+  findShipmentRows,
+  liveHolderToClose,
   LIVE_SHIPMENT_STATUSES,
   lockWaybillForUpdate,
+  pickCurrentShipment,
+  pickLiveShipment,
+  ShipmentCustodyRow,
 } from '../shipments/shipment-custody';
 
 /**
@@ -547,7 +553,7 @@ export class WaybillsService {
           targetType: 'waybill',
           targetId: waybill.id,
           targetName: waybill.trackingNumber,
-          metadata: { from: waybill.status, attempted: targetStatus, reason: 'illegal_transition', source: 'waybills.batchScan' },
+          metadata: { companyId, from: waybill.status, attempted: targetStatus, reason: 'illegal_transition', source: 'waybills.batchScan' },
         });
         throw new BadRequestException(msg);
       });
@@ -555,39 +561,63 @@ export class WaybillsService {
       // validated the jump against a status we read, which a concurrent scan
       // or driver-app delivery may already have moved past. Warehouse
       // handhelds genuinely do scan the same parcel twice.
-      const refused: { reason?: string } = {};
-      const claimed = await this.prisma.withTenant(companyId, async (tx) => {
-        // Same rule as update(): a failed parcel goes back out only with a
-        // driver holding it. Refused for this parcel only. The batch continues,
-        // because parcels already committed above must not be left unreported.
+      // Every custody decision and its write happen in one transaction under the
+      // waybill lock. A refusal is returned as a value, never thrown, so the
+      // batch goes on: parcels already committed above must stay reported.
+      const decision = await this.prisma.withTenant(companyId, async (tx) => {
+        let holder: ShipmentCustodyRow | null = null;
         if (targetStatus === 'OUT_FOR_DELIVERY' && waybill.status === 'FAILED_DELIVERY') {
+          // A failed parcel goes back out only with a driver holding it.
           assertWaybillLocked(await lockWaybillForUpdate(tx, waybill.id, companyId));
           try {
             await assertReattemptCustody(tx, waybill.id, companyId);
           } catch (err) {
             if (!(err instanceof ConflictException)) throw err;
-            refused.reason = err.message;
-            return null;
+            return { kind: 'refused' as const, code: 'no_driver_holds_parcel', reason: err.message };
+          }
+        } else if (targetStatus === 'FAILED_DELIVERY') {
+          // The parcel is no longer out, so its LIVE shipment is closed with it, as
+          // PATCH does. Two LIVE shipments are refused: there is no single holder to close.
+          assertWaybillLocked(await lockWaybillForUpdate(tx, waybill.id, companyId));
+          try {
+            holder = await liveHolderToClose(tx, waybill.id, companyId);
+          } catch (err) {
+            if (!(err instanceof ConflictException)) throw err;
+            return { kind: 'refused' as const, code: 'duplicate_live_shipment', reason: err.message };
           }
         }
-        return tx.waybill.updateMany({
+        const claim = await tx.waybill.updateMany({
           where: { id: waybill.id, companyId, status: waybill.status },
           data: { status: targetStatus as any },
         });
+        if (claim.count === 0) return { kind: 'conflict' as const };
+        if (holder) await closeShipmentAsFailed(tx, holder, companyId);
+        return { kind: 'updated' as const };
+      }).catch((err) => {
+        // A conflict thrown while closing the shipment rolled this parcel back.
+        // Report it for this parcel and keep the batch going.
+        if (err instanceof ConflictException) return { kind: 'conflict' as const };
+        throw err;
       });
-      if (claimed === null) {
+      if (decision.kind === 'refused') {
         void this.audit.record({
           action: 'waybill.custody_refused',
           actorType: 'tenant',
           targetType: 'waybill',
           targetId: waybill.id,
           targetName: waybill.trackingNumber,
-          metadata: { from: waybill.status, attempted: targetStatus, reason: 'no_driver_holds_parcel', source: 'waybills.batchScan' },
+          metadata: {
+            companyId,
+            from: waybill.status,
+            attempted: targetStatus,
+            reason: decision.code,
+            source: 'waybills.batchScan',
+          },
         });
-        results.push({ trackingNumber: tn, result: 'refused', id: waybill.id, reason: refused.reason });
+        results.push({ trackingNumber: tn, result: 'refused', id: waybill.id, reason: decision.reason });
         continue;
       }
-      if (claimed.count === 0) {
+      if (decision.kind === 'conflict') {
         results.push({ trackingNumber: tn, result: 'conflict', id: waybill.id });
         continue;
       }
@@ -670,13 +700,25 @@ export class WaybillsService {
   async recordDelivery(
     id: string,
     companyId: string,
-    dto: { recipient: string; signatureBase64?: string; scannedCodes?: string | string[] },
+    dto: { recipient: string; signatureBase64?: string; scannedCodes?: string | string[]; capturedAt?: string },
     file?: Express.Multer.File,
     actor?: { userId?: string; role?: string },
   ) {
-    await this.findOne(id, companyId, actor); // existence, tenancy (404), and driver-custody check (403)
+    await this.findOne(id, companyId, actor); // existence and tenancy (404)
     if (!dto || typeof dto.recipient !== 'string' || !dto.recipient.trim() || dto.recipient.length > 200) {
       throw new BadRequestException('A recipient name of 1–200 characters is required');
+    }
+    const isDriverCaller = String(actor?.role ?? '').toUpperCase() === 'DRIVER';
+    // When the proof was captured on the device. Offline captures are sent later, so
+    // the upload time is not the capture time. A driver must say when it was taken.
+    let capturedAt: Date | null = null;
+    if (dto.capturedAt != null && dto.capturedAt !== '') {
+      capturedAt = new Date(String(dto.capturedAt));
+      if (Number.isNaN(capturedAt.getTime()) || capturedAt.getTime() > Date.now() + 5 * 60_000) {
+        throw new BadRequestException('capturedAt must be the time the proof was captured (ISO 8601, not in the future)');
+      }
+    } else if (isDriverCaller) {
+      throw new BadRequestException('capturedAt is required when a driver records a delivery');
     }
     if (file) FileUploadValidator.validate(file, { category: 'image', maxSize: 10 * 1024 * 1024 });
 
@@ -701,28 +743,12 @@ export class WaybillsService {
       }
     }
 
-    let podSignatureUrl: string | undefined;
-    let podImageUrl: string | undefined;
-
-    // Proof of delivery is the record a dispute is settled with. Refuse the
-    // capture BEFORE uploading anything rather than after: a thrown 500 once the
-    // signature is in the bucket leaves an orphaned object and tells the driver
-    // nothing, and silently storing the bare object key in a column named
-    // `podSignatureUrl` produces a link that 404s weeks later, when the customer
-    // says the load arrived damaged. Neither is acceptable here, so the
-    // deployment is checked while the request can still be rejected cleanly.
-    const needsPublicProof = dto.signatureBase64 != null || file != null;
-    if (needsPublicProof && !this.storage.hasPublicBase()) {
-      throw new ServiceUnavailableException(
-        'Proof of delivery capture is unavailable on this deployment: ' +
-          'CLOUDFLARE_R2_PUBLIC_URL is not configured, so the signature and photo ' +
-          'could not be served back. Contact the operator — no delivery was recorded.',
-      );
-    }
-
+    // Validate the signature fully BEFORE anything is uploaded. Nothing below
+    // reaches the bucket for a request that will be refused.
     if (dto.signatureBase64 !== undefined && dto.signatureBase64 !== null && typeof dto.signatureBase64 !== 'string') {
       throw new BadRequestException('Signature must be a PNG base64 string');
     }
+    let signatureBuf: Buffer | null = null;
     if (dto.signatureBase64) {
       const signature = dto.signatureBase64;
       if (signature.length > 1_400_000 || (signature.startsWith('data:') && !signature.startsWith('data:image/png;base64,'))) {
@@ -735,61 +761,121 @@ export class WaybillsService {
       const buf = Buffer.from(encoded, 'base64');
       if (buf.length > 1024 * 1024) throw new BadRequestException('Signature must be under 1 MiB');
       FileUploadValidator.validateBuffer(buf, 'image/png', 'image');
-      const key = `pod/signatures/${companyId}/${id}.png`;
-      await this.storage.upload(key, buf, 'image/png');
-      podSignatureUrl = this.storage.publicFileUrl(key);
+      signatureBuf = buf;
     }
 
-    if (file) {
-      const extensionByMime: Record<string, string> = {
-        'image/jpeg': 'jpg',
-        'image/png': 'png',
-        'image/gif': 'gif',
-        'image/webp': 'webp',
-      };
-      const safeMime = file.mimetype.toLowerCase().split(';', 1)[0].trim();
-      const key = `pod/photos/${companyId}/${id}-${uuid()}.${extensionByMime[safeMime]}`;
-      await this.storage.upload(key, file.buffer, safeMime);
-      podImageUrl = this.storage.publicFileUrl(key);
+    // Proof of delivery is the record a dispute is settled with. Refuse the
+    // capture BEFORE uploading anything rather than after: a thrown 500 once the
+    // signature is in the bucket leaves an orphaned object and tells the driver
+    // nothing, and silently storing the bare object key in a column named
+    // `podSignatureUrl` produces a link that 404s weeks later.
+    const needsPublicProof = dto.signatureBase64 != null || file != null;
+    if (needsPublicProof && !this.storage.hasPublicBase()) {
+      throw new ServiceUnavailableException(
+        'Proof of delivery capture is unavailable on this deployment: ' +
+          'CLOUDFLARE_R2_PUBLIC_URL is not configured, so the signature and photo ' +
+          'could not be served back. Contact the operator — no delivery was recorded.',
+      );
     }
 
-    const isDriverCaller = String(actor?.role ?? '').toUpperCase() === 'DRIVER';
-    const delivered = await this.prisma.withTenant(companyId, async (tx) => {
-      // A driver may deliver only a parcel they HOLD now. findOne() above accepts
-      // any driver in the waybill's history, so a driver whose failed attempt was
-      // later reattempted by someone else could still write DELIVERED here. The
-      // holder is read under the waybill lock, so it cannot change before the
-      // write below. Only a LIVE shipment counts: a delivered or failed one is history.
-      if (isDriverCaller) {
-        assertWaybillLocked(await lockWaybillForUpdate(tx, id, companyId));
-        const driver = actor?.userId
-          ? await tx.driver.findFirst({ where: { userId: actor.userId, companyId, isActive: true }, select: { id: true } })
-          : null;
-        const holder = driver ? await findLiveShipment(tx, id, companyId) : null;
-        if (!driver || !holder || holder.driverId !== driver.id) {
-          throw new ForbiddenException('This waybill is not assigned to you');
-        }
+    // 1. Custody, BEFORE the upload. A driver is judged on the LIVE shipment only.
+    //    This is a read, not a decision that holds: it is repeated under the lock
+    //    below, which is what the write relies on. It exists so that a refused
+    //    caller never causes an upload.
+    const caller = { isDriverCaller, userId: actor?.userId, recipient: dto.recipient, capturedAt };
+    const pre = await this.prisma.withTenant(companyId, (tx) =>
+      this.decideDeliveryCustody(tx, id, companyId, caller));
+    if (pre.kind === 'replay') {
+      return withoutRatingToken(await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.findFirst({ where: { id, companyId } })));
+    }
+
+    // 2. Upload to keys that are unique to this capture. A stale or refused
+    //    capture must never overwrite the object that accepted proof points to.
+    //    Every upload is recorded, and all of them are removed if the write
+    //    below does not commit.
+    const uploaded: string[] = [];
+    let delivered: any;
+    try {
+      let podSignatureUrl: string | undefined;
+      let podImageUrl: string | undefined;
+
+      if (signatureBuf) {
+        const key = `pod/signatures/${companyId}/${id}-${uuid()}.png`;
+        await this.storage.upload(key, signatureBuf, 'image/png');
+        uploaded.push(key);
+        podSignatureUrl = this.storage.publicFileUrl(key);
       }
 
-      await tx.waybill.updateMany({
-        where: { id, companyId },
-        data: {
-          status: 'DELIVERED',
-          podRecipient: dto.recipient,
-          podDeliveredAt: new Date(),
-          ...(podSignatureUrl && { podSignatureUrl }),
-          ...(podImageUrl && { podImageUrl }),
-          ...(scannedCodes.length && { podScannedCodes: scannedCodes }),
-        },
+      if (file) {
+        const extensionByMime: Record<string, string> = {
+          'image/jpeg': 'jpg',
+          'image/png': 'png',
+          'image/gif': 'gif',
+          'image/webp': 'webp',
+        };
+        const safeMime = file.mimetype.toLowerCase().split(';', 1)[0].trim();
+        const key = `pod/photos/${companyId}/${id}-${uuid()}.${extensionByMime[safeMime]}`;
+        await this.storage.upload(key, file.buffer, safeMime);
+        uploaded.push(key);
+        podImageUrl = this.storage.publicFileUrl(key);
+      }
+
+      // 3. Decide again under the waybill lock, then write. The lock serialises
+      //    this with every custody change, so the holder checked here is the
+      //    holder at the moment of the write.
+      const outcome = await this.prisma.withTenant(companyId, async (tx) => {
+        assertWaybillLocked(await lockWaybillForUpdate(tx, id, companyId));
+        const now = await this.decideDeliveryCustody(tx, id, companyId, caller);
+        if (now.kind === 'replay') {
+          return { kind: 'replayed' as const };
+        }
+        // Identity, not only the driver: a reattempt can give the parcel to the same
+        // driver on a new shipment. Proof captured against the old trip must not land on the new one.
+        if (now.kind === 'holder' && pre.kind === 'holder' && now.shipmentId !== pre.shipmentId) {
+          throw new ConflictException(
+            'The parcel was reassigned while this proof of delivery was being captured. Reload and capture again.',
+          );
+        }
+        const current = await tx.waybill.findFirst({ where: { id, companyId }, select: { status: true } });
+        if (current?.status === 'DELIVERED') {
+          // Proof is evidence. Once a parcel is delivered its proof is not replaced.
+          throw new ConflictException('This parcel is already delivered; its proof of delivery cannot be replaced.');
+        }
+
+        await tx.waybill.updateMany({
+          where: { id, companyId },
+          data: {
+            status: 'DELIVERED',
+            podRecipient: dto.recipient,
+            podDeliveredAt: new Date(),
+            ...(podSignatureUrl && { podSignatureUrl }),
+            ...(podImageUrl && { podImageUrl }),
+            ...(scannedCodes.length && { podScannedCodes: scannedCodes }),
+          },
+        });
+        // The live shipment follows the waybill, as in PATCH and ePOD. Left IN_TRANSIT,
+        // it would still name a driver as holder of a parcel that is already delivered.
+        await tx.shipment.updateMany({
+          where: { waybillId: id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
+          data: { status: 'DELIVERED', deliveredAt: new Date() },
+        });
+        return { kind: 'written' as const, row: await tx.waybill.findFirst({ where: { id, companyId } }) };
       });
-      // The live shipment follows the waybill, as in PATCH and ePOD. Left IN_TRANSIT,
-      // it would still name a driver as holder of a parcel that is already delivered.
-      await tx.shipment.updateMany({
-        where: { waybillId: id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
-        data: { status: 'DELIVERED', deliveredAt: new Date() },
-      });
-      return tx.waybill.findFirst({ where: { id, companyId } });
-    });
+
+      if (outcome.kind === 'replayed') {
+        // The delivery was already recorded by an earlier request. Nothing is
+        // attached, so the objects uploaded for this request are removed below.
+        await this.removeUploads(uploaded);
+        return withoutRatingToken(await this.prisma.withTenant(companyId, (tx) =>
+          tx.waybill.findFirst({ where: { id, companyId } })));
+      }
+      delivered = outcome.row;
+    } catch (err) {
+      await this.removeUploads(uploaded);
+      throw err;
+    }
+
     // Notify the customer their parcel was delivered + request rating.
     void this.notifications.notifyWaybillStatus(delivered);
     // Fire-and-forget: never let a Shopify push rejection become an
@@ -797,11 +883,71 @@ export class WaybillsService {
     void this.ecommerce.pushStatusToShopify(delivered).catch((e) =>
       this.logger.warn(`Shopify status push failed: ${e?.message}`),
     );
-    // Auto-request rating after a short delay would happen via a cron job
-    // For now, the dispatcher can trigger it manually via /rate-request
     // The notification fan-out above gets the raw row (it needs the token to
     // build the rating link); only the response is redacted.
     return withoutRatingToken(delivered);
+  }
+
+  /**
+   * Who may record this delivery, decided from the rows as they are when called.
+   * Call it inside a transaction; under the waybill lock the answer is stable.
+   *
+   * - 'holder': a driver who holds the LIVE shipment. `shipmentId` names it.
+   * - 'replay': a driver whose delivery already committed and whose response was
+   *   lost. The same driver delivered the newest trip to the same recipient, so the
+   *   request is answered from the record and nothing is written or uploaded.
+   * - 'ops': an operations caller, with no custody rule of its own.
+   *
+   * A driver who holds nothing gets 403. A history-only shipment never grants custody.
+   */
+  private async decideDeliveryCustody(
+    tx: Prisma.TransactionClient,
+    id: string,
+    companyId: string,
+    caller: { isDriverCaller: boolean; userId?: string; recipient: string; capturedAt: Date | null },
+  ): Promise<{ kind: 'holder'; shipmentId: string } | { kind: 'replay' } | { kind: 'ops' }> {
+    if (!caller.isDriverCaller) return { kind: 'ops' };
+    const driver = caller.userId
+      ? await tx.driver.findFirst({ where: { userId: caller.userId, companyId, isActive: true }, select: { id: true } })
+      : null;
+    const rows = await findShipmentRows(tx, id, companyId);
+    const live = pickLiveShipment(rows);
+    if (driver && live && live.driverId === driver.id) {
+      // A proof taken before this trip existed belongs to an earlier attempt. It is
+      // refused here, so a queued capture cannot mark the new trip delivered.
+      if (caller.capturedAt && live.createdAt && new Date(live.createdAt).getTime() > caller.capturedAt.getTime()) {
+        throw new ConflictException(
+          'This proof was captured before the current trip began, so it belongs to an earlier attempt. Capture it again on the current trip.',
+        );
+      }
+      return { kind: 'holder', shipmentId: live.id };
+    }
+    const waybill = await tx.waybill.findFirst({
+      where: { id, companyId },
+      select: { status: true, podRecipient: true },
+    });
+    const newest = pickCurrentShipment(rows);
+    if (
+      driver &&
+      waybill?.status === 'DELIVERED' &&
+      waybill.podRecipient === caller.recipient &&
+      newest?.status === 'DELIVERED' &&
+      newest.driverId === driver.id
+    ) {
+      return { kind: 'replay' };
+    }
+    throw new ForbiddenException('This waybill is not assigned to you');
+  }
+
+  /** Removes objects uploaded for a capture that did not commit. Best effort. */
+  private async removeUploads(keys: string[]): Promise<void> {
+    await Promise.all(
+      keys.map((key) =>
+        this.storage.delete(key).catch((e) =>
+          this.logger.warn(`Could not remove uncommitted POD object ${key}: ${e?.message}`),
+        ),
+      ),
+    );
   }
 
   async getReceipt(id: string, companyId: string) {

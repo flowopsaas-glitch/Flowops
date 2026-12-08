@@ -180,6 +180,8 @@ export default function DriverManifest() {
     setSubmitting(true);
     const canvas = trimSignatureCanvas(sigPad.current.getCanvas());
     const signatureDataUrl: string = canvas.toDataURL("image/png");
+    // The proof is taken now, at the signature snapshot. A queued send uses this time too.
+    const capturedAt = new Date().toISOString();
     const waybillNumber = job.trackingNumber ?? job.waybillNumber ?? String(id);
 
     // Offline-first: if there's no connectivity, queue the FULL POD locally
@@ -193,6 +195,7 @@ export default function DriverManifest() {
         recipient: recipientName.trim(),
         photoDataUrl: photoDataUrl ?? undefined,
         scannedCodes: scannedCodes.length ? scannedCodes : undefined,
+        capturedAt,
       });
       setSubmitting(false);
       showToast(
@@ -211,6 +214,7 @@ export default function DriverManifest() {
     formData.append('signatureBase64', signatureDataUrl);
     formData.append('recipient', recipientName.trim());
     if (scannedCodes.length) formData.append('scannedCodes', JSON.stringify(scannedCodes));
+    formData.append('capturedAt', capturedAt);
     if (photoDataUrl) {
       const [meta, b64] = photoDataUrl.split(',');
       const mime = meta.match(/:(.*?);/)?.[1] || 'image/jpeg';
@@ -234,6 +238,7 @@ export default function DriverManifest() {
           recipient: recipientName.trim(),
           photoDataUrl: photoDataUrl ?? undefined,
           scannedCodes: scannedCodes.length ? scannedCodes : undefined,
+          capturedAt,
         });
         showToast(
           queued.photoDroppedForQuota

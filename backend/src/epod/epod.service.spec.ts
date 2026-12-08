@@ -192,6 +192,28 @@ describe('EpodService.capture — custody and state', () => {
     );
   });
 
+  it('REGRESSION: a driver whose only shipment is a failed trip holds nothing, and is refused', async () => {
+    // After a failed attempt the parcel has no holder until it is reattempted.
+    // The driver on that FAILED trip must not be able to capture a proof.
+    const { svc, tx } = makeHarness({
+      status: 'FAILED_DELIVERY',
+      shipments: [{ id: 'shp-1', driverId: 'drv-1', status: 'FAILED' }],
+    });
+    await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(tx.waybill.updateMany).not.toHaveBeenCalled();
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('REGRESSION: an operations capture on a parcel with no live holder does not rewrite the failed trip', async () => {
+    const { svc, tx } = makeHarness({
+      status: 'FAILED_DELIVERY',
+      shipments: [{ id: 'shp-1', driverId: 'drv-1', status: 'FAILED' }],
+    });
+    const pod = await svc.capture('co-1', DTO, { userId: 'u-dispatch', role: 'DISPATCH' });
+    expect(pod.status).toBe('CAPTURED');
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+  });
+
   it('lets an operations role capture on behalf of the assigned driver', async () => {
     const { svc, tx } = makeHarness();
     const pod = await svc.capture('co-1', DTO, { userId: 'u-dispatch', role: 'DISPATCH' });
@@ -231,7 +253,9 @@ describe('EpodService.capture — atomicity and duplicates', () => {
     // The CURRENT shipment is delivered (shp-1, the only one here). Older
     // shipments would be history and are not rewritten.
     expect(tx.shipment.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: 'shp-1', companyId: 'co-1' } }),
+      expect.objectContaining({
+        where: { id: 'shp-1', companyId: 'co-1', status: { in: ['PENDING', 'IN_TRANSIT'] } },
+      }),
     );
     expect(tx.trackingEvent.create).toHaveBeenCalled();
     expect(pod).toMatchObject({ waybillId: 'wb-1', driverId: 'drv-1', status: 'CAPTURED' });
