@@ -774,6 +774,7 @@ function applyStatement(state, ctx, rawText) {
     if (column.default !== null && !isSupportedDefault(column.default)) {
       unsupported(`Unsupported default for "${match[1]}"."${column.name}": ${column.default}`);
     }
+    if (column.default !== null) columnsAddedWithDefault.add(column);
     const table = ensureTable(match[1]);
     const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
     if (existing === -1) table.columns.push(column);
@@ -1970,11 +1971,24 @@ function failureDetail(error) {
  * prove that every check ran.
  */
 /**
- * True when at least one key column is added by this migration with no DEFAULT, so
- * every existing row holds NULL there and the key cannot be violated by existing rows.
+ * Columns that were added to an existing table WITH a DEFAULT. PostgreSQL writes that
+ * default into every existing row, so those rows are not NULL. A later DROP DEFAULT
+ * changes nothing already written. Keyed on the column object, which
+ * truncateIdentifiers keeps (it renames in place).
+ */
+const columnsAddedWithDefault = new WeakSet();
+
+/**
+ * True when the foreign key cannot be violated by existing rows because they hold NULL in
+ * its key, so the existing-row check can be recorded as performed without a clone query.
+ *
+ * - MATCH SIMPLE (the default, and what Prisma writes): a row with ANY NULL key column is
+ *   not checked, so one key column that this migration adds with no DEFAULT is enough.
+ * - MATCH FULL: a row with SOME NULL key columns is a violation, so every key column must
+ *   be a new column with no DEFAULT. Otherwise the query runs and decides.
  */
 function newColumnLeavesKeyNull(fk, migration, comparison) {
-  return fk.columns.some((column) => {
+  const leavesNull = (column) => {
     const added = comparison.columnsOnlyInMigration.some(
       (candidate) => candidate.table === fk.table && candidate.column === column,
     );
@@ -1982,8 +1996,10 @@ function newColumnLeavesKeyNull(fk, migration, comparison) {
     const declared = migration.tables
       .find((table) => table.name === fk.table)
       ?.columns.find((candidate) => candidate.name === column);
-    return declared !== undefined && (declared.default ?? null) === null;
-  });
+    return declared !== undefined && !columnsAddedWithDefault.has(declared);
+  };
+  const matchFull = /\bMATCH\s+FULL\b/i.test(fk.actions ?? '');
+  return matchFull ? fk.columns.every(leavesNull) : fk.columns.some(leavesNull);
 }
 
 export async function safetyChecks(client, migration, rawComparison, inventory, checks = []) {
