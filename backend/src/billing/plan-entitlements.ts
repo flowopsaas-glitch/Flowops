@@ -5,6 +5,7 @@
 
 export type PlanId = 'starter' | 'professional' | 'professional_10' | 'professional_25' | 'professional_50' | 'enterprise';
 
+/** Every plan id the billing system knows. Derived from PLAN_ENTITLEMENTS, so it cannot drift. */
 export interface PlanLimits {
   waybillsPerMonth: number; // -1 = unlimited
   drivers: number;
@@ -115,6 +116,9 @@ export const PLAN_ENTITLEMENTS: Record<PlanId, PlanEntitlement> = {
     features: fill(ENTERPRISE),
   },
 };
+
+/** Every plan id the billing system knows. Derived from PLAN_ENTITLEMENTS, so it cannot drift. */
+export const PLAN_IDS = Object.keys(PLAN_ENTITLEMENTS) as PlanId[];
 
 export function normalizePlan(plan?: string | null): PlanId {
   const p = String(plan || 'starter').toLowerCase();

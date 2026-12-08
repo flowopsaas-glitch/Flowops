@@ -56,7 +56,6 @@ const BASELINE = {
   'src/logistics-ops/logistics-ops.service.ts': 1,
   'src/manifests/manifests.service.ts': 1,
   'src/notifications/notifications.service.ts': 1,
-  'src/owner/owner.service.ts': 1,
   'src/rail/rail-change.service.ts': 1,
   'src/rail/rail-manifest.service.ts': 2,
   'src/rail/rail-slot.service.ts': 2,

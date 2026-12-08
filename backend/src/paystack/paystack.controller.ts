@@ -200,7 +200,13 @@ export class PaystackController {
   async handleWebhook(@Req() req: RawBodyRequest<Request>, @Body() body: any) {
     const signature = req.headers['x-paystack-signature'] as string ?? '';
     const ip = req.ip ?? req.connection?.remoteAddress ?? '';
-    const rawBody = req.rawBody ?? Buffer.from(JSON.stringify(body));
+    // Fail closed. Without the exact bytes the HMAC would be checked over a
+    // re-serialised body, which is not what Paystack signed.
+    if (!req.rawBody) {
+      this.logger.warn('Paystack webhook rejected: raw request body unavailable');
+      throw new UnauthorizedException('Raw request body unavailable');
+    }
+    const rawBody = req.rawBody;
 
     // IP allowlist check
     if (!this.svc.verifyWebhookIp(ip)) {

@@ -1,9 +1,11 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
   IsDateString,
   IsEmail,
+  IsIn,
+  IsISO31661Alpha2,
   IsInt,
   IsNumber,
   IsObject,
@@ -15,6 +17,14 @@ import {
   MinLength,
   ValidateNested,
 } from 'class-validator';
+
+import { PLAN_IDS, type PlanId } from '../../billing/plan-entitlements';
+import { IsOperatingCurrencyCode } from '../../common/validation/iso-currency';
+
+/** Trim and upper-case a code so `za` and ` ZA ` are both read as ZA. */
+const upper = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().toUpperCase() : value);
+/** Trim and lower-case a plan id. */
+const lower = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim().toLowerCase() : value);
 
 /**
  * Request bodies for the owner console.
@@ -43,8 +53,11 @@ export class DraftTenantDto {
 
   @IsOptional() @IsString() @MaxLength(40) phone?: string;
 
-  /** 'starter' | 'growth' | 'scale' — kept open so a new plan does not need a deploy. */
-  @IsOptional() @IsString() @MaxLength(40) plan?: string;
+  /**
+   * Must be a plan the billing system knows. An unknown plan is not stored as
+   * given: `normalizePlan` would quietly give the tenant starter entitlements.
+   */
+  @IsOptional() @Transform(lower) @IsIn(PLAN_IDS) plan?: PlanId;
 
   @IsOptional() @IsString() @MaxLength(200) tradingName?: string;
 
@@ -52,11 +65,11 @@ export class DraftTenantDto {
 
   @IsOptional() @IsString() @MaxLength(120) city?: string;
 
-  /** ISO 3166-1 alpha-2. */
-  @IsOptional() @IsString() @MaxLength(2) country?: string;
+  /** ISO 3166-1 alpha-2, upper case (e.g. ZA, NG, KE). */
+  @IsOptional() @Transform(upper) @IsISO31661Alpha2() country?: string;
 
-  /** ISO 4217. */
-  @IsOptional() @IsString() @MaxLength(3) currency?: string;
+  /** An ISO 4217 operating currency (e.g. ZAR, NGN, KES, XOF, USD). See common/validation/iso-currency.ts. */
+  @IsOptional() @Transform(upper) @IsOperatingCurrencyCode() currency?: string;
 
   @IsOptional() @IsString() @MaxLength(40) vatNumber?: string;
 }

@@ -74,6 +74,11 @@ const PARENT_DELEGATED_POLICY_TABLES = new Set([
   // A line has no companyId of its own. Its invoice and, when it has one, its
   // waybill must both be visible to the caller. See 20261207091000.
   'invoice_items',
+  // WMS child rows have no companyId. Each policy checks its parent chain: zone ->
+  // warehouse, bin -> zone -> warehouse, pick line -> pick order. See 20261207093000.
+  'warehouse_zones',
+  'bin_locations',
+  'pick_order_lines',
 ]);
 
 /**
@@ -204,6 +209,33 @@ describe('RLS tenant isolation — policy coverage', () => {
     );
     for (const t of policyTables) {
       expect(tables.has(t) || PARENT_DELEGATED_POLICY_TABLES.has(t) || TENANT_ROOT_POLICY_TABLES.has(t)).toBe(true);
+    }
+  });
+
+  it('WMS child tables: FORCE RLS and a policy that calls their parent-chain helper', () => {
+    // Each table has no companyId of its own, so the policy must name its parent edge
+    // through a STABLE helper (the same shape as invoice_items). A permissive or
+    // missing helper here would expose every zone, bin and pick line to every tenant.
+    const expected: Array<[string, string]> = [
+      ['warehouse_zones', 'app_warehouse_visible("warehouseId")'],
+      ['bin_locations', 'app_bin_location_visible("zoneId")'],
+      ['pick_order_lines', 'app_pick_order_line_visible("pickOrderId")'],
+    ];
+    for (const [table, call] of expected) {
+      expect(sql.includes(`ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;`)).toBe(true);
+      expect(sql.includes(`ALTER TABLE "${table}" FORCE ROW LEVEL SECURITY;`)).toBe(true);
+      const re = new RegExp(
+        `CREATE POLICY "tenant_isolation" ON "${table}"\\s+USING \\(${call.replace(/[()"]/g, '\\$&')}\\)\\s+WITH CHECK \\(${call.replace(/[()"]/g, '\\$&')}\\);`,
+      );
+      expect(re.test(sql)).toBe(true);
+    }
+    // Each helper is defined, and is not permissive (no bare TRUE).
+    for (const fn of ['app_warehouse_visible', 'app_bin_location_visible', 'app_pick_order_line_visible']) {
+      const def = new RegExp(`CREATE OR REPLACE FUNCTION ${fn}\\([^)]*\\) RETURNS BOOLEAN\\s+STABLE\\s+LANGUAGE sql\\s+AS \\$\\$([\\s\\S]*?)\\$\\$;`).exec(sql);
+      expect(def).not.toBeNull();
+      expect(def![1]).toMatch(/EXISTS/);
+      // No literal TRUE anywhere in the body, so no `... OR TRUE` escape hatch either.
+      expect(def![1]).not.toMatch(/\bTRUE\b/i);
     }
   });
 

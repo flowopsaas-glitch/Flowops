@@ -41,7 +41,8 @@ describe('draftTenant — the spread into company.create', () => {
       name: 'Acme Freight',
       email: 'ops@acme.co.za',
       phone: '+27123456789',
-      plan: 'growth',
+      // A plan the owner console offers (OwnerTenants.tsx); 'growth' is not a plan.
+      plan: 'professional_10',
       // The UI sends this; the service overrides it to false after the spread,
       // so its presence in the request is harmless.
       isActive: true,

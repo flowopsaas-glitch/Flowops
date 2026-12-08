@@ -2,11 +2,6 @@
   "_about": "Every public table with no companyId column and no row-level security. D14 requires each one to be classified here. Categories: child = tenant data reached through a parent (D15 checks the parent edge); reference = shared read-only catalogue with no tenant data; platform = platform-owner data that the application role must not read (D16 checks it); credential = session or credential data that the application role must not read (D16 checks it); gap = a known isolation defect that cannot be cleared by RLS_EXEMPT_TABLES. Hand-written from the migrations and the code paths named in each reason, and verified against a scratch database built from the same migrations. Keep it in step with the schema: D14 reports entries that are no longer unprotected.",
   "tables": [
     {
-      "table": "bin_locations",
-      "category": "child",
-      "reason": "Warehouse bin. Reaches the tenant through warehouse_zones, then warehouses (companyId). Two hops, so D15 checks it through the depth-2 chain query."
-    },
-    {
       "table": "cargo_lines",
       "category": "child",
       "reason": "Cargo line of shipment_files (companyId). D15 checks the fileId edge."
@@ -60,11 +55,6 @@
       "table": "notification_preferences",
       "category": "child",
       "reason": "Preferences of users (companyId, RLS). D15 checks the userId edge."
-    },
-    {
-      "table": "pick_order_lines",
-      "category": "child",
-      "reason": "Line of pick_orders (companyId, RLS). D15 checks the pickOrderId edge."
     },
     {
       "table": "rail_ancillary_services",
@@ -135,11 +125,6 @@
       "table": "wagons",
       "category": "child",
       "reason": "Wagon of rail_consignments (companyId, RLS). D15 checks the consignmentId edge."
-    },
-    {
-      "table": "warehouse_zones",
-      "category": "child",
-      "reason": "Zone of warehouses (companyId, RLS). D15 checks the warehouseId edge. Zones have no RLS, so a zone of another tenant is visible to the app role. Verified on a scratch database with a planted zone row: D15 fails. A populated production database is expected to fail the same way."
     },
     {
       "table": "webhook_deliveries",

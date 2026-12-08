@@ -1,5 +1,6 @@
 import {
   Controller, Get, Post, Body, Param, Query, Req, Res, RawBodyRequest, HttpCode, UseGuards,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
@@ -133,7 +134,10 @@ export class WhatsAppController {
   @ApiOperation({ summary: 'Meta webhook event receiver' })
   async handleWebhook(@Req() req: RawBodyRequest<Request>, @Body() body: any) {
     const signature = req.headers['x-hub-signature-256'] as string ?? '';
-    const rawBody = req.rawBody ?? Buffer.from(JSON.stringify(body));
+    // Fail closed. Without the exact bytes the HMAC would be checked over a
+    // re-serialised body, which is not what Meta signed.
+    if (!req.rawBody) throw new UnauthorizedException('Raw request body unavailable');
+    const rawBody = req.rawBody;
     await this.svc.handleWebhookEvent(body, rawBody, signature);
     return { status: 'ok' };
   }
