@@ -767,7 +767,7 @@ Decision meanings:
 | owner/owner.controller.ts | listTenantsCommercial | GET | OWNER_ONLY | no | UNPROVEN |
 | owner/owner.controller.ts | getTenant | GET | OWNER_ONLY | no | UNPROVEN |
 | owner/owner.controller.ts | tenantAnalytics | GET | OWNER_ONLY | no | UNPROVEN |
-| owner/owner.controller.ts | draftTenant | POST | OWNER_ONLY | no | PARTIAL: write path unit-tested (`owner.draft-tenant.spec.ts`: explicit field mapping, smuggled fields dropped, duplicate email 409). Route-level test still open |
+| owner/owner.controller.ts | draftTenant | POST | OWNER_ONLY | no | PARTIAL: write path unit-tested (`owner.draft-tenant.spec.ts`: explicit field mapping, smuggled fields dropped, duplicate email 409). Input validated (`owner.draft-tenant.dto.spec.ts`: plan must be a billing plan, country ISO 3166-1, currency ISO 4217 operating code). Route-level test added (`owner.draft-tenant.route.spec.ts`: HTTP request through the production ValidationPipe and global prefix; unauthenticated refused before the service; invalid plan/country/currency refused before the service; smuggled fields stripped). Not proven here: the real OwnerAuthGuard JWT path. The route test stubs it, and asserts the @OwnerOnly metadata instead. |
 | owner/owner.controller.ts | tenantAction | PATCH | OWNER_ONLY | no | UNPROVEN |
 | owner/owner.controller.ts | impersonate | POST | OWNER_ONLY | no | UNPROVEN |
 | owner/owner.controller.ts | exitImpersonation | POST | OWNER_ONLY | no | UNPROVEN |

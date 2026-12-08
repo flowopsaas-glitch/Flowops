@@ -34,7 +34,7 @@ describe('draftTenant', () => {
       name: 'Mokoena Freight',
       email: 'ops@mokoena.co.za',
       phone: '+27111234567',
-      plan: 'growth',
+      plan: 'professional',
       tradingName: 'Mokoena',
       address: '1 Main Road',
       city: 'Johannesburg',
