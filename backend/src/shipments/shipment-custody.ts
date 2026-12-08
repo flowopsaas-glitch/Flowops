@@ -1,4 +1,4 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import type { Prisma, ShipmentStatus } from '@prisma/client';
 
 /**
@@ -23,6 +23,9 @@ import type { Prisma, ShipmentStatus } from '@prisma/client';
  *  - A transaction that writes a waybill's shipments, or decides who holds the
  *    waybill, first takes the waybill row lock (SELECT ... FOR UPDATE). The
  *    decision and the write it authorises are then serialised per waybill.
+ *
+ * A failed-delivery reattempt creates a NEW shipment linked to the one it retries
+ * (createReattemptShipment). The failed shipment stays as history.
  *
  * Still open (see docs/SHIPMENT_CUSTODY.md): a database partial unique index
  * enforcing "one LIVE shipment per waybill". It is not added here because
@@ -177,4 +180,56 @@ export async function assertReattemptCustody(
       'Assign a driver to this waybill before it goes back out for delivery.',
     );
   }
+}
+
+/**
+ * A reattempt has to say what changed. Delhivery's NDR guidance is that asking
+ * for "another attempt" adds nothing, so the next attempt starts from the same
+ * position as the first. A reason shorter than this is refused.
+ */
+export const REATTEMPT_REASON_MIN_LENGTH = 10;
+
+/**
+ * Creates the NEW shipment that a failed-delivery reattempt puts back on the
+ * road, linked to the shipment it retries. The failed shipment is not touched.
+ *
+ * It is created IN_TRANSIT with the driver who confirmed it, so the waybill can
+ * move to OUT_FOR_DELIVERY in the same transaction and still have a holder.
+ *
+ * Caller contract: the waybill lock is held, the driver belongs to this tenant,
+ * and the driver has passed the dispatch compliance gate. This function enforces
+ * only the custody rules: one LIVE shipment per waybill, and a reason.
+ */
+export async function createReattemptShipment(
+  tx: Prisma.TransactionClient,
+  input: { waybillId: string; companyId: string; driverId: string; reason: string },
+): Promise<{ id: string; reattemptOfId: string | null }> {
+  const reason = String(input.reason ?? '').trim();
+  if (reason.length < REATTEMPT_REASON_MIN_LENGTH) {
+    throw new BadRequestException(
+      `Say what has changed for the next attempt (at least ${REATTEMPT_REASON_MIN_LENGTH} characters).`,
+    );
+  }
+
+  // Refuses a second LIVE shipment. A reattempt must not silently stack a new
+  // trip on a parcel that already has a holder. Ops reassign that one instead.
+  await assertNoOtherLiveShipment(tx, input.waybillId, input.companyId);
+
+  // The failed attempt being retried is the CURRENT shipment, which with no live
+  // shipment is the newest of any status. Null if the waybill never had one.
+  const previous = pickCurrentShipment(await findShipmentRows(tx, input.waybillId, input.companyId));
+  const reattemptOfId = previous?.id ?? null;
+
+  const created = await tx.shipment.create({
+    data: {
+      waybillId: input.waybillId,
+      companyId: input.companyId,
+      driverId: input.driverId,
+      status: 'IN_TRANSIT',
+      reattemptOfId,
+      reattemptReason: reason,
+    },
+    select: { id: true },
+  });
+  return { id: created.id, reattemptOfId };
 }

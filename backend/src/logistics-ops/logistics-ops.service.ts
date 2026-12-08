@@ -4,12 +4,14 @@ import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
 import { guardTransition, isLegalTransition } from '../waybills/waybill-status.machine';
-import { WaybillStatus, FailedDeliveryReason, PrismaClient } from '@prisma/client';
+import { WaybillStatus, FailedDeliveryReason, PrismaClient, Prisma } from '@prisma/client';
+import { assertFleetDispatchAllowed } from '../fleet-maintenance/fleet-compliance';
 import { withCompanyId } from '../common/security/tenant.util';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
 import {
-  assertReattemptCustody,
+  REATTEMPT_REASON_MIN_LENGTH,
   assertWaybillLocked,
+  createReattemptShipment,
   findLiveShipment,
   lockWaybillForUpdate,
 } from '../shipments/shipment-custody';
@@ -234,6 +236,25 @@ export class LogisticsOpsService {
     return { ...updated, exhausted, nextAttemptAt, reasonCode };
   }
 
+  /**
+   * The driver who takes a reattempt out must be one this tenant owns, must be
+   * fleet-dispatchable, and must pass the same compliance gate as assignment.
+   * Runs in the caller's transaction.
+   */
+  private async assertReattemptDriver(
+    tx: Prisma.TransactionClient,
+    driverId: string,
+    companyId: string,
+  ): Promise<void> {
+    const driver = await tx.driver.findFirst({
+      where: { id: driverId, companyId },
+      select: { id: true, companyId: true, currentKm: true, nextServiceKm: true, nextServiceDate: true },
+    });
+    if (!driver) throw new NotFoundException('Driver not found in your company');
+    assertFleetDispatchAllowed(driver);
+    await this.compliance.assertDispatchable(driverId, companyId, {}, tx);
+  }
+
   async acknowledgeException(
     waybillId: string,
     companyId: string,
@@ -241,6 +262,7 @@ export class LogisticsOpsService {
     note?: string,
     nextAttemptAt?: string,
     actor?: { id?: string; role?: string },
+    reattempt?: { driverId?: string; reason?: string },
   ) {
     const waybill = await this.prisma.withTenant(companyId, (tx) =>
       tx.waybill.findFirst({
@@ -266,15 +288,38 @@ export class LogisticsOpsService {
     if (normalised === 'REATTEMPT_CONFIRMED' && waybill.status !== 'FAILED_DELIVERY') {
       throw new BadRequestException('Only failed deliveries can be confirmed for reattempt');
     }
+    // A reattempt is a new shipment, so it needs the driver who takes it out and
+    // a reason that says what changed. Both are checked before any write.
+    const reattemptDriverId = String(reattempt?.driverId ?? '').trim();
+    const reattemptReason = String(reattempt?.reason ?? '').trim();
+    if (normalised === 'REATTEMPT_CONFIRMED') {
+      if (!reattemptDriverId) {
+        throw new BadRequestException('Choose the driver who will take the parcel back out');
+      }
+      if (reattemptReason.length < REATTEMPT_REASON_MIN_LENGTH) {
+        throw new BadRequestException(
+          `Say what has changed for the next attempt (at least ${REATTEMPT_REASON_MIN_LENGTH} characters)`,
+        );
+      }
+    }
+    let reattemptShipment: { id: string; reattemptOfId: string | null } | null = null;
 
     const result = await this.prisma.withTenant(companyId, async (tx) => {
       let status = waybill.status;
       if (normalised === 'REATTEMPT_CONFIRMED') {
-        // Custody first, under the waybill lock: the parcel must have a driver
-        // before it goes back out. The lock also serialises this with any
-        // concurrent status change or shipment write on the same waybill.
+        // The new shipment is created BEFORE the waybill is reopened, in the same
+        // transaction, under the waybill lock. The driver belongs to this tenant
+        // and passes the dispatch compliance gate. If anything after this refuses,
+        // the shipment is rolled back with it, so the parcel is never out without a
+        // holder.
         assertWaybillLocked(await lockWaybillForUpdate(tx, waybillId, companyId));
-        await assertReattemptCustody(tx, waybillId, companyId);
+        await this.assertReattemptDriver(tx, reattemptDriverId, companyId);
+        reattemptShipment = await createReattemptShipment(tx, {
+          waybillId,
+          companyId,
+          driverId: reattemptDriverId,
+          reason: reattemptReason,
+        });
         guardTransition(waybill.status, 'OUT_FOR_DELIVERY', {
           waybillId,
           trackingNumber: waybill.trackingNumber,
@@ -317,6 +362,12 @@ export class LogisticsOpsService {
           metadata: {
             action: normalised as ExceptionAction,
             nextAttemptAt: normalised === 'REATTEMPT_CONFIRMED' ? parsedNextAttempt : null,
+            ...(reattemptShipment
+              ? {
+                  reattemptShipmentId: reattemptShipment.id,
+                  reattemptOfShipmentId: reattemptShipment.reattemptOfId,
+                }
+              : {}),
             attemptCount: waybill.attemptCount,
             maxAttempts: waybill.maxAttempts,
           },

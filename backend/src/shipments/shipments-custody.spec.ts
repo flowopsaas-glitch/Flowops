@@ -3,7 +3,7 @@ import { ConflictException, BadRequestException } from '@nestjs/common';
 import { ShipmentsService } from './shipments.service';
 import { applyOrderBy, fakeWaybillLock, matchesWhere, Row } from '../testing/where-matcher';
 import { tenantAware } from '../testing/tenant-double';
-import { assertReattemptCustody } from './shipment-custody';
+import { assertReattemptCustody, createReattemptShipment } from './shipment-custody';
 
 /**
  * Shipment custody at the shipments API (the root cause of duplicate shipments).
@@ -186,5 +186,50 @@ describe('assertReattemptCustody — a failed parcel goes back out only with a h
     const h = harness();
     h.shipments.push(live('sh-1', 'wb-1', { driverId: null, status: 'PENDING' }));
     await expect(assertReattemptCustody(h.tx as any, 'wb-1', CO)).rejects.toBeInstanceOf(ConflictException);
+  });
+});
+
+describe('createReattemptShipment — the reattempt is a NEW shipment linked to the failed one', () => {
+  const REASON = 'Customer confirmed a gate code and a Saturday window';
+
+  it('links to the newest prior shipment, chosen by the real ordering, and goes out IN_TRANSIT', async () => {
+    const h = harness();
+    h.shipments.push(
+      { id: 'sh-old', waybillId: 'wb-1', companyId: CO, driverId: 'drv-0', status: 'FAILED', createdAt: new Date('2026-11-01T08:00:00Z') },
+      { id: 'sh-new', waybillId: 'wb-1', companyId: CO, driverId: 'drv-0', status: 'FAILED', createdAt: new Date('2026-12-01T08:00:00Z') },
+    );
+
+    const out = await createReattemptShipment(h.tx as any, { waybillId: 'wb-1', companyId: CO, driverId: 'drv-1', reason: REASON });
+
+    expect(out.reattemptOfId).toBe('sh-new');
+    const created = h.shipments.find((s) => s.id === out.id)!;
+    expect(created).toMatchObject({ waybillId: 'wb-1', companyId: CO, driverId: 'drv-1', status: 'IN_TRANSIT', reattemptOfId: 'sh-new', reattemptReason: REASON });
+    // The failed shipments are history and are not edited.
+    expect(h.shipments.find((s) => s.id === 'sh-new')!.status).toBe('FAILED');
+    expect(h.sink).not.toContain('shipment.update');
+  });
+
+  it('a waybill with no prior shipment is linked to nothing', async () => {
+    const h = harness();
+    const out = await createReattemptShipment(h.tx as any, { waybillId: 'wb-empty', companyId: CO, driverId: 'drv-1', reason: REASON });
+    expect(out.reattemptOfId).toBeNull();
+  });
+
+  it('refuses a reason that says nothing, and creates nothing', async () => {
+    const h = harness();
+    await expect(
+      createReattemptShipment(h.tx as any, { waybillId: 'wb-empty', companyId: CO, driverId: 'drv-1', reason: '   again ' }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(h.sink).not.toContain('shipment.create');
+  });
+
+  it('refuses while a LIVE shipment holds the waybill, and creates nothing', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-live', 'wb-1', { driverId: 'drv-1', status: 'PENDING' }));
+    const before = h.shipments.length;
+    await expect(
+      createReattemptShipment(h.tx as any, { waybillId: 'wb-1', companyId: CO, driverId: 'drv-1', reason: REASON }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(h.shipments.length).toBe(before);
   });
 });
