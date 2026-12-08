@@ -174,6 +174,7 @@ describe('DeliveryDetail after a refresh', () => {
         '/driver-portal/pod',
         expect.objectContaining({
           waybillId: 'wb-1',
+          shipmentId: 'cod-1',
           notes: expect.stringContaining('COD collected (CASH: R450.00)'),
         }),
       ),
@@ -196,6 +197,7 @@ describe('DeliveryDetail after a refresh', () => {
         '/driver-portal/pod',
         expect.objectContaining({
           waybillId: 'wb-1',
+          shipmentId: 'cod-usd',
           notes: expect.stringContaining('COD collected (CASH: $125.50)'),
         }),
       ),
