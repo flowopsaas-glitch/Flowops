@@ -11,6 +11,7 @@ import * as bcrypt from 'bcrypt';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlatformPrismaService } from '../prisma/platform-prisma.service';
+import { DraftTenantDto } from './dto/owner.dto';
 import { OnboardingService } from '../onboarding/onboarding.service';
 import { EmailService } from '../email/email.service';
 import { AuditService } from '../audit/audit.service';
@@ -213,9 +214,38 @@ export class OwnerService {
     });
   }
 
-  /** Draft a new tenant (creates Company without users). */
-  async draftTenant(dto: any) {
-    return this.platform.company.create({ data: { ...dto, isActive: false } });
+  /**
+   * Draft a new tenant (creates Company without users).
+   *
+   * Every column is named here, so nothing else in the request can reach the
+   * row. The HTTP path already strips unknown fields (global ValidationPipe with
+   * whitelist and transform). A caller that does not go through that pipe must
+   * not be able to set `id`, `isActive`, billing or commercial fields by passing
+   * them in.
+   */
+  async draftTenant(dto: DraftTenantDto) {
+    try {
+      return await this.platform.company.create({
+        data: {
+          name: dto.name,
+          email: dto.email,
+          phone: dto.phone,
+          plan: dto.plan,
+          tradingName: dto.tradingName,
+          address: dto.address,
+          city: dto.city,
+          country: dto.country,
+          currency: dto.currency,
+          vatNumber: dto.vatNumber,
+          isActive: false,
+        },
+      });
+    } catch (e: any) {
+      if (e?.code === 'P2002') {
+        throw new ConflictException('A tenant with these details already exists.');
+      }
+      throw e;
+    }
   }
 
   /** Approve/reject/suspend a tenant. */

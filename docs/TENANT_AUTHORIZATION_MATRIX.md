@@ -767,7 +767,7 @@ Decision meanings:
 | owner/owner.controller.ts | listTenantsCommercial | GET | OWNER_ONLY | no | UNPROVEN |
 | owner/owner.controller.ts | getTenant | GET | OWNER_ONLY | no | UNPROVEN |
 | owner/owner.controller.ts | tenantAnalytics | GET | OWNER_ONLY | no | UNPROVEN |
-| owner/owner.controller.ts | draftTenant | POST | OWNER_ONLY | no | UNPROVEN |
+| owner/owner.controller.ts | draftTenant | POST | OWNER_ONLY | no | PARTIAL: write path unit-tested (`owner.draft-tenant.spec.ts`: explicit field mapping, smuggled fields dropped, duplicate email 409). Route-level test still open |
 | owner/owner.controller.ts | tenantAction | PATCH | OWNER_ONLY | no | UNPROVEN |
 | owner/owner.controller.ts | impersonate | POST | OWNER_ONLY | no | UNPROVEN |
 | owner/owner.controller.ts | exitImpersonation | POST | OWNER_ONLY | no | UNPROVEN |
