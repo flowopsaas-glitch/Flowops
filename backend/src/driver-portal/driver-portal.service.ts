@@ -29,6 +29,11 @@ const CONFIRMABLE_COLLECTION_STATUSES: CollectionStatus[] = [
   CollectionStatus.IN_PROGRESS,
 ];
 
+/** Epoch ms for a Date (or a value Prisma returned as one); 0 when absent. */
+function toTime(value: unknown): number {
+  return value instanceof Date ? value.getTime() : 0;
+}
+
 @Injectable()
 export class DriverPortalService {
   private readonly logger = new Logger(DriverPortalService.name);
@@ -280,7 +285,7 @@ export class DriverPortalService {
     const result = await this.prisma.withTenant(companyId, async (tx) => {
       // Compare-and-set: exactly one caller can flip `dispatched`.
       const claim = await tx.manifest.updateMany({
-        where: { id: manifestId, driverId, dispatched: false },
+        where: { id: manifestId, driverId, companyId, dispatched: false },
         data: { dispatched: true, dispatchedAt: new Date() },
       });
       if (claim.count === 0) {
@@ -679,25 +684,47 @@ export class DriverPortalService {
     let waybillId: string | null = null;
     if (body?.waybillId) {
       // Ownership, not just tenancy: a driver may attach a cost only to a
-      // waybill that is theirs — shipped to them, or on a manifest they drive.
-      // Every driver in a company shares the tenant, so a tenant-only check let
-      // one driver book fuel or tolls against another driver's trip and move
-      // its margin. Not-found (not forbidden) for anything else, so the answer
-      // does not reveal whether the waybill exists.
+      // waybill they currently hold. Every driver in a company shares the
+      // tenant, so a tenant-only check let one driver book fuel or tolls
+      // against another driver's trip and move its margin.
+      //
+      // "Currently hold" means either:
+      //   - the LATEST shipment on the waybill is theirs. A waybill can carry
+      //     several shipments over time; an earlier one does not make a driver
+      //     the current holder (same rule as EpodService.capture); or
+      //   - they drive a manifest that carries the waybill (linehaul leg).
+      //
+      // Not-found (not forbidden) for anything else, so the answer does not
+      // reveal whether the waybill exists. Trips reassigned away are refused;
+      // the office path reconciles those costs.
       const waybill = await this.prisma.withTenant(companyId, (tx) =>
         tx.waybill.findFirst({
-          where: {
-            id: String(body.waybillId),
-            companyId,
-            OR: [
-              { shipments: { some: { driverId, companyId } } },
-              { manifestWaybills: { some: { manifest: { driverId, companyId } } } },
-            ],
+          where: { id: String(body.waybillId), companyId },
+          select: {
+            id: true,
+            shipments: {
+              select: { driverId: true, createdAt: true },
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+            },
+            manifestWaybills: {
+              where: { manifest: { driverId, companyId } },
+              select: { manifest: { select: { driverId: true, companyId: true } } },
+              take: 1,
+            },
           },
-          select: { id: true },
         }),
       );
-      if (!waybill) throw new NotFoundException('Waybill not found or not assigned to you');
+      const latestShipment = [...(waybill?.shipments ?? [])].sort(
+        (a: any, b: any) => toTime(b.createdAt) - toTime(a.createdAt),
+      )[0];
+      const holdsLatestShipment = latestShipment?.driverId === driverId;
+      const drivesCarryingManifest = (waybill?.manifestWaybills ?? []).some(
+        (mw: any) => mw.manifest?.driverId === driverId && mw.manifest?.companyId === companyId,
+      );
+      if (!waybill || (!holdsLatestShipment && !drivesCarryingManifest)) {
+        throw new NotFoundException('Waybill not found or not assigned to you');
+      }
       waybillId = waybill.id;
     }
 
