@@ -1,0 +1,69 @@
+# Shipment custody
+
+Status: implemented on branch `arena/21ba8359-flowops` (PR #682, P0-02), not yet merged.
+Code: `backend/src/shipments/shipment-custody.ts`.
+
+## Problem
+
+`Shipment.waybillId` is not unique. Before this change:
+
+- the generic shipments API could attach a second live shipment to a waybill, and could move a shipment onto a waybill that already had one;
+- each writer picked "the" shipment with its own bare `findFirst`, with no ordering and no shared definition of "live";
+- an assignment could create a new shipment instead of reusing the live one, and could revive a delivered or failed row;
+- the dispatch board, the cost ledger and the POD check could therefore name different drivers for the same parcel.
+
+## Rules
+
+1. **Live** shipments are `PENDING` and `IN_TRANSIT`. `DELIVERED` and `FAILED` are history.
+2. **At most one live shipment per waybill.** A create or move that would leave a second live shipment is refused with 409. A status change that revives a history row to live is treated the same way.
+3. **Current shipment** = the newest live shipment (ties broken by id). If none is live, it is the newest shipment overall, so a delivered parcel still names the driver who delivered it.
+4. **Assignment reuses the live shipment** and never revives history. If there is no live shipment, a new one is created.
+5. **Lock before decide.** A transaction that writes a waybill's shipments, or decides who holds the waybill, first takes the waybill row lock (`SELECT … FOR UPDATE`, or an `UPDATE` claim on the same row). Multiple waybills are locked in sorted id order to avoid deadlock.
+6. **One transaction per decision.** The custody read, the authorisation and the write it authorises share one tenant context.
+7. **Re-check after the lock.** Where a custody decision was read before the transaction (POD capture), the holder is read again under the lock. A change is refused with 409.
+
+## Writers and how each is guarded
+
+| Writer | Guard |
+| --- | --- |
+| `ShipmentsService.create` | Waybill locked; 409 if a second live shipment would result. |
+| `ShipmentsService.update`, custody fields (`waybillId`, `status`, `driverId`) | Old and new waybill locked; shipment re-read under lock; 409 on move or revive into live. GPS-only updates skip the lock. |
+| `WaybillsService.assignDriver` | Waybill locked first; reuses the live shipment; never revives history. Status propagation is scoped to live statuses. Fleet gate and dispatch policy run in the same transaction. |
+| `AutoDispatchService` (dispatch) | Waybill row claimed by `UPDATE`; reuses the live shipment; refuses to take a shipment that is `IN_TRANSIT` with another driver. |
+| `LogisticsOpsService` (hub auto-reassign) | Waybill row claimed by `UPDATE`; only a live shipment is handed over; never overwrites `IN_TRANSIT` with another driver. |
+| `DriverPortalService.confirmLinehaulDelivery` | Waybill row `UPDATE` precedes the live-shipment read. |
+| `DriverPortalService.logDriverCost` | Lock, then ownership check (current shipment, or a manifest leg carrying it for this driver), then the cost insert, all in one tenant context. Refused waybills return not-found. |
+| `DriverPortalService` collect and `CollectionsService` confirm | Create a shipment only on a waybill created in the same transaction, so no live shipment can exist yet. |
+| `EpodService.capture` | Authorisation read, then one write transaction: waybill claim `UPDATE`, holder re-read, 409 if changed, then only the current shipment is marked `DELIVERED`. |
+
+## Compliance gate on assignment
+
+Every path that gives a driver a new live shipment is gated:
+
+- `WaybillsService.assignDriver` and `ShipmentsService` (create and update with a driver change) call `assertFleetDispatchAllowed` and then `DriverComplianceService.assertDispatchable`.
+- `AutoDispatchService` and the linehaul hand-over choose drivers with `DriverComplianceService.filterDispatchable`. Its vehicle-service blockers (`SERVICE_KM_EXCEEDED`, `SERVICE_OVERDUE`) are BLOCK severity, the same blockers as the fleet check. The fleet check's authorised-override path is not used by these callers.
+- Collection custody (`CollectionsService`) evaluates compliance and records the custody anyway, logging a warning for a non-dispatchable driver. This is existing behaviour: the driver already holds the parcel.
+- The driver-portal collect action does not evaluate compliance. The driver is recording a pickup they have already made. This is a product decision, listed as open below.
+
+## Tests
+
+- `backend/src/shipments/shipments-custody.spec.ts`: create and update guards, lock order, GPS path does not lock, cross-tenant waybill refused before lock.
+- `backend/src/waybills/waybills-assign-driver.spec.ts`: reuses the newest live shipment; never revives delivered or failed; creates new when history only; lock before read.
+- `backend/src/driver-portal/driver-waybill-ownership.spec.ts`: cost ownership in one transaction; current-shipment rule; manifest leg.
+- `backend/src/epod/epod.service.spec.ts`: current shipment only is delivered; reassignment between read and write refuses the capture.
+- Test doubles: `backend/src/testing/where-matcher.ts` evaluates `in`, `not`, `some`, `OR` and nested filters, applies `orderBy` and `select`, and answers only the waybill `FOR UPDATE` query. Any other SQL or operator throws, so a test cannot pass on a silently ignored filter.
+
+Mutation checks (each makes a named test fail, then the file is restored):
+
+- create guard removed: 2 fail;
+- update guard removed: 2 fail;
+- GPS path takes the lock: 1 fail;
+- EPOD re-check removed: 1 fail.
+
+## Open items
+
+1. **No database-level uniqueness.** A partial unique index (one live shipment per waybill) is not added. Existing rows may already hold duplicates, and the migration would fail on them. It needs a read-only preflight of production-shaped data, then a separate migration with its own go-ahead. Until then, the guard is application-level.
+2. **Locks protect only writers that take them.** Every shipment writer in `backend/src` is listed above. Any new writer must follow rule 5.
+3. **Not verified against a real database.** The unit tests use fakes. Lock behaviour under concurrency is not exercised here. The engine-backed integration suite cannot run in this environment.
+4. **Driver-portal collect is not compliance-gated** (see above). Decision needed: record custody regardless, or refuse and route to ops.
+5. **EPOD re-check is strict for ops captures too.** An ops capture that races a reassignment returns 409 and must be retried. This is deliberate: it is safe, and the retry is cheap.

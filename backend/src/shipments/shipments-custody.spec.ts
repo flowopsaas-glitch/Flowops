@@ -1,0 +1,164 @@
+import 'reflect-metadata';
+import { ConflictException, BadRequestException } from '@nestjs/common';
+import { ShipmentsService } from './shipments.service';
+import { applyOrderBy, fakeWaybillLock, matchesWhere, Row } from '../testing/where-matcher';
+import { tenantAware } from '../testing/tenant-double';
+
+/**
+ * Shipment custody at the shipments API (the root cause of duplicate shipments).
+ *
+ * Before this change the API could attach a second shipment to a waybill that
+ * already had a live one, and could move a shipment onto another waybill. Each
+ * such row kept its driver, so the dispatch board and the cost and POD checks
+ * could disagree about who held the parcel. The rule now: at most one LIVE
+ * shipment per waybill. A write that would add a second one is refused (409).
+ *
+ * The store below evaluates the `where` clauses the service sends (including
+ * `in` and `not`) and records the order of lock and reads.
+ */
+
+const CO = 'co-1';
+
+function harness() {
+  const sink: string[] = [];
+  const waybills: Row[] = [
+    { id: 'wb-1', companyId: CO },
+    { id: 'wb-2', companyId: CO },
+    { id: 'wb-empty', companyId: CO },
+    { id: 'wb-foreign', companyId: 'co-2' },
+  ];
+  const shipments: Row[] = [];
+  const drivers: Row[] = [{ id: 'drv-1', companyId: CO, currentKm: 1000, nextServiceKm: 5000, nextServiceDate: null }];
+  let seq = 0;
+
+  const tx = {
+    $queryRaw: fakeWaybillLock(() => waybills, sink),
+    shipment: {
+      findFirst: jest.fn(async ({ where, select, orderBy }: any = {}) => {
+        sink.push('shipment.findFirst');
+        const hit = applyOrderBy(shipments.filter((s) => matchesWhere(s, where)), orderBy)[0];
+        return hit ? (select ? pick(hit, select) : { ...hit }) : null;
+      }),
+      findMany: jest.fn(async ({ where, orderBy }: any = {}) => {
+        sink.push('shipment.findMany');
+        return applyOrderBy(shipments.filter((s) => matchesWhere(s, where)), orderBy).map((s) => ({ ...s }));
+      }),
+      create: jest.fn(async ({ data }: any) => {
+        sink.push('shipment.create');
+        const row = { id: `sh-${++seq}`, status: 'PENDING', createdAt: new Date(), ...data };
+        shipments.push(row);
+        return { ...row };
+      }),
+      update: jest.fn(async ({ where, data }: any) => {
+        sink.push('shipment.update');
+        const row = shipments.find((s) => s.id === where.id);
+        if (!row) throw new Error('not found');
+        Object.assign(row, data);
+        return { ...row };
+      }),
+    },
+    waybill: {
+      findFirst: jest.fn(async ({ where }: any) => {
+        sink.push('waybill.findFirst');
+        return waybills.find((w) => matchesWhere(w, where)) ?? null;
+      }),
+    },
+    driver: {
+      findFirst: jest.fn(async ({ where }: any) => drivers.find((d) => matchesWhere(d, where)) ?? null),
+    },
+  };
+
+  // tenantAware gives withTenant AND scoped (and rejects an empty companyId),
+  // so the double matches what the service calls at runtime.
+  const prisma: any = tenantAware({}, tx);
+  const gateway: any = { emitShipmentUpdate: jest.fn(), emitRiskScoreUpdated: jest.fn() };
+  const compliance: any = { assertDispatchable: jest.fn(async () => undefined) };
+  const svc = new ShipmentsService(prisma, gateway, compliance);
+  return { svc, sink, shipments, tx };
+}
+
+function pick(row: Row, select: Record<string, boolean>): Row {
+  return Object.fromEntries(Object.keys(select).filter((k) => select[k]).map((k) => [k, row[k]]));
+}
+
+const live = (id: string, waybillId: string, extra: Row = {}) => ({
+  id, waybillId, companyId: CO, driverId: 'drv-x', status: 'PENDING',
+  createdAt: new Date('2026-01-01T08:00:00Z'), ...extra,
+});
+
+describe('POST /shipments — at most one live shipment per waybill', () => {
+  it('refuses a second live shipment on a waybill that already has one, and inserts nothing', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1'));
+    await expect(h.svc.create(CO, { waybillId: 'wb-1', driverId: 'drv-1' })).rejects.toBeInstanceOf(ConflictException);
+    expect(h.tx.shipment.create).not.toHaveBeenCalled();
+    expect(h.shipments).toHaveLength(1);
+  });
+
+  it('allows a first shipment on a waybill with none', async () => {
+    const h = harness();
+    const out: any = await h.svc.create(CO, { waybillId: 'wb-empty', driverId: 'drv-1' });
+    expect(out.waybillId).toBe('wb-empty');
+    expect(h.shipments).toHaveLength(1);
+  });
+
+  it('allows a delivered or failed shipment alongside a live one (history is not a conflict)', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1'));
+    const out: any = await h.svc.create(CO, { waybillId: 'wb-1', status: 'DELIVERED' });
+    expect(out.status).toBe('DELIVERED');
+    expect(h.shipments).toHaveLength(2);
+  });
+
+  it('takes the waybill lock before it checks for a live shipment', async () => {
+    const h = harness();
+    await h.svc.create(CO, { waybillId: 'wb-empty', driverId: 'drv-1' });
+    expect(h.sink.indexOf('waybill.lock')).toBeGreaterThanOrEqual(0);
+    expect(h.sink.indexOf('shipment.findFirst')).toBeGreaterThan(h.sink.indexOf('waybill.lock'));
+  });
+
+  it('refuses a waybill from another tenant before any lock or insert', async () => {
+    const h = harness();
+    await expect(h.svc.create(CO, { waybillId: 'wb-foreign' })).rejects.toBeInstanceOf(BadRequestException);
+    expect(h.sink).not.toContain('waybill.lock');
+    expect(h.shipments).toHaveLength(0);
+  });
+});
+
+describe('PATCH /shipments/:id — custody changes are checked against the target waybill', () => {
+  it('refuses moving a live shipment onto a waybill that already has a live one', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1'), live('sh-2', 'wb-2'));
+    await expect(h.svc.update('sh-1', CO, { waybillId: 'wb-2' })).rejects.toBeInstanceOf(ConflictException);
+    expect(h.shipments.find((s) => s.id === 'sh-1')!.waybillId).toBe('wb-1');
+  });
+
+  it('allows moving a live shipment onto a waybill with only history', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1'), live('sh-2', 'wb-2', { status: 'DELIVERED' }));
+    const out: any = await h.svc.update('sh-1', CO, { waybillId: 'wb-2' });
+    expect(out.waybillId).toBe('wb-2');
+  });
+
+  it('refuses reviving a delivered shipment to live while another live one exists on its waybill', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1', { status: 'DELIVERED' }), live('sh-2', 'wb-1'));
+    await expect(h.svc.update('sh-1', CO, { status: 'IN_TRANSIT' })).rejects.toBeInstanceOf(ConflictException);
+    expect(h.shipments.find((s) => s.id === 'sh-1')!.status).toBe('DELIVERED');
+  });
+
+  it('allows the live shipment to be delivered (leaving the live set is never a conflict)', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1'));
+    const out: any = await h.svc.update('sh-1', CO, { status: 'DELIVERED' });
+    expect(out.status).toBe('DELIVERED');
+  });
+
+  it('a GPS position update skips the lock and the custody check, so legacy duplicates do not block tracking', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1'), live('sh-2', 'wb-1'));
+    const out: any = await h.svc.update('sh-1', CO, { currentLat: -26.2, currentLng: 28.0 });
+    expect(out.currentLat).toBe(-26.2);
+    expect(h.sink).not.toContain('waybill.lock');
+  });
+});

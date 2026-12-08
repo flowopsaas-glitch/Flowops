@@ -17,6 +17,12 @@ import { AuditService } from '../audit/audit.service';
 import { FileUploadValidator } from '../common/guards/file-upload.guard';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
 import { claimTransition } from '../common/state-transition';
+import {
+  assertWaybillLocked,
+  findLiveShipment,
+  LIVE_SHIPMENT_STATUSES,
+  lockWaybillForUpdate,
+} from '../shipments/shipment-custody';
 
 /**
  * Fields a tenant may change through PATCH /waybills/:id.
@@ -357,20 +363,22 @@ export class WaybillsService {
       // ── Keep Shipment in sync with Waybill status ─────────────────────
       // The Shipment model has its own status field. When the waybill
       // transitions to DELIVERED, the linked shipment must also advance.
+      // Only the LIVE shipment follows the waybill. Delivered or failed
+      // shipments are history and are not rewritten by a later transition.
       if (isTransition) {
         if (dto.status === 'DELIVERED') {
           await tx.shipment.updateMany({
-            where: { waybillId: id, companyId },
+            where: { waybillId: id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
             data: { status: 'DELIVERED', deliveredAt: new Date() },
           });
         } else if (dto.status === 'IN_TRANSIT') {
           await tx.shipment.updateMany({
-            where: { waybillId: id, companyId },
+            where: { waybillId: id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
             data: { status: 'IN_TRANSIT' },
           });
         } else if (dto.status === 'FAILED_DELIVERY') {
           await tx.shipment.updateMany({
-            where: { waybillId: id, companyId },
+            where: { waybillId: id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
             data: { status: 'FAILED' },
           });
         }
@@ -409,6 +417,8 @@ export class WaybillsService {
     // read check and the shipment write, and keeps the post-commit dispatch
     // notification cleanly outside the transaction.
     const { waybill, driver, result } = await this.prisma.withTenant(companyId, async (tx) => {
+      // Lock first. The shipment chosen below must not race another writer.
+      assertWaybillLocked(await lockWaybillForUpdate(tx, waybillId, companyId));
       const waybill = await tx.waybill.findFirst({ where: { id: waybillId, companyId } });
       if (!waybill) throw new NotFoundException('Waybill not found');
 
@@ -452,14 +462,13 @@ export class WaybillsService {
         );
       }
 
-      // Upsert the linked shipment (tenant-scoped on every branch).
-      const existing = await tx.shipment.findFirst({
-        where: { waybillId, companyId },
-      });
-
-      const shipment = existing
+      // Reuse the LIVE shipment: the one that is moving or waiting to move. A
+      // delivered or failed shipment is history and is never revived. With no
+      // live shipment, a new one is created (a new trip).
+      const live = await findLiveShipment(tx, waybillId, companyId);
+      const shipment = live
         ? await tx.shipment.update({
-            where: { id: existing.id },
+            where: { id: live.id },
             data: { driverId, status: 'IN_TRANSIT' },
           })
         : await tx.shipment.create({

@@ -1,5 +1,6 @@
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { WaybillsService } from './waybills.service';
+import { applyOrderBy, fakeWaybillLock, matchesWhere } from '../testing/where-matcher';
 
 const CO_A = 'co-a';
 const CO_B = 'co-b';
@@ -46,13 +47,10 @@ function makeHarness() {
       }),
     },
     shipment: {
-      findFirst: jest.fn(async ({ where }: any) => {
+      findFirst: jest.fn(async ({ where, orderBy }: any) => {
         sink.push('shipment.findFirst');
-        return (
-          visible(shipments, activeBare).find(
-            (s) => s.waybillId === where.waybillId && s.companyId === where.companyId,
-          ) ?? null
-        );
+        const hits = visible(shipments, activeBare).filter((x) => matchesWhere(x, where));
+        return applyOrderBy(hits, orderBy)[0] ?? null;
       }),
       create: jest.fn(async ({ data }: any) => {
         sink.push('shipment.create');
@@ -70,7 +68,11 @@ function makeHarness() {
     },
   });
 
-  const txClient = makeModels(txOps, false);
+  // The transaction takes the waybill row lock before it reads shipments.
+  const txClient: any = {
+    ...makeModels(txOps, false),
+    $queryRaw: fakeWaybillLock(() => waybills, txOps),
+  };
   const bareClient = makeModels(bareOps, true);
 
   const prisma: any = {
@@ -211,5 +213,76 @@ describe('WaybillsService.assignDriver — single tenant context & compliance ga
     await expect(h.svc.assignDriver('wb-open', CO_A, 'drv-b')).rejects.toThrow(NotFoundException);
     expect(h.compliance.assertDispatchable).not.toHaveBeenCalled();
     expect(h.notifications.notifyDriverDispatched).not.toHaveBeenCalled();
+  });
+});
+
+describe('WaybillsService.assignDriver — which shipment is reused (shipment custody)', () => {
+  const future = new Date(Date.now() + 30 * 86_400_000);
+  const seedDriver = (h: ReturnType<typeof makeHarness>) =>
+    h.drivers.push({
+      id: 'drv-1', companyId: CO_A, name: 'Thabo', phone: '0821112222', vehicleType: 'VAN',
+      vehicleReg: 'GP123', currentKm: 1000, nextServiceKm: 5000, nextServiceDate: future,
+    });
+  const seedWaybill = (h: ReturnType<typeof makeHarness>) =>
+    h.waybills.push({ id: 'wb-1', companyId: CO_A, trackingNumber: 'TRK-1', status: 'COLLECTED' });
+
+  it('reuses the LIVE shipment and never revives a delivered one', async () => {
+    const h = makeHarness();
+    seedWaybill(h);
+    seedDriver(h);
+    h.shipments.push(
+      { id: 'sh-old', waybillId: 'wb-1', companyId: CO_A, driverId: 'drv-9', status: 'DELIVERED', createdAt: new Date('2026-01-01') },
+      { id: 'sh-live', waybillId: 'wb-1', companyId: CO_A, driverId: 'drv-2', status: 'PENDING', createdAt: new Date('2026-02-01') },
+    );
+
+    const out = await h.svc.assignDriver('wb-1', CO_A, 'drv-1');
+
+    expect(out).toEqual({ success: true, shipmentId: 'sh-live' });
+    expect(h.shipments.find((s) => s.id === 'sh-live')).toMatchObject({ driverId: 'drv-1', status: 'IN_TRANSIT' });
+    expect(h.shipments.find((s) => s.id === 'sh-old')).toMatchObject({ driverId: 'drv-9', status: 'DELIVERED' });
+  });
+
+  it('creates a NEW shipment when the only history is failed or delivered', async () => {
+    const h = makeHarness();
+    seedWaybill(h);
+    seedDriver(h);
+    h.shipments.push({ id: 'sh-failed', waybillId: 'wb-1', companyId: CO_A, driverId: 'drv-9', status: 'FAILED', createdAt: new Date('2026-01-01') });
+
+    const out: any = await h.svc.assignDriver('wb-1', CO_A, 'drv-1');
+
+    expect(out.shipmentId).not.toBe('sh-failed');
+    expect(h.shipments.find((s) => s.id === 'sh-failed')).toMatchObject({ driverId: 'drv-9', status: 'FAILED' });
+    expect(h.shipments.filter((s) => s.waybillId === 'wb-1' && s.status === 'IN_TRANSIT')).toHaveLength(1);
+  });
+
+  it('with two live shipments (legacy duplicate), reassigns the NEWEST one', async () => {
+    const h = makeHarness();
+    seedWaybill(h);
+    seedDriver(h);
+    // Oldest first on purpose: taking the first row instead of the newest fails.
+    h.shipments.push(
+      { id: 'sh-a', waybillId: 'wb-1', companyId: CO_A, driverId: 'drv-x', status: 'PENDING', createdAt: new Date('2026-01-01') },
+      { id: 'sh-b', waybillId: 'wb-1', companyId: CO_A, driverId: 'drv-y', status: 'PENDING', createdAt: new Date('2026-02-01') },
+    );
+
+    const out = await h.svc.assignDriver('wb-1', CO_A, 'drv-1');
+
+    expect(out).toEqual({ success: true, shipmentId: 'sh-b' });
+    expect(h.shipments.find((s) => s.id === 'sh-b')).toMatchObject({ driverId: 'drv-1' });
+    expect(h.shipments.find((s) => s.id === 'sh-a')).toMatchObject({ driverId: 'drv-x' });
+  });
+
+  it('takes the waybill lock before it reads the shipment it will reassign', async () => {
+    const h = makeHarness();
+    seedWaybill(h);
+    seedDriver(h);
+    h.shipments.push({ id: 'sh-live', waybillId: 'wb-1', companyId: CO_A, driverId: 'drv-2', status: 'PENDING', createdAt: new Date('2026-02-01') });
+
+    await h.svc.assignDriver('wb-1', CO_A, 'drv-1');
+
+    const lock = h.txOps.indexOf('waybill.lock');
+    const read = h.txOps.indexOf('shipment.findFirst');
+    expect(lock).toBeGreaterThanOrEqual(0);
+    expect(read).toBeGreaterThan(lock);
   });
 });
