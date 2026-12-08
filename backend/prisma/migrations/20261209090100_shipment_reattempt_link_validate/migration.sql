@@ -1,0 +1,11 @@
+-- Validates the key added NOT VALID in 20261209090000_shipment_reattempt_link.
+--
+-- VALIDATE CONSTRAINT scans existing rows and takes SHARE UPDATE EXCLUSIVE on
+-- "shipments". That lock does not block reads or writes. It only conflicts with
+-- other schema changes and VACUUM on the table while the scan runs.
+--
+-- It runs in its own file, so the ACCESS EXCLUSIVE lock from the previous file is
+-- already released. Every existing row has a NULL "reattemptOfId", so validation
+-- cannot fail on existing data. If this file has not run yet, the key is still
+-- enforced for every new or changed row, and it is safe to run it later.
+ALTER TABLE "shipments" VALIDATE CONSTRAINT "shipments_reattemptOfId_fkey";

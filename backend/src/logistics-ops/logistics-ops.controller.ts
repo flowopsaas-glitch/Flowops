@@ -59,12 +59,22 @@ export class LogisticsOpsController {
   acknowledgeException(
     @Param('id') id: string,
     @CurrentUser() u: any,
-    @Body() body: { action: string; note?: string; nextAttemptAt?: string },
+    @Body() body: {
+      action: string;
+      note?: string;
+      nextAttemptAt?: string;
+      reattempt?: { driverId?: string; reason?: string };
+    },
   ) {
-    return this.svc.acknowledgeException(id, u.companyId, body?.action, body?.note, body?.nextAttemptAt, {
-      id: u.id ?? u.sub,
-      role: u.role,
-    });
+    return this.svc.acknowledgeException(
+      id,
+      u.companyId,
+      body?.action,
+      body?.note,
+      body?.nextAttemptAt,
+      { id: u.id ?? u.sub, role: u.role },
+      body?.reattempt,
+    );
   }
 
   // ── Address Book ────────────────────────────────────────────────────────

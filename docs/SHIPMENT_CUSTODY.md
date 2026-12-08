@@ -21,6 +21,12 @@ Code: `backend/src/shipments/shipment-custody.ts`.
 5. **Lock before decide.** A transaction that writes a waybill's shipments, or decides who holds the waybill, first takes the waybill row lock (`SELECT … FOR UPDATE`, or an `UPDATE` claim on the same row). Multiple waybills are locked in sorted id order to avoid deadlock.
 6. **One transaction per decision.** The custody read, the authorisation and the write it authorises share one tenant context.
 7. **Re-check after the lock.** Where a custody decision was read before the transaction (POD capture), the holder is read again under the lock. A change is refused with 409.
+8. **A reattempt is a NEW shipment, linked to the one it retries.** The failed shipment is never revived or edited, so its cost, POD and the driver who failed it stay traceable. `acknowledgeException` with `REATTEMPT_CONFIRMED` requires a driver and a reason of at least 10 characters that says what changed (checked before any write). In one transaction, under the waybill lock, it checks that the driver belongs to this tenant, is fleet-dispatchable and passes the compliance gate; creates an `IN_TRANSIT` shipment with `reattemptOfId` set to the newest prior shipment and `reattemptReason` set; then moves the waybill to `OUT_FOR_DELIVERY`. A refusal at any step rolls back the shipment with it. A LIVE shipment already holding the waybill refuses the reattempt (409) and is left as it is, whether ops assigned it or it is a failed attempt not yet recorded: ops reassign that one instead. Nothing in the reattempt path closes a LIVE shipment. A failed attempt closes the shipment that was out (`FAILED`) in the same transaction as the waybill's `FAILED_DELIVERY`; without that step the reattempt would always be refused.
+9. **A failed parcel goes back out only with a holder.** Office PATCH and batch scan can also move `FAILED_DELIVERY` to `OUT_FOR_DELIVERY`, but neither carries a driver or a reason. They require a LIVE shipment with a driver, checked under the waybill lock (`assertReattemptCustody`), and are refused with 409 otherwise. Use the reattempt action to create the new shipment. A batch scan reports a refused parcel as `refused` with its reason, and the rest of the batch continues. Moving a parcel to `FAILED_DELIVERY`, by PATCH or by batch scan, closes its LIVE shipment as `FAILED` in the same transaction, so the failed trip is never left holding a driver. A batch scan refusal is per parcel and is audited with the company.
+10. **Delivery and ePOD follow the holder NOW.** `recordDelivery` by a driver requires that driver to hold the LIVE shipment, checked under the waybill lock. A driver found only in the history (a failed attempt that was reattempted) is refused. The live shipment becomes `DELIVERED`. ePOD compares the shipment by identity, not only by driver, so a same-driver reattempt between read and write refuses the capture (409).
+
+    The proof names the trip it was captured on (`shipmentId`). It is required for a driver, and the server refuses it (409) unless that is the LIVE shipment when the proof is written, so a proof from an earlier trip cannot mark a reattempt delivered. The proof also carries `capturedAt`, the time it was taken on the device. That time is recorded but is not the check, because a device clock can be wrong. It is required for a driver, and a time in the future is refused. A proof taken before the live trip began belongs to an earlier attempt and is refused (409), so an offline queue cannot mark the new trip delivered. Custody is read before any upload, so a refused caller uploads nothing, and it is decided again under the waybill lock before the write. If the holder changed in between, the capture is refused (409). A repeat request by the same driver to the same recipient, after a committed delivery, is answered from the record: nothing is written or uploaded. Each capture's objects get a key of their own and are removed if the write does not commit. A delivered parcel's proof cannot be replaced (409).
+11. **A reattempt chain stays on one waybill.** PATCH refuses to move a shipment that has `reattemptOfId` set, or one that a reattempt still points at. Unlinked shipments move as before.
 
 ## Writers and how each is guarded
 
@@ -34,6 +40,8 @@ Code: `backend/src/shipments/shipment-custody.ts`.
 | `DriverPortalService.confirmLinehaulDelivery` | Waybill row `UPDATE` precedes the live-shipment read. |
 | `DriverPortalService.logDriverCost` | Lock, then ownership check (current shipment, or a manifest leg carrying it for this driver), then the cost insert, all in one tenant context. Refused waybills return not-found. |
 | `DriverPortalService` collect and `CollectionsService` confirm | Create a shipment only on a waybill created in the same transaction, so no live shipment can exist yet. |
+| Reattempt: `LogisticsOpsService.acknowledgeException` (REATTEMPT_CONFIRMED) | Waybill locked; driver checked (tenant, fleet, compliance); `createReattemptShipment` creates the linked `IN_TRANSIT` shipment (one-live rule, reason required); then the waybill claim to `OUT_FOR_DELIVERY`. One transaction. |
+| Office PATCH and batch scan (`WaybillsService.update`, `WaybillsService.batchScan`) to `OUT_FOR_DELIVERY` from `FAILED_DELIVERY` | Waybill locked; `assertReattemptCustody` requires a LIVE shipment with a driver; 409 otherwise, before any write. |
 | `EpodService.capture` | Authorisation read, then one write transaction: waybill claim `UPDATE`, holder re-read, 409 if changed, then only the current shipment is marked `DELIVERED`. |
 
 ## Compliance gate on assignment
@@ -50,6 +58,9 @@ Every path that gives a driver a new live shipment is gated:
 - `backend/src/shipments/shipments-custody.spec.ts`: create and update guards, lock order, GPS path does not lock, cross-tenant waybill refused before lock.
 - `backend/src/waybills/waybills-assign-driver.spec.ts`: reuses the newest live shipment; never revives delivered or failed; creates new when history only; lock before read.
 - `backend/src/driver-portal/driver-waybill-ownership.spec.ts`: cost ownership in one transaction; current-shipment rule; manifest leg.
+- `backend/src/shipments/shipments-custody.spec.ts` (helper): the reattempt links to the newest prior shipment chosen by the real ordering and goes out IN_TRANSIT; a waybill with no prior shipment links to nothing; a short reason and a live holder are refused with nothing created. The custody guard passes with a live holder and refuses with no shipment, history only, or a live shipment with no driver.
+- `backend/src/logistics-ops/logistics-ops.service.spec.ts`: reattempt creates a new shipment linked to the failed one and reopens the waybill, and the failed shipment is not updated; refused without a driver, with a short reason, for a driver from another tenant, when the compliance gate refuses, and while a live shipment holds the waybill (each writes nothing); the race on the waybill claim is refused.
+- `backend/src/waybills/waybill-patch-integrity.spec.ts`: PATCH and batch scan refused with no holder; allowed with a holder.
 - `backend/src/epod/epod.service.spec.ts`: current shipment only is delivered; reassignment between read and write refuses the capture.
 - Test doubles: `backend/src/testing/where-matcher.ts` evaluates `in`, `not`, `some`, `OR` and nested filters, applies `orderBy` and `select`, and answers only the waybill `FOR UPDATE` query. Any other SQL or operator throws, so a test cannot pass on a silently ignored filter.
 
@@ -59,8 +70,11 @@ Mutation checks (each makes a named test fail, then the file is restored):
 - update guard removed: 2 fail;
 - GPS path takes the lock: 1 fail;
 - EPOD re-check removed: 1 fail.
+- reattempt check removed: logistics 2 fail; PATCH 1 fail; batch scan 1 fail.
 
 ## Open items
+
+- Legacy stale LIVE shipments: failed attempts recorded before failed attempts closed their shipment can still leave one LIVE on a FAILED_DELIVERY waybill. Such a waybill cannot be reattempted (409) until that row is repaired. The repair is a separate, explicit, reviewed step; it is not done by the reattempt path.
 
 1. **No database-level uniqueness.** A partial unique index (one live shipment per waybill) is not added. Existing rows may already hold duplicates, and the migration would fail on them. It needs a read-only preflight of production-shaped data, then a separate migration with its own go-ahead. Until then, the guard is application-level.
 2. **Locks protect only writers that take them.** Every shipment writer in `backend/src` is listed above. Any new writer must follow rule 5.

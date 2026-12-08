@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
 import { EventsGateway } from '../gateway/events.gateway';
@@ -236,7 +236,7 @@ export class ShipmentsService {
     // targets `id` alone — safe only because of what the read above returned,
     // which is an argument about this code rather than a fact about the row.
     const updated = await this.prisma.withTenant(companyId, async (tx) => {
-      const select = { id: true, driverId: true, status: true, waybillId: true } as const;
+      const select = { id: true, driverId: true, status: true, waybillId: true, reattemptOfId: true } as const;
       const before = await tx.shipment.findFirst({ where: { id, companyId }, select });
       if (!before) throw new NotFoundException('Shipment not found');
 
@@ -258,6 +258,26 @@ export class ShipmentsService {
       assertWaybillLocked(await lockWaybillsForUpdate(tx, [before.waybillId, targetWaybillId], companyId));
       const owned = await tx.shipment.findFirst({ where: { id, companyId }, select });
       if (!owned) throw new NotFoundException('Shipment not found');
+      // The lock above covers the waybills read BEFORE the lock. If a concurrent
+      // move changed this shipment's waybill in between, the lock does not cover
+      // the waybill it now sits on, so the chain check below cannot be trusted.
+      // Refuse rather than check against an unlocked row.
+      if (owned.waybillId !== before.waybillId) {
+        throw new ConflictException('This shipment was moved by someone else first — refresh and try again.');
+      }
+
+      // A reattempt chain stays on one waybill. Moving a linked shipment, or a
+      // parent that has a reattempt, would split its history from its new trip.
+      // Unlinked shipments move as before.
+      if (targetWaybillId !== owned.waybillId) {
+        const hasReattempt = owned.reattemptOfId != null
+          || (await tx.shipment.findFirst({ where: { reattemptOfId: id, companyId }, select: { id: true } })) !== null;
+        if (hasReattempt) {
+          throw new ConflictException(
+            'This shipment is part of a reattempt chain and cannot move to another waybill.',
+          );
+        }
+      }
 
       const resultingStatus = data.status ?? owned.status;
       const movesOrRevives =

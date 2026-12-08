@@ -1485,6 +1485,14 @@ model Shipment {
   driverId String?
   driver   Driver? @relation(fields: [driverId], references: [id])
 
+  // A failed-delivery reattempt is a NEW shipment linked to the one it retries.
+  // The failed shipment stays as history (cost, POD and the driver who failed
+  // it are still traceable). Null for every shipment that is not a reattempt.
+  reattemptOfId   String?
+  reattemptOf     Shipment?  @relation("ShipmentReattempt", fields: [reattemptOfId], references: [id], onDelete: Restrict)
+  reattempts      Shipment[] @relation("ShipmentReattempt")
+  reattemptReason String?
+
   userId String?
   user   User?   @relation(fields: [userId], references: [id])
 

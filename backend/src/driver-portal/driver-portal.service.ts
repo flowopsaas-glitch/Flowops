@@ -600,6 +600,7 @@ export class DriverPortalService {
    */
   async recordPod(body: {
     waybillId: string;
+    shipmentId?: string;
     driverId: string;
     companyId: string;
     signatureUrl?: string;
@@ -623,6 +624,7 @@ export class DriverPortalService {
       {
         waybillId: body.waybillId,
         driverId: body.driverId,
+        shipmentId: body.shipmentId,
         signatureUrl: body.signatureUrl,
         photoUrls: body.imageUrl ? [body.imageUrl] : [],
         recipientName: body.recipientName,

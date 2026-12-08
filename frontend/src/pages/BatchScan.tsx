@@ -18,8 +18,9 @@ const STATUS_OPTIONS = [
 
 type ScanResult = {
   trackingNumber: string;
-  result: "updated" | "notFound" | "unchanged";
+  result: "updated" | "notFound" | "unchanged" | "conflict" | "refused";
   id?: string;
+  reason?: string;
 };
 
 export default function BatchScan() {
@@ -56,6 +57,7 @@ export default function BatchScan() {
     setProcessing(true);
     setResults([]);
     try {
+      const sent = new Set(queue);
       const raw = await api.post("/waybills/batch-scan", {
         trackingNumbers: queue,
         targetStatus,
@@ -73,7 +75,12 @@ export default function BatchScan() {
       const next = [entry, ...history].slice(0, 5);
       setHistory(next);
       localStorage.setItem("batchScanHistory", JSON.stringify(next));
-      setQueue([]);
+      // Parcels that were not sent, or changed under us, stay queued so the operator can
+      // fix the cause (for example, assign a driver) and scan them again. Everything else
+      // is done and leaves the queue.
+      const retry = new Set(r.filter((x) => x.result === "refused" || x.result === "conflict").map((x) => x.trackingNumber));
+      // Keep anything scanned while this request was in flight, and the parcels to retry.
+      setQueue((prev) => [...prev.filter((code) => !sent.has(code) || retry.has(code)), ...[...retry].filter((code) => !prev.includes(code))]);
     } catch (err) {
       console.error("Batch scan failed:", err?.message);
     } finally {
@@ -222,18 +229,23 @@ export default function BatchScan() {
                 <div key={r.trackingNumber} className={`flex items-center gap-3 rounded-2xl border px-4 py-3 ${
                   r.result === "updated"   ? "border-emerald-400/20 bg-emerald-500/5" :
                   r.result === "notFound"  ? "border-rose-400/20 bg-rose-500/5" :
+                  r.result === "refused" || r.result === "conflict" ? "border-amber-400/25 bg-amber-500/5" :
                                              "border-white/8 bg-white/3"
                 }`}>
                   {r.result === "updated"   && <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />}
                   {r.result === "notFound"  && <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />}
+                  {(r.result === "refused" || r.result === "conflict") && <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />}
                   {r.result === "unchanged" && <CheckCircle2 className="h-4 w-4 shrink-0 text-white/30" />}
                   <span className="font-mono font-bold text-sm text-white">{r.trackingNumber}</span>
-                  <span className={`ml-auto text-[11px] font-bold capitalize ${
+                  <span className={`ml-auto text-[11px] font-bold ${
                     r.result === "updated"   ? "text-emerald-300" :
-                    r.result === "notFound"  ? "text-rose-300" : "text-white/30"
+                    r.result === "notFound"  ? "text-rose-300" :
+                    r.result === "refused" || r.result === "conflict" ? "text-amber-300" : "text-white/30"
                   }`}>
                     {r.result === "updated"   ? "Status updated" :
-                     r.result === "notFound"  ? "Not found" : "Already in status"}
+                     r.result === "notFound"  ? "Not found" :
+                     r.result === "refused"   ? (r.reason ? `Not sent: ${r.reason}` : "Not sent: no driver holds this parcel") :
+                     r.result === "conflict"  ? "Changed by someone else — scan again" : "Already in status"}
                   </span>
                 </div>
               ))}

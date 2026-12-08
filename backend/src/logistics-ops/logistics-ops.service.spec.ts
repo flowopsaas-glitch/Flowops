@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { LogisticsOpsService } from './logistics-ops.service';
 import { tenantAware, txWithFallback } from '../testing/tenant-double';
+import { fakeWaybillLock } from '../testing/where-matcher';
 
 /**
  * Logistics-ops transition tests.
@@ -15,6 +16,8 @@ import { tenantAware, txWithFallback } from '../testing/tenant-double';
  */
 
 type Row = Record<string, any>;
+
+const DRIVER = { id: 'drv-1', companyId: 'co-1', currentKm: 0, nextServiceKm: null, nextServiceDate: null };
 
 function makeHarness(waybillOverrides: Row = {}) {
   const db: { waybill: Row; events: Row[] } = {
@@ -32,7 +35,8 @@ function makeHarness(waybillOverrides: Row = {}) {
     events: [],
   };
 
-  const tx = {
+  const tx: any = {
+    $queryRaw: fakeWaybillLock(() => [db.waybill]),
     waybill: {
       updateMany: jest.fn(async ({ where, data }: any) => {
         // CAS: only matches while the status is the one that was validated.
@@ -55,9 +59,11 @@ function makeHarness(waybillOverrides: Row = {}) {
     notification: { create: jest.fn(async ({ data }: any) => ({ id: 'ntf-1', ...data })) },
     shipment: {
       findFirst: jest.fn(async () => null),
+      findMany: jest.fn(async () => []),
       create: jest.fn(async ({ data }: any) => ({ id: 'shp-1', ...data })),
       update: jest.fn(async ({ data }: any) => ({ id: 'shp-1', ...data })),
     },
+    driver: { findFirst: jest.fn(async () => ({ ...DRIVER })) },
     addressBookEntry: {},
   };
 
@@ -93,6 +99,7 @@ function makeHarness(waybillOverrides: Row = {}) {
   const notifications = { notifyWaybillStatus: jest.fn(async () => undefined) };
   const compliance = {
     filterDispatchable: jest.fn((rows: any[]) => rows.map((snapshot) => ({ snapshot, compliance: {} }))),
+    assertDispatchable: jest.fn(async () => ({})),
   };
 
   const svc = new LogisticsOpsService(prisma as any, notifications as any, compliance as any);
@@ -280,17 +287,123 @@ describe('LogisticsOpsService.getTrackingTimeline (public feed)', () => {
  * then wrote unconditionally, two callers overlapping both passed the read
  * and both wrote — the loser silently taking the effect from the winner.
  */
-describe('LogisticsOpsService — claims, not checks', () => {
+/** The live shipment a reattempt needs: a driver holds the parcel. */
+const FAILED_PRIOR = {
+  id: 'shp-failed', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-0',
+  status: 'FAILED', createdAt: new Date('2026-12-01T09:00:00Z'),
+};
+const MANAGER = { id: 'u-1', role: 'MANAGER' };
+const REATTEMPT = { driverId: 'drv-1', reason: 'Customer confirmed a gate code and a Saturday window' };
+const REATTEMPT_EVENTS = (db: any) => db.events.filter((e: any) => String(e.event).includes('REATTEMPT'));
+
+describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', () => {
+  it('creates a new shipment linked to the failed one, then reopens the waybill', async () => {
+    const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
+    tx.shipment.findMany.mockResolvedValue([FAILED_PRIOR]);
+
+    await svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', new Date().toISOString(), MANAGER, REATTEMPT);
+
+    expect(tx.shipment.create).toHaveBeenCalledTimes(1);
+    expect(tx.shipment.create.mock.calls[0][0].data).toMatchObject({
+      waybillId: 'wb-1',
+      companyId: 'co-1',
+      driverId: 'drv-1',
+      status: 'IN_TRANSIT',
+      reattemptOfId: 'shp-failed',
+      reattemptReason: REATTEMPT.reason,
+    });
+    // The failed shipment is history. It is never revived or edited.
+    expect(tx.shipment.update).not.toHaveBeenCalled();
+    expect(db.waybill.status).toBe('OUT_FOR_DELIVERY');
+    expect(REATTEMPT_EVENTS(db)[0].metadata).toMatchObject({ reattemptOfShipmentId: 'shp-failed' });
+  });
+
+  it('the first reattempt of a waybill that never had a shipment links to nothing', async () => {
+    const { svc, tx, db } = makeHarness({ status: 'FAILED_DELIVERY' });
+    tx.shipment.findMany.mockResolvedValue([]);
+
+    await svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT);
+
+    expect(tx.shipment.create.mock.calls[0][0].data.reattemptOfId).toBeNull();
+    expect(db.waybill.status).toBe('OUT_FOR_DELIVERY');
+  });
+
+  it('refuses without a driver, and writes nothing', async () => {
+    const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
+
+    await expect(
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, { reason: REATTEMPT.reason }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(tx.shipment.create).not.toHaveBeenCalled();
+    expect(tx.waybill.updateMany).not.toHaveBeenCalled();
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+    expect(REATTEMPT_EVENTS(db)).toHaveLength(0);
+  });
+
+  it('refuses a reason that does not say what changed, and writes nothing', async () => {
+    const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
+
+    await expect(
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, { driverId: 'drv-1', reason: 'again' }),
+    ).rejects.toThrow(/what has changed/i);
+
+    expect(tx.shipment.create).not.toHaveBeenCalled();
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+  });
+
+  it('refuses a driver from another tenant as not found, and writes nothing', async () => {
+    const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
+    tx.driver.findFirst.mockResolvedValue(null);
+
+    await expect(
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    expect(tx.driver.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'drv-1', companyId: 'co-1' } }));
+    expect(tx.shipment.create).not.toHaveBeenCalled();
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+  });
+
+  it('refuses when the dispatch compliance gate refuses the driver, and writes nothing', async () => {
+    const { svc, db, tx, compliance } = makeHarness({ status: 'FAILED_DELIVERY' });
+    compliance.assertDispatchable.mockRejectedValueOnce(new BadRequestException('Dispatch blocked: licence expired'));
+
+    await expect(
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
+    ).rejects.toThrow(/licence expired/);
+
+    expect(tx.shipment.create).not.toHaveBeenCalled();
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+  });
+
+  it('refuses while a LIVE shipment already holds the waybill (ops reassign that one)', async () => {
+    const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
+    // Honours the excluded id, as the database does: a query that excludes the live
+    // shipment finds nothing, so only a real second holder could be reported.
+    const liveHolder = { id: 'shp-live', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-9', status: 'PENDING', createdAt: new Date(1000) };
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not === liveHolder.id ? null : liveHolder));
+
+    await expect(
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    expect(tx.shipment.create).not.toHaveBeenCalled();
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+    expect(REATTEMPT_EVENTS(db)).toHaveLength(0);
+  });
+
   it('a reattempt is refused when the waybill left FAILED_DELIVERY underneath us', async () => {
     // guardTransition decides against a status read BEFORE the transaction
     // opens. Two operators confirming the same failed delivery both pass it.
-    // Only the claim against the live row can tell them apart.
+    // Only the claim against the live row can tell them apart, and the claim
+    // runs after the shipment is created. In production the transaction then
+    // rolls the shipment back, so this test pins the refusal and the timeline.
     const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
 
     let claimed = false;
     const original = tx.waybill.updateMany.getMockImplementation()!;
     tx.waybill.updateMany.mockImplementation(async (args: any) => {
-      // Someone else actioned the exception between our read and our write.
       if (!claimed && args.data?.status === 'OUT_FOR_DELIVERY') {
         claimed = true;
         db.waybill.status = 'OUT_FOR_DELIVERY';
@@ -299,31 +412,14 @@ describe('LogisticsOpsService — claims, not checks', () => {
     });
 
     await expect(
-      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, {
-        id: 'u-1',
-        role: 'MANAGER',
-      }),
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
     ).rejects.toThrow(/already actioned by someone else/i);
 
-    // No tracking event: the reattempt did not happen, so the timeline does
-    // not claim it did.
-    expect(db.events.filter((e: any) => String(e.event).includes('REATTEMPT'))).toHaveLength(0);
+    expect(REATTEMPT_EVENTS(db)).toHaveLength(0);
   });
+});
 
-  it('a reattempt still works in the happy path (the claim is not refusing everything)', async () => {
-    const { svc, db } = makeHarness({ status: 'FAILED_DELIVERY' });
-    const out = await svc.acknowledgeException(
-      'wb-1',
-      'co-1',
-      'REATTEMPT_CONFIRMED',
-      'booked again',
-      new Date().toISOString(),
-      { id: 'u-1', role: 'MANAGER' },
-    );
-    expect(out).toBeTruthy();
-    expect(db.events.some((e: any) => String(e.event).includes('REATTEMPT'))).toBe(true);
-  });
-
+describe('LogisticsOpsService — claims, not checks', () => {
   it('auto-reassign does not take custody from a driver who was assigned in the meantime', async () => {
     const { svc, tx, prisma } = makeHarness({ status: 'AT_ORIGIN_HUB' });
 
@@ -382,5 +478,97 @@ describe('LogisticsOpsService — claims, not checks', () => {
     await svc.transitionToHub('wb-1', 'co-1', 'AT_DESTINATION_HUB', 'CPT Hub');
 
     expect((tx.shipment as any).create).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Regression for the sequence the earlier tests never ran: a driver's delivery
+ * fails, then ops reattempt it. The earlier reattempt tests seeded the failed
+ * shipment as already FAILED, so they passed while the real failure path left
+ * the shipment IN_TRANSIT and every reattempt was refused as a second live
+ * shipment. This test uses a shipment store that the failed attempt really writes.
+ */
+describe('LogisticsOpsService — failed attempt closes the shipment that was out', () => {
+  type ShipRow = Row & { id: string; status: string; waybillId: string; companyId: string; driverId: string | null };
+
+  function shipmentStore(harness: ReturnType<typeof makeHarness>, rows: ShipRow[]) {
+    const { tx } = harness;
+    const matches = (s: ShipRow, where: Row) =>
+      s.waybillId === where.waybillId && s.companyId === where.companyId &&
+      (!where.status?.in || where.status.in.includes(s.status)) &&
+      (!where.id?.not || where.id.not !== s.id);
+    tx.shipment.findMany.mockImplementation(async ({ where }: any) =>
+      rows.filter((s) => s.waybillId === where.waybillId && s.companyId === where.companyId));
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) =>
+      rows.find((s) => matches(s, where)) ?? null);
+    tx.shipment.updateMany = jest.fn(async ({ where, data }: any) => {
+      const row = rows.find((s) => s.id === where.id && s.companyId === where.companyId &&
+        (where.status === undefined || s.status === where.status));
+      if (!row) return { count: 0 };
+      Object.assign(row, data);
+      return { count: 1 };
+    });
+    tx.shipment.create.mockImplementation(async ({ data }: any) => {
+      const row = { id: `shp-new-${rows.length}`, createdAt: new Date(2000), ...data } as ShipRow;
+      rows.push(row);
+      return row;
+    });
+    return rows;
+  }
+
+  it('a failed attempt marks the live shipment FAILED, so the reattempt can open a new one', async () => {
+    const harness = makeHarness({ status: 'OUT_FOR_DELIVERY' });
+    const rows = shipmentStore(harness, [
+      { id: 'shp-out', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', reattemptOfId: null, createdAt: new Date(1000) },
+    ]);
+
+    await harness.svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', reasonCode: 'CUSTOMER_NOT_HOME' });
+    expect(rows[0]).toMatchObject({ id: 'shp-out', status: 'FAILED' });
+    expect(harness.db.waybill.status).toBe('FAILED_DELIVERY');
+
+    await harness.svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', new Date().toISOString(), MANAGER, REATTEMPT);
+
+    const created = rows.find((s) => s.id !== 'shp-out');
+    expect(created).toMatchObject({ status: 'IN_TRANSIT', driverId: 'drv-1', reattemptOfId: 'shp-out' });
+    expect(rows[0].status).toBe('FAILED');
+    expect(harness.db.waybill.status).toBe('OUT_FOR_DELIVERY');
+  });
+
+  it('a failed attempt refuses to leave a second LIVE shipment behind instead of guessing', async () => {
+    const harness = makeHarness({ status: 'OUT_FOR_DELIVERY' });
+    const rows = shipmentStore(harness, [
+      { id: 'shp-a', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', reattemptOfId: null, createdAt: new Date(1000) },
+      { id: 'shp-b', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'PENDING', reattemptOfId: null, createdAt: new Date(500) },
+    ]);
+
+    await expect(
+      harness.svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home' }),
+    ).rejects.toThrow(ConflictException);
+    // The write is refused inside the transaction, so nothing was closed.
+    expect(rows.map((r) => r.status)).toEqual(['IN_TRANSIT', 'PENDING']);
+    expect(harness.tx.shipment.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('REGRESSION: a reattempt that lands between the read and the lock refuses the failed attempt, and closes nothing', async () => {
+    // recordFailedAttempt read the waybill as OUT_FOR_DELIVERY, then a reattempt
+    // moved it on and opened a new trip, all before the lock was taken. Acting on
+    // that first read would close the new trip. The state is re-read under the lock.
+    const harness = makeHarness({ status: 'OUT_FOR_DELIVERY' });
+    const rows = shipmentStore(harness, [
+      { id: 'shp-out', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', reattemptOfId: null, createdAt: new Date(1000) },
+    ]);
+    const realLock = harness.tx.$queryRaw;
+    harness.tx.$queryRaw = jest.fn(async (strings: any, ...values: any[]) => {
+      harness.db.waybill.status = 'FAILED_DELIVERY';
+      rows.push({ id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT', reattemptOfId: 'shp-out', createdAt: new Date(3000) } as ShipRow);
+      return realLock(strings, ...values);
+    });
+
+    await expect(
+      harness.svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', reasonCode: 'CUSTOMER_NOT_HOME' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    expect(rows.find((s) => s.id === 'shp-out')!.status).toBe('IN_TRANSIT');
+    expect(rows.find((s) => s.id === 'shp-2')!.status).toBe('IN_TRANSIT');
   });
 });

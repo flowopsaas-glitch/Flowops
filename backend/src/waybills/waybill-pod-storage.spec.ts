@@ -53,6 +53,8 @@ function makeHarness(opts: { hasPublicBase: boolean }) {
   const waybill = { ...WAYBILL };
 
   const prisma: any = {
+    // The waybill row lock taken by every delivery write (SELECT ... FOR UPDATE).
+    $queryRaw: jest.fn(async () => [{ id: waybill.id }]),
     waybill: {
       findFirst: jest.fn(async ({ where }: any) => {
         events.push('waybill.findFirst');
@@ -73,6 +75,7 @@ function makeHarness(opts: { hasPublicBase: boolean }) {
     },
     shipment: {
       findFirst: jest.fn(async () => null),
+      findMany: jest.fn(async () => []),
       updateMany: jest.fn(async () => ({ count: 0 })),
     },
     $transaction: jest.fn(async (fn: any) => fn(prisma)),

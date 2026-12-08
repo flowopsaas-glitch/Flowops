@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { audit } from './prisma-spread-audit.mjs';
@@ -74,17 +75,23 @@ const BASELINE = {
 // none is a new spread, and none is the defect class (unknown-key is still 0).
 
 
-const FIXTURE_DIR = join(backend, 'src', '__spread-audit-fixture__');
-
+// The probe is written into a throwaway root, never into the real src tree. The
+// suite runs files in parallel, and a probe left under backend/src/ is visible to
+// the other audits that scan that tree (guard-inventory, tenant-context-coverage),
+// which then fail on code that is not there. The audit reads prisma/schema.prisma
+// from its root, so the throwaway root gets a copy of the real schema.
 function withFixture(source, run) {
-  mkdirSync(FIXTURE_DIR, { recursive: true });
-  const file = join(FIXTURE_DIR, 'probe.ts');
-  writeFileSync(file, source, 'utf8');
+  const root = mkdtempSync(join(tmpdir(), 'flowops-spread-audit-'));
   try {
-    const { findings } = audit(backend);
+    mkdirSync(join(root, 'prisma'), { recursive: true });
+    writeFileSync(join(root, 'prisma', 'schema.prisma'), readFileSync(join(backend, 'prisma', 'schema.prisma'), 'utf8'));
+    const dir = join(root, 'src', '__spread-audit-fixture__');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'probe.ts'), source, 'utf8');
+    const { findings } = audit(root);
     return run(findings.filter((f) => f.file.includes('__spread-audit-fixture__')));
   } finally {
-    rmSync(FIXTURE_DIR, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 }
 
