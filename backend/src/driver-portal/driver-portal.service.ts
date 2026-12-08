@@ -678,15 +678,26 @@ export class DriverPortalService {
 
     let waybillId: string | null = null;
     if (body?.waybillId) {
-      // Tenant-checked only: the office reconciles which trip a cost belongs
-      // to. The driver's identity and company always come from the token.
+      // Ownership, not just tenancy: a driver may attach a cost only to a
+      // waybill that is theirs — shipped to them, or on a manifest they drive.
+      // Every driver in a company shares the tenant, so a tenant-only check let
+      // one driver book fuel or tolls against another driver's trip and move
+      // its margin. Not-found (not forbidden) for anything else, so the answer
+      // does not reveal whether the waybill exists.
       const waybill = await this.prisma.withTenant(companyId, (tx) =>
         tx.waybill.findFirst({
-          where: { id: String(body.waybillId), companyId },
+          where: {
+            id: String(body.waybillId),
+            companyId,
+            OR: [
+              { shipments: { some: { driverId, companyId } } },
+              { manifestWaybills: { some: { manifest: { driverId, companyId } } } },
+            ],
+          },
           select: { id: true },
         }),
       );
-      if (!waybill) throw new NotFoundException('Waybill not found');
+      if (!waybill) throw new NotFoundException('Waybill not found or not assigned to you');
       waybillId = waybill.id;
     }
 
