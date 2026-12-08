@@ -817,8 +817,24 @@ function applyStatement(state, ctx, rawText) {
       refColumns: splitColumns(match[5]),
     };
     const actions = match[6].trim();
-    if (actions) foreignKey.actions = actions;
+    // NOT VALID is not a referential action. It only defers checking existing rows,
+    // which VALIDATE CONSTRAINT does below. Stripping it keeps the key comparable.
+    const notValid = /\bNOT\s+VALID\b/i.test(actions);
+    const referentialActions = actions.replace(/\bNOT\s+VALID\b/gi, '').trim();
+    if (referentialActions) foreignKey.actions = referentialActions;
     addForeignKey(foreignKey);
+    if (notValid) state.notValid.set(`${match[1]}.${match[2]}`, true);
+    return;
+  }
+
+  // Validates a foreign key added NOT VALID. This is the step that checks existing
+  // rows, under SHARE UPDATE EXCLUSIVE, so the rehearsal's existing-row check applies
+  // to the key it names.
+  if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+VALIDATE\s+CONSTRAINT\s+"([^"]+)"$/i.exec(text))) {
+    const key = `${match[1]}.${match[2]}`;
+    if (!state.notValid.has(key)) {
+      unsupported(`VALIDATE CONSTRAINT "${match[2]}" on "${match[1]}" does not follow a NOT VALID foreign key in the history`);
+    } else state.notValid.delete(key);
     return;
   }
 
@@ -1017,6 +1033,8 @@ export function parseHistory(entries, options = {}) {
     policies: [],
     functions: new Map(),
     unsupported: [],
+    // `table.constraint` for each foreign key added NOT VALID and not yet validated.
+    notValid: new Map(),
   };
   for (const entry of entries) {
     // Only a released, pinned migration may have its data statements recorded. The
@@ -1037,7 +1055,13 @@ export function parseHistory(entries, options = {}) {
     policies: state.policies,
     functions: [...state.functions.values()],
     recordedData: state.recordedData,
-    unsupported: state.unsupported,
+    unsupported: [
+      ...state.unsupported,
+      // A NOT VALID key that is never validated is not known to hold for existing rows.
+      ...[...state.notValid.keys()].map(
+        (key) => `Foreign key ${key} is added NOT VALID and the history never validates it`,
+      ),
+    ],
   });
 }
 
@@ -1945,6 +1969,23 @@ function failureDetail(error) {
  * `checks`, if supplied, receives one entry per check started, so a caller can
  * prove that every check ran.
  */
+/**
+ * True when at least one key column is added by this migration with no DEFAULT, so
+ * every existing row holds NULL there and the key cannot be violated by existing rows.
+ */
+function newColumnLeavesKeyNull(fk, migration, comparison) {
+  return fk.columns.some((column) => {
+    const added = comparison.columnsOnlyInMigration.some(
+      (candidate) => candidate.table === fk.table && candidate.column === column,
+    );
+    if (!added) return false;
+    const declared = migration.tables
+      .find((table) => table.name === fk.table)
+      ?.columns.find((candidate) => candidate.name === column);
+    return declared !== undefined && (declared.default ?? null) === null;
+  });
+}
+
 export async function safetyChecks(client, migration, rawComparison, inventory, checks = []) {
   // A caller may supply a partial comparison; an absent list means "nothing of that kind".
   const comparison = {
@@ -2014,6 +2055,18 @@ export async function safetyChecks(client, migration, rawComparison, inventory, 
   for (const fk of comparison.foreignKeysOnlyInMigration) {
     if (!dbTables.has(fk.table)) continue;
     const target = `${fk.table}(${fk.columns.join(', ')}) → ${fk.refTable}`;
+    // A key on a column this migration adds cannot be queried in the clone: the column
+    // is not there yet, so the query fails and would be reported as unverifiable. But
+    // ADD COLUMN with no DEFAULT leaves NULL in every existing row, and MATCH SIMPLE
+    // (the default; Prisma never writes MATCH FULL) does not check a row with a NULL
+    // key column. So existing rows satisfy the key by construction. A DEFAULT would be
+    // written into every existing row, so that case still runs the query. Any data
+    // statement in the migration is already an unsupported item, so this cannot hide
+    // a backfill.
+    if (newColumnLeavesKeyNull(fk, migration, comparison)) {
+      await run('foreign-key', target, async () => {});
+      continue;
+    }
     await run('foreign-key', target, async () => {
       const child = `${qualified(fk.table)} child`;
       const matchable = fk.columns.map((column) => `child.${quoteIdent(column)} IS NOT NULL`).join(' AND ');

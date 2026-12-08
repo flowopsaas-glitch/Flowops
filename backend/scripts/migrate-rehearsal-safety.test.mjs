@@ -868,3 +868,111 @@ test("the CLI record without a history checks only the file under review", () =>
   });
   assert.deepEqual(Object.keys(m.checksumsByName), ["20260926130650_init"]);
 });
+
+// A pending migration that adds a self-referencing key column and validates it the way
+// a production migration should: NOT VALID first, then VALIDATE CONSTRAINT.
+const NEW_KEY_SQL = `ALTER TABLE "Widget" ADD COLUMN "reattemptOfId" TEXT;
+ALTER TABLE "Widget" ADD CONSTRAINT "Widget_reattemptOfId_fkey" FOREIGN KEY ("reattemptOfId") REFERENCES "Widget"("id") ON DELETE RESTRICT ON UPDATE CASCADE NOT VALID;
+ALTER TABLE "Widget" VALIDATE CONSTRAINT "Widget_reattemptOfId_fkey";`;
+const BASE_WIDGET_SQL = `CREATE TABLE "Widget" (
+    "id" TEXT NOT NULL,
+    CONSTRAINT "Widget_pkey" PRIMARY KEY ("id")
+);`;
+// The clone before the migration: the table exists, the new column and key do not.
+const cloneWithoutNewKey = () => ({
+  tables: structuredClone(parseMigration(BASE_WIDGET_SQL).tables),
+  enums: [],
+  indexes: [],
+  foreignKeys: [],
+  primaryKeys: [{ name: "Widget_pkey", table: "Widget", columns: ["id"] }],
+  migrationBookkeeping: { present: false, readable: true, records: [], applied: [] },
+  unsupported: [],
+});
+const newKeyMigration = (sql = NEW_KEY_SQL) => ({
+  ...parseMigration(`${BASE_WIDGET_SQL}\n${sql}`),
+  path: "/fixture/20261209090000_shipment_reattempt_link/migration.sql",
+  sha256: "c".repeat(64),
+});
+
+test("a key on a column the same migration adds, with no default, is verified without querying the clone", async () => {
+  const m = newKeyMigration(),
+    i = cloneWithoutNewKey(),
+    c = compareInventory(m, i);
+  assert.ok(c.columnsOnlyInMigration.some((col) => col.column === "reattemptOfId"));
+  assert.equal(c.foreignKeysOnlyInMigration.length, 1);
+
+  // A clone without the column would fail any query that names it (42703).
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const checks = [];
+  const findings = await safetyChecks(client, m, c, i, checks);
+
+  assert.equal(findings.filter((f) => f.kind === "foreign-key").length, 0);
+  assert.ok(checks.some((check) => check.kind === "foreign-key"));
+  assert.equal(client.calls.filter((sql) => sql.includes("reattemptOfId")).length, 0);
+});
+
+test("a DEFAULT on the new key column still runs the query, so an unverifiable answer stays unverifiable", async () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace('ADD COLUMN "reattemptOfId" TEXT;', `ADD COLUMN "reattemptOfId" TEXT DEFAULT 'x';`),
+  ),
+    i = cloneWithoutNewKey(),
+    c = compareInventory(m, i);
+
+  // The default is written into every existing row, so existing rows can violate the key.
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")));
+  assert.ok(
+    findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"),
+    "a defaulted key column must not be waved through",
+  );
+});
+
+test("NOT VALID then VALIDATE CONSTRAINT parses to the same key the database will hold", () => {
+  const m = newKeyMigration();
+  assert.deepEqual(m.unsupported, []);
+  assert.equal(m.foreignKeys.length, 1);
+  assert.equal(m.foreignKeys[0].actions, "ON DELETE RESTRICT ON UPDATE CASCADE");
+  assert.ok(!JSON.stringify(m.foreignKeys).includes("NOT VALID"));
+});
+
+test("a key added NOT VALID that the history never validates is unsupported, not validated", () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(/ALTER TABLE "Widget" VALIDATE CONSTRAINT[^\n]*\n?/, ""),
+  );
+  assert.ok(
+    m.unsupported.some((message) => /added NOT VALID and the history never validates it/.test(message)),
+  );
+});
+
+test("VALIDATE CONSTRAINT with no matching NOT VALID key is unsupported", () => {
+  const m = parseMigration(`${BASE_WIDGET_SQL}\nALTER TABLE "Widget" VALIDATE CONSTRAINT "Widget_nope_fkey";`);
+  assert.ok(m.unsupported.some((message) => /does not follow a NOT VALID foreign key/.test(message)));
+});
+
+test("a validated NOT VALID key matches the database key with no drift", () => {
+  const m = newKeyMigration(),
+    i = cloneWithoutNewKey();
+  // The database, after the migration, holds the same key with the same actions.
+  i.tables[0].columns.push({ name: "reattemptOfId", type: "text", notNull: false, default: null });
+  i.foreignKeys = [
+    {
+      name: "Widget_reattemptOfId_fkey",
+      table: "Widget",
+      columns: ["reattemptOfId"],
+      refTable: "Widget",
+      refColumns: ["id"],
+      actions: "ON DELETE RESTRICT ON UPDATE CASCADE",
+    },
+  ];
+  const c = compareInventory(m, i);
+  assert.equal(c.foreignKeysOnlyInMigration.length, 0);
+  assert.equal(c.foreignKeysOnlyInDb.length, 0);
+});
