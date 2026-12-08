@@ -7,7 +7,12 @@ import { guardTransition, isLegalTransition } from '../waybills/waybill-status.m
 import { WaybillStatus, FailedDeliveryReason, PrismaClient } from '@prisma/client';
 import { withCompanyId } from '../common/security/tenant.util';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
-import { findLiveShipment } from '../shipments/shipment-custody';
+import {
+  assertReattemptCustody,
+  assertWaybillLocked,
+  findLiveShipment,
+  lockWaybillForUpdate,
+} from '../shipments/shipment-custody';
 
 /** Valid failed-delivery reason codes, mirrored from the Prisma enum for
  *  runtime validation of client-supplied codes. */
@@ -265,6 +270,11 @@ export class LogisticsOpsService {
     const result = await this.prisma.withTenant(companyId, async (tx) => {
       let status = waybill.status;
       if (normalised === 'REATTEMPT_CONFIRMED') {
+        // Custody first, under the waybill lock: the parcel must have a driver
+        // before it goes back out. The lock also serialises this with any
+        // concurrent status change or shipment write on the same waybill.
+        assertWaybillLocked(await lockWaybillForUpdate(tx, waybillId, companyId));
+        await assertReattemptCustody(tx, waybillId, companyId);
         guardTransition(waybill.status, 'OUT_FOR_DELIVERY', {
           waybillId,
           trackingNumber: waybill.trackingNumber,

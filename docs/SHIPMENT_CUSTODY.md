@@ -21,6 +21,7 @@ Code: `backend/src/shipments/shipment-custody.ts`.
 5. **Lock before decide.** A transaction that writes a waybill's shipments, or decides who holds the waybill, first takes the waybill row lock (`SELECT … FOR UPDATE`, or an `UPDATE` claim on the same row). Multiple waybills are locked in sorted id order to avoid deadlock.
 6. **One transaction per decision.** The custody read, the authorisation and the write it authorises share one tenant context.
 7. **Re-check after the lock.** Where a custody decision was read before the transaction (POD capture), the holder is read again under the lock. A change is refused with 409.
+8. **A failed parcel goes back out only with a holder.** A move from `FAILED_DELIVERY` to `OUT_FOR_DELIVERY` (exception reattempt, office status change, batch scan) requires a LIVE shipment with a driver, checked under the waybill lock (`assertReattemptCustody`). Otherwise it is refused with 409 and nothing is written. Ops assign a driver first (`assignDriver` keeps a failed waybill in `FAILED_DELIVERY` and creates or reuses the live shipment), then confirm the reattempt. Auto-dispatch is not gated by this rule: it creates the live shipment in the same transaction as its claim.
 
 ## Writers and how each is guarded
 
@@ -34,6 +35,7 @@ Code: `backend/src/shipments/shipment-custody.ts`.
 | `DriverPortalService.confirmLinehaulDelivery` | Waybill row `UPDATE` precedes the live-shipment read. |
 | `DriverPortalService.logDriverCost` | Lock, then ownership check (current shipment, or a manifest leg carrying it for this driver), then the cost insert, all in one tenant context. Refused waybills return not-found. |
 | `DriverPortalService` collect and `CollectionsService` confirm | Create a shipment only on a waybill created in the same transaction, so no live shipment can exist yet. |
+| Reattempt: `LogisticsOpsService.acknowledgeException` (REATTEMPT_CONFIRMED), `WaybillsService.update` (status to OUT_FOR_DELIVERY from FAILED_DELIVERY), `WaybillsService.batchScan` | Waybill locked; `assertReattemptCustody` requires a LIVE shipment with a driver; 409 otherwise, before any write. |
 | `EpodService.capture` | Authorisation read, then one write transaction: waybill claim `UPDATE`, holder re-read, 409 if changed, then only the current shipment is marked `DELIVERED`. |
 
 ## Compliance gate on assignment
@@ -50,6 +52,9 @@ Every path that gives a driver a new live shipment is gated:
 - `backend/src/shipments/shipments-custody.spec.ts`: create and update guards, lock order, GPS path does not lock, cross-tenant waybill refused before lock.
 - `backend/src/waybills/waybills-assign-driver.spec.ts`: reuses the newest live shipment; never revives delivered or failed; creates new when history only; lock before read.
 - `backend/src/driver-portal/driver-waybill-ownership.spec.ts`: cost ownership in one transaction; current-shipment rule; manifest leg.
+- `backend/src/shipments/shipments-custody.spec.ts` (helper): passes with a live holder; refuses with no shipment, history only, or a live shipment with no driver.
+- `backend/src/logistics-ops/logistics-ops.service.spec.ts`: reattempt refused with no holder and writes nothing; refused when the holder has no driver; happy path seeds a live holder.
+- `backend/src/waybills/waybill-patch-integrity.spec.ts`: PATCH and batch scan refused with no holder; allowed with a holder.
 - `backend/src/epod/epod.service.spec.ts`: current shipment only is delivered; reassignment between read and write refuses the capture.
 - Test doubles: `backend/src/testing/where-matcher.ts` evaluates `in`, `not`, `some`, `OR` and nested filters, applies `orderBy` and `select`, and answers only the waybill `FOR UPDATE` query. Any other SQL or operator throws, so a test cannot pass on a silently ignored filter.
 
@@ -59,6 +64,7 @@ Mutation checks (each makes a named test fail, then the file is restored):
 - update guard removed: 2 fail;
 - GPS path takes the lock: 1 fail;
 - EPOD re-check removed: 1 fail.
+- reattempt check removed: logistics 2 fail; PATCH 1 fail; batch scan 1 fail.
 
 ## Open items
 

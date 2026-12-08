@@ -18,6 +18,7 @@ import { FileUploadValidator } from '../common/guards/file-upload.guard';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
 import { claimTransition } from '../common/state-transition';
 import {
+  assertReattemptCustody,
   assertWaybillLocked,
   findLiveShipment,
   LIVE_SHIPMENT_STATUSES,
@@ -336,6 +337,12 @@ export class WaybillsService {
     // open. Keeping them together also means the Shipment write, which filters
     // on waybillId and companyId, runs under RLS like everything else here.
     const updated: any = await this.prisma.withTenant(companyId, async (tx) => {
+      // A failed parcel goes back out only with a driver holding it. Checked
+      // under the waybill lock, before the status claim.
+      if (isTransition && existing.status === 'FAILED_DELIVERY' && dto.status === 'OUT_FOR_DELIVERY') {
+        assertWaybillLocked(await lockWaybillForUpdate(tx, id, companyId));
+        await assertReattemptCustody(tx, id, companyId);
+      }
       const claimed = isTransition
         ? await tx.waybill.updateMany({
             where: { id, companyId, status: existing.status },
@@ -544,12 +551,20 @@ export class WaybillsService {
       // validated the jump against a status we read, which a concurrent scan
       // or driver-app delivery may already have moved past. Warehouse
       // handhelds genuinely do scan the same parcel twice.
-      const claimed = await this.prisma.withTenant(companyId, (tx) =>
-        tx.waybill.updateMany({
+      const claimed = await this.prisma.withTenant(companyId, async (tx) => {
+        // Same rule as update(): a failed parcel goes back out only with a
+        // driver holding it. A refusal aborts the batch, as an illegal
+        // transition does above, so the scan cannot put a holderless parcel
+        // out for delivery.
+        if (targetStatus === 'OUT_FOR_DELIVERY' && waybill.status === 'FAILED_DELIVERY') {
+          assertWaybillLocked(await lockWaybillForUpdate(tx, waybill.id, companyId));
+          await assertReattemptCustody(tx, waybill.id, companyId);
+        }
+        return tx.waybill.updateMany({
           where: { id: waybill.id, companyId, status: waybill.status },
           data: { status: targetStatus as any },
-        }),
-      );
+        });
+      });
       if (claimed.count === 0) {
         results.push({ trackingNumber: tn, result: 'conflict', id: waybill.id });
         continue;

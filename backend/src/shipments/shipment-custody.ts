@@ -154,3 +154,27 @@ export async function assertNoOtherLiveShipment(
 export function assertWaybillLocked(found: boolean): void {
   if (!found) throw new NotFoundException('Waybill not found');
 }
+
+/**
+ * A failed waybill goes back out for delivery only when a driver holds it.
+ * Reattempt and office status changes from FAILED_DELIVERY to OUT_FOR_DELIVERY
+ * must have a LIVE shipment with a driver. Without this check the waybill
+ * could be out for delivery with no holder, and the dispatch board, cost
+ * ownership and POD would disagree. The waybill lock must be held by the
+ * caller, so the check and the status write are serialised.
+ *
+ * Not used by auto-dispatch: it creates the live shipment in the same
+ * transaction as its claim, so it satisfies the rule by construction.
+ */
+export async function assertReattemptCustody(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<void> {
+  const live = await findLiveShipment(tx, waybillId, companyId);
+  if (!live || !live.driverId) {
+    throw new ConflictException(
+      'Assign a driver to this waybill before it goes back out for delivery.',
+    );
+  }
+}

@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { ConflictException } from '@nestjs/common';
 import { WaybillsService } from './waybills.service';
+import { fakeWaybillLock } from '../testing/where-matcher';
 
 /**
  * Two separate defects in PATCH /waybills/:id, both found in the same block of
@@ -53,19 +54,24 @@ const waybillRow = (over: Record<string, any> = {}) => ({
  * outcome — the mass-assignment bug lives in what gets written, not in what
  * gets returned.
  */
-function makeHarness(row: Record<string, any> = {}) {
-  const db = { waybill: waybillRow(row) };
+function makeHarness(row: Record<string, any> = {}, shipment: Record<string, any> | null = null) {
+  const db: { waybill: Record<string, any>; shipment: Record<string, any> | null } = { waybill: waybillRow(row), shipment };
   const writes: any[] = [];
   const notifications: any[] = [];
   const audits: any[] = [];
 
   const prisma: any = {
+    // The FOR UPDATE lock the reattempt path takes before its custody check.
+    $queryRaw: fakeWaybillLock(() => [db.waybill]),
     waybill: {
-      findFirst: jest.fn(async ({ where }: any) =>
-        db.waybill.id === where.id && (where.companyId === undefined || db.waybill.companyId === where.companyId)
-          ? { ...db.waybill }
-          : null,
-      ),
+      findFirst: jest.fn(async ({ where }: any) => {
+        // By id (update, findOne) or by tracking number (batch scan).
+        const keyOk = where.id !== undefined
+          ? db.waybill.id === where.id
+          : where.trackingNumber === db.waybill.trackingNumber;
+        const tenantOk = where.companyId === undefined || db.waybill.companyId === where.companyId;
+        return keyOk && tenantOk ? { ...db.waybill } : null;
+      }),
       update: jest.fn(async ({ where, data }: any) => {
         writes.push({ kind: 'update', where, data });
         Object.assign(db.waybill, data);
@@ -86,7 +92,15 @@ function makeHarness(row: Record<string, any> = {}) {
         return { count: 1 };
       }),
     },
-    shipment: { updateMany: jest.fn(async () => ({ count: 0 })) },
+    shipment: {
+      updateMany: jest.fn(async () => ({ count: 0 })),
+      // The live shipment the custody check reads. Only LIVE statuses match.
+      findFirst: jest.fn(async ({ where }: any) => {
+        const live = db.shipment && (where?.status?.in ?? []).includes(db.shipment.status);
+        const sameWaybill = db.shipment && db.shipment.waybillId === where?.waybillId;
+        return live && sameWaybill ? { ...db.shipment } : null;
+      }),
+    },
     $transaction: jest.fn(async (fn: any) => fn(prisma)),
     // RLS context wrapper. The real one opens a transaction and sets
     // app.company_id; for these tests it just hands back the same client.
@@ -244,5 +258,43 @@ describe('WaybillsService.requestRating — one token, one message', () => {
     // Exactly one message, and we hand back the token that actually exists.
     expect(sent).toHaveLength(0);
     expect(res.token).toBe('someone-elses-token');
+  });
+});
+
+describe('WaybillsService — a reattempt needs a driver holding the parcel', () => {
+  const holder = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'PENDING' };
+
+  it('PATCH to OUT_FOR_DELIVERY from FAILED_DELIVERY is refused with no live shipment, and writes nothing', async () => {
+    const { svc, db, writes } = makeHarness({ status: 'FAILED_DELIVERY' }, null);
+
+    await expect(svc.update('wb-1', 'co-1', { status: 'OUT_FOR_DELIVERY' })).rejects.toBeInstanceOf(ConflictException);
+
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+    expect(writes.filter((w) => w.data?.status === 'OUT_FOR_DELIVERY')).toHaveLength(0);
+  });
+
+  it('PATCH to OUT_FOR_DELIVERY from FAILED_DELIVERY goes through when a driver holds the parcel', async () => {
+    const { svc, db } = makeHarness({ status: 'FAILED_DELIVERY' }, { ...holder });
+
+    await svc.update('wb-1', 'co-1', { status: 'OUT_FOR_DELIVERY' });
+
+    expect(db.waybill.status).toBe('OUT_FOR_DELIVERY');
+  });
+
+  it('batch scan to OUT_FOR_DELIVERY is refused for a failed parcel with no holder, and changes nothing', async () => {
+    const { svc, db } = makeHarness({ status: 'FAILED_DELIVERY' }, null);
+
+    await expect(svc.batchScan('co-1', ['FO26000001'], 'OUT_FOR_DELIVERY')).rejects.toBeInstanceOf(ConflictException);
+
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+  });
+
+  it('batch scan to OUT_FOR_DELIVERY goes through when a driver holds the parcel', async () => {
+    const { svc, db } = makeHarness({ status: 'FAILED_DELIVERY' }, { ...holder });
+
+    const out = await svc.batchScan('co-1', ['FO26000001'], 'OUT_FOR_DELIVERY');
+
+    expect(out.updated).toBe(1);
+    expect(db.waybill.status).toBe('OUT_FOR_DELIVERY');
   });
 });

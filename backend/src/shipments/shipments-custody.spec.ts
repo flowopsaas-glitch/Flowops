@@ -3,6 +3,7 @@ import { ConflictException, BadRequestException } from '@nestjs/common';
 import { ShipmentsService } from './shipments.service';
 import { applyOrderBy, fakeWaybillLock, matchesWhere, Row } from '../testing/where-matcher';
 import { tenantAware } from '../testing/tenant-double';
+import { assertReattemptCustody } from './shipment-custody';
 
 /**
  * Shipment custody at the shipments API (the root cause of duplicate shipments).
@@ -160,5 +161,30 @@ describe('PATCH /shipments/:id — custody changes are checked against the targe
     const out: any = await h.svc.update('sh-1', CO, { currentLat: -26.2, currentLng: 28.0 });
     expect(out.currentLat).toBe(-26.2);
     expect(h.sink).not.toContain('waybill.lock');
+  });
+});
+
+describe('assertReattemptCustody — a failed parcel goes back out only with a holder', () => {
+  it('passes when a LIVE shipment with a driver holds the waybill', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1', { driverId: 'drv-1', status: 'IN_TRANSIT' }));
+    await expect(assertReattemptCustody(h.tx as any, 'wb-1', CO)).resolves.toBeUndefined();
+  });
+
+  it('refuses (409) when the waybill has no shipment at all', async () => {
+    const h = harness();
+    await expect(assertReattemptCustody(h.tx as any, 'wb-1', CO)).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('refuses (409) when the only shipments are history (DELIVERED or FAILED)', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1', { driverId: 'drv-1', status: 'FAILED' }));
+    await expect(assertReattemptCustody(h.tx as any, 'wb-1', CO)).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('refuses (409) when the live shipment has no driver', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1', { driverId: null, status: 'PENDING' }));
+    await expect(assertReattemptCustody(h.tx as any, 'wb-1', CO)).rejects.toBeInstanceOf(ConflictException);
   });
 });
