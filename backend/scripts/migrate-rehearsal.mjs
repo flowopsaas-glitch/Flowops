@@ -780,8 +780,15 @@ function applyStatement(state, ctx, rawText) {
     if (/\bGENERATED\b/i.test(match[3])) columnsMayHoldValues.add(column);
     const table = ensureTable(match[1]);
     const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
-    if (existing === -1) table.columns.push(column);
-    else table.columns[existing] = column;
+    if (existing !== -1) {
+      // The column already exists in the modelled history. PostgreSQL keeps the existing column and
+      // its values, so a repeated IF NOT EXISTS is a no-op and the existing object (with any
+      // provenance it holds, such as a USING transform) stays. A plain ADD would fail on apply.
+      if (/^ALTER\s+TABLE\s+"[^"]+"\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\b/i.test(text)) return;
+      unsupported(`ADD COLUMN on existing column "${match[1]}"."${column.name}" (PostgreSQL rejects it on apply)`);
+      return;
+    }
+    table.columns.push(column);
     return;
   }
 

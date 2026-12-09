@@ -1087,6 +1087,26 @@ test("a column added WITH a DEFAULT that a later DROP DEFAULT clears still runs 
   assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
 });
 
+test("a repeated ADD COLUMN IF NOT EXISTS keeps the USING transform's provenance, so the clone is still queried", async () => {
+  // PostgreSQL keeps the column and the value 'missing' written by the USING retype. The repeated
+  // IF NOT EXISTS does nothing, so the model must not replace the column with an unmarked one.
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(
+      'ADD COLUMN "reattemptOfId" TEXT;',
+      `ADD COLUMN "reattemptOfId" TEXT;\nALTER TABLE "Widget" ALTER COLUMN "reattemptOfId" TYPE TEXT USING 'missing'::text;\nALTER TABLE "Widget" ADD COLUMN IF NOT EXISTS "reattemptOfId" TEXT;`,
+    ),
+  );
+  const i = cloneWithoutNewKey();
+  const c = compareInventory(m, i);
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")), "a repeated ADD must not erase the transform");
+  assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
+});
+
 test("the key is validated in the NEXT migration folder: the history holds it validated with no drift", () => {
   // Production shape: the key is added NOT VALID in one file and validated in the next.
   const entries = [
