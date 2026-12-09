@@ -18,6 +18,7 @@ import { FileUploadValidator } from '../common/guards/file-upload.guard';
 import { withoutRatingToken } from '../common/security/waybill-redaction.util';
 import { claimTransition } from '../common/state-transition';
 import {
+  isLiveShipment,
   assertReattemptCustody,
   assertWaybillLocked,
   findLiveShipment,
@@ -242,7 +243,11 @@ export class WaybillsService {
       const waybill = await tx.waybill.findFirst({
         where: { id, companyId },
         include: {
-          shipments: { include: { driver: true } },
+          // Same order as findLiveShipment: the holder is the first live row in this list.
+          shipments: {
+            include: { driver: true },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          },
           inboxItem: true,
         },
       });
@@ -266,7 +271,10 @@ export class WaybillsService {
         }
       }
 
-      return waybill;
+      // The trip that currently holds the parcel, by the same rule the write path uses. A client
+      // that captures proof on a trip must name this one, not guess from the list.
+      const currentShipment = (waybill.shipments ?? []).find((s) => isLiveShipment(s.status));
+      return { ...waybill, currentShipmentId: currentShipment?.id ?? null };
     });
     if (!w) throw new NotFoundException('Waybill not found');
     return withoutRatingToken(w);

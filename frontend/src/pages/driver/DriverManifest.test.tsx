@@ -63,6 +63,7 @@ beforeEach(() => {
       recipientAddress: "100 Main Rd, Johannesburg",
       codAmount: 0,
       shipments: [{ id: "shp-live", status: "IN_TRANSIT", driverId: "drv-1" }],
+      currentShipmentId: "shp-live",
     },
   });
   h.post.mockReset();
@@ -180,9 +181,34 @@ describe("DriverManifest POD submission", () => {
     expect(typeof getPodQueue()[0].capturedAt).toBe("string");
   });
 
+  it("the proof names the trip the server says holds the parcel, not the first live row in the list", async () => {
+    // Two live-looking rows. The list order is not the holder rule; the server's answer is.
+    h.get.mockResolvedValueOnce({
+      data: {
+        id: "wb-1", trackingNumber: "FO260001", recipientName: "Zanele Dlamini",
+        shipments: [
+          { id: "shp-stale", status: "PENDING", driverId: "drv-1" },
+          { id: "shp-current", status: "IN_TRANSIT", driverId: "drv-1" },
+        ],
+        currentShipmentId: "shp-current",
+      },
+    });
+
+    renderManifest("wb-1");
+    await screen.findByText("FO260001");
+    fireEvent.click(screen.getByText(/Item ID:/i));
+    fireEvent.click(screen.getByRole("button", { name: /Sign for Handover/i }));
+    fireEvent.change(screen.getByLabelText("Received by"), { target: { value: "Zanele Dlamini" } });
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
+
+    await waitFor(() => expect(h.post).toHaveBeenCalledTimes(1));
+    const fd = h.post.mock.calls[0][1] as FormData;
+    expect(fd.get("shipmentId")).toBe("shp-current");
+  });
+
   it("a parcel with no live trip sends nothing, and says to reload", async () => {
     h.get.mockResolvedValueOnce({
-      data: { id: "wb-1", trackingNumber: "FO260001", recipientName: "Zanele Dlamini", shipments: [{ id: "shp-old", status: "DELIVERED" }] },
+      data: { id: "wb-1", trackingNumber: "FO260001", recipientName: "Zanele Dlamini", shipments: [{ id: "shp-old", status: "DELIVERED" }], currentShipmentId: null },
     });
 
     renderManifest("wb-1");

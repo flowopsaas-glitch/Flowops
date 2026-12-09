@@ -287,6 +287,7 @@ test.describe("Core logistics frontend workflows (E2E)", () => {
             codAmount: 0,
             // The trip the driver is delivering on. A proof must name it.
             shipments: [{ id: "shp-drv-1", status: "IN_TRANSIT", driverId: "drv-1" }],
+            currentShipmentId: "shp-drv-1",
           }),
         });
         return;

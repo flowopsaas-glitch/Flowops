@@ -39,6 +39,8 @@ type ManifestJob = {
   recipientName?: string;
   recipientPhone?: string;
   shipments?: { id?: string | number; status?: string; driverId?: string | number; driver?: { id?: string | number } | null }[];
+  /** The trip that holds the parcel, chosen by the server with the rule the proof write checks. */
+  currentShipmentId?: string | number | null;
 };
 
 /**
@@ -199,10 +201,10 @@ export default function DriverManifest() {
 
     setSubmitting(true);
     if (!captureRef.current) {
-      // The trip the driver is capturing on: the live shipment they can see now. The server
-      // checks it against the live shipment when the proof is written.
-      const liveTrip = (job.shipments ?? []).find((sh) => sh.status === "PENDING" || sh.status === "IN_TRANSIT");
-      if (liveTrip?.id === undefined || liveTrip?.id === null) {
+      // The trip the driver is capturing on. The server names it, using the same rule the proof
+      // write checks. Guessing from the shipment list could pick a trip the server does not.
+      const liveTripId = job.currentShipmentId;
+      if (liveTripId === undefined || liveTripId === null) {
         setSubmitting(false);
         const msg = "This parcel has no live trip to deliver on. Reload the page and try again.";
         setSubmitError(msg);
@@ -214,7 +216,7 @@ export default function DriverManifest() {
         signatureDataUrl: canvas.toDataURL("image/png"),
         // Taken now, at the signature. A retry or a queued send keeps this time.
         capturedAt: new Date().toISOString(),
-        shipmentId: String(liveTrip.id),
+        shipmentId: String(liveTripId),
       };
     }
     const capture = captureRef.current;
