@@ -237,7 +237,7 @@ describe('syncEngine safety invariants', () => {
       .mockRejectedValueOnce(Object.assign(new Error('Payload too large'), { status: 413 }))
       .mockResolvedValueOnce({ ok: true });
 
-    await queueMutation('pod', '/driver-portal/pod', { waybillId: 'wb-big' });
+    await queueMutation('pod', '/driver-portal/pod', { waybillId: 'wb-big', shipmentId: 'shp-big' });
     await queueMutation('collect', '/driver-portal/collect/c1', { parcelCount: 1 });
     await flushOutbox();
 

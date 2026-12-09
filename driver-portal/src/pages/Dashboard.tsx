@@ -8,7 +8,7 @@ import api from '../services/api';
 import { clearSession, getStoredDriver } from '../services/auth';
 import { useGeolocation } from '../hooks/useGeolocation';
 import {
-  cacheJobs, getCachedJobs, getRejectedMutations, onMutationsChange, queueCoalesced, removeMutation,
+  cacheJobs, getCachedJobs, getNeedsTripMutations, getRejectedMutations, onMutationsChange, queueCoalesced, removeMutation,
   type PendingMutation,
 } from '../services/offlineDB';
 import { flushOutbox } from '../services/syncEngine';
@@ -16,6 +16,7 @@ import { enablePush, pushSupported, pushPermission } from '../services/push';
 // Gate windows are time-critical and small, so they are NOT lazy-loaded: a
 // changed terminal window has to be on screen before the driver scrolls.
 import GateWindows from '../components/GateWindows';
+import HeldProofsAlert from '../components/HeldProofsAlert';
 
 // Heavy, occasionally-used panels (leaflet maps, zxing camera scanner) are
 // code-split so the dashboard loads fast on mobile data; they fetch on demand.
@@ -43,6 +44,7 @@ export default function Dashboard() {
   const [scanning, setScanning] = useState(false);
   const [pending, setPending] = useState(0);
   const [rejectedItems, setRejectedItems] = useState<PendingMutation[]>([]);
+  const [heldItems, setHeldItems] = useState<PendingMutation[]>([]);
   const [notice, setNotice] = useState<{ tone: 'info' | 'warn'; text: string } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pushOn, setPushOn] = useState(pushPermission() === 'granted');
@@ -93,6 +95,7 @@ export default function Dashboard() {
     } else {
       setRejectedItems([]);
     }
+    void getNeedsTripMutations().then(setHeldItems);
   }), []);
 
   useEffect(() => {
@@ -229,7 +232,7 @@ export default function Dashboard() {
       </div>
 
       {/* Inline alerts (no blocking window.alert dialogs, and rejected offline mutations stay visible) */}
-      {(notice || loadError || rejectedItems.length > 0) && (
+      {(notice || loadError || rejectedItems.length > 0 || heldItems.length > 0) && (
         <div className="px-4 pt-3 space-y-2">
           {notice && (
             <div
@@ -257,6 +260,7 @@ export default function Dashboard() {
               <button type="button" onClick={() => void load()} className="underline font-semibold shrink-0">Retry</button>
             </div>
           )}
+          {heldItems.length > 0 && <HeldProofsAlert items={heldItems} />}
           {rejectedItems.length > 0 && (
             <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/15 p-3 text-xs text-red-100 space-y-1.5">
               <div className="flex items-center gap-1.5 font-bold text-red-200">

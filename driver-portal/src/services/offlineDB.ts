@@ -54,9 +54,14 @@ export type PendingMutation = {
    *            success, and it must stay visible to the driver: a confirmation
    *            that was refused because the window changed again has to be
    *            shown as NOT CONFIRMED, never silently dropped from the badge.
+   * NEEDS_TRIP — a proof of delivery queued before proofs named their trip. It
+   *            cannot be sent: the server needs the trip it was for, and the
+   *            queue does not record that. It is HELD with its evidence intact
+   *            and is never replayed, sent to a different trip, or deleted by
+   *            a driver. Only a reconciliation step may decide its trip.
    * Absent on rows written before this field existed; treated as PENDING.
    */
-  state?: 'PENDING' | 'REJECTED';
+  state?: 'PENDING' | 'REJECTED' | 'NEEDS_TRIP';
   rejection?: MutationRejection;
 };
 
@@ -267,6 +272,32 @@ export async function markMutationTried(id: string, error?: string): Promise<voi
       await db.mutations.put(m);
     }
   } catch { /* ignore */ }
+}
+
+/**
+ * Hold a proof that cannot be sent without a trip. The body is kept as it was
+ * captured, so the evidence (signature, photo, recipient, notes) is not lost.
+ */
+export async function markNeedsTrip(id: string, note: string): Promise<void> {
+  try {
+    const m = await db.mutations.get(id);
+    if (!m) return;
+    m.state = 'NEEDS_TRIP';
+    m.lastError = note;
+    m.attempts += 1;
+    await db.mutations.put(m);
+    await notifyMutationChange();
+  } catch { /* ignore */ }
+}
+
+/** Held proofs, oldest first. They need reconciling; they are not pending and not refused. */
+export async function getNeedsTripMutations(): Promise<PendingMutation[]> {
+  try {
+    const all = await db.mutations.orderBy('createdAt').toArray();
+    return all.filter((m) => m.state === 'NEEDS_TRIP');
+  } catch {
+    return [];
+  }
 }
 
 /** Is a write for this URL already queued or already refused? (one ack per change) */
