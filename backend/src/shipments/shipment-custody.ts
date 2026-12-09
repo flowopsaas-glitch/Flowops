@@ -146,6 +146,24 @@ export async function findLiveShipment(
 }
 
 /**
+ * A fingerprint of which trips are LIVE on a waybill: their ids, sorted and joined. Two reads
+ * return the same value only when the same trips hold the parcel. A caller that observed a
+ * fingerprint before taking the lock compares it under the lock, so a trip that closed and was
+ * replaced in between (same status, same count) is still seen as a change.
+ */
+export async function observeLiveTrips(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<string> {
+  const live = await tx.shipment.findMany({
+    where: { waybillId, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
+    select: { id: true },
+  });
+  return live.map((row) => row.id).sort().join(',');
+}
+
+/**
  * Refuses a write that would leave a second LIVE shipment on the waybill.
  * `exceptShipmentId` is the shipment being updated, which is not "another".
  * Call only after the waybill lock is held.

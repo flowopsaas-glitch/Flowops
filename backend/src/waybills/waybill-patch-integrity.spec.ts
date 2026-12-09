@@ -34,6 +34,7 @@ const waybillRow = (over: Record<string, any> = {}) => ({
   companyId: 'co-1',
   trackingNumber: 'FO26000001',
   status: 'PENDING',
+  attemptCount: 0,
   senderName: 'Sender Co',
   recipientName: 'Acme Holdings',
   ratingToken: null,
@@ -68,8 +69,25 @@ function shipmentMatches(row: Record<string, any>, where: Record<string, any> = 
   return true;
 }
 
+/** Applies a Prisma-style write: a plain value sets the field, `{ increment }` adds to it. */
+function applyWrite(row: Record<string, any>, data: Record<string, any>) {
+  for (const [key, value] of Object.entries(data)) {
+    if (value && typeof value === 'object' && 'increment' in value) row[key] = (row[key] ?? 0) + value.increment;
+    else row[key] = value;
+  }
+}
+
+/**
+ * A stateful store: `shipments` is every trip of the parcel, so a test can replace the holder
+ * between two steps of the same call. `shipment` is the first of them, kept for the older tests.
+ */
 function makeHarness(row: Record<string, any> = {}, shipment: Record<string, any> | null = null) {
-  const db: { waybill: Record<string, any>; shipment: Record<string, any> | null } = { waybill: waybillRow(row), shipment };
+  const shipments: Record<string, any>[] = shipment ? [shipment] : [];
+  const db: { waybill: Record<string, any>; shipment: Record<string, any> | null; shipments: Record<string, any>[] } = {
+    waybill: waybillRow(row),
+    shipment,
+    shipments,
+  };
   const writes: any[] = [];
   const notifications: any[] = [];
   const audits: any[] = [];
@@ -97,26 +115,30 @@ function makeHarness(row: Record<string, any> = {}, shipment: Record<string, any
           where.companyId === undefined || db.waybill.companyId === where.companyId;
         const statusOk = where.status === undefined || db.waybill.status === where.status;
         const tokenOk = where.ratingToken === undefined || db.waybill.ratingToken === where.ratingToken;
-        if (!idOk || !tenantOk || !statusOk || !tokenOk) {
+        // The failure version the caller read. A claim that does not pin it is the defect under test.
+        const countOk = where.attemptCount === undefined || db.waybill.attemptCount === where.attemptCount;
+        if (!idOk || !tenantOk || !statusOk || !tokenOk || !countOk) {
           writes.push({ kind: 'updateMany', where, data, count: 0 });
           return { count: 0 };
         }
-        Object.assign(db.waybill, data);
+        applyWrite(db.waybill, data);
         writes.push({ kind: 'updateMany', where, data, count: 1 });
         return { count: 1 };
       }),
     },
     shipment: {
       updateMany: jest.fn(async ({ where, data }: any) => {
-        if (!db.shipment || !shipmentMatches(db.shipment, where)) return { count: 0 };
-        Object.assign(db.shipment, data);
-        writes.push({ kind: 'shipment.updateMany', where, data, count: 1 });
-        return { count: 1 };
+        const hits = db.shipments.filter((s) => shipmentMatches(s, where));
+        for (const s of hits) applyWrite(s, data);
+        if (hits.length > 0) writes.push({ kind: 'shipment.updateMany', where, data, count: hits.length });
+        return { count: hits.length };
       }),
       // The live shipment the custody check reads. Honours id (equal or not), waybillId and status (equal or in).
       findFirst: jest.fn(async ({ where }: any) => {
-        return db.shipment && shipmentMatches(db.shipment, where) ? { ...db.shipment } : null;
+        const hit = db.shipments.find((s) => shipmentMatches(s, where));
+        return hit ? { ...hit } : null;
       }),
+      findMany: jest.fn(async ({ where }: any) => db.shipments.filter((s) => shipmentMatches(s, where)).map((s) => ({ ...s }))),
     },
     $transaction: jest.fn(async (fn: any) => fn(prisma)),
     // RLS context wrapper. The real one opens a transaction and sets
@@ -343,5 +365,105 @@ describe('WaybillsService — a reattempt needs a driver holding the parcel', ()
 
     expect(out.updated).toBe(1);
     expect(db.waybill.status).toBe('OUT_FOR_DELIVERY');
+  });
+});
+
+/**
+ * Runs `mutate` once, right after the call's first tenant read and before its write. That is
+ * where a competing request lands in production: after the state was observed, before the claim.
+ */
+function interleaveAfterFirstRead(svc: WaybillsService, mutate: () => void) {
+  const prisma = (svc as any).prisma;
+  const real = prisma.withTenant;
+  let fired = false;
+  prisma.withTenant = jest.fn(async (companyId: string, fn: any) => {
+    const out = await real(companyId, fn);
+    if (!fired) {
+      fired = true;
+      mutate();
+    }
+    return out;
+  });
+}
+
+describe('WaybillsService — a recorded failure is an attempt, on every path', () => {
+  const trip = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT' };
+
+  it('PATCH to FAILED_DELIVERY advances attemptCount in the same claim as the status', async () => {
+    const { svc, db, writes } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 }, { ...trip });
+
+    await svc.update('wb-1', 'co-1', { status: 'FAILED_DELIVERY' });
+
+    expect(db.waybill).toMatchObject({ status: 'FAILED_DELIVERY', attemptCount: 1 });
+    const claim = writes.find((w) => w.kind === 'updateMany' && w.data.status === 'FAILED_DELIVERY');
+    expect(claim).toMatchObject({ count: 1, where: { attemptCount: 0, status: 'OUT_FOR_DELIVERY' } });
+  });
+
+  it('PATCH to FAILED_DELIVERY is refused when the failure count moved after it was read, and closes nothing', async () => {
+    // The read saw failure count 0 on OUT_FOR_DELIVERY. Before the claim, that trip failed, and a
+    // reattempt put the parcel back out on a new trip: the status reads the same, the count does not.
+    const { svc, db, writes } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 }, { ...trip });
+    interleaveAfterFirstRead(svc, () => {
+      db.waybill.attemptCount = 1;
+      db.shipments[0].status = 'FAILED';
+      db.shipments.push({ id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT' });
+    });
+
+    await expect(svc.update('wb-1', 'co-1', { status: 'FAILED_DELIVERY' })).rejects.toBeInstanceOf(ConflictException);
+
+    expect(db.waybill).toMatchObject({ status: 'OUT_FOR_DELIVERY', attemptCount: 1 });
+    expect(db.shipments.find((s) => s.id === 'shp-2')!.status).toBe('IN_TRANSIT');
+    expect(writes.filter((w) => w.kind === 'shipment.updateMany' && w.data.status === 'FAILED' && w.count === 1)).toHaveLength(0);
+  });
+
+  it('batch scan to FAILED_DELIVERY advances attemptCount and closes the trip it observed', async () => {
+    const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 }, { ...trip });
+
+    const out = await svc.batchScan('co-1', ['FO26000001'], 'FAILED_DELIVERY');
+
+    expect(out.results[0]).toMatchObject({ result: 'updated' });
+    expect(db.waybill).toMatchObject({ status: 'FAILED_DELIVERY', attemptCount: 1 });
+    expect(db.shipments[0].status).toBe('FAILED');
+  });
+
+  it('REGRESSION: a batch failure does not close a reattempt trip that replaced the one it observed (same status, same count)', async () => {
+    // The scan read S1 on OUT_FOR_DELIVERY. Before its write, S1 failed and a reattempt opened S2.
+    // Status and count match the read, so only the trip identity shows the change.
+    const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 }, { ...trip });
+    interleaveAfterFirstRead(svc, () => {
+      db.shipments[0].status = 'FAILED';
+      db.shipments.push({ id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT' });
+    });
+
+    const out = await svc.batchScan('co-1', ['FO26000001'], 'FAILED_DELIVERY');
+
+    expect(out.results[0]).toMatchObject({ result: 'conflict' });
+    expect(db.shipments.find((s) => s.id === 'shp-2')!.status).toBe('IN_TRANSIT');
+    expect(db.waybill).toMatchObject({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+  });
+
+  it('batch scan to FAILED_DELIVERY is a conflict when the failure count moved after it was read, and closes nothing', async () => {
+    const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 }, { ...trip });
+    interleaveAfterFirstRead(svc, () => {
+      db.waybill.attemptCount = 1;
+    });
+
+    const out = await svc.batchScan('co-1', ['FO26000001'], 'FAILED_DELIVERY');
+
+    expect(out.results[0]).toMatchObject({ result: 'conflict' });
+    expect(db.shipments[0].status).toBe('IN_TRANSIT');
+    expect(db.waybill).toMatchObject({ status: 'OUT_FOR_DELIVERY', attemptCount: 1 });
+  });
+
+  it('batch reattempt is a conflict when a trip appeared after the scan read the failed parcel', async () => {
+    const { svc, db } = makeHarness({ status: 'FAILED_DELIVERY', attemptCount: 1 }, null);
+    interleaveAfterFirstRead(svc, () => {
+      db.shipments.push({ id: 'shp-9', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-9', status: 'IN_TRANSIT' });
+    });
+
+    const out = await svc.batchScan('co-1', ['FO26000001'], 'OUT_FOR_DELIVERY');
+
+    expect(out.results[0]).toMatchObject({ result: 'conflict' });
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
   });
 });

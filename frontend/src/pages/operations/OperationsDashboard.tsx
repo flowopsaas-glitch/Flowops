@@ -801,7 +801,15 @@ export function ReattemptForm({ waybillId, busy, onConfirm, onCancel }: {
 }
 
 export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }: { sla: ExceptionSla; onView: () => void; onAcknowledge: (id: string, action: string, reattempt?: { driverId: string; reason: string; expectedAttemptCount: number }) => Promise<boolean>; acknowledging: string | null }) {
-  const [reattemptFor, setReattemptFor] = useState<string | null>(null);
+  // The failure the operator opened the reattempt form on, captured at open. Confirmation sends
+  // this count. The form is discarded when that failure changes on a refresh, so the draft cannot
+  // be confirmed against a later failure the operator never looked at.
+  const [reattempt, setReattempt] = useState<{ waybillId: string; expectedAttemptCount: number } | null>(null);
+  // A refresh that records a later failure on the same parcel makes the draft stale. It is then
+  // not shown or sent, and the operator is told why. Derived on each render, not copied into state.
+  const draftRow = reattempt ? sla.watch.find((w) => w.id === reattempt.waybillId) : undefined;
+  const draftStale = !!reattempt && !!draftRow && draftRow.attemptCount !== reattempt.expectedAttemptCount;
+  const liveDraft = draftStale ? null : reattempt;
   const segs = [
     { v: sla.buckets.lt4, cls: "bg-emerald-400", label: "<4h" },
     { v: sla.buckets.h4_12, cls: "bg-sky-400", label: "4–12h" },
@@ -864,6 +872,7 @@ export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }:
       </div>
 
       {/* Oldest-first watch list */}
+      {draftStale && <p role="status" className="mt-3 text-[11px] text-amber-300">The failed delivery changed while you were entering the reattempt, so the draft was discarded. Choose Reattempt again to review it.</p>}
       <div className="mt-5">
         <p className="text-[10px] font-black uppercase tracking-[0.18em] text-white/40 mb-2">Oldest unactioned — work these first</p>
         <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-1">
@@ -887,12 +896,15 @@ export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }:
                   {exceptionActionLabel(w.action)}
                 </span>
                 <select
-                  value={reattemptFor === w.id ? "REATTEMPT_CONFIRMED" : ""}
+                  value={liveDraft?.waybillId === w.id ? "REATTEMPT_CONFIRMED" : ""}
                   aria-label={`Action for ${w.trackingNumber}`}
                   onChange={(event) => {
                     const action = event.target.value;
-                    if (action === "REATTEMPT_CONFIRMED") { setReattemptFor(w.id); return; }
-                    setReattemptFor(null);
+                    if (action === "REATTEMPT_CONFIRMED") {
+                      setReattempt({ waybillId: w.id, expectedAttemptCount: w.attemptCount });
+                      return;
+                    }
+                    setReattempt(null);
                     if (action) void onAcknowledge(w.id, action);
                   }}
                   disabled={acknowledging === w.id}
@@ -908,17 +920,17 @@ export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }:
                   ? <span className="rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[9px] font-bold text-rose-300 shrink-0">breached · {fmtAge(w.ageHours)}</span>
                   : <span className="text-[10px] text-white/40 shrink-0">{fmtAge(w.ageHours)}</span>}
               </div>
-            {reattemptFor === w.id && (
+            {liveDraft?.waybillId === w.id && (
               <ReattemptForm
                 waybillId={w.id}
                 busy={acknowledging === w.id}
-                onCancel={() => setReattemptFor(null)}
+                onCancel={() => setReattempt(null)}
                 onConfirm={async (driverId, reason) => {
-                  // The failure the operator saw is identified by its attempt count. The server
-                  // refuses the reattempt if a later failure has been recorded since.
-                  const ok = await onAcknowledge(w.id, "REATTEMPT_CONFIRMED", { driverId, reason, expectedAttemptCount: w.attemptCount });
+                  // The count captured when the form opened, not the row's current count. The
+                  // server refuses the reattempt if a later failure has been recorded since.
+                  const ok = await onAcknowledge(w.id, "REATTEMPT_CONFIRMED", { driverId, reason, expectedAttemptCount: liveDraft.expectedAttemptCount });
                   // Close only the form that submitted. The operator may have opened another while this was in flight.
-                  if (ok) setReattemptFor((current) => (current === w.id ? null : current));
+                  if (ok) setReattempt((current) => (current?.waybillId === w.id ? null : current));
                   return ok;
                 }}
               />

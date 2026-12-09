@@ -37,6 +37,7 @@ type Tab = 'all' | 'collections' | 'deliveries' | 'map' | 'route' | 'analytics';
 export default function Dashboard() {
   const navigate = useNavigate();
   const driver = getStoredDriver();
+  const driverId = driver?.id;
   const [jobs, setJobs] = useState<Job[]>([]);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<Tab>('all');
@@ -95,8 +96,9 @@ export default function Dashboard() {
     } else {
       setRejectedItems([]);
     }
-    void getNeedsTripMutations().then(setHeldItems);
-  }), []);
+    // Only this driver's held proofs: another driver's evidence on a shared device stays stored, unlisted.
+    void getNeedsTripMutations(driverId).then(setHeldItems);
+  }), [driverId]);
 
   useEffect(() => {
     if (geo.latitude != null && geo.longitude != null) {

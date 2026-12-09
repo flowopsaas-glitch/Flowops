@@ -290,11 +290,17 @@ export async function markNeedsTrip(id: string, note: string): Promise<void> {
   } catch { /* ignore */ }
 }
 
-/** Held proofs, oldest first. They need reconciling; they are not pending and not refused. */
-export async function getNeedsTripMutations(): Promise<PendingMutation[]> {
+/**
+ * Held proofs of ONE driver, oldest first. They need reconciling; they are not pending and not refused.
+ * A held proof is shown only to the driver who captured it. On a shared device another driver's
+ * evidence stays stored and is not listed, and a legacy row with no driver is listed to nobody.
+ * With no driver signed in, nothing is listed.
+ */
+export async function getNeedsTripMutations(driverId: string | undefined): Promise<PendingMutation[]> {
+  if (!driverId) return [];
   try {
     const all = await db.mutations.orderBy('createdAt').toArray();
-    return all.filter((m) => m.state === 'NEEDS_TRIP');
+    return all.filter((m) => m.state === 'NEEDS_TRIP' && m.driverId === driverId);
   } catch {
     return [];
   }

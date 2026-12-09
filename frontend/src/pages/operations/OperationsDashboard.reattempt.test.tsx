@@ -213,3 +213,58 @@ describe("Operations dashboard — closing a reattempt form closes only its own"
     expect(screen.getByText(/Reattempt: choose the driver/i)).toBeInTheDocument();
   });
 });
+
+describe("Operations dashboard — the reattempt draft is for the failure the operator opened", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  type Sla = ComponentProps<typeof ExceptionSlaPanel>["sla"];
+  const slaWith = (attemptCount: number, ageHours = 3): Sla => ({
+    ...SLA,
+    watch: [{ ...SLA.watch[0], attemptCount, ageHours }],
+  });
+
+  function fillDraft() {
+    chooseReattempt();
+    return waitFor(() => expect(screen.getByRole("option", { name: /Thabo M\./ })).toBeInTheDocument()).then(() => {
+      fireEvent.change(screen.getByLabelText("Driver for the reattempt"), { target: { value: "drv-1" } });
+      fireEvent.change(screen.getByLabelText("Reason for the reattempt"), { target: { value: "Gate code 4411 added" } });
+    });
+  }
+
+  it("a later failure on the same parcel, recorded before Confirm, discards the draft and sends nothing", async () => {
+    const onAcknowledge = vi.fn(async () => true);
+    const { rerender } = render(
+      <ExceptionSlaPanel sla={slaWith(1)} onView={() => {}} onAcknowledge={onAcknowledge} acknowledging={null} />,
+    );
+    await fillDraft();
+
+    // The queue refreshes: the parcel failed again after the form was opened.
+    rerender(<ExceptionSlaPanel sla={slaWith(2)} onView={() => {}} onAcknowledge={onAcknowledge} acknowledging={null} />);
+
+    await waitFor(() => expect(screen.queryByText(/Reattempt: choose the driver/i)).not.toBeInTheDocument());
+    expect(screen.getByRole("status")).toHaveTextContent(/draft was discarded/i);
+    expect(onAcknowledge).not.toHaveBeenCalled();
+  });
+
+  it("a refresh that leaves the failure unchanged keeps the draft, and confirms the failure the operator opened", async () => {
+    const onAcknowledge = vi.fn(async () => true);
+    const { rerender } = render(
+      <ExceptionSlaPanel sla={slaWith(1)} onView={() => {}} onAcknowledge={onAcknowledge} acknowledging={null} />,
+    );
+    await fillDraft();
+
+    rerender(<ExceptionSlaPanel sla={slaWith(1, 4)} onView={() => {}} onAcknowledge={onAcknowledge} acknowledging={null} />);
+    expect(screen.getByText(/Reattempt: choose the driver/i)).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm reattempt" }));
+
+    await waitFor(() =>
+      expect(onAcknowledge).toHaveBeenCalledWith("wb-1", "REATTEMPT_CONFIRMED", {
+        driverId: "drv-1",
+        reason: "Gate code 4411 added",
+        expectedAttemptCount: 1,
+      }),
+    );
+  });
+});

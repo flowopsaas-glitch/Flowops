@@ -59,11 +59,17 @@ function saveQueue(items: QueuedPod[]): boolean {
   }
 }
 
-function saveRejected(items: RejectedPod[]): void {
+/**
+ * Stores the refusal log. Returns false when storage cannot take it. The log is NOT capped: a silent
+ * cap dropped the oldest refusals, which are the evidence a driver most needs to reconcile. Storage
+ * limits are handled by the caller, which keeps the proof queued instead of losing it.
+ */
+function saveRejected(items: RejectedPod[]): boolean {
   try {
-    localStorage.setItem(REJECTED_KEY, JSON.stringify(items.slice(-20)));
+    localStorage.setItem(REJECTED_KEY, JSON.stringify(items));
+    return true;
   } catch {
-    /* localStorage full — ignore best-effort rejection log */
+    return false;
   }
 }
 
@@ -156,7 +162,8 @@ export async function syncPodQueue(): Promise<number> {
 
   let synced = 0;
   const remaining: QueuedPod[] = [];
-  const rejected = getRejectedPods();
+  const refusedItems: QueuedPod[] = [];
+  const newRefusals: RejectedPod[] = [];
 
   for (const item of queue) {
     try {
@@ -185,15 +192,20 @@ export async function syncPodQueue(): Promise<number> {
     } catch (err) {
       const { permanent, status, message } = isPermanentHttpError(err);
       if (permanent) {
-        rejected.push({ ...item, status, error: message, rejectedAt: new Date().toISOString() });
+        refusedItems.push(item);
+        newRefusals.push({ ...item, status, error: message, rejectedAt: new Date().toISOString() });
       } else {
         remaining.push(item); // transient error — keep for next sync attempt
       }
     }
   }
 
+  // A refusal leaves the queue only once its record is stored. The record is written first. If it
+  // cannot be (storage full), the refused proofs stay queued, so they are never dropped unrecorded.
+  if (newRefusals.length > 0 && !saveRejected([...getRejectedPods(), ...newRefusals])) {
+    remaining.push(...refusedItems);
+  }
   saveQueue(remaining);
-  if (rejected.length > 0) saveRejected(rejected);
   return synced;
 }
 

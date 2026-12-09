@@ -189,4 +189,35 @@ describe('offlinePod queue', () => {
     const fd = post.mock.calls[0][1] as FormData;
     expect(fd.get('shipmentId')).toBe('shp-42');
   });
+
+  it('keeps every refusal on record, not only the newest 20', async () => {
+    post.mockRejectedValue({ response: { status: 422, data: { message: 'Already delivered' } } });
+    for (let i = 0; i < 25; i++) {
+      queuePod({ waybillId: `wb-${i}`, waybillNumber: `FO-${i}`, signatureDataUrl: PNG_DATA_URL });
+    }
+
+    await syncPodQueue();
+
+    expect(getPodQueue()).toHaveLength(0);
+    expect(getRejectedPods().map((r) => r.waybillId)).toEqual(Array.from({ length: 25 }, (_, i) => `wb-${i}`));
+  });
+
+  it('keeps a refused proof queued when its refusal record cannot be stored, instead of dropping it', async () => {
+    post.mockRejectedValueOnce({ response: { status: 422, data: { message: 'Already delivered' } } });
+    queuePod({ waybillId: 'wb-refused', waybillNumber: 'FO-R', signatureDataUrl: PNG_DATA_URL });
+    const realSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((key: string, value: string) => {
+      if (key === 'flowops_pod_rejected') throw new DOMException('quota', 'QuotaExceededError');
+      realSetItem(key, value);
+    });
+
+    try {
+      await syncPodQueue();
+    } finally {
+      setItem.mockRestore();
+    }
+
+    expect(getRejectedPods()).toHaveLength(0);
+    expect(getPodQueue().map((q) => q.waybillId)).toEqual(['wb-refused']);
+  });
 });
