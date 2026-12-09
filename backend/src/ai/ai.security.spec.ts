@@ -12,7 +12,7 @@
  *   6. tenant scoping of the diagnostics endpoints
  */
 import { EventEmitter } from 'events';
-import { BadRequestException, ForbiddenException, Logger, ValidationPipe } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Logger, NotFoundException, ValidationPipe } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { Reflector } from '@nestjs/core';
 import { UserRole } from '@prisma/client';
@@ -723,8 +723,8 @@ describe('AiDiagnosticsController tenant scoping', () => {
       auditLog: { findMany: jest.fn().mockResolvedValue([]) },
       waybill: {
         groupBy: jest.fn().mockResolvedValue([]),
-        findFirst: jest.fn().mockResolvedValue({ id: 'wb1' }),
-        update: jest.fn().mockResolvedValue({}),
+        findFirst: jest.fn().mockResolvedValue({ id: 'wb1', status: 'PENDING' }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
     });
     const audit = { record: jest.fn().mockResolvedValue(undefined) };
@@ -765,7 +765,7 @@ describe('AiDiagnosticsController tenant scoping', () => {
     const { prisma, audit, ctrl } = make();
     await expect(ctrl.simulateChaos(user)).rejects.toBeInstanceOf(ForbiddenException);
     expect(prisma.waybill.findFirst).not.toHaveBeenCalled();
-    expect(prisma.waybill.update).not.toHaveBeenCalled();
+    expect(prisma.waybill.updateMany).not.toHaveBeenCalled();
     expect(audit.record).not.toHaveBeenCalled();
   });
 
@@ -773,15 +773,19 @@ describe('AiDiagnosticsController tenant scoping', () => {
     process.env.NODE_ENV = 'test';
     const { prisma, ctrl } = make();
     await expect(ctrl.simulateChaos(user, 'someone-elses-company')).rejects.toBeInstanceOf(ForbiddenException);
-    expect(prisma.waybill.update).not.toHaveBeenCalled();
+    expect(prisma.waybill.updateMany).not.toHaveBeenCalled();
   });
 
   it('simulate-chaos: when permitted, acts on the caller\'s own waybill and audits it', async () => {
     process.env.NODE_ENV = 'test';
     const { prisma, audit, ctrl } = make();
     const out = await ctrl.simulateChaos(user);
-    expect(prisma.waybill.findFirst).toHaveBeenCalledWith({ where: { companyId: 'co1' } });
-    expect(prisma.waybill.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'wb1' } }));
+    expect(prisma.waybill.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { companyId: 'co1', status: { notIn: ['DELIVERED', 'RETURNED', 'CANCELLED'] } },
+    }));
+    expect(prisma.waybill.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'wb1', companyId: 'co1', status: 'PENDING' },
+    }));
     expect(out.status).toBe('CHAOS_INJECTED');
     expect(audit.record).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'ai.simulate_chaos', targetId: 'wb1', metadata: expect.objectContaining({ companyId: 'co1' }) }),
@@ -793,7 +797,25 @@ describe('AiDiagnosticsController tenant scoping', () => {
     process.env.ALLOW_AI_CHAOS_SIMULATION = 'true';
     const { prisma, ctrl } = make();
     await ctrl.simulateChaos(user, 'co1');
-    expect(prisma.waybill.update).toHaveBeenCalled();
+    expect(prisma.waybill.updateMany).toHaveBeenCalled();
+  });
+
+  it('simulate-chaos: never picks a delivered, returned or cancelled waybill, so proof and money are not corrupted', async () => {
+    process.env.NODE_ENV = 'test';
+    const { prisma, ctrl } = make();
+    prisma.waybill.findFirst.mockResolvedValueOnce(null);
+    await expect(ctrl.simulateChaos(user)).rejects.toBeInstanceOf(NotFoundException);
+    const where = prisma.waybill.findFirst.mock.calls[0][0].where;
+    expect(where.status.notIn).toEqual(expect.arrayContaining(['DELIVERED', 'RETURNED', 'CANCELLED']));
+    expect(prisma.waybill.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('simulate-chaos: when the chosen row changed before the write, nothing is changed and nothing is audited', async () => {
+    process.env.NODE_ENV = 'test';
+    const { prisma, audit, ctrl } = make();
+    prisma.waybill.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(ctrl.simulateChaos(user)).rejects.toBeInstanceOf(ConflictException);
+    expect(audit.record).not.toHaveBeenCalled();
   });
 });
 
