@@ -135,6 +135,64 @@ describe("DriverManifest POD submission", () => {
     expect(h.navigate).toHaveBeenCalledWith("/driver/portal");
   });
 
+  it("a proof the device cannot save is kept on screen, not reported as saved, and the retry sends the same capture", async () => {
+    h.post.mockRejectedValueOnce(new Error("Network Error")).mockRejectedValueOnce(new Error("Network Error"));
+    const realSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(localStorage, "setItem").mockImplementation((key: string, value: string) => {
+      if (key === "flowops_pod_queue") throw new DOMException("quota", "QuotaExceededError");
+      realSetItem(key, value);
+    });
+
+    renderManifest("wb-1");
+    await screen.findByText("FO260001");
+    fireEvent.click(screen.getByText(/Item ID:/i));
+    fireEvent.click(screen.getByRole("button", { name: /Sign for Handover/i }));
+    fireEvent.change(screen.getByLabelText("Received by"), { target: { value: "Zanele Dlamini" } });
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
+
+    try {
+      await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("could not be saved"));
+      expect(h.navigate).not.toHaveBeenCalled();
+      expect(getPodQueue()).toHaveLength(0);
+    } finally {
+      setItem.mockRestore();
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
+    await waitFor(() => expect(getPodQueue()).toHaveLength(1));
+    expect(h.post).toHaveBeenCalledTimes(2);
+    const first = h.post.mock.calls[0][1] as FormData;
+    const second = h.post.mock.calls[1][1] as FormData;
+    expect(second.get("capturedAt")).toBe(first.get("capturedAt"));
+    expect(second.get("signatureBase64")).toBe(first.get("signatureBase64"));
+    expect(h.navigate).toHaveBeenCalledWith("/driver/portal");
+  });
+
+  it("offline, a proof the device cannot save stays on screen and is not reported as saved", async () => {
+    Object.defineProperty(navigator, "onLine", { value: false, configurable: true });
+    const realSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(localStorage, "setItem").mockImplementation((key: string, value: string) => {
+      if (key === "flowops_pod_queue") throw new DOMException("quota", "QuotaExceededError");
+      realSetItem(key, value);
+    });
+
+    try {
+      renderManifest("wb-1");
+      await screen.findByText("FO260001");
+      fireEvent.click(screen.getByText(/Item ID:/i));
+      fireEvent.click(screen.getByRole("button", { name: /Sign for Handover/i }));
+      fireEvent.change(screen.getByLabelText("Received by"), { target: { value: "Zanele Dlamini" } });
+      fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
+
+      await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("could not be saved"));
+      expect(h.navigate).not.toHaveBeenCalled();
+      expect(h.post).not.toHaveBeenCalled();
+      expect(getPodQueue()).toHaveLength(0);
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
   it("sends the trip the proof was captured on, with the capture time", async () => {
     h.post.mockRejectedValueOnce({ response: { status: 409, data: { message: "moved" } } });
 

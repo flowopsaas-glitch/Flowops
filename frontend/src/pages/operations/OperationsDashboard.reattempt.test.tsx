@@ -170,6 +170,21 @@ describe("Operations dashboard — a recorded action is never reported as refuse
     expect(setError).toHaveBeenCalledWith(expect.stringMatching(/Action recorded/));
   });
 
+  it("a retry that succeeds clears the earlier refusal, so the corrected form does not keep showing it", async () => {
+    const post = vi.fn()
+      .mockRejectedValueOnce(new Error("Choose the driver who will take the parcel back out"))
+      .mockResolvedValueOnce({});
+    const get = vi.fn(async () => ({}));
+    const messages: string[] = [];
+    const setError = vi.fn((m: string) => { messages.push(m); });
+
+    await recordExceptionAction("wb-1", "REATTEMPT_CONFIRMED", undefined, { post, get, setSla: vi.fn(), setError });
+    const ok = await recordExceptionAction("wb-1", "REATTEMPT_CONFIRMED", { driverId: "drv-2", reason: "Gate code 4411 added", expectedAttemptCount: 1 }, { post, get, setSla: vi.fn(), setError });
+
+    expect(ok).toBe(true);
+    expect(messages).toEqual(["", "Choose the driver who will take the parcel back out", ""]);
+  });
+
   it("a refused POST resolves false and does not refresh", async () => {
     const post = vi.fn(async () => { throw new Error("Choose the driver who will take the parcel back out"); });
     const get = vi.fn(async () => ({}));

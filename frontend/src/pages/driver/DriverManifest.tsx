@@ -49,6 +49,9 @@ type ManifestJob = {
  */
 type PendingCapture = { signatureDataUrl: string; capturedAt: string; shipmentId: string };
 
+const SAVE_FAILED_MESSAGE =
+  "This proof could not be saved on this device, so it has not been sent. Free up device storage and try again. The signature is still here.";
+
 /**
  * The HTTP status of an API error, if it has one. The app's `ApiError` carries it as
  * `status`; an axios-style error carries it as `response.status`. Read both, or the
@@ -236,6 +239,13 @@ export default function DriverManifest() {
         capturedAt: capture.capturedAt,
         shipmentId: capture.shipmentId,
       });
+      if (!queued) {
+        // Not saved: the capture stays on screen, so nothing is lost and nothing is reported as saved.
+        setSubmitting(false);
+        setSubmitError(SAVE_FAILED_MESSAGE);
+        showToast(SAVE_FAILED_MESSAGE, "error");
+        return;
+      }
       captureRef.current = null;
       setSubmitting(false);
       showToast(
@@ -284,6 +294,12 @@ export default function DriverManifest() {
           capturedAt: capture.capturedAt,
           shipmentId: capture.shipmentId,
         });
+        if (!queued) {
+          // Not saved: the capture stays for a retry, and the driver is told why.
+          setSubmitError(SAVE_FAILED_MESSAGE);
+          showToast(SAVE_FAILED_MESSAGE, "error");
+          return;
+        }
         captureRef.current = null;
         showToast(
           queued.photoDroppedForQuota

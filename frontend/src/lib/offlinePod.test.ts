@@ -202,6 +202,22 @@ describe('offlinePod queue', () => {
     expect(getRejectedPods().map((r) => r.waybillId)).toEqual(Array.from({ length: 25 }, (_, i) => `wb-${i}`));
   });
 
+  it('returns null, and stores nothing, when the device cannot take the proof even without its photo', () => {
+    const realSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((key: string, value: string) => {
+      if (key === 'flowops_pod_queue') throw new DOMException('quota', 'QuotaExceededError');
+      realSetItem(key, value);
+    });
+
+    try {
+      const saved = queuePod({ waybillId: 'wb-full', waybillNumber: 'FO-F', signatureDataUrl: PNG_DATA_URL, photoDataUrl: PNG_DATA_URL });
+      expect(saved).toBeNull();
+    } finally {
+      setItem.mockRestore();
+    }
+    expect(getPodQueue()).toHaveLength(0);
+  });
+
   it('keeps a refused proof queued when its refusal record cannot be stored, instead of dropping it', async () => {
     post.mockRejectedValueOnce({ response: { status: 422, data: { message: 'Already delivered' } } });
     queuePod({ waybillId: 'wb-refused', waybillNumber: 'FO-R', signatureDataUrl: PNG_DATA_URL });

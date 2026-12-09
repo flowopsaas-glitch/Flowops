@@ -18,6 +18,8 @@ export async function recordExceptionAction<T>(
   reattempt: { driverId: string; reason: string; expectedAttemptCount: number } | undefined,
   io: ExceptionActionIo<T>,
 ): Promise<boolean> {
+  // A new attempt clears the last one's refusal, so a corrected form does not keep showing it.
+  io.setError("");
   try {
     await io.post(`/waybills/${waybillId}/exception-action`, {
       action,

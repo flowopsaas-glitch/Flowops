@@ -110,7 +110,12 @@ export async function compressPodPhoto(file: File, maxDim = 1024, quality = 0.72
   });
 }
 
-export function queuePod(pod: Omit<QueuedPod, "id" | "queuedAt">): QueuedPod & { photoDroppedForQuota?: boolean } {
+/**
+ * Adds a proof to the queue. Returns null when the device could not store it, even without its
+ * photo. The caller must then keep the capture on screen, since that is the only copy left, and must
+ * not report the proof as saved.
+ */
+export function queuePod(pod: Omit<QueuedPod, "id" | "queuedAt">): (QueuedPod & { photoDroppedForQuota?: boolean }) | null {
   const entry: QueuedPod = {
     ...pod,
     id: `pod_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -126,7 +131,7 @@ export function queuePod(pod: Omit<QueuedPod, "id" | "queuedAt">): QueuedPod & {
   if (saveQueue([...existing, slimEntry])) {
     return { ...slimEntry, photoDroppedForQuota: true };
   }
-  return entry;
+  return null;
 }
 
 function dataUrlToBlob(dataUrl: string): Blob {
