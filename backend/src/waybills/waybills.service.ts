@@ -798,9 +798,12 @@ export class WaybillsService {
 
     // 2. Upload to keys that are unique to this capture. A stale or refused
     //    capture must never overwrite the object that accepted proof points to.
-    //    Every upload is recorded, and all of them are removed if the write
-    //    below does not commit.
+    //    Every upload is recorded. They are removed only on a definite rollback:
+    //    if the write throws, nothing committed. Once it has returned, a later
+    //    failure is in the commit, which may have recorded the delivery against
+    //    these objects, so they are kept for reconciliation.
     const uploaded: string[] = [];
+    let writeReturned = false;
     let delivered: any;
     try {
       let podSignatureUrl: string | undefined;
@@ -866,7 +869,9 @@ export class WaybillsService {
           where: { waybillId: id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
           data: { status: 'DELIVERED', deliveredAt: new Date() },
         });
-        return { kind: 'written' as const, row: await tx.waybill.findFirst({ where: { id, companyId } }) };
+        const row = await tx.waybill.findFirst({ where: { id, companyId } });
+        writeReturned = true;
+        return { kind: 'written' as const, row };
       });
 
       if (outcome.kind === 'replayed') {
@@ -878,7 +883,13 @@ export class WaybillsService {
       }
       delivered = outcome.row;
     } catch (err) {
-      await this.removeUploads(uploaded);
+      if (writeReturned) {
+        this.logger.error(
+          `POD commit outcome unknown for waybill ${id}; kept uploads for reconciliation: ${uploaded.join(', ')}`,
+        );
+      } else {
+        await this.removeUploads(uploaded);
+      }
       throw err;
     }
 
@@ -926,13 +937,9 @@ export class WaybillsService {
           'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
         );
       }
-      // A proof taken before this trip existed belongs to an earlier attempt. It is
-      // refused here, so a queued capture cannot mark the new trip delivered.
-      if (caller.capturedAt && live.createdAt && new Date(live.createdAt).getTime() > caller.capturedAt.getTime()) {
-        throw new ConflictException(
-          'This proof was captured before the current trip began, so it belongs to an earlier attempt. Capture it again on the current trip.',
-        );
-      }
+      // No clock comparison here. A device clock behind the server would refuse a correct
+      // proof for the live trip. An earlier attempt's queued proof names that attempt's
+      // shipment, which is refused by the identity check above.
       return { kind: 'holder', shipmentId: live.id };
     }
     const waybill = await tx.waybill.findFirst({

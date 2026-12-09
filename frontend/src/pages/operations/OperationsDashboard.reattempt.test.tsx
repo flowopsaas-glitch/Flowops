@@ -10,11 +10,9 @@ import { recordExceptionAction } from "./exceptionAction";
 vi.mock("../../api/client", () => ({
   api: {
     get: vi.fn(async (url: string) => {
-      if (url === "/drivers") {
-        return [
-          { id: "drv-1", name: "Thabo M.", status: "AVAILABLE", isActive: true },
-          { id: "drv-2", name: "Former driver", status: "OFFLINE", isActive: false },
-        ];
+      // The server answers with active drivers only, as id and name.
+      if (url === "/drivers/assignable") {
+        return [{ id: "drv-1", name: "Thabo M." }];
       }
       return null;
     }),
@@ -127,11 +125,13 @@ describe("Operations dashboard — reattempt needs a driver and a reason", () =>
     expect(screen.getByText(/Reattempt: choose the driver/i)).toBeInTheDocument();
   });
 
-  it("does not offer drivers the tenant has deactivated", async () => {
+  it("lists the drivers from the narrow endpoint, so a warehouse user who can act on the exception is not refused", async () => {
+    const { api } = await import("../../api/client");
     renderPanel(vi.fn(async () => true));
     chooseReattempt();
     await waitFor(() => expect(screen.getByRole("option", { name: /Thabo M\./ })).toBeInTheDocument());
-    expect(screen.queryByRole("option", { name: /Former driver/ })).not.toBeInTheDocument();
+    expect(api.get).toHaveBeenCalledWith("/drivers/assignable");
+    expect(api.get).not.toHaveBeenCalledWith("/drivers");
   });
 });
 

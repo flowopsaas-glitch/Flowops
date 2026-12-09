@@ -1204,7 +1204,7 @@ export const QUERIES = {
             WHERE i.schemaname = 'public' AND con.oid IS NULL
             ORDER BY i.indexname`,
   constraints: `SELECT c.conname AS name, c.contype AS type, rel.relname AS table_name,
-                       pg_get_constraintdef(c.oid) AS definition
+                       c.convalidated AS validated, pg_get_constraintdef(c.oid) AS definition
                 FROM pg_constraint c
                 JOIN pg_class rel ON rel.oid = c.conrelid
                 JOIN pg_namespace n ON n.oid = rel.relnamespace
@@ -1430,7 +1430,13 @@ export async function readInventory(client) {
     functions,
     foreignKeys: constraints
       .filter((row) => row.type === 'f')
-      .map((row) => ({ name: row.name, table: row.table_name, ...parseConstraintDef(row.definition) }))
+      // `validated` is false while a key is NOT VALID: its existing rows are not known to satisfy it.
+      .map((row) => ({
+        name: row.name,
+        table: row.table_name,
+        validated: row.validated !== false,
+        ...parseConstraintDef(row.definition),
+      }))
       .filter((fk) => fk.columns),
     primaryKeys: constraints
       .filter((row) => row.type === 'p')
@@ -2075,7 +2081,22 @@ export async function safetyChecks(client, migration, rawComparison, inventory, 
 
   // 2. Foreign keys the history expects. MATCH SIMPLE (the default) skips any key
   //    with a NULL column, so only tuples with every child column present count.
-  for (const fk of comparison.foreignKeysOnlyInMigration) {
+  //    A key the clone already holds NOT VALID is not known to hold for existing rows, and
+  //    the history's VALIDATE CONSTRAINT will check them. So it is checked here too, rather
+  //    than skipped because it is not "only in the migration".
+  const keyId = (fk) =>
+    `${fk.name}|${fk.table}(${fk.columns.join(',')})->${fk.refTable}(${fk.refColumns.join(',')})` +
+    `|${normalizeForeignKeyActions(fk.actions)}`;
+  const notValidInClone = new Set(
+    (inventory.foreignKeys ?? []).filter((fk) => fk.validated === false).map(keyId),
+  );
+  const foreignKeysToCheck = [
+    ...comparison.foreignKeysOnlyInMigration,
+    ...(migration.foreignKeys ?? []).filter(
+      (fk) => notValidInClone.has(keyId(fk)) && !comparison.foreignKeysOnlyInMigration.some((other) => keyId(other) === keyId(fk)),
+    ),
+  ];
+  for (const fk of foreignKeysToCheck) {
     if (!dbTables.has(fk.table)) continue;
     const target = `${fk.table}(${fk.columns.join(', ')}) → ${fk.refTable}`;
     // A key on a column this migration adds cannot be queried in the clone: the column

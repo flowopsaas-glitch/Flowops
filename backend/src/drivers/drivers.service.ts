@@ -72,6 +72,16 @@ export class DriversService {
     return data;
   }
 
+  /** Active drivers as { id, name }, for naming a driver on an exception action. */
+  async listAssignable(companyId: string): Promise<Array<{ id: string; name: string }>> {
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { companyId, isActive: true },
+        select: { id: true, name: true },
+        orderBy: { name: 'asc' },
+      }));
+  }
+
   async findAll(companyId: string, query?: any) {
     const where: any = { companyId };
     if (query?.status) where.status = query.status;

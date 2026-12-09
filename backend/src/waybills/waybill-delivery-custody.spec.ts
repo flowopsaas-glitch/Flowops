@@ -236,15 +236,45 @@ describe('recordDelivery — proof is checked before it is stored, and is never 
     expect(h.tx.waybill.updateMany).toHaveBeenCalledTimes(1);
   });
 
-  it('REGRESSION: a proof captured before the current trip began (an offline queue from an earlier attempt) is refused, and nothing is written', async () => {
+  it('REGRESSION: an earlier attempt\'s queued proof names its own trip, and is refused even though the driver now holds the parcel', async () => {
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
-    const earlier = new Date(1500).toISOString(); // the failed attempt's proof, sent after the reattempt went out
+    // The proof was captured on the failed attempt (s-failed), before the reattempt went out.
+    const earlier = new Date(1500).toISOString();
     await expect(
-      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', signatureBase64: PNG_1PX, capturedAt: earlier, shipmentId: 's-new' }, undefined, { userId: 'u-B', role: 'DRIVER' }),
+      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', signatureBase64: PNG_1PX, capturedAt: earlier, shipmentId: 's-failed' }, undefined, { userId: 'u-B', role: 'DRIVER' }),
     ).rejects.toBeInstanceOf(ConflictException);
     expect(h.storage.upload).not.toHaveBeenCalled();
     expect(h.tx.waybill.updateMany).not.toHaveBeenCalled();
     expect(h.shipments.find((s) => s.id === 's-new')!.status).toBe('IN_TRANSIT');
+  });
+
+  it('a device clock minutes behind the server does not refuse a proof for the live trip', async () => {
+    // The live trip was created at 2000. The device, three minutes slow, stamps the capture
+    // at 2000 - 180000 (before the trip existed on the server's clock). The trip is named
+    // correctly, so the proof is accepted: the device clock is not a basis for refusal.
+    const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
+    const skewed = new Date(2000 - 3 * 60_000).toISOString();
+    await h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', capturedAt: skewed, shipmentId: LIVE_TRIP }, undefined, { userId: 'u-B', role: 'DRIVER' });
+    expect(h.waybill.status).toBe('DELIVERED');
+  });
+
+  it('a commit whose outcome is unknown keeps the uploads: they may be the recorded proof', async () => {
+    // The write returns, and then the commit fails. The delivery may have been recorded
+    // against these objects, so deleting them would leave a delivered record with dead links.
+    const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
+    const prisma = (h.svc as any).prisma;
+    const realWithTenant = prisma.withTenant;
+    prisma.withTenant = async (companyId: string, fn: any) => {
+      const result = await realWithTenant(companyId, fn);
+      // The write under the lock returns 'written'. Its commit is what fails here: the
+      // callback has returned, so the transaction may or may not have committed.
+      if (result?.kind === 'written') throw new Error('connection lost during COMMIT');
+      return result;
+    };
+
+    await expect(deliverWithProof(h.svc, 'u-B')).rejects.toThrow('connection lost during COMMIT');
+    expect(h.storage.upload).toHaveBeenCalledTimes(1);
+    expect(h.storage.delete).not.toHaveBeenCalled();
   });
 
   it('a driver must say when the proof was captured', async () => {

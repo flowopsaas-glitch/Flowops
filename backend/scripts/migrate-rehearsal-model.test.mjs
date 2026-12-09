@@ -941,3 +941,39 @@ describe('recording released data statements (pinned, not replayed)', () => {
 function sha256Hex(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
+
+describe('clone foreign keys carry whether they are validated', () => {
+  test('a NOT VALID key is read as not validated, and a validated key as validated', async () => {
+    // pg_get_constraintdef appends NOT VALID to a key that is not yet checked against its rows.
+    const client = catalogClient(
+      new Map([
+        [
+          QUERIES.constraints,
+          [
+            {
+              name: 'Widget_a_fkey',
+              type: 'f',
+              table_name: 'Widget',
+              validated: false,
+              definition: 'FOREIGN KEY ("a") REFERENCES "Widget"(id) ON DELETE RESTRICT NOT VALID',
+            },
+            {
+              name: 'Widget_b_fkey',
+              type: 'f',
+              table_name: 'Widget',
+              validated: true,
+              definition: 'FOREIGN KEY ("b") REFERENCES "Widget"(id) ON DELETE RESTRICT',
+            },
+          ],
+        ],
+      ]),
+    );
+    const inventory = await readInventory(client);
+    const a = inventory.foreignKeys.find((k) => k.name === 'Widget_a_fkey');
+    const b = inventory.foreignKeys.find((k) => k.name === 'Widget_b_fkey');
+    assert.equal(a.validated, false);
+    assert.equal(b.validated, true);
+    assert.deepEqual(a.columns, ['a']);
+  });
+});
+

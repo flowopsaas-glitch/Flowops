@@ -719,7 +719,8 @@ function exceptionActionLabel(action: ExceptionSla["watch"][number]["action"]): 
         : "Review";
 }
 
-type ReattemptDriver = { id: string; name: string; status?: string; isActive?: boolean };
+// Active drivers only, as the server returns them from /drivers/assignable (id and name).
+type ReattemptDriver = { id: string; name: string };
 
 /**
  * Reattempt needs the driver who takes the parcel back out and a reason. The
@@ -739,11 +740,12 @@ export function ReattemptForm({ waybillId, busy, onConfirm, onCancel }: {
 
   useEffect(() => {
     let cancelled = false;
-    api.get("/drivers")
+    // A narrow route: GET /drivers is not open to every role that can act on an exception.
+    api.get("/drivers/assignable")
       .then((raw) => {
         if (cancelled) return;
         const list: ReattemptDriver[] = Array.isArray(raw) ? raw : (raw?.data ?? []);
-        setDrivers(list.filter((d) => d.isActive !== false));
+        setDrivers(list);
       })
       .catch(() => { if (!cancelled) setLoadError("Could not load drivers"); });
     return () => { cancelled = true; };
@@ -765,7 +767,7 @@ export function ReattemptForm({ waybillId, busy, onConfirm, onCancel }: {
         >
           <option value="">{drivers === null && !loadError ? "Loading drivers…" : "Choose a driver"}</option>
           {(drivers ?? []).map((d) => (
-            <option key={d.id} value={d.id}>{d.name}{d.status ? ` · ${d.status}` : ""}</option>
+            <option key={d.id} value={d.id}>{d.name}</option>
           ))}
         </select>
         <input

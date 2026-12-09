@@ -1141,3 +1141,56 @@ test("the reattempt link as shipped parses with no unsupported statement, and it
   assert.deepEqual(fk.columns, ["reattemptOfId"]);
   assert.deepEqual(fk.refColumns, ["id"]);
 });
+
+// A clone that already holds the key. `validated` is what pg_constraint.convalidated says.
+const cloneWithKey = (validated) => {
+  const i = cloneWithoutNewKey();
+  i.tables[0].columns.push({ name: "reattemptOfId", type: "text", notNull: false, default: null });
+  i.foreignKeys = [
+    {
+      name: "Widget_reattemptOfId_fkey",
+      table: "Widget",
+      columns: ["reattemptOfId"],
+      refTable: "Widget",
+      refColumns: ["id"],
+      actions: "ON DELETE RESTRICT ON UPDATE CASCADE",
+      validated,
+    },
+  ];
+  return i;
+};
+// The history's key, as the pending migration declares it: the same key the clone holds.
+const keyInClone = () => newKeyMigration();
+
+test("a key the clone holds NOT VALID is checked for existing orphans before it is validated", async () => {
+  const m = keyInClone(), i = cloneWithKey(false), c = compareInventory(m, i);
+  // Two child rows point at a parent that does not exist.
+  const client = fakeClient((sql) => {
+    if (sql.includes("NOT EXISTS")) return [{ count: "2" }];
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("NOT EXISTS")), "a NOT VALID key must be checked for orphans");
+  assert.ok(
+    findings.some((f) => f.kind === "foreign-key" && f.severity === "blocking" && /reference a parent that does not exist/.test(f.detail)),
+    "orphans behind a NOT VALID key must block, not pass as already validated",
+  );
+});
+
+test("a key the clone holds NOT VALID with no orphans passes the check: nothing blocking", async () => {
+  const m = keyInClone(), i = cloneWithKey(false), c = compareInventory(m, i);
+  const client = fakeClient((sql) => {
+    if (sql.includes("NOT EXISTS")) return [{ count: "0" }];
+    if (sql.includes("IS NOT NULL")) return [{ count: "5" }];
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("NOT EXISTS")));
+  assert.equal(findings.filter((f) => f.severity === "blocking").length, 0);
+});
+
+test("a key the clone already validates is not re-queried for orphans", async () => {
+  const m = keyInClone(), i = cloneWithKey(true), c = compareInventory(m, i);
+  const client = fakeClient();
+  await safetyChecks(client, m, c, i, []);
+  assert.equal(client.calls.filter((sql) => sql.includes("NOT EXISTS")).length, 0);
+});
+
