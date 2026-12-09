@@ -209,7 +209,7 @@ export default function DriverManifest() {
       const liveTripId = job.currentShipmentId;
       if (liveTripId === undefined || liveTripId === null) {
         setSubmitting(false);
-        const msg = "This parcel has no live trip to deliver on. Reload the page and try again.";
+        const msg = "This parcel has no live trip to deliver on. Reload the page; if two trips are live, operations must resolve it first.";
         setSubmitError(msg);
         showToast(msg, "error");
         return;
