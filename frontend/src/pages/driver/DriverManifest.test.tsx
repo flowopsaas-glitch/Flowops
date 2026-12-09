@@ -257,6 +257,10 @@ describe("DriverManifest POD submission", () => {
     fireEvent.change(screen.getByLabelText("Received by"), { target: { value: "Zanele Dlamini" } });
     fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
     await waitFor(() => expect(h.post).toHaveBeenCalledTimes(1));
+    // The conflict must be shown and the submit finished before the driver tries again: while the
+    // submit is in flight the button reads "Syncing", so an earlier click would find nothing to press.
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("This parcel moved to a new trip."));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Confirm & Complete/i })).toBeEnabled());
 
     fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Sign"));
@@ -273,6 +277,10 @@ describe("DriverManifest POD submission", () => {
     fireEvent.change(screen.getByLabelText("Received by"), { target: { value: "Zanele Dlamini" } });
     fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
     await waitFor(() => expect(h.post).toHaveBeenCalledTimes(1));
+    // The conflict must be shown and the submit finished before the driver tries again: while the
+    // submit is in flight the button reads "Syncing", so an earlier click would find nothing to press.
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("This parcel moved to a new trip."));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Confirm & Complete/i })).toBeEnabled());
 
     fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Sign"));
