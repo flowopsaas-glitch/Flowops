@@ -39,6 +39,13 @@ import {
  * id, login and lockout state and compliance notes. A waybill response must not carry them: a driver
  * who opens a waybill they were reattempted on would otherwise receive the earlier driver's row.
  */
+/**
+ * The statuses a parcel holds while a driver has it: assignment moves a parcel to IN_TRANSIT, and
+ * a trip is OUT_FOR_DELIVERY, or back at the hub, or FAILED_DELIVERY before a reattempt. A proof
+ * can complete only a parcel in one of these. RETURNED, CANCELLED and DELIVERED are not.
+ */
+const DRIVER_HELD_WAYBILL_STATUSES = ['IN_TRANSIT', 'OUT_FOR_DELIVERY', 'AT_DESTINATION_HUB', 'FAILED_DELIVERY'];
+
 const SHIPMENT_DRIVER_VIEW_SELECT = {
   id: true, name: true, phone: true, email: true, vehicleType: true, vehicleReg: true, status: true, isActive: true,
 } as const;
@@ -284,8 +291,10 @@ export class WaybillsService {
 
       // The trip that currently holds the parcel, by the same rule the write path uses. A client
       // that captures proof on a trip must name this one, not guess from the list.
-      const currentShipment = (waybill.shipments ?? []).find((s) => isLiveShipment(s.status));
-      return { ...waybill, currentShipmentId: currentShipment?.id ?? null };
+      // Only a single LIVE trip names the holder. With two, no trip is offered for a proof: the
+      // proof write refuses both, so a capture naming either would only fail later.
+      const liveTrips = (waybill.shipments ?? []).filter((s) => isLiveShipment(s.status));
+      return { ...waybill, currentShipmentId: liveTrips.length === 1 ? liveTrips[0].id : null };
     });
     if (!w) throw new NotFoundException('Waybill not found');
     return withoutRatingToken(w);
@@ -883,10 +892,12 @@ export class WaybillsService {
       let podSignatureUrl: string | undefined;
       let podImageUrl: string | undefined;
 
+      // A key is recorded BEFORE its upload starts. An upload that throws after the object
+      // is written must still be cleaned up; the key is unique to this capture, so that is safe.
       if (signatureBuf) {
         const key = `pod/signatures/${companyId}/${id}-${uuid()}.png`;
-        await this.storage.upload(key, signatureBuf, 'image/png');
         uploaded.push(key);
+        await this.storage.upload(key, signatureBuf, 'image/png');
         podSignatureUrl = this.storage.publicFileUrl(key);
       }
 
@@ -899,8 +910,8 @@ export class WaybillsService {
         };
         const safeMime = file.mimetype.toLowerCase().split(';', 1)[0].trim();
         const key = `pod/photos/${companyId}/${id}-${uuid()}.${extensionByMime[safeMime]}`;
-        await this.storage.upload(key, file.buffer, safeMime);
         uploaded.push(key);
+        await this.storage.upload(key, file.buffer, safeMime);
         podImageUrl = this.storage.publicFileUrl(key);
       }
 
@@ -925,6 +936,13 @@ export class WaybillsService {
         if (current?.status === 'DELIVERED') {
           // Proof is evidence. Once a parcel is delivered its proof is not replaced.
           throw new ConflictException('This parcel is already delivered; its proof of delivery cannot be replaced.');
+        }
+        // A parcel returned or cancelled while the proof was uploading is not with the driver any more.
+        // The status is read under the lock, so this is the status the write lands on.
+        if (!current || !DRIVER_HELD_WAYBILL_STATUSES.includes(current.status)) {
+          throw new ConflictException(
+            'This parcel is no longer with a driver for delivery. Reload and check its status. Nothing was recorded.',
+          );
         }
 
         await tx.waybill.updateMany({
@@ -998,7 +1016,19 @@ export class WaybillsService {
     companyId: string,
     caller: { isDriverCaller: boolean; userId?: string; recipient: string; capturedAt: Date | null; shipmentId: string | null },
   ): Promise<{ kind: 'holder'; shipmentId: string } | { kind: 'replay' } | { kind: 'ops' }> {
-    if (!caller.isDriverCaller) return { kind: 'ops' };
+    if (!caller.isDriverCaller) {
+      // An operations caller may name the trip it records for. If that is no longer the LIVE trip,
+      // the proof belongs to a trip that has gone and must not complete the current one.
+      if (caller.shipmentId !== null) {
+        const liveNow = pickLiveShipment(await findShipmentRows(tx, id, companyId));
+        if (liveNow?.id !== caller.shipmentId) {
+          throw new ConflictException(
+            'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
+          );
+        }
+      }
+      return { kind: 'ops' };
+    }
     const driver = caller.userId
       ? await tx.driver.findFirst({ where: { userId: caller.userId, companyId, isActive: true }, select: { id: true } })
       : null;

@@ -345,6 +345,32 @@ describe('ShipmentsService — a failed attempt cannot be revived once a later a
     expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-plain').status).toBe('IN_TRANSIT');
   });
 
+  it('REGRESSION: refuses to revive a failed trip that an UNLINKED newer trip has superseded', async () => {
+    // S1 failed. Assignment opened S2 with no reattemptOfId, and S2 failed too. Nothing points at S1,
+    // so the link check alone would revive it. The newer trip makes S1 history.
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-old', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(1000) },
+      { id: 'sh-new', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(2000) },
+    );
+
+    await expect(h.svc.update('sh-old', COMPANY, { status: 'IN_TRANSIT' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-old').status).toBe('FAILED');
+  });
+
+  it('still revives the newest failed trip on a waybill, when no trip is newer than it', async () => {
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-old', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(1000) },
+      { id: 'sh-new', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(2000) },
+    );
+
+    await h.svc.update('sh-new', COMPANY, { status: 'IN_TRANSIT' });
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-new').status).toBe('IN_TRANSIT');
+  });
+
   it('refuses when another request moved the shipment after the first read and before the lock', async () => {
     // The first read sees wb-1. A concurrent move commits wb-2 as the lock is taken, so the
     // locked reread sees wb-2. The reread must refuse rather than check the chain against a

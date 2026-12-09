@@ -139,7 +139,8 @@ describe('recordDelivery — only the driver who holds the parcel now may delive
 
   it('keeps office and ops delivery unchanged: a MANAGER can record it without a driver holding it', async () => {
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }]);
-    await deliver(h.svc, 'u-ops', 'MANAGER');
+    // Names no trip: the operations path without a trip ID is unchanged. A named trip is checked under the lock.
+    await deliver(h.svc, 'u-ops', 'MANAGER', null);
     expect(h.waybill.status).toBe('DELIVERED');
   });
 });
@@ -343,5 +344,51 @@ describe('recordDelivery — proof is checked before it is stored, and is never 
     const during = new Date(2500).toISOString();
     await h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', capturedAt: during, shipmentId: LIVE_TRIP }, undefined, { userId: 'u-B', role: 'DRIVER' });
     expect(h.waybill.status).toBe('DELIVERED');
+  });
+});
+
+describe('recordDelivery — the write lands only on a parcel a driver holds, and on the trip named', () => {
+  const failedA: ShipRow = { id: 's-failed', driverId: DRIVER_A, status: 'FAILED', createdAt: new Date(1000), waybillId: 'wb-1', companyId: CO };
+  const liveB: ShipRow = { id: 's-new', driverId: DRIVER_B, status: 'IN_TRANSIT', createdAt: new Date(2000), waybillId: 'wb-1', companyId: CO };
+
+  it('a parcel returned while its proof was uploading is not completed, and the upload is removed', async () => {
+    const h: any = makeService('OUT_FOR_DELIVERY', [{ ...liveB }], () => {
+      // The batch scan returns the parcel between the custody check and the locked write.
+      h.waybill.status = 'RETURNED';
+    });
+
+    await expect(deliverWithProof(h.svc, 'u-B')).rejects.toBeInstanceOf(ConflictException);
+
+    expect(h.waybill.status).toBe('RETURNED');
+    expect(h.tx.waybill.updateMany).not.toHaveBeenCalled();
+    expect(h.shipments[0].status).toBe('IN_TRANSIT');
+    expect(h.storage.delete).toHaveBeenCalledWith(h.storage.upload.mock.calls[0][0]);
+  });
+
+  it('an operations caller naming a trip that is no longer LIVE is refused, and writes nothing', async () => {
+    const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
+
+    await expect(deliver(h.svc, 'u-ops', 'MANAGER', 's-failed')).rejects.toBeInstanceOf(ConflictException);
+
+    expect(h.tx.waybill.updateMany).not.toHaveBeenCalled();
+    expect(h.shipments[1].status).toBe('IN_TRANSIT');
+  });
+
+  it('an operations caller naming the LIVE trip delivers it', async () => {
+    const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
+
+    await deliver(h.svc, 'u-ops', 'MANAGER', 's-new');
+
+    expect(h.waybill.status).toBe('DELIVERED');
+  });
+
+  it('a proof whose upload fails is removed, not left in storage without a record', async () => {
+    const h = makeService('OUT_FOR_DELIVERY', [{ ...liveB }]);
+    h.storage.upload.mockRejectedValueOnce(new Error('storage unavailable'));
+
+    await expect(deliverWithProof(h.svc, 'u-B')).rejects.toThrow('storage unavailable');
+
+    expect(h.storage.delete).toHaveBeenCalledWith(expect.stringMatching(/^pod\/signatures\//));
+    expect(h.waybill.status).toBe('OUT_FOR_DELIVERY');
   });
 });

@@ -236,7 +236,7 @@ export class ShipmentsService {
     // targets `id` alone — safe only because of what the read above returned,
     // which is an argument about this code rather than a fact about the row.
     const updated = await this.prisma.withTenant(companyId, async (tx) => {
-      const select = { id: true, driverId: true, status: true, waybillId: true, reattemptOfId: true } as const;
+      const select = { id: true, driverId: true, status: true, waybillId: true, reattemptOfId: true, createdAt: true } as const;
       const before = await tx.shipment.findFirst({ where: { id, companyId }, select });
       if (!before) throw new NotFoundException('Shipment not found');
 
@@ -290,6 +290,22 @@ export class ShipmentsService {
         });
         if (laterAttempt) {
           throw new ConflictException('This shipment has a later reattempt and cannot be made live again.');
+        }
+        // A trip is superseded when any newer trip exists on the waybill, linked or not. Assignment
+        // opens an unlinked trip after a failure, so the reattempt link alone does not show the chain.
+        // Newest first, the same order as the custody rule: createdAt, then id.
+        const trips = await tx.shipment.findMany({
+          where: { waybillId: owned.waybillId, companyId },
+          select: { id: true, createdAt: true },
+        });
+        const ownTime = owned.createdAt ? new Date(owned.createdAt).getTime() : 0;
+        const superseded = trips.some((t) => {
+          if (t.id === id) return false;
+          const time = t.createdAt ? new Date(t.createdAt).getTime() : 0;
+          return time > ownTime || (time === ownTime && t.id > id);
+        });
+        if (superseded) {
+          throw new ConflictException('This shipment has a newer trip on its waybill and cannot be made live again.');
         }
       }
       const movesOrRevives = targetWaybillId !== owned.waybillId || revives;

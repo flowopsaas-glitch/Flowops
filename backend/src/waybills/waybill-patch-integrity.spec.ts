@@ -536,6 +536,19 @@ describe('WaybillsService — a failure closes the trip it observed, under the l
   });
 });
 
+describe('WaybillsService.findOne — the holder', () => {
+  it('names the holder only when exactly one trip is LIVE; with two, no trip is offered for a proof', async () => {
+    const { svc, db } = makeHarness(
+      { status: 'OUT_FOR_DELIVERY' },
+      { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT' },
+    );
+    expect((await svc.findOne('wb-1', 'co-1')).currentShipmentId).toBe('shp-1');
+
+    db.shipments.push({ id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT' });
+    expect((await svc.findOne('wb-1', 'co-1')).currentShipmentId).toBeNull();
+  });
+});
+
 describe('WaybillsService.findOne — the driver view', () => {
   it('names only the driver fields a waybill view needs, never the PIN hash or session', async () => {
     const { svc } = makeHarness({ status: 'PENDING' });
