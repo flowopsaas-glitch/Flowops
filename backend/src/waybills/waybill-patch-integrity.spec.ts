@@ -102,7 +102,8 @@ function makeHarness(row: Record<string, any> = {}, shipment: Record<string, any
           ? db.waybill.id === where.id
           : where.trackingNumber === db.waybill.trackingNumber;
         const tenantOk = where.companyId === undefined || db.waybill.companyId === where.companyId;
-        return keyOk && tenantOk ? { ...db.waybill } : null;
+        // Carries the shipments, as the findOne include does, so findOne names the live trip.
+        return keyOk && tenantOk ? { ...db.waybill, shipments: db.shipments.map((s) => ({ ...s })) } : null;
       }),
       update: jest.fn(async ({ where, data }: any) => {
         writes.push({ kind: 'update', where, data });
@@ -465,5 +466,87 @@ describe('WaybillsService — a recorded failure is an attempt, on every path', 
 
     expect(out.results[0]).toMatchObject({ result: 'conflict' });
     expect(db.waybill.status).toBe('FAILED_DELIVERY');
+  });
+});
+
+describe('WaybillsService — a failure closes the trip it observed, under the lock', () => {
+  const trip = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT' };
+
+  it('PATCH to FAILED_DELIVERY is a conflict when the live trip changed after it was read, and closes nothing', async () => {
+    // The read saw S1 live. Before the write, S1 was closed by a shipment edit and a new trip S2 was
+    // assigned. Status and count read the same, so only the trip identity shows the change.
+    const { svc, db, writes } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 }, { ...trip });
+    interleaveAfterFirstRead(svc, () => {
+      db.shipments[0].status = 'FAILED';
+      db.shipments.push({ id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT' });
+    });
+
+    await expect(svc.update('wb-1', 'co-1', { status: 'FAILED_DELIVERY' })).rejects.toBeInstanceOf(ConflictException);
+
+    expect(db.waybill).toMatchObject({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+    expect(db.shipments.find((s) => s.id === 'shp-2')!.status).toBe('IN_TRANSIT');
+    expect(writes.filter((w) => w.kind === 'shipment.updateMany' && w.data.status === 'FAILED' && w.count === 1)).toHaveLength(0);
+  });
+
+  it('PATCH to FAILED_DELIVERY closes only the trip it observed, and nothing else', async () => {
+    const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 }, { ...trip });
+    db.shipments.push({ id: 'shp-old', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-0', status: 'FAILED' });
+
+    await svc.update('wb-1', 'co-1', { status: 'FAILED_DELIVERY' });
+
+    expect(db.waybill).toMatchObject({ status: 'FAILED_DELIVERY', attemptCount: 1 });
+    expect(db.shipments.find((s) => s.id === 'shp-1')!.status).toBe('FAILED');
+    expect(db.shipments.find((s) => s.id === 'shp-old')!.status).toBe('FAILED');
+  });
+
+  it('batch scan is a conflict, not a custody refusal, when the parcel was cancelled after it was read', async () => {
+    // A failed parcel with no holder is refused for a reattempt. Cancelled after the read, it is a
+    // conflict: the operator cannot follow the refusal's advice (assign a driver) on a cancelled parcel.
+    const { svc, db } = makeHarness({ status: 'FAILED_DELIVERY', attemptCount: 1 }, null);
+    interleaveAfterFirstRead(svc, () => {
+      db.waybill.status = 'CANCELLED';
+    });
+
+    const out = await svc.batchScan('co-1', ['FO26000001'], 'OUT_FOR_DELIVERY');
+
+    expect(out.results[0]).toMatchObject({ result: 'conflict' });
+    expect(db.waybill.status).toBe('CANCELLED');
+  });
+
+  it('a scan takes the waybill lock before it reads the row it decides on', async () => {
+    const { svc } = makeHarness({ status: 'PENDING', attemptCount: 0 }, null);
+    const prisma = (svc as any).prisma;
+
+    await svc.batchScan('co-1', ['FO26000001'], 'COLLECTED');
+
+    expect(prisma.$queryRaw).toHaveBeenCalled();
+    // findFirst #0 finds the id by tracking number; #1 is the row read under the lock.
+    expect(prisma.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(prisma.waybill.findFirst.mock.invocationCallOrder[1]);
+  });
+
+  it('a scan to a status that uses no trip does not read the shipments', async () => {
+    const { svc, db } = makeHarness({ status: 'PENDING', attemptCount: 0 }, { ...trip });
+    const prisma = (svc as any).prisma;
+
+    const out = await svc.batchScan('co-1', ['FO26000001'], 'COLLECTED');
+
+    expect(out.results[0]).toMatchObject({ result: 'updated' });
+    expect(db.waybill.status).toBe('COLLECTED');
+    expect(prisma.shipment.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('WaybillsService.findOne — the driver view', () => {
+  it('names only the driver fields a waybill view needs, never the PIN hash or session', async () => {
+    const { svc } = makeHarness({ status: 'PENDING' });
+    await svc.findOne('wb-1', 'co-1');
+
+    const args = (svc as any).prisma.waybill.findFirst.mock.calls[0][0];
+    const select = args.include.shipments.include.driver.select;
+    expect(Object.keys(select).sort()).toEqual(
+      ['email', 'id', 'isActive', 'name', 'phone', 'status', 'vehicleReg', 'vehicleType'],
+    );
+    expect(select).not.toHaveProperty('driverPin');
+    expect(select).not.toHaveProperty('activeSessionId');
   });
 });

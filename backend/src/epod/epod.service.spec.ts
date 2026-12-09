@@ -150,6 +150,21 @@ describe('EpodService.capture — custody and state', () => {
     expect(db.pods).toHaveLength(0);
   });
 
+  it('REGRESSION: a parcel with two LIVE trips is refused (409) even when the proof names the holder, and writes nothing', async () => {
+    // The newer trip holds the parcel and the proof names it, so the holder and identity checks pass.
+    // The status write would complete both trips, leaving the older one LIVE on a delivered parcel.
+    const { svc, db, tx } = makeHarness({
+      shipments: [
+        { id: 'shp-2', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date('2026-11-08T09:00:00Z') },
+        { id: 'shp-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date('2026-11-08T08:00:00Z') },
+      ],
+    });
+    await expect(svc.capture('co-1', { ...DTO, shipmentId: 'shp-2' }, { driverId: 'drv-1' })).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.electronicPod.create).not.toHaveBeenCalled();
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(db.pods).toHaveLength(0);
+  });
+
   it('a driver capture that names no trip is refused, and writes nothing', async () => {
     const { svc, db, tx } = makeHarness();
     await expect(svc.capture('co-1', DTO, { driverId: 'drv-1' })).rejects.toBeInstanceOf(BadRequestException);

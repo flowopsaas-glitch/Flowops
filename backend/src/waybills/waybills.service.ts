@@ -35,6 +35,15 @@ import {
 } from '../shipments/shipment-custody';
 
 /**
+ * The driver fields a waybill view returns. The Driver row also holds the PIN hash, the live session
+ * id, login and lockout state and compliance notes. A waybill response must not carry them: a driver
+ * who opens a waybill they were reattempted on would otherwise receive the earlier driver's row.
+ */
+const SHIPMENT_DRIVER_VIEW_SELECT = {
+  id: true, name: true, phone: true, email: true, vehicleType: true, vehicleReg: true, status: true, isActive: true,
+} as const;
+
+/**
  * Fields a tenant may change through PATCH /waybills/:id.
  *
  * Everything else on Waybill is server-owned: identifiers and tenancy
@@ -247,7 +256,7 @@ export class WaybillsService {
         include: {
           // Same order as findLiveShipment: the holder is the first live row in this list.
           shipments: {
-            include: { driver: true },
+            include: { driver: { select: SHIPMENT_DRIVER_VIEW_SELECT } },
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           },
           inboxItem: true,
@@ -353,6 +362,19 @@ export class WaybillsService {
     // open. Keeping them together also means the Shipment write, which filters
     // on waybillId and companyId, runs under RLS like everything else here.
     const updated: any = await this.prisma.withTenant(companyId, async (tx) => {
+      // A failure closes the LIVE trip that this PATCH observed, and only that trip. The holder is
+      // read under the waybill lock and must be the trip findOne returned. If the parcel moved to a
+      // new trip since, this failure is about a trip that has gone, and it is refused.
+      let failedHolder: ShipmentCustodyRow | null = null;
+      if (isTransition && dto.status === 'FAILED_DELIVERY') {
+        assertWaybillLocked(await lockWaybillForUpdate(tx, id, companyId));
+        failedHolder = await liveHolderToClose(tx, id, companyId);
+        if ((failedHolder?.id ?? null) !== (existing.currentShipmentId ?? null)) {
+          throw new ConflictException(
+            'This parcel moved to a new trip while the failure was being recorded. Reload and try again.',
+          );
+        }
+      }
       // A failed parcel goes back out only with a driver holding it. Checked
       // under the waybill lock, before the status claim.
       if (isTransition && existing.status === 'FAILED_DELIVERY' && dto.status === 'OUT_FOR_DELIVERY') {
@@ -402,11 +424,8 @@ export class WaybillsService {
             where: { waybillId: id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
             data: { status: 'IN_TRANSIT' },
           });
-        } else if (dto.status === 'FAILED_DELIVERY') {
-          await tx.shipment.updateMany({
-            where: { waybillId: id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
-            data: { status: 'FAILED' },
-          });
+        } else if (dto.status === 'FAILED_DELIVERY' && failedHolder) {
+          await closeShipmentAsFailed(tx, failedHolder, companyId);
         }
       }
 
@@ -546,10 +565,19 @@ export class WaybillsService {
       // keeping the ones that were valid — which is what happens today.
       // The LIVE trips are observed with the waybill. The status alone cannot say which trip the
       // scan is about: a failed trip and its reattempt both read OUT_FOR_DELIVERY.
+      // The row and the trips are read under the waybill lock, so they are one state. Read apart
+      // under READ COMMITTED, a reassignment between the two reads could pair a new trip with the
+      // older status. Trips are read only when a failure or a reattempt needs them.
       const observed = await this.prisma.withTenant(companyId, async (tx) => {
-        const row = await tx.waybill.findFirst({ where: { trackingNumber: tn, companyId } });
+        const ref = await tx.waybill.findFirst({ where: { trackingNumber: tn, companyId }, select: { id: true } });
+        if (!ref) return null;
+        assertWaybillLocked(await lockWaybillForUpdate(tx, ref.id, companyId));
+        const row = await tx.waybill.findFirst({ where: { id: ref.id, companyId } });
         if (!row) return null;
-        return { waybill: row, liveTrips: await observeLiveTrips(tx, row.id, companyId) };
+        const needsTrips =
+          targetStatus === 'FAILED_DELIVERY' ||
+          (targetStatus === 'OUT_FOR_DELIVERY' && row.status === 'FAILED_DELIVERY');
+        return { waybill: row, liveTrips: needsTrips ? await observeLiveTrips(tx, row.id, companyId) : null };
       });
       if (!observed) {
         results.push({ trackingNumber: tn, result: 'notFound' });
@@ -584,13 +612,25 @@ export class WaybillsService {
       // waybill lock. A refusal is returned as a value, never thrown, so the
       // batch goes on: parcels already committed above must stay reported.
       const decision = await this.prisma.withTenant(companyId, async (tx) => {
+        // Under the lock: the parcel must still be the one this scan read (status and failure count),
+        // and the LIVE trips must still be the ones it observed. Checked before any custody refusal,
+        // so a parcel cancelled after the read is a conflict, not a refusal the operator could follow.
+        const stillObserved = async (): Promise<boolean> => {
+          if (observedTrips === null) return false;
+          const now = await tx.waybill.findFirst({
+            where: { id: waybill.id, companyId },
+            select: { status: true, attemptCount: true },
+          });
+          if (!now || now.status !== waybill.status || now.attemptCount !== waybill.attemptCount) return false;
+          return (await observeLiveTrips(tx, waybill.id, companyId)) === observedTrips;
+        };
         let holder: ShipmentCustodyRow | null = null;
         if (targetStatus === 'OUT_FOR_DELIVERY' && waybill.status === 'FAILED_DELIVERY') {
           // A failed parcel goes back out only with a driver holding it. The trip this scan
           // observed must still be the one holding the parcel: otherwise the scan is about a
           // trip that has since been closed, and a reattempt may now be out.
           assertWaybillLocked(await lockWaybillForUpdate(tx, waybill.id, companyId));
-          if ((await observeLiveTrips(tx, waybill.id, companyId)) !== observedTrips) return { kind: 'conflict' as const };
+          if (!(await stillObserved())) return { kind: 'conflict' as const };
           try {
             await assertReattemptCustody(tx, waybill.id, companyId);
           } catch (err) {
@@ -602,7 +642,7 @@ export class WaybillsService {
           // PATCH does. Two LIVE shipments are refused: there is no single holder to close.
           assertWaybillLocked(await lockWaybillForUpdate(tx, waybill.id, companyId));
           // Close the trip this scan observed, not whichever trip holds the parcel now.
-          if ((await observeLiveTrips(tx, waybill.id, companyId)) !== observedTrips) return { kind: 'conflict' as const };
+          if (!(await stillObserved())) return { kind: 'conflict' as const };
           try {
             holder = await liveHolderToClose(tx, waybill.id, companyId);
           } catch (err) {

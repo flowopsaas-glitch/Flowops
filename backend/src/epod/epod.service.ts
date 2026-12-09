@@ -20,6 +20,7 @@ import {
   findShipmentRows,
   LIVE_SHIPMENT_STATUSES,
   pickCurrentShipment,
+  assertSingleLiveTrip,
   pickLiveShipment,
 } from '../shipments/shipment-custody';
 
@@ -282,6 +283,9 @@ export class EpodService {
           'The delivery was reassigned while this proof of delivery was being captured. Reload and capture again.',
         );
       }
+      // A second LIVE trip would be completed by the status write below, with no proof of its own.
+      // Refused, as recordDelivery refuses it. Nothing is closed.
+      await assertSingleLiveTrip(tx, dto.waybillId, companyId);
 
       // 1. POD evidence.
       const epod = await tx.electronicPod.create({
