@@ -1035,6 +1035,39 @@ ALTER TABLE "Widget" ADD CONSTRAINT "Widget_pair_fkey" FOREIGN KEY ("reattemptPa
   assert.equal(client.calls.filter((sql) => sql.includes("reattemptPair") || sql.includes("reattemptOfId")).length, 0);
 });
 
+// A key on two columns the clone already has. Each row is either fully NULL (fine under both
+// match types) or partly NULL, which MATCH FULL rejects and MATCH SIMPLE skips.
+const EXISTING_PAIR_SQL = (match) => `ALTER TABLE "Widget" ADD CONSTRAINT "Widget_pair_fkey" FOREIGN KEY ("companyId", "id") REFERENCES "Widget"("companyId", "id") ${match} ON DELETE RESTRICT ON UPDATE CASCADE;`;
+const PARTIAL_NULL = (sql) => /\(child\."companyId" IS NULL OR child\."id" IS NULL\) AND/.test(sql);
+
+test("MATCH FULL: a row with SOME key columns NULL is blocking, not skipped", async () => {
+  // REGRESSION: the NULL-excluding query missed these rows, so the rehearsal passed a migration
+  // whose constraint would fail on them.
+  const m = pairMigration(EXISTING_PAIR_SQL('MATCH FULL'));
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  assert.equal(c.foreignKeysOnlyInMigration.length, 1);
+  const client = fakeClient((sql) => (PARTIAL_NULL(sql) ? [{ count: "2" }] : undefined));
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some(PARTIAL_NULL), "MATCH FULL must count partially NULL rows");
+  const partial = findings.filter((f) => f.kind === "foreign-key" && f.severity === "blocking");
+  assert.equal(partial.length, 1);
+  assert.match(partial[0].detail, /some but not all of the key columns NULL/);
+  assert.match(partial[0].detail, /MATCH FULL rejects/);
+});
+
+test("MATCH SIMPLE: a partly NULL key is skipped, as the default requires, and no partial query runs", async () => {
+  const m = pairMigration(EXISTING_PAIR_SQL('MATCH SIMPLE'));
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = fakeClient((sql) => (PARTIAL_NULL(sql) ? [{ count: "2" }] : undefined));
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.equal(client.calls.filter(PARTIAL_NULL).length, 0, "SIMPLE must not count partially NULL rows");
+  assert.equal(findings.filter((f) => f.kind === "foreign-key" && /some but not all/.test(f.detail)).length, 0);
+});
+
 test("a column added WITH a DEFAULT that a later DROP DEFAULT clears still runs the query", async () => {
   // The rows written at ADD COLUMN time hold 'missing'. Dropping the default later does not change them.
   const m = newKeyMigration(

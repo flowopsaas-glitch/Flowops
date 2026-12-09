@@ -2116,6 +2116,26 @@ export async function safetyChecks(client, migration, rawComparison, inventory, 
       const matchable = fk.columns.map((column) => `child.${quoteIdent(column)} IS NOT NULL`).join(' AND ');
       const complete = `SELECT COUNT(*)::text AS count FROM ${child} WHERE ${matchable}`;
 
+      // MATCH FULL rejects a row where SOME key columns are NULL and others are not. MATCH SIMPLE
+      // skips such a row, so the NULL exclusion below is correct only for SIMPLE. Under FULL the
+      // partial row is a violation that makes the constraint fail, so it is blocking. A row with
+      // every key column NULL is fine under FULL, and a complete tuple is checked below.
+      if (/\bMATCH\s+FULL\b/i.test(fk.actions ?? '')) {
+        const anyNull = fk.columns.map((column) => `child.${quoteIdent(column)} IS NULL`).join(' OR ');
+        const anyValue = fk.columns.map((column) => `child.${quoteIdent(column)} IS NOT NULL`).join(' OR ');
+        const partialSql = `SELECT COUNT(*)::text AS count FROM ${child} WHERE (${anyNull}) AND (${anyValue})`;
+        const partial = await count(partialSql);
+        if (partial > 0n) {
+          findings.push({
+            severity: 'blocking',
+            kind: 'foreign-key',
+            target,
+            detail: `${partial} row(s) have some but not all of the key columns NULL. MATCH FULL rejects such a row, so adding \"${fk.name}\" would fail.`,
+            sql: partialSql,
+          });
+        }
+      }
+
       if (!dbTables.has(fk.refTable)) {
         // The parent is created empty by the history, so every complete key is an orphan.
         const present = await count(complete);
