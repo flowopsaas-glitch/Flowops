@@ -114,6 +114,24 @@ export async function findShipmentRows(
   })) as ShipmentCustodyRow[];
 }
 
+/**
+ * Refuses a delivery when the waybill has more than one LIVE shipment. The delivery write
+ * completes every LIVE shipment of the waybill, so with a legacy duplicate it would complete a
+ * sibling trip that no proof verified. Refuse, and close nothing. Caller holds the waybill lock.
+ */
+export async function assertSingleLiveTrip(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<void> {
+  const live = (await findShipmentRows(tx, waybillId, companyId)).filter((row) => isLiveShipment(row.status));
+  if (live.length > 1) {
+    throw new ConflictException(
+      'This parcel has more than one live trip. Operations must resolve the duplicate before it can be delivered. No trip was closed.',
+    );
+  }
+}
+
 /** The newest LIVE shipment of a waybill in this tenant, or null. */
 export async function findLiveShipment(
   tx: Prisma.TransactionClient,

@@ -144,6 +144,51 @@ describe('recordDelivery — only the driver who holds the parcel now may delive
   });
 });
 
+describe('recordDelivery — a legacy duplicate LIVE trip is refused, never completed', () => {
+  // Two LIVE trips on one parcel: the driver holding the newest one, and a sibling another
+  // driver never proved against. Closing "every LIVE shipment" would complete the sibling.
+  const holder: ShipRow = { id: 's-new', driverId: DRIVER_B, status: 'IN_TRANSIT', createdAt: new Date(2000), waybillId: 'wb-1', companyId: CO };
+  const sibling: ShipRow = { id: 's-dup', driverId: DRIVER_A, status: 'PENDING', createdAt: new Date(1500), waybillId: 'wb-1', companyId: CO };
+
+  it('a driver proof is refused before any upload, and neither trip is completed', async () => {
+    const h = makeService('OUT_FOR_DELIVERY', [{ ...holder }, { ...sibling }]);
+    await expect(deliverWithProof(h.svc, 'u-B')).rejects.toThrow(ConflictException);
+    expect(h.storage.upload).not.toHaveBeenCalled();
+    expect(h.waybill.status).toBe('OUT_FOR_DELIVERY');
+    expect(h.shipments.map((s) => s.status)).toEqual(['IN_TRANSIT', 'PENDING']);
+  });
+
+  it('an ops delivery is refused the same way, and the sibling is left as it was', async () => {
+    const h = makeService('OUT_FOR_DELIVERY', [{ ...holder }, { ...sibling }]);
+    await expect(deliver(h.svc, 'u-ops', 'MANAGER', null)).rejects.toThrow(ConflictException);
+    expect(h.waybill.status).toBe('OUT_FOR_DELIVERY');
+    expect(h.shipments.map((s) => s.status)).toEqual(['IN_TRANSIT', 'PENDING']);
+  });
+
+  it('a sibling trip that appears during the upload is refused under the lock, and the upload is removed', async () => {
+    // The pre-upload check passes: one LIVE trip at that moment. A second LIVE trip lands while the
+    // photo uploads. Only the check under the waybill lock can see it.
+    const shipments: ShipRow[] = [{ ...holder }];
+    let landed = false;
+    const h = makeService('OUT_FOR_DELIVERY', shipments, () => {
+      if (landed) return;
+      landed = true;
+      shipments.push({ ...sibling });
+    });
+    await expect(deliverWithProof(h.svc, 'u-B')).rejects.toThrow(ConflictException);
+    expect(h.storage.delete).toHaveBeenCalled();
+    expect(h.waybill.status).toBe('OUT_FOR_DELIVERY');
+    expect(h.shipments.map((s) => s.status)).toEqual(['IN_TRANSIT', 'PENDING']);
+  });
+
+  it('a single LIVE trip still delivers, so the refusal is only for the duplicate', async () => {
+    const h = makeService('OUT_FOR_DELIVERY', [{ ...holder }, { ...sibling, status: 'DELIVERED' }]);
+    await deliver(h.svc, 'u-B');
+    expect(h.waybill.status).toBe('DELIVERED');
+    expect(h.shipments.find((s) => s.id === 's-new')).toMatchObject({ status: 'DELIVERED' });
+  });
+});
+
 describe('recordDelivery — proof is checked before it is stored, and is never replaced', () => {
   const failedA: ShipRow = { id: 's-failed', driverId: DRIVER_A, status: 'FAILED', createdAt: new Date(1000), waybillId: 'wb-1', companyId: CO };
   const liveB: ShipRow = { id: 's-new', driverId: DRIVER_B, status: 'IN_TRANSIT', createdAt: new Date(2000), waybillId: 'wb-1', companyId: CO };

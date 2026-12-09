@@ -23,6 +23,7 @@ import {
   assertWaybillLocked,
   findLiveShipment,
   closeShipmentAsFailed,
+  assertSingleLiveTrip,
   findShipmentRows,
   liveHolderToClose,
   LIVE_SHIPMENT_STATUSES,
@@ -803,6 +804,8 @@ export class WaybillsService {
       return withoutRatingToken(await this.prisma.withTenant(companyId, (tx) =>
         tx.waybill.findFirst({ where: { id, companyId } })));
     }
+    // A legacy duplicate LIVE trip is refused before any upload, not closed by this write.
+    await this.prisma.withTenant(companyId, (tx) => assertSingleLiveTrip(tx, id, companyId));
 
     // 2. Upload to keys that are unique to this capture. A stale or refused
     //    capture must never overwrite the object that accepted proof points to.
@@ -847,6 +850,7 @@ export class WaybillsService {
         if (now.kind === 'replay') {
           return { kind: 'replayed' as const };
         }
+        await assertSingleLiveTrip(tx, id, companyId);
         // Identity, not only the driver: a reattempt can give the parcel to the same
         // driver on a new shipment. Proof captured against the old trip must not land on the new one.
         if (now.kind === 'holder' && pre.kind === 'holder' && now.shipmentId !== pre.shipmentId) {
