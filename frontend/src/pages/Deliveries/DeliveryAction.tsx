@@ -13,7 +13,22 @@ interface DeliveryActionProps {
 type Custody =
   | { state: 'loading' }
   | { state: 'ready'; shipmentId: string | null }
+  | { state: 'blocked'; reason: string }
   | { state: 'failed' };
+
+// The statuses a parcel may be delivered from. The server checks the same set under its lock, for
+// every caller, so a parcel in any other status is refused after the signature. Checking it here
+// first means the operator learns the transition they need before taking the signature.
+const DELIVERABLE_STATUSES = ['IN_TRANSIT', 'OUT_FOR_DELIVERY', 'AT_DESTINATION_HUB', 'FAILED_DELIVERY'];
+
+function blockedReason(status: string): string {
+  const label = status ? status.replace(/_/g, ' ').toLowerCase() : 'not ready';
+  if (status === 'DELIVERED') return 'This parcel is already delivered, and its proof of delivery cannot be replaced.';
+  if (status === 'PENDING' || status === 'COLLECTED' || status === 'AT_ORIGIN_HUB') {
+    return `This parcel is ${label}. Move it to OUT_FOR_DELIVERY first, then take the signature.`;
+  }
+  return `This parcel is ${label}, so it cannot be delivered. Nothing was recorded.`;
+}
 
 const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumber, onSuccess }) => {
   const [recipient, setRecipient] = useState('');
@@ -30,7 +45,15 @@ const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumbe
     setCustody({ state: 'loading' });
     api.get(`/waybills/${waybillId}`)
       .then((res) => {
-        const data = ((res as { data?: unknown })?.data ?? res) as { shipments?: { id?: string | number; status?: string }[] } | null;
+        const data = ((res as { data?: unknown })?.data ?? res) as {
+          status?: string;
+          shipments?: { id?: string | number; status?: string }[];
+        } | null;
+        const status = String(data?.status ?? '');
+        if (!DELIVERABLE_STATUSES.includes(status)) {
+          if (!cancelled) setCustody({ state: 'blocked', reason: blockedReason(status) });
+          return;
+        }
         const live = (data?.shipments ?? []).find((sh) => sh.status === 'PENDING' || sh.status === 'IN_TRANSIT');
         if (!cancelled) setCustody({ state: 'ready', shipmentId: live?.id != null ? String(live.id) : null });
       })
@@ -92,6 +115,11 @@ const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumbe
 
       {custody.state === 'loading' && (
         <div role="status" className="py-6 text-center text-sm font-bold text-blue-700">Loading the trip…</div>
+      )}
+      {custody.state === 'blocked' && (
+        <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm font-bold text-amber-800">
+          {custody.reason}
+        </div>
       )}
       {custody.state === 'failed' && (
         <div role="alert" className="space-y-3 rounded-lg border border-red-200 bg-red-50 p-4">

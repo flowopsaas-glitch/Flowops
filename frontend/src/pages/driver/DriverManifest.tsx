@@ -312,11 +312,34 @@ export default function DriverManifest() {
         // 4xx validation / conflict / custody rejection → show inline immediately. The capture
         // is kept for a retry, so the same signature keeps the same time and trip. Only a custody
         // conflict ends it: the trip changed, so the driver signs again.
+        const msg = errorMessageOf(err);
         if (statusOf(err) === 409) {
+          // The server refused the proof: the trip or the parcel changed while it uploaded. The
+          // capture is the only record of what the driver signed, so it is kept on this device,
+          // marked as refused, and is not sent again. It is not reported as delivered.
+          const kept = queuePod({
+            waybillId: String(id),
+            waybillNumber,
+            signatureDataUrl: capture.signatureDataUrl,
+            recipient: recipientName.trim(),
+            photoDataUrl: photoDataUrl ?? undefined,
+            scannedCodes: scannedCodes.length ? scannedCodes : undefined,
+            capturedAt: capture.capturedAt,
+            shipmentId: capture.shipmentId,
+          }, { status: 409, error: msg, rejectedAt: new Date().toISOString() });
+          if (!kept) {
+            // Not kept: the capture stays on screen, the only copy, and the driver is told why.
+            setSubmitError(SAVE_FAILED_MESSAGE);
+            showToast(SAVE_FAILED_MESSAGE, "error");
+            return;
+          }
           captureRef.current = null;
           sigPad.current?.clear();
+          const notSent = `${msg} The proof was kept on this device and was not sent.`;
+          setSubmitError(notSent);
+          showToast(notSent, "error");
+          return;
         }
-        const msg = errorMessageOf(err);
         setSubmitError(msg);
         showToast(msg, "error");
       }

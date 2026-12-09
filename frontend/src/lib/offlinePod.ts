@@ -26,6 +26,12 @@ export type QueuedPod = {
   /** The trip (shipment) the proof was captured on. The server refuses a proof for any other trip. */
   shipmentId?: string;
   queuedAt: string;
+  /**
+   * Set when the server refused this proof and its record could not be written to the refusal log.
+   * The proof stays here once, with its evidence, and is not sent again. Each sync retries moving it
+   * to the log, and it leaves the queue only after the log has taken it.
+   */
+  refusal?: { status?: number; error: string; rejectedAt: string };
 };
 
 export type RejectedPod = QueuedPod & {
@@ -113,13 +119,18 @@ export async function compressPodPhoto(file: File, maxDim = 1024, quality = 0.72
 /**
  * Adds a proof to the queue. Returns null when the device could not store it, even without its
  * photo. The caller must then keep the capture on screen, since that is the only copy left, and must
- * not report the proof as saved.
+ * not report the proof as saved. A proof the server has already refused is kept with its `refusal`,
+ * so it is never sent again, and is archived to the refusal log when storage allows.
  */
-export function queuePod(pod: Omit<QueuedPod, "id" | "queuedAt">): (QueuedPod & { photoDroppedForQuota?: boolean }) | null {
+export function queuePod(
+  pod: Omit<QueuedPod, "id" | "queuedAt" | "refusal">,
+  refusal?: NonNullable<QueuedPod["refusal"]>,
+): (QueuedPod & { photoDroppedForQuota?: boolean }) | null {
   const entry: QueuedPod = {
     ...pod,
     id: `pod_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     queuedAt: new Date().toISOString(),
+    ...(refusal && { refusal }),
   };
   const existing = getPodQueue();
   if (saveQueue([...existing, entry])) {
@@ -171,6 +182,15 @@ export async function syncPodQueue(): Promise<number> {
   const newRefusals: RejectedPod[] = [];
 
   for (const item of queue) {
+    if (item.refusal) {
+      // Already refused. Archive the record now if storage can take it; otherwise keep the proof once.
+      const { refusal, ...evidence } = item;
+      if (saveRejected([...getRejectedPods(), { ...evidence, status: refusal.status, error: refusal.error, rejectedAt: refusal.rejectedAt }])) {
+        continue;
+      }
+      remaining.push(item);
+      continue;
+    }
     try {
       const formData = new FormData();
       // Signature travels as `signatureBase64` in the body (backend stores it as
@@ -197,8 +217,9 @@ export async function syncPodQueue(): Promise<number> {
     } catch (err) {
       const { permanent, status, message } = isPermanentHttpError(err);
       if (permanent) {
-        refusedItems.push(item);
-        newRefusals.push({ ...item, status, error: message, rejectedAt: new Date().toISOString() });
+        const rejectedAt = new Date().toISOString();
+        refusedItems.push({ ...item, refusal: { status, error: message, rejectedAt } });
+        newRefusals.push({ ...item, status, error: message, rejectedAt });
       } else {
         remaining.push(item); // transient error — keep for next sync attempt
       }
@@ -206,7 +227,8 @@ export async function syncPodQueue(): Promise<number> {
   }
 
   // A refusal leaves the queue only once its record is stored. The record is written first. If it
-  // cannot be (storage full), the refused proofs stay queued, so they are never dropped unrecorded.
+  // cannot be (storage full), the proof stays queued, marked as refused, and is not sent again. It
+  // does not get a second full copy in the log, which is what could not be stored.
   if (newRefusals.length > 0 && !saveRejected([...getRejectedPods(), ...newRefusals])) {
     remaining.push(...refusedItems);
   }

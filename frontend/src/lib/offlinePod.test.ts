@@ -236,4 +236,54 @@ describe('offlinePod queue', () => {
     expect(getRejectedPods()).toHaveLength(0);
     expect(getPodQueue().map((q) => q.waybillId)).toEqual(['wb-refused']);
   });
+
+  it('keeps a refused proof once, marked, and does not send it again when its record cannot be stored', async () => {
+    post.mockRejectedValueOnce({ response: { status: 409, data: { message: 'Reassigned' } } });
+    queuePod({ waybillId: 'wb-marked', waybillNumber: 'FO-M', signatureDataUrl: PNG_DATA_URL });
+    const realSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((key: string, value: string) => {
+      if (key === 'flowops_pod_rejected') throw new DOMException('quota', 'QuotaExceededError');
+      realSetItem(key, value);
+    });
+
+    try {
+      await syncPodQueue();
+      // A later sync still cannot store the record: the proof is not sent again and is not copied.
+      await syncPodQueue();
+    } finally {
+      setItem.mockRestore();
+    }
+
+    expect(post).toHaveBeenCalledTimes(1);
+    const queued = getPodQueue();
+    expect(queued).toHaveLength(1);
+    expect(queued[0].refusal).toMatchObject({ status: 409, error: 'Reassigned' });
+    expect(queued[0].signatureDataUrl).toBe(PNG_DATA_URL);
+  });
+
+  it('moves a marked refusal to the log on a later sync, once storage can take it', async () => {
+    post.mockRejectedValueOnce({ response: { status: 409, data: { message: 'Reassigned' } } });
+    queuePod({ waybillId: 'wb-later', waybillNumber: 'FO-L', signatureDataUrl: PNG_DATA_URL });
+    const realSetItem = localStorage.setItem.bind(localStorage);
+    let full = true;
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((key: string, value: string) => {
+      if (key === 'flowops_pod_rejected' && full) throw new DOMException('quota', 'QuotaExceededError');
+      realSetItem(key, value);
+    });
+
+    try {
+      await syncPodQueue();
+      full = false;
+      await syncPodQueue();
+    } finally {
+      setItem.mockRestore();
+    }
+
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(getPodQueue()).toHaveLength(0);
+    const rejected = getRejectedPods();
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]).toMatchObject({ waybillId: 'wb-later', status: 409, error: 'Reassigned' });
+    expect(rejected[0]).not.toHaveProperty('refusal');
+  });
 });

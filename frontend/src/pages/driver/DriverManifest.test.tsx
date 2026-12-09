@@ -209,7 +209,7 @@ describe("DriverManifest POD submission", () => {
     expect(typeof fd.get("capturedAt")).toBe("string");
   });
 
-  it("a custody conflict (409) is shown and is not queued offline", async () => {
+  it("a custody conflict (409) is shown, and the proof is kept on the device marked as refused, not sent", async () => {
     h.post.mockRejectedValueOnce({ response: { status: 409, data: { message: "This parcel moved to a new trip." } } });
 
     renderManifest("wb-1");
@@ -220,7 +220,11 @@ describe("DriverManifest POD submission", () => {
     fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("This parcel moved to a new trip."));
-    expect(getPodQueue()).toHaveLength(0);
+    // Kept on this device as refused evidence, once. It is not sent again and it is not reported as saved.
+    const kept = getPodQueue();
+    expect(kept).toHaveLength(1);
+    expect(kept[0].refusal).toMatchObject({ status: 409, error: "This parcel moved to a new trip." });
+    expect(screen.getByRole("alert").textContent).toContain("was not sent");
     expect(h.navigate).not.toHaveBeenCalled();
   });
 

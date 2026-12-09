@@ -116,4 +116,34 @@ describe("Batch Scan — refused and changed parcels are not reported as already
     // panel only renders when something is queued, so no "queued" text may appear.
     expect(screen.queryByText(/queued/)).not.toBeInTheDocument();
   });
+
+  it("keeps a parcel removed and scanned again while the batch is in flight, when the response reports the earlier scan", async () => {
+    const { api } = await import("../api/client");
+    let resolvePost: (value: unknown) => void = () => {};
+    (api.post as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => new Promise((resolve) => { resolvePost = resolve; }),
+    );
+    render(<BatchScan />);
+
+    fireEvent.change(screen.getByLabelText(/Manual Entry/i), { target: { value: "FO-OK" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Process All" }));
+
+    // The operator removes the sent parcel, then scans the same tracking number again.
+    const chip = screen.getAllByText("FO-OK").find((el) => el.closest("span")?.querySelector("button"));
+    fireEvent.click(chip!.closest("span")!.querySelector("button")!);
+    fireEvent.change(screen.getByLabelText(/Manual Entry/i), { target: { value: "FO-OK" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    expect(screen.getByText("1 waybill queued")).toBeInTheDocument();
+
+    resolvePost({
+      results: [{ trackingNumber: "FO-OK", result: "updated", id: "wb-2" }],
+      updated: 1, notFound: 0, unchanged: 0, refused: 0,
+    });
+
+    // The new scan is still queued: the response was for the earlier scan only.
+    await waitFor(() => expect(screen.getByText("1 waybill queued")).toBeInTheDocument());
+    const queuedChips = screen.getAllByText("FO-OK").filter((el) => el.closest("span")?.querySelector("button"));
+    expect(queuedChips).toHaveLength(1);
+  });
 });

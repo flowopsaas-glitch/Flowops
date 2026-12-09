@@ -8,7 +8,7 @@ import DeliveryAction from "./DeliveryAction";
 
 const { post, get } = vi.hoisted(() => ({
   post: vi.fn(async (_url: string, _body: FormData) => ({ data: { ok: true } })),
-  get: vi.fn(async (_url: string) => ({ data: { shipments: [{ id: "shp-live", status: "IN_TRANSIT" }] } })),
+  get: vi.fn(async (_url: string) => ({ data: { status: "IN_TRANSIT", shipments: [{ id: "shp-live", status: "IN_TRANSIT" }] } })),
 }));
 vi.mock("../../api/client", () => ({ api: { post, get } }));
 vi.mock("../../components/toast-context", () => ({ useToast: () => ({ showToast: vi.fn() }) }));
@@ -61,5 +61,22 @@ describe("DeliveryAction sends the time the proof was captured", () => {
     expect(await screen.findByRole("alert")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Sign" })).not.toBeInTheDocument();
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it("does not offer the signature for a parcel that is not with a driver, and says which transition comes first", async () => {
+    get.mockResolvedValueOnce({ data: { status: "COLLECTED", shipments: [] } });
+    render(<DeliveryAction waybillId="wb-9" waybillNumber="FO-9" onSuccess={() => {}} />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Move it to OUT_FOR_DELIVERY first");
+    expect(screen.queryByRole("button", { name: "Sign" })).not.toBeInTheDocument();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("does not offer the signature for a delivered parcel, because its proof cannot be replaced", async () => {
+    get.mockResolvedValueOnce({ data: { status: "DELIVERED", shipments: [] } });
+    render(<DeliveryAction waybillId="wb-9" waybillNumber="FO-9" onSuccess={() => {}} />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("cannot be replaced");
+    expect(screen.queryByRole("button", { name: "Sign" })).not.toBeInTheDocument();
   });
 });
