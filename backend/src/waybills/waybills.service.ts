@@ -118,8 +118,10 @@ export class WaybillsService {
       // on the second query — which filters on id alone, deriving its tenancy
       // entirely from the ids read on the line above.
       const rows = await this.prisma.withTenant(companyId, async (tx) => {
+        // LIVE trips only. A failed trip is history: after a reattempt the same waybill is with
+        // another driver, and history must not put it on this driver's list.
         const shipments = await tx.shipment.findMany({
-          where: { driverId: driver.id, companyId },
+          where: { driverId: driver.id, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
           select: { waybillId: true },
         });
         const waybillIds = shipments.map((s) => s.waybillId);
@@ -271,14 +273,17 @@ export class WaybillsService {
       });
       if (!waybill) return null;
 
-      if (actor?.role && String(actor.role).toUpperCase() === 'DRIVER') {
-        if (!actor.userId) {
+      let callerDriverId: string | null = null;
+      const isDriverActor = !!actor?.role && String(actor.role).toUpperCase() === 'DRIVER';
+      if (isDriverActor) {
+        if (!actor?.userId) {
           throw new ForbiddenException('This waybill is not assigned to you');
         }
         const driver = await tx.driver.findFirst({
           where: { userId: actor.userId, companyId, isActive: true },
           select: { id: true },
         });
+        callerDriverId = driver?.id ?? null;
         const assigned = driver
           ? (waybill.shipments ?? []).some(
               (s: any) => s.driverId === driver.id || s.driver?.id === driver.id,
@@ -293,8 +298,13 @@ export class WaybillsService {
       // that captures proof on a trip must name this one, not guess from the list.
       // Only a single LIVE trip names the holder. With two, no trip is offered for a proof: the
       // proof write refuses both, so a capture naming either would only fail later.
+      // A driver is shown the holder only when it is that driver's trip. A failed attempt that
+      // the driver once held still matches the list, and the reattempt's trip ID would be
+      // offered for a proof the server refuses (403).
       const liveTrips = (waybill.shipments ?? []).filter((s) => isLiveShipment(s.status));
-      return { ...waybill, currentShipmentId: liveTrips.length === 1 ? liveTrips[0].id : null };
+      const holder = liveTrips.length === 1 ? liveTrips[0] : null;
+      const offered = isDriverActor && (!callerDriverId || holder?.driverId !== callerDriverId) ? null : holder?.id ?? null;
+      return { ...waybill, currentShipmentId: offered };
     });
     if (!w) throw new NotFoundException('Waybill not found');
     return withoutRatingToken(w);
@@ -360,6 +370,9 @@ export class WaybillsService {
     // Pinning the expected current status in the WHERE clause makes the loser
     // fail instead. This is the same pattern assignDriver already uses.
     const isTransition = !!dto.status && dto.status !== existing.status;
+    // An unchanged status is not written. A write of the value the PATCH read would restore it
+    // over a concurrent transition, because this branch has no status guard.
+    if (!isTransition) delete data.status;
 
     // The claim, the re-read and the Shipment sync are ONE transaction.
     //
@@ -932,6 +945,11 @@ export class WaybillsService {
             'The parcel was reassigned while this proof of delivery was being captured. Reload and capture again.',
           );
         }
+        if (now.kind === 'ops' && pre.kind === 'ops' && now.liveId !== pre.liveId) {
+          throw new ConflictException(
+            'The parcel was reassigned while this proof of delivery was being captured. Reload and capture again.',
+          );
+        }
         const current = await tx.waybill.findFirst({ where: { id, companyId }, select: { status: true } });
         if (current?.status === 'DELIVERED') {
           // Proof is evidence. Once a parcel is delivered its proof is not replaced.
@@ -1015,19 +1033,19 @@ export class WaybillsService {
     id: string,
     companyId: string,
     caller: { isDriverCaller: boolean; userId?: string; recipient: string; capturedAt: Date | null; shipmentId: string | null },
-  ): Promise<{ kind: 'holder'; shipmentId: string } | { kind: 'replay' } | { kind: 'ops' }> {
+  ): Promise<{ kind: 'holder'; shipmentId: string } | { kind: 'replay' } | { kind: 'ops'; liveId: string | null }> {
     if (!caller.isDriverCaller) {
       // An operations caller may name the trip it records for. If that is no longer the LIVE trip,
       // the proof belongs to a trip that has gone and must not complete the current one.
-      if (caller.shipmentId !== null) {
-        const liveNow = pickLiveShipment(await findShipmentRows(tx, id, companyId));
-        if (liveNow?.id !== caller.shipmentId) {
-          throw new ConflictException(
-            'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
-          );
-        }
+      // The LIVE trip seen here (or its absence) is returned, so the locked write can compare it:
+      // a caller that named no trip must not complete a trip assigned while its proof uploaded.
+      const liveNow = pickLiveShipment(await findShipmentRows(tx, id, companyId));
+      if (caller.shipmentId !== null && liveNow?.id !== caller.shipmentId) {
+        throw new ConflictException(
+          'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
+        );
       }
-      return { kind: 'ops' };
+      return { kind: 'ops', liveId: liveNow?.id ?? null };
     }
     const driver = caller.userId
       ? await tx.driver.findFirst({ where: { userId: caller.userId, companyId, isActive: true }, select: { id: true } })

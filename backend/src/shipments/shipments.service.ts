@@ -266,6 +266,13 @@ export class ShipmentsService {
         throw new ConflictException('This shipment was moved by someone else first — refresh and try again.');
       }
 
+      // A trip that is not LIVE is history, and history stays on its waybill. Moved, a failed trip
+      // could be revived on the new waybill after a newer trip on the old one had superseded it,
+      // because supersession is checked only against the waybill the trip is on at the time.
+      if (targetWaybillId !== owned.waybillId && !isLiveShipment(owned.status)) {
+        throw new ConflictException('A failed or closed trip stays on its waybill and cannot be moved.');
+      }
+
       // A reattempt chain stays on one waybill. Moving a linked shipment, or a
       // parent that has a reattempt, would split its history from its new trip.
       // Unlinked shipments move as before.

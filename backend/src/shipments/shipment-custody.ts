@@ -244,7 +244,16 @@ export async function assertReattemptCustody(
   waybillId: string,
   companyId: string,
 ): Promise<void> {
-  const live = await findLiveShipment(tx, waybillId, companyId);
+  // Two LIVE trips is a duplicate, not a holder. Naming the newer one would return a parcel
+  // that another live trip still claims. Refused with its own reason, so the operator knows
+  // to resolve the duplicate rather than assign a driver again.
+  const liveRows = (await findShipmentRows(tx, waybillId, companyId)).filter((row) => isLiveShipment(row.status));
+  if (liveRows.length > 1) {
+    throw new ConflictException(
+      'This parcel has more than one live trip. Operations must resolve the duplicate before it goes back out. Nothing was changed.',
+    );
+  }
+  const live = liveRows[0] ?? null;
   if (!live || !live.driverId) {
     throw new ConflictException(
       'Assign a driver to this waybill before it goes back out for delivery.',

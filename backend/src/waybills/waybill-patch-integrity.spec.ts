@@ -61,6 +61,7 @@ function shipmentMatches(row: Record<string, any>, where: Record<string, any> = 
     if (typeof where.id === 'string' ? row.id !== where.id : (where.id.not !== undefined && row.id === where.id.not)) return false;
   }
   if (where.waybillId !== undefined && row.waybillId !== where.waybillId) return false;
+  if (where.driverId !== undefined && row.driverId !== where.driverId) return false;
   if (where.companyId !== undefined && row.companyId !== where.companyId) return false;
   if (where.status !== undefined) {
     const ok = typeof where.status === 'string' ? row.status === where.status : (where.status.in ?? []).includes(row.status);
@@ -95,7 +96,19 @@ function makeHarness(row: Record<string, any> = {}, shipment: Record<string, any
   const prisma: any = {
     // The FOR UPDATE lock the reattempt path takes before its custody check.
     $queryRaw: fakeWaybillLock(() => [db.waybill]),
+    driver: {
+      // The driver record a user is linked to: user-1 is drv-1, user-2 is drv-2.
+      findFirst: jest.fn(async ({ where }: any) => {
+        const id = where.userId === 'user-1' ? 'drv-1' : where.userId === 'user-2' ? 'drv-2' : null;
+        return id ? { id } : null;
+      }),
+    },
     waybill: {
+      findMany: jest.fn(async ({ where }: any) => {
+        const inList = (where.id?.in ?? []).includes(db.waybill.id);
+        const statusOk = (where.status?.in ?? []).includes(db.waybill.status);
+        return inList && statusOk ? [{ ...db.waybill, shipments: undefined }] : [];
+      }),
       findFirst: jest.fn(async ({ where }: any) => {
         // By id (update, findOne) or by tracking number (batch scan).
         const keyOk = where.id !== undefined
@@ -401,19 +414,17 @@ describe('WaybillsService — a recorded failure is an attempt, on every path', 
   });
 
   it('PATCH to FAILED_DELIVERY is refused when the failure count moved after it was read, and closes nothing', async () => {
-    // The read saw failure count 0 on OUT_FOR_DELIVERY. Before the claim, that trip failed, and a
-    // reattempt put the parcel back out on a new trip: the status reads the same, the count does not.
+    // The read saw failure count 0 on OUT_FOR_DELIVERY. Only the count moves: the same trip still
+    // holds the parcel, so the claim's attemptCount predicate is the check that refuses.
     const { svc, db, writes } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 }, { ...trip });
     interleaveAfterFirstRead(svc, () => {
       db.waybill.attemptCount = 1;
-      db.shipments[0].status = 'FAILED';
-      db.shipments.push({ id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT' });
     });
 
     await expect(svc.update('wb-1', 'co-1', { status: 'FAILED_DELIVERY' })).rejects.toBeInstanceOf(ConflictException);
 
     expect(db.waybill).toMatchObject({ status: 'OUT_FOR_DELIVERY', attemptCount: 1 });
-    expect(db.shipments.find((s) => s.id === 'shp-2')!.status).toBe('IN_TRANSIT');
+    expect(db.shipments[0].status).toBe('IN_TRANSIT');
     expect(writes.filter((w) => w.kind === 'shipment.updateMany' && w.data.status === 'FAILED' && w.count === 1)).toHaveLength(0);
   });
 
@@ -546,6 +557,58 @@ describe('WaybillsService.findOne — the holder', () => {
 
     db.shipments.push({ id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT' });
     expect((await svc.findOne('wb-1', 'co-1')).currentShipmentId).toBeNull();
+  });
+});
+
+describe('WaybillsService.findOne — a driver is offered only the trip they hold', () => {
+  const failedA = { id: 'shp-A', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'FAILED', createdAt: new Date(1000) };
+  const liveB = { id: 'shp-B', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT', createdAt: new Date(2000) };
+
+  it('the driver whose failed trip was reattempted by another driver is not offered that trip for a proof', async () => {
+    const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY' }, { ...failedA });
+    db.shipments.push({ ...liveB });
+
+    expect((await svc.findOne('wb-1', 'co-1', { userId: 'user-1', role: 'DRIVER' })).currentShipmentId).toBeNull();
+    expect((await svc.findOne('wb-1', 'co-1', { userId: 'user-2', role: 'DRIVER' })).currentShipmentId).toBe('shp-B');
+    expect((await svc.findOne('wb-1', 'co-1', { userId: 'mgr', role: 'MANAGER' })).currentShipmentId).toBe('shp-B');
+  });
+});
+
+describe('WaybillsService.findMyDeliveries — a driver\'s list shows only waybills on a trip they hold', () => {
+  it('does not list a waybill through a failed trip the driver once held, after another driver took it on a new trip', async () => {
+    const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY' }, {
+      id: 'shp-A', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'FAILED', createdAt: new Date(1000),
+    });
+    db.shipments.push({ id: 'shp-B', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT', createdAt: new Date(2000) });
+
+    expect(await svc.findMyDeliveries('user-1', 'co-1')).toEqual([]);
+    expect((await svc.findMyDeliveries('user-2', 'co-1')).map((w: any) => w.id)).toEqual(['wb-1']);
+  });
+});
+
+describe('WaybillsService — a PATCH never writes a status it did not change, and a duplicate LIVE trip is refused', () => {
+  it('repeating the status the parcel has does not restore it over a concurrent transition', async () => {
+    const { svc, db, writes } = makeHarness({ status: 'FAILED_DELIVERY', attemptCount: 1 }, null);
+    interleaveAfterFirstRead(svc, () => {
+      db.waybill.status = 'OUT_FOR_DELIVERY';
+    });
+
+    await svc.update('wb-1', 'co-1', { status: 'FAILED_DELIVERY', description: 'Gate closed' });
+
+    expect(db.waybill.status).toBe('OUT_FOR_DELIVERY');
+    expect(writes.some((w) => w.kind === 'updateMany' && 'status' in w.data)).toBe(false);
+  });
+
+  it('a failed parcel with two LIVE trips is not sent out, with its own refusal, and nothing is written', async () => {
+    const { svc, db, writes } = makeHarness({ status: 'FAILED_DELIVERY', attemptCount: 1 }, {
+      id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date(1000),
+    });
+    db.shipments.push({ id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'PENDING', createdAt: new Date(2000) });
+
+    await expect(svc.update('wb-1', 'co-1', { status: 'OUT_FOR_DELIVERY' })).rejects.toThrow(/more than one live trip/);
+
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+    expect(writes.filter((w) => w.data?.status === 'OUT_FOR_DELIVERY')).toHaveLength(0);
   });
 });
 

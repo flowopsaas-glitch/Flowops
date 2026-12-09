@@ -371,6 +371,35 @@ describe('ShipmentsService — a failed attempt cannot be revived once a later a
     expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-new').status).toBe('IN_TRANSIT');
   });
 
+  it('refuses to move a superseded failed trip out and back, so it cannot be revived past a newer trip', async () => {
+    // S1 failed on wb-1 and S2 (unlinked, newer) is on wb-1. Moving S1 to an empty waybill and back
+    // would check the revival only against that empty waybill, so the move itself is refused.
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    seedWaybill(h, 'wb-2', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-old', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(1000) },
+      { id: 'sh-new', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(2000) },
+    );
+
+    await expect(h.svc.update('sh-old', COMPANY, { waybillId: 'wb-2' })).rejects.toThrow(ConflictException);
+    await expect(h.svc.update('sh-old', COMPANY, { status: 'IN_TRANSIT' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-old')).toMatchObject({ waybillId: 'wb-1', status: 'FAILED' });
+  });
+
+  it('refuses to revive S1 when S2 is an unlinked newer trip and S3 is a reattempt of S2', async () => {
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-1', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(1000) },
+      { id: 'sh-2', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(2000) },
+      { id: 'sh-3', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: 'sh-2', createdAt: new Date(3000) },
+    );
+
+    await expect(h.svc.update('sh-1', COMPANY, { status: 'IN_TRANSIT' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-1').status).toBe('FAILED');
+  });
+
   it('refuses when another request moved the shipment after the first read and before the lock', async () => {
     // The first read sees wb-1. A concurrent move commits wb-2 as the lock is taken, so the
     // locked reread sees wb-2. The reread must refuse rather than check the chain against a

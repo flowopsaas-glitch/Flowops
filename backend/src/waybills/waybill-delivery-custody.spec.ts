@@ -347,6 +347,25 @@ describe('recordDelivery — proof is checked before it is stored, and is never 
   });
 });
 
+describe('recordDelivery — an operations proof that names no trip completes only the trip it was checked against', () => {
+  const failedA: ShipRow = { id: 's-failed', driverId: DRIVER_A, status: 'FAILED', createdAt: new Date(1000), waybillId: 'wb-1', companyId: CO };
+
+  it('a trip assigned while an operations proof uploads is not completed by that proof, and the upload is removed', async () => {
+    const h: any = makeService('FAILED_DELIVERY', [{ ...failedA }], () => {
+      // Confirmation opens a new trip for the parcel while the signature is in storage.
+      h.shipments.push({ id: 's-new', driverId: DRIVER_B, status: 'IN_TRANSIT', createdAt: new Date(2000), waybillId: 'wb-1', companyId: CO });
+    });
+
+    await expect(
+      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', signatureBase64: PNG_1PX }, undefined, { userId: 'u-ops', role: 'MANAGER' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    expect(h.waybill.status).toBe('FAILED_DELIVERY');
+    expect(h.shipments.find((s: any) => s.id === 's-new').status).toBe('IN_TRANSIT');
+    expect(h.storage.delete).toHaveBeenCalledWith(h.storage.upload.mock.calls[0][0]);
+  });
+});
+
 describe('recordDelivery — the write lands only on a parcel a driver holds, and on the trip named', () => {
   const failedA: ShipRow = { id: 's-failed', driverId: DRIVER_A, status: 'FAILED', createdAt: new Date(1000), waybillId: 'wb-1', companyId: CO };
   const liveB: ShipRow = { id: 's-new', driverId: DRIVER_B, status: 'IN_TRANSIT', createdAt: new Date(2000), waybillId: 'wb-1', companyId: CO };
