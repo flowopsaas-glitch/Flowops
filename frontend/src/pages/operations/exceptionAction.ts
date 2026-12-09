@@ -15,7 +15,7 @@ export type ExceptionActionIo<T> = {
 export async function recordExceptionAction<T>(
   waybillId: string,
   action: string,
-  reattempt: { driverId: string; reason: string } | undefined,
+  reattempt: { driverId: string; reason: string; expectedAttemptCount: number } | undefined,
   io: ExceptionActionIo<T>,
 ): Promise<boolean> {
   try {

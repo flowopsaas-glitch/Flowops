@@ -63,7 +63,7 @@ export class LogisticsOpsController {
       action: string;
       note?: string;
       nextAttemptAt?: string;
-      reattempt?: { driverId?: string; reason?: string };
+      reattempt?: { driverId?: string; reason?: string; expectedAttemptCount?: number };
     },
   ) {
     return this.svc.acknowledgeException(

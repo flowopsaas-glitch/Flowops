@@ -45,7 +45,7 @@ const SLA: ComponentProps<typeof ExceptionSlaPanel>["sla"] = {
   note: "",
 };
 
-type AckFn = (id: string, action: string, reattempt?: { driverId: string; reason: string }) => Promise<boolean>;
+type AckFn = (id: string, action: string, reattempt?: { driverId: string; reason: string; expectedAttemptCount: number }) => Promise<boolean>;
 
 function renderPanel(onAcknowledge: AckFn) {
   return render(
@@ -107,6 +107,7 @@ describe("Operations dashboard — reattempt needs a driver and a reason", () =>
       expect(onAcknowledge).toHaveBeenCalledWith("wb-1", "REATTEMPT_CONFIRMED", {
         driverId: "drv-1",
         reason: "Gate code 4411 added",
+        expectedAttemptCount: 1,
       }),
     );
     await waitFor(() => expect(screen.queryByText(/Reattempt: choose the driver/i)).not.toBeInTheDocument());
@@ -135,6 +136,25 @@ describe("Operations dashboard — reattempt needs a driver and a reason", () =>
   });
 });
 
+describe("Operations dashboard — the action selector does not stick on Review", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("after Escalate, the selector shows a neutral placeholder and Review can still be chosen", async () => {
+    const onAcknowledge = vi.fn(async () => true);
+    renderPanel(onAcknowledge);
+    const select = screen.getByLabelText("Action for FO-7") as HTMLSelectElement;
+
+    fireEvent.change(select, { target: { value: "ESCALATION_STARTED" } });
+    await waitFor(() => expect(onAcknowledge).toHaveBeenCalledWith("wb-1", "ESCALATION_STARTED"));
+    // Not "REVIEWED": that value would make a later choice of Review a no-op.
+    expect(select.value).toBe("");
+
+    fireEvent.change(select, { target: { value: "REVIEWED" } });
+    await waitFor(() => expect(onAcknowledge).toHaveBeenCalledWith("wb-1", "REVIEWED"));
+    expect(onAcknowledge).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("Operations dashboard — a recorded action is never reported as refused", () => {
   it("a failed queue refresh after the POST succeeded still resolves true, and says the action was recorded", async () => {
     const post = vi.fn(async () => ({}));
@@ -142,7 +162,7 @@ describe("Operations dashboard — a recorded action is never reported as refuse
     const setSla = vi.fn();
     const setError = vi.fn();
 
-    const ok = await recordExceptionAction("wb-1", "REATTEMPT_CONFIRMED", { driverId: "drv-1", reason: "Gate code 4411 added" }, { post, get, setSla, setError });
+    const ok = await recordExceptionAction("wb-1", "REATTEMPT_CONFIRMED", { driverId: "drv-1", reason: "Gate code 4411 added", expectedAttemptCount: 1 }, { post, get, setSla, setError });
 
     expect(ok).toBe(true);
     expect(post).toHaveBeenCalledTimes(1);

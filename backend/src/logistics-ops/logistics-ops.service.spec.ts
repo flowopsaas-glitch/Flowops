@@ -238,6 +238,43 @@ describe('LogisticsOpsService.recordFailedAttempt', () => {
     expect(result.reasonCode).toBe('OTHER');
   });
 
+  it('REGRESSION: a failure read against one trip is refused when a later trip holds the parcel at lock time', async () => {
+    // The status and count read before the lock are unchanged: the first trip closed and a
+    // reattempt reopened the parcel at the same count. The failure was about the first trip.
+    const { svc, db, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+    const first = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date(1000) };
+    const later = { id: 'shp-2', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT', createdAt: new Date(2000) };
+    let holder: any = first;
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not !== undefined ? null : holder));
+    tx.shipment.updateMany = jest.fn(async () => ({ count: 1 }));
+    const realLock = tx.$queryRaw;
+    let swapped = false;
+    tx.$queryRaw = async (...args: any[]) => {
+      if (!swapped) {
+        swapped = true;
+        holder = later;
+      }
+      return realLock(...args);
+    };
+
+    await expect(svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home' })).rejects.toBeInstanceOf(ConflictException);
+
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(tx.trackingEvent.create).not.toHaveBeenCalled();
+    expect(db.waybill.attemptCount).toBe(0);
+  });
+
+  it('when the same trip still holds the parcel, the failed attempt closes that trip', async () => {
+    const { svc, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+    const holder = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date(1000) };
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not !== undefined ? null : holder));
+    tx.shipment.updateMany = jest.fn(async () => ({ count: 1 }));
+
+    await svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home' });
+
+    expect(tx.shipment.updateMany).toHaveBeenCalledWith({ where: { id: 'shp-1', companyId: 'co-1', status: 'IN_TRANSIT' }, data: { status: 'FAILED' } });
+  });
+
   it('REGRESSION: two concurrent failed attempts cannot both increment the count', async () => {
     const { svc, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 1 });
     tx.waybill.updateMany.mockResolvedValueOnce({ count: 0 }); // the other attempt won
@@ -293,7 +330,8 @@ const FAILED_PRIOR = {
   status: 'FAILED', createdAt: new Date('2026-12-01T09:00:00Z'),
 };
 const MANAGER = { id: 'u-1', role: 'MANAGER' };
-const REATTEMPT = { driverId: 'drv-1', reason: 'Customer confirmed a gate code and a Saturday window' };
+// expectedAttemptCount: the failure the operator saw (the fixture's attemptCount is 0).
+const REATTEMPT = { driverId: 'drv-1', reason: 'Customer confirmed a gate code and a Saturday window', expectedAttemptCount: 0 };
 const REATTEMPT_EVENTS = (db: any) => db.events.filter((e: any) => String(e.event).includes('REATTEMPT'));
 
 describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', () => {
@@ -350,6 +388,31 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
 
     expect(tx.shipment.create).not.toHaveBeenCalled();
     expect(db.waybill.status).toBe('FAILED_DELIVERY');
+  });
+
+  it('refuses a confirmation that does not say which failure it is for, and writes nothing', async () => {
+    const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
+
+    await expect(
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, { driverId: 'drv-1', reason: REATTEMPT.reason }),
+    ).rejects.toThrow(/not identified/i);
+
+    expect(tx.shipment.create).not.toHaveBeenCalled();
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+  });
+
+  it('refuses a confirmation about an earlier failure once a later one has been recorded, and writes nothing', async () => {
+    // The operator confirmed the first failure (count 0). A second failure has since been
+    // recorded (count 1). The reattempt must not be commissioned for the later one.
+    const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY', attemptCount: 1 });
+
+    await expect(
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    expect(tx.shipment.create).not.toHaveBeenCalled();
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+    expect(REATTEMPT_EVENTS(db)).toHaveLength(0);
   });
 
   it('refuses a driver from another tenant as not found, and writes nothing', async () => {
@@ -526,7 +589,8 @@ describe('LogisticsOpsService — failed attempt closes the shipment that was ou
     expect(rows[0]).toMatchObject({ id: 'shp-out', status: 'FAILED' });
     expect(harness.db.waybill.status).toBe('FAILED_DELIVERY');
 
-    await harness.svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', new Date().toISOString(), MANAGER, REATTEMPT);
+    // The operator now sees the failure that was just recorded (count 1), so they confirm that one.
+    await harness.svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', new Date().toISOString(), MANAGER, { ...REATTEMPT, expectedAttemptCount: 1 });
 
     const created = rows.find((s) => s.id !== 'shp-out');
     expect(created).toMatchObject({ status: 'IN_TRANSIT', driverId: 'drv-1', reattemptOfId: 'shp-out' });

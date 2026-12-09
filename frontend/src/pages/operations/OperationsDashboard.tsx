@@ -188,7 +188,7 @@ export default function OperationsDashboard() {
   const acknowledgeException = useCallback(async (
     waybillId: string,
     action: string,
-    reattempt?: { driverId: string; reason: string },
+    reattempt?: { driverId: string; reason: string; expectedAttemptCount: number },
   ): Promise<boolean> => {
     setAcknowledging(waybillId);
     try {
@@ -800,7 +800,7 @@ export function ReattemptForm({ waybillId, busy, onConfirm, onCancel }: {
   );
 }
 
-export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }: { sla: ExceptionSla; onView: () => void; onAcknowledge: (id: string, action: string, reattempt?: { driverId: string; reason: string }) => Promise<boolean>; acknowledging: string | null }) {
+export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }: { sla: ExceptionSla; onView: () => void; onAcknowledge: (id: string, action: string, reattempt?: { driverId: string; reason: string; expectedAttemptCount: number }) => Promise<boolean>; acknowledging: string | null }) {
   const [reattemptFor, setReattemptFor] = useState<string | null>(null);
   const segs = [
     { v: sla.buckets.lt4, cls: "bg-emerald-400", label: "<4h" },
@@ -887,7 +887,7 @@ export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }:
                   {exceptionActionLabel(w.action)}
                 </span>
                 <select
-                  value={reattemptFor === w.id ? "REATTEMPT_CONFIRMED" : "REVIEWED"}
+                  value={reattemptFor === w.id ? "REATTEMPT_CONFIRMED" : ""}
                   aria-label={`Action for ${w.trackingNumber}`}
                   onChange={(event) => {
                     const action = event.target.value;
@@ -898,6 +898,7 @@ export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }:
                   disabled={acknowledging === w.id}
                   className="hidden lg:inline-flex rounded-lg border border-white/10 bg-black/30 px-2 py-1 text-[9px] font-bold text-white/60 hover:bg-white/10 transition disabled:cursor-wait disabled:opacity-50"
                 >
+                  <option value="" disabled>Choose action…</option>
                   <option value="REVIEWED">Review</option>
                   <option value="ESCALATION_STARTED">Escalate</option>
                   <option value="REATTEMPT_CONFIRMED">Reattempt</option>
@@ -913,7 +914,9 @@ export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }:
                 busy={acknowledging === w.id}
                 onCancel={() => setReattemptFor(null)}
                 onConfirm={async (driverId, reason) => {
-                  const ok = await onAcknowledge(w.id, "REATTEMPT_CONFIRMED", { driverId, reason });
+                  // The failure the operator saw is identified by its attempt count. The server
+                  // refuses the reattempt if a later failure has been recorded since.
+                  const ok = await onAcknowledge(w.id, "REATTEMPT_CONFIRMED", { driverId, reason, expectedAttemptCount: w.attemptCount });
                   // Close only the form that submitted. The operator may have opened another while this was in flight.
                   if (ok) setReattemptFor((current) => (current === w.id ? null : current));
                   return ok;
