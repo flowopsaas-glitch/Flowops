@@ -220,6 +220,23 @@ describe("DriverManifest POD submission", () => {
     expect(second.get("shipmentId")).toBe("shp-live");
   });
 
+  it("the real ApiError shape (status on the error) also ends the capture on a custody conflict", async () => {
+    // client.ts rejects with ApiError, which carries `status` directly, not `response.status`.
+    h.post.mockRejectedValueOnce(Object.assign(new Error("This parcel moved to a new trip."), { status: 409 }));
+
+    renderManifest("wb-1");
+    await screen.findByText("FO260001");
+    fireEvent.click(screen.getByText(/Item ID:/i));
+    fireEvent.click(screen.getByRole("button", { name: /Sign for Handover/i }));
+    fireEvent.change(screen.getByLabelText("Received by"), { target: { value: "Zanele Dlamini" } });
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
+    await waitFor(() => expect(h.post).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Complete/i }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Sign"));
+    expect(h.post).toHaveBeenCalledTimes(1);
+  });
+
   it("after a custody conflict the driver must sign again before a new capture is sent", async () => {
     h.post.mockRejectedValueOnce({ response: { status: 409, data: { message: "This parcel moved to a new trip." } } });
 

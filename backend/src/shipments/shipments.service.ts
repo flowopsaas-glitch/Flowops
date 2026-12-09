@@ -280,9 +280,19 @@ export class ShipmentsService {
       }
 
       const resultingStatus = data.status ?? owned.status;
-      const movesOrRevives =
-        targetWaybillId !== owned.waybillId ||
-        (!isLiveShipment(owned.status) && isLiveShipment(resultingStatus));
+      const revives = !isLiveShipment(owned.status) && isLiveShipment(resultingStatus);
+      // A failed attempt that a later attempt points at is history. Making it live again would
+      // put an older trip back in custody, and proof naming it would be eligible again.
+      if (revives) {
+        const laterAttempt = await tx.shipment.findFirst({
+          where: { reattemptOfId: id, companyId },
+          select: { id: true },
+        });
+        if (laterAttempt) {
+          throw new ConflictException('This shipment has a later reattempt and cannot be made live again.');
+        }
+      }
+      const movesOrRevives = targetWaybillId !== owned.waybillId || revives;
       if (isLiveShipment(resultingStatus) && movesOrRevives) {
         await assertNoOtherLiveShipment(tx, targetWaybillId, companyId, id);
       }

@@ -27,7 +27,8 @@ describe("DeliveryAction sends the time the proof was captured", () => {
     // The trip is read when the screen opens, and named in the delivery.
     await waitFor(() => expect(get).toHaveBeenCalledWith("/waybills/wb-9"));
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Thabo" } });
-    fireEvent.click(screen.getByRole("button", { name: "Sign" }));
+    // The signature is taken only once the trip is known.
+    fireEvent.click(await screen.findByRole("button", { name: "Sign" }));
 
     await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
     const fd = post.mock.calls[0][1] as FormData;
@@ -37,5 +38,28 @@ describe("DeliveryAction sends the time the proof was captured", () => {
     expect(t).toBeGreaterThanOrEqual(before - 1000);
     expect(t).toBeLessThanOrEqual(Date.now() + 1000);
     expect(fd.get("shipmentId")).toBe("shp-live");
+  });
+
+  it("does not offer the signature while the trip is unknown, and offers it again after a retry", async () => {
+    get.mockRejectedValueOnce(new Error("network down"));
+    render(<DeliveryAction waybillId="wb-9" waybillNumber="FO-9" onSuccess={() => {}} />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("We couldn't load this trip");
+    expect(screen.queryByRole("button", { name: "Sign" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Thabo" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Sign" }));
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    expect((post.mock.calls[0][1] as FormData).get("shipmentId")).toBe("shp-live");
+  });
+
+  it("never sends a delivery without the trip when the lookup failed", async () => {
+    get.mockRejectedValueOnce(new Error("network down"));
+    render(<DeliveryAction waybillId="wb-9" waybillNumber="FO-9" onSuccess={() => {}} />);
+
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Sign" })).not.toBeInTheDocument();
+    expect(post).not.toHaveBeenCalled();
   });
 });

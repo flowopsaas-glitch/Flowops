@@ -79,8 +79,9 @@ export default function BatchScan() {
       // fix the cause (for example, assign a driver) and scan them again. Everything else
       // is done and leaves the queue.
       const retry = new Set(r.filter((x) => x.result === "refused" || x.result === "conflict").map((x) => x.trackingNumber));
-      // Keep anything scanned while this request was in flight, and the parcels to retry.
-      setQueue((prev) => [...prev.filter((code) => !sent.has(code) || retry.has(code)), ...[...retry].filter((code) => !prev.includes(code))]);
+      // Keep anything scanned or left in the queue while this request was in flight. A parcel
+      // the operator removed meanwhile is not put back, even if the server refused it.
+      setQueue((prev) => prev.filter((code) => !sent.has(code) || retry.has(code)));
     } catch (err) {
       console.error("Batch scan failed:", err?.message);
     } finally {

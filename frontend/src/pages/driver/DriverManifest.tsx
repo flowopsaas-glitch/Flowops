@@ -47,9 +47,15 @@ type ManifestJob = {
  */
 type PendingCapture = { signatureDataUrl: string; capturedAt: string; shipmentId: string };
 
-/** The HTTP status of an API error, if it has one. */
+/**
+ * The HTTP status of an API error, if it has one. The app's `ApiError` carries it as
+ * `status`; an axios-style error carries it as `response.status`. Read both, or the
+ * custody-conflict reset (409) never runs for the real error type.
+ */
 function statusOf(err: unknown): number | undefined {
-  return (err as { response?: { status?: number } } | null)?.response?.status;
+  const e = err as { status?: unknown; response?: { status?: unknown } } | null;
+  if (typeof e?.status === "number") return e.status;
+  return typeof e?.response?.status === "number" ? e.response.status : undefined;
 }
 
 export default function DriverManifest() {

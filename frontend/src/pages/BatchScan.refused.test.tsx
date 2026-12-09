@@ -84,4 +84,36 @@ describe("Batch Scan — refused and changed parcels are not reported as already
     // FO-OK is in the results, and no longer in the queue. FO-NEW is still queued.
     expect(screen.getByText("FO-NEW")).toBeInTheDocument();
   });
+
+  it("does not put back a refused parcel the operator removed while the batch was in flight", async () => {
+    const { api } = await import("../api/client");
+    let resolvePost: (value: unknown) => void = () => {};
+    (api.post as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => new Promise((resolve) => { resolvePost = resolve; }),
+    );
+    render(<BatchScan />);
+
+    fireEvent.change(screen.getByLabelText(/Manual Entry/i), { target: { value: "FO-REFUSED\nFO-OK" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add to Queue" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Process All" }));
+
+    // The operator removes the parcel the server is about to refuse, while the request is pending.
+    const chip = screen.getAllByText("FO-REFUSED").find((el) => el.closest("span")?.querySelector("button"));
+    fireEvent.click(chip!.closest("span")!.querySelector("button")!);
+    // FO-OK is still queued until the response arrives; FO-REFUSED is gone.
+    expect(screen.getByText("1 waybill queued")).toBeInTheDocument();
+
+    resolvePost({
+      results: [
+        { trackingNumber: "FO-REFUSED", result: "refused", id: "wb-1", reason: "Assign a driver to this waybill before it goes back out for delivery." },
+        { trackingNumber: "FO-OK", result: "updated", id: "wb-2" },
+      ],
+      updated: 1, notFound: 0, unchanged: 0, refused: 1,
+    });
+
+    expect(await screen.findByText(/Not sent: Assign a driver to this waybill/)).toBeInTheDocument();
+    // Removed means removed: the queue stays empty rather than re-adding FO-REFUSED. The queue
+    // panel only renders when something is queued, so no "queued" text may appear.
+    expect(screen.queryByText(/queued/)).not.toBeInTheDocument();
+  });
 });
