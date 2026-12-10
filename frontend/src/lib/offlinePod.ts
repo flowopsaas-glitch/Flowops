@@ -170,14 +170,31 @@ function isPermanentHttpError(err: unknown): { permanent: boolean; status?: numb
   return { permanent, status, message };
 }
 
+/**
+ * The sync in progress, if any. Two triggers (the online listener and a manual retry) must not replay
+ * the same proof twice, so a second call joins the first.
+ */
+let podSyncInFlight: Promise<number> | null = null;
+
 /** Replay every queued POD. Returns how many synced successfully. */
-export async function syncPodQueue(): Promise<number> {
+export function syncPodQueue(): Promise<number> {
+  if (podSyncInFlight) return podSyncInFlight;
+  podSyncInFlight = runPodSync().finally(() => {
+    podSyncInFlight = null;
+  });
+  return podSyncInFlight;
+}
+
+async function runPodSync(): Promise<number> {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return 0;
   const queue = getPodQueue();
   if (queue.length === 0) return 0;
 
+  // What each processed entry becomes: `null` = it left the queue, a value = it stays as that value.
+  // The write back is by id against the queue as it is NOW. Writing back a list built from the
+  // snapshot read above would erase a proof queued while this sync was waiting for the server.
+  const outcome = new Map<string, QueuedPod | null>();
   let synced = 0;
-  const remaining: QueuedPod[] = [];
   const refusedItems: QueuedPod[] = [];
   const newRefusals: RejectedPod[] = [];
 
@@ -186,9 +203,10 @@ export async function syncPodQueue(): Promise<number> {
       // Already refused. Archive the record now if storage can take it; otherwise keep the proof once.
       const { refusal, ...evidence } = item;
       if (saveRejected([...getRejectedPods(), { ...evidence, status: refusal.status, error: refusal.error, rejectedAt: refusal.rejectedAt }])) {
-        continue;
+        outcome.set(item.id, null);
+      } else {
+        outcome.set(item.id, item);
       }
-      remaining.push(item);
       continue;
     }
     try {
@@ -207,21 +225,23 @@ export async function syncPodQueue(): Promise<number> {
       }
       if (item.recipient) formData.append("recipient", item.recipient);
       if (item.scannedCodes?.length) formData.append("scannedCodes", JSON.stringify(item.scannedCodes));
-      // The time the proof was taken, not the time it is sent. The server refuses a
-      // proof taken before the current trip began.
+      // The time the proof was taken, not the time it is sent. The server refuses a proof taken before the current trip began.
       formData.append("capturedAt", item.capturedAt ?? item.queuedAt);
       if (item.shipmentId) formData.append("shipmentId", item.shipmentId);
       // Endpoint is /waybills/:id/deliver — NOT /complete (that route does not exist)
       await api.post(`/waybills/${item.waybillId}/deliver`, formData);
       synced++;
+      outcome.set(item.id, null);
     } catch (err) {
       const { permanent, status, message } = isPermanentHttpError(err);
       if (permanent) {
         const rejectedAt = new Date().toISOString();
-        refusedItems.push({ ...item, refusal: { status, error: message, rejectedAt } });
+        const refused: QueuedPod = { ...item, refusal: { status, error: message, rejectedAt } };
+        refusedItems.push(refused);
         newRefusals.push({ ...item, status, error: message, rejectedAt });
+        outcome.set(item.id, refused);
       } else {
-        remaining.push(item); // transient error — keep for next sync attempt
+        outcome.set(item.id, item); // transient error — keep for next sync attempt
       }
     }
   }
@@ -229,10 +249,21 @@ export async function syncPodQueue(): Promise<number> {
   // A refusal leaves the queue only once its record is stored. The record is written first. If it
   // cannot be (storage full), the proof stays queued, marked as refused, and is not sent again. It
   // does not get a second full copy in the log, which is what could not be stored.
-  if (newRefusals.length > 0 && !saveRejected([...getRejectedPods(), ...newRefusals])) {
-    remaining.push(...refusedItems);
+  if (newRefusals.length > 0 && saveRejected([...getRejectedPods(), ...newRefusals])) {
+    for (const refused of refusedItems) outcome.set(refused.id, null);
   }
-  saveQueue(remaining);
+
+  const next: QueuedPod[] = [];
+  for (const item of getPodQueue()) {
+    // Not processed by this sync: added while it was waiting, so it stays exactly as stored.
+    if (!outcome.has(item.id)) {
+      next.push(item);
+      continue;
+    }
+    const kept = outcome.get(item.id);
+    if (kept) next.push(kept);
+  }
+  saveQueue(next);
   return synced;
 }
 

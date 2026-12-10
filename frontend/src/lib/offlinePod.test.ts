@@ -287,3 +287,66 @@ describe('offlinePod queue', () => {
     expect(rejected[0]).not.toHaveProperty('refusal');
   });
 });
+
+// REVIEW (339128c3, 94e4652f): a sync that is waiting for the server must not erase a proof that was
+// queued meanwhile. A sync that overlaps another must not send the same proof twice.
+describe('offlinePod sync writes back only what it processed', () => {
+  const pod = (waybillId: string) => ({
+    waybillId,
+    waybillNumber: `FO-${waybillId}`,
+    recipient: 'Alice',
+    signatureDataUrl: PNG_DATA_URL,
+  });
+  const holdNextPost = () => {
+    let release!: () => void;
+    post.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    return () => release();
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    post.mockReset();
+    setOnline(true);
+  });
+
+  it('keeps a proof queued while a sync is waiting for the server', async () => {
+    queuePod(pod('wb-A'));
+    const release = holdNextPost();
+    const sync = syncPodQueue();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+
+    const late = queuePod(pod('wb-B'));
+    release();
+    await sync;
+
+    expect(getPodQueue().map((p) => p.id)).toEqual([late!.id]);
+  });
+
+  it('keeps a refusal recorded while a sync is waiting, with its refusal mark', async () => {
+    queuePod(pod('wb-A'));
+    const release = holdNextPost();
+    const sync = syncPodQueue();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+
+    // The direct submission was refused (409) while the sync waited, and kept its proof.
+    const refused = queuePod(pod('wb-B'), { status: 409, error: 'trip moved', rejectedAt: new Date().toISOString() });
+    release();
+    await sync;
+
+    const kept = getPodQueue();
+    expect(kept.map((p) => p.id)).toEqual([refused!.id]);
+    expect(kept[0].refusal?.status).toBe(409);
+  });
+
+  it('two overlapping syncs send each proof once', async () => {
+    queuePod(pod('wb-A'));
+    const release = holdNextPost();
+    const first = syncPodQueue();
+    const second = syncPodQueue();
+    release();
+    await Promise.all([first, second]);
+
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(getPodQueue()).toEqual([]);
+  });
+});
