@@ -757,4 +757,18 @@ describe('LogisticsOpsService — failed attempt closes the shipment that was ou
     expect(JSON.stringify(result)).not.toContain('ret-secret');
     expect(db.waybill.returnToken).toBe('ret-secret');
   });
+
+  it('REGRESSION: a report that names no driver is refused while a LIVE trip exists, even one with no driver', async () => {
+    // expectedDriverId: null means "no LIVE trip". A trip whose driver is null is still a trip.
+    const { svc, db, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+    const holder = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: null, status: 'IN_TRANSIT', createdAt: new Date(1000) };
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not !== undefined ? null : holder));
+    tx.shipment.updateMany = jest.fn(async () => ({ count: 1 }));
+    await expect(
+      svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', expectedDriverId: null }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.waybill.updateMany).not.toHaveBeenCalled();
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(db.waybill.attemptCount).toBe(0);
+  });
 });

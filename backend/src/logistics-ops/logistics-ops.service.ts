@@ -214,7 +214,10 @@ export class LogisticsOpsService {
     // is reassigned, so the attempt count alone cannot tell two drivers' reports apart.
     // null names "no LIVE trip", so it must match a parcel with none. Omitted (service callers only) skips the check.
     if (dto.expectedDriverId !== undefined) {
-      if ((holderAtRead?.driverId ?? null) !== (dto.expectedDriverId ?? null)) {
+      // null asserts that no LIVE trip exists at all, so a trip with no driver still refuses it.
+      const matches =
+        dto.expectedDriverId === null ? holderAtRead == null : holderAtRead?.driverId === dto.expectedDriverId;
+      if (!matches) {
         throw new ConflictException(
           'The driver of this parcel is not the driver this failure was reported for. Refresh and report it on the current trip.',
         );
