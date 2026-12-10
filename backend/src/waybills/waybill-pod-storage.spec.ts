@@ -75,8 +75,11 @@ function makeHarness(opts: { hasPublicBase: boolean }) {
     },
     shipment: {
       findFirst: jest.fn(async () => null),
-      findMany: jest.fn(async () => []),
-      updateMany: jest.fn(async () => ({ count: 0 })),
+      // A LIVE trip: an operations delivery is recorded against one (the proof is for a trip).
+      findMany: jest.fn(async () => [
+        { id: 's-live', waybillId: waybill.id, companyId: CO, driverId: null, status: 'IN_TRANSIT', createdAt: new Date(1000) },
+      ]),
+      updateMany: jest.fn(async () => ({ count: 1 })),
     },
     $transaction: jest.fn(async (fn: any) => fn(prisma)),
     withTenant: jest.fn((_companyId: string, fn: any) => fn(prisma)),

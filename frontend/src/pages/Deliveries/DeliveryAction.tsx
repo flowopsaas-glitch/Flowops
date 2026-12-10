@@ -55,7 +55,17 @@ const DeliveryAction: React.FC<DeliveryActionProps> = ({ waybillId, waybillNumbe
           return;
         }
         const live = (data?.shipments ?? []).find((sh) => sh.status === 'PENDING' || sh.status === 'IN_TRANSIT');
-        if (!cancelled) setCustody({ state: 'ready', shipmentId: live?.id != null ? String(live.id) : null });
+        // The server refuses a proof with no LIVE trip, so the form is not offered without one.
+        if (live?.id == null) {
+          if (!cancelled) {
+            setCustody({
+              state: 'blocked',
+              reason: 'This parcel has no live trip, so the proof has nothing to be recorded against. Assign a driver or reattempt it first, then take the signature.',
+            });
+          }
+          return;
+        }
+        if (!cancelled) setCustody({ state: 'ready', shipmentId: String(live.id) });
       })
       .catch(() => {
         if (!cancelled) setCustody({ state: 'failed' });

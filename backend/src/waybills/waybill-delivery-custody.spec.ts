@@ -137,11 +137,12 @@ describe('recordDelivery — only the driver who holds the parcel now may delive
     expect(h.waybill.status).toBe('FAILED_DELIVERY');
   });
 
-  it('keeps office and ops delivery unchanged: a MANAGER can record it without a driver holding it', async () => {
+  it('REGRESSION: an operations delivery on a parcel with no live trip is refused (409), and writes nothing', async () => {
+    // The proof is captured against a LIVE trip. A failed trip is history, so there is none to name.
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }]);
-    // Names no trip: the operations path without a trip ID is unchanged. A named trip is checked under the lock.
-    await deliver(h.svc, 'u-ops', 'MANAGER', null);
-    expect(h.waybill.status).toBe('DELIVERED');
+    await expect(deliver(h.svc, 'u-ops', 'MANAGER', null)).rejects.toBeInstanceOf(ConflictException);
+    expect(h.waybill.status).toBe('OUT_FOR_DELIVERY');
+    expect(h.shipments.find((s: any) => s.id === 's-failed')?.status).toBe('FAILED');
   });
 });
 
@@ -278,7 +279,7 @@ describe('recordDelivery — proof is checked before it is stored, and is never 
   it('operations cannot replace the proof of a parcel that is already delivered', async () => {
     const h = makeService('OUT_FOR_DELIVERY', [{ ...failedA }, { ...liveB }]);
     await deliver(h.svc, 'u-B');
-    await expect(deliver(h.svc, 'u-ops', 'DISPATCH')).rejects.toBeInstanceOf(ConflictException);
+    await expect(deliver(h.svc, 'u-ops', 'DISPATCH')).rejects.toThrow(/already delivered/);
     expect(h.tx.waybill.updateMany).toHaveBeenCalledTimes(1);
   });
 
@@ -350,7 +351,7 @@ describe('recordDelivery — proof is checked before it is stored, and is never 
 describe('recordDelivery — an operations proof that names no trip completes only the trip it was checked against', () => {
   const failedA: ShipRow = { id: 's-failed', driverId: DRIVER_A, status: 'FAILED', createdAt: new Date(1000), waybillId: 'wb-1', companyId: CO };
 
-  it('a trip assigned while an operations proof uploads is not completed by that proof, and the upload is removed', async () => {
+  it('a parcel with no trip at the read is refused before any upload, so a trip assigned later is not completed by it', async () => {
     const h: any = makeService('FAILED_DELIVERY', [{ ...failedA }], () => {
       // Confirmation opens a new trip for the parcel while the signature is in storage.
       h.shipments.push({ id: 's-new', driverId: DRIVER_B, status: 'IN_TRANSIT', createdAt: new Date(2000), waybillId: 'wb-1', companyId: CO });
@@ -361,8 +362,7 @@ describe('recordDelivery — an operations proof that names no trip completes on
     ).rejects.toBeInstanceOf(ConflictException);
 
     expect(h.waybill.status).toBe('FAILED_DELIVERY');
-    expect(h.shipments.find((s: any) => s.id === 's-new').status).toBe('IN_TRANSIT');
-    expect(h.storage.delete).toHaveBeenCalledWith(h.storage.upload.mock.calls[0][0]);
+    expect(h.storage.upload).not.toHaveBeenCalled();
   });
 
   it('REGRESSION: the trip keeps its id while its driver is reassigned during an operations upload; the proof is refused', async () => {

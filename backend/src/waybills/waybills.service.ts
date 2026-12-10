@@ -1050,7 +1050,19 @@ export class WaybillsService {
       // The driver is returned too. assignDriver can change the driver of the same trip (same id),
       // which an id-only comparison would miss, and the proof would then complete the new driver's trip.
       const liveNow = pickLiveShipment(await findShipmentRows(tx, id, companyId));
-      if (caller.shipmentId !== null && liveNow?.id !== caller.shipmentId) {
+      // A proof is captured against a LIVE trip. With none, there is nothing to attribute it to, and
+      // a trip assigned later (between the form loading and submission) must not take the proof.
+      // Same rule as the ePOD capture.
+      if (!liveNow) {
+        const current = await tx.waybill.findFirst({ where: { id, companyId }, select: { status: true } });
+        if (current?.status === 'DELIVERED') {
+          throw new ConflictException('This parcel is already delivered; its proof of delivery cannot be replaced.');
+        }
+        throw new ConflictException(
+          'This parcel has no live trip. Assign a driver or reattempt it first, then capture the proof on that trip.',
+        );
+      }
+      if (caller.shipmentId !== null && liveNow.id !== caller.shipmentId) {
         throw new ConflictException(
           'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
         );
