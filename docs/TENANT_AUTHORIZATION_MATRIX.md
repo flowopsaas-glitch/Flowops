@@ -97,7 +97,7 @@ Decision meanings:
 | otp/otp.controller.ts | verifyOtp | POST | OTP code | UNPROVEN |
 | otp/otp.controller.ts | sendEmailOtp | POST | OTP code | UNPROVEN |
 | otp/otp.controller.ts | verifyEmailOtp | POST | OTP code | UNPROVEN |
-| paystack/paystack.controller.ts | handleWebhook | POST | HMAC-SHA512 signature; IP allowlist fails open when PAYSTACK_WEBHOOK_IPS is unset | UNPROVEN |
+| paystack/paystack.controller.ts | handleWebhook | POST | HMAC-SHA512 signature; IP allowlist defaults to Paystack's published addresses and fails closed (PAYSTACK_WEBHOOK_IPS overrides) | IP check PROVEN by unit and HTTP tests; live IPs to confirm |
 | public-tools/public-tools.controller.ts | rates | GET | Token in URL or no authentication: must be confirmed | UNPROVEN |
 | public-tools/public-tools.controller.ts | searchHsCodes | GET | Token in URL or no authentication: must be confirmed | UNPROVEN |
 | public-tools/public-tools.controller.ts | estimate | POST | Token in URL or no authentication: must be confirmed | UNPROVEN |

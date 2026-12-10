@@ -28,7 +28,8 @@ describe('PaystackService webhook idempotency', () => {
     companyId: string;
     paidAt?: Date | null;
   }) {
-    const db = { payment: { ...payment }, invoiceUpdates: [] as any[] };
+    // Defaults match the charge() fixture below: R500.00 in ZAR, as Paystack would send 50000 kobo.
+    const db = { payment: { amount: 500, currency: 'ZAR', ...payment } as any, invoiceUpdates: [] as any[] };
 
     const prisma = {
       payment: {
@@ -80,6 +81,8 @@ describe('PaystackService webhook idempotency', () => {
   const charge = (over: any = {}) => ({
     reference: REF,
     channel: 'card',
+    amount: 50000,
+    currency: 'ZAR',
     customer: { email: 'ops@example.co.za' },
     ...over,
   });
@@ -161,6 +164,41 @@ describe('PaystackService webhook idempotency', () => {
     await svc.handleWebhookEvent('charge.success', charge(), { raw: true });
     expect(db.payment.status).toBe('SUCCESS');
     expect(db.invoiceUpdates).toHaveLength(1);
+  });
+
+  describe('the amount and currency Paystack charged', () => {
+    it('refuses a charge for a different amount: the payment stays PENDING and the invoice is untouched', async () => {
+      const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: 'inv-1', companyId: 'co-1' });
+      const svc = await service(prisma);
+      const errors = jest.spyOn((svc as any).logger, 'error').mockImplementation(() => undefined);
+
+      await svc.handleWebhookEvent('charge.success', charge({ amount: 1 }), { raw: true });
+
+      expect(db.payment.status).toBe('PENDING');
+      expect(db.invoiceUpdates).toHaveLength(0);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('does not match'));
+    });
+
+    it('refuses a charge in another currency', async () => {
+      const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: 'inv-1', companyId: 'co-1' });
+      const svc = await service(prisma);
+      jest.spyOn((svc as any).logger, 'error').mockImplementation(() => undefined);
+
+      await svc.handleWebhookEvent('charge.success', charge({ currency: 'USD' }), { raw: true });
+
+      expect(db.payment.status).toBe('PENDING');
+      expect(db.invoiceUpdates).toHaveLength(0);
+    });
+
+    it('refuses a non-integer amount rather than rounding it into a match', async () => {
+      const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: 'inv-1', companyId: 'co-1' });
+      const svc = await service(prisma);
+      jest.spyOn((svc as any).logger, 'error').mockImplementation(() => undefined);
+
+      await svc.handleWebhookEvent('charge.success', charge({ amount: 50000.4 }), { raw: true });
+
+      expect(db.payment.status).toBe('PENDING');
+    });
   });
 });
 
@@ -414,5 +452,25 @@ describe('PaystackService.verifyPayment (HTTP callback path)', () => {
 
     const where = prisma.invoice.updateMany.mock.calls[0][0].where;
     expect(where.companyId).toBe(CO);
+  });
+
+});
+
+describe('PaystackService webhook source addresses', () => {
+  const build = (ips?: string) =>
+    new PaystackService({} as any, { get: (k: string, d?: any) => (k === 'PAYSTACK_WEBHOOK_IPS' ? ips ?? d ?? '' : d ?? '') } as any);
+
+  it('accepts only Paystack’s published addresses when PAYSTACK_WEBHOOK_IPS is unset', () => {
+    const svc = build();
+    for (const ip of ['52.31.139.75', '52.49.173.169', '52.214.14.220']) expect(svc.verifyWebhookIp(ip)).toBe(true);
+    expect(svc.verifyWebhookIp('203.0.113.9')).toBe(false);
+    expect(svc.verifyWebhookIp('127.0.0.1')).toBe(false);
+    expect(svc.verifyWebhookIp('')).toBe(false);
+  });
+
+  it('uses PAYSTACK_WEBHOOK_IPS in place of the defaults when it is set', () => {
+    const svc = build('198.51.100.7, 198.51.100.8');
+    expect(svc.verifyWebhookIp('198.51.100.8')).toBe(true);
+    expect(svc.verifyWebhookIp('52.31.139.75')).toBe(false);
   });
 });

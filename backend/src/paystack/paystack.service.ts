@@ -15,6 +15,13 @@ import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 const PAYSTACK_BASE = 'https://api.paystack.co';
 
+/**
+ * Paystack's published webhook source addresses. The same three serve test and live. They are the
+ * allowlist when PAYSTACK_WEBHOOK_IPS is not set, so an unset variable no longer means "accept any
+ * address". Set the variable to override them (for example, if Paystack publishes new addresses).
+ */
+export const PAYSTACK_WEBHOOK_SOURCE_IPS: readonly string[] = ['52.31.139.75', '52.49.173.169', '52.214.14.220'];
+
 @Injectable()
 export class PaystackService {
   private readonly logger = new Logger(PaystackService.name);
@@ -27,8 +34,12 @@ export class PaystackService {
     @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {
     this.secretKey = config.get<string>('PAYSTACK_SECRET_KEY', '');
-    this.webhookIps = config.get<string>('PAYSTACK_WEBHOOK_IPS', '').split(',').map(s => s.trim()).filter(Boolean);
-    this.warnIfWebhookIpsUnset();
+    const configured = config
+      .get<string>('PAYSTACK_WEBHOOK_IPS', '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    this.webhookIps = configured.length ? configured : [...PAYSTACK_WEBHOOK_SOURCE_IPS];
   }
 
   private get platform(): PrismaClient {
@@ -206,17 +217,6 @@ export class PaystackService {
 
   // ── Webhook ───────────────────────────────────────────────────────────
 
-  /** Called once at boot: surface an unset IP allowlist instead of skipping it silently. */
-  warnIfWebhookIpsUnset(): void {
-    if (!this.webhookIps.length) {
-      this.logger.warn(
-        'PAYSTACK_WEBHOOK_IPS is not set — webhook IP allowlisting is DISABLED ' +
-          '(HMAC signature verification still applies). Set it to restrict ' +
-          'webhooks to Paystack source IPs.',
-      );
-    }
-  }
-
   verifyWebhookSignature(rawBody: Buffer, signature: string): boolean {
     if (!this.secretKey) return false;
     const hash = createHmac('sha512', this.secretKey).update(rawBody).digest('hex');
@@ -227,14 +227,13 @@ export class PaystackService {
     }
   }
 
+  /**
+   * Fail closed. The list is never empty (it defaults to Paystack's published addresses), so a
+   * caller outside it is refused before the signature is even looked at. The signature is still
+   * required, so a source address alone does not authenticate an event.
+   */
   verifyWebhookIp(ip: string): boolean {
-    if (!this.webhookIps.length) {
-      // Deliberately permissive: the HMAC signature is the real gate, and
-      // failing closed here would drop webhooks for anyone who has not set
-      // PAYSTACK_WEBHOOK_IPS. Warn at boot so it is a conscious choice.
-      return true;
-    }
-    return this.webhookIps.includes(ip);
+    return !!ip && this.webhookIps.includes(ip);
   }
 
   async handleWebhookEvent(event: string, data: any, rawPayload: any) {
@@ -281,10 +280,21 @@ export class PaystackService {
     // re-marking the invoice and (below) re-promoting the plan.
     const existing = await this.platform.payment.findFirst({
       where: { reference },
-      select: { id: true, status: true, invoiceId: true, companyId: true },
+      select: { id: true, status: true, invoiceId: true, companyId: true, amount: true, currency: true },
     });
     if (existing?.status === 'SUCCESS') {
       this.logger.log(`charge.success for ${reference} already processed — skipping (idempotent).`);
+      return;
+    }
+
+    // The amount and currency Paystack charged must be the ones we asked for. A signed event proves
+    // Paystack sent it, not that the money matches the invoice or plan. Payment.amount is in ZAR;
+    // Paystack sends the smallest unit. A mismatch is left PENDING for review, not marked paid.
+    if (existing && !this.chargeMatchesPayment(tx, existing)) {
+      this.logger.error(
+        `charge.success for ${reference} does not match the payment (amount ${tx.amount} ${tx.currency ?? '?'} ` +
+          `against ${existing.amount} ${existing.currency}). Not marked paid; needs review.`,
+      );
       return;
     }
 
@@ -333,6 +343,17 @@ export class PaystackService {
     if (planCode && payment?.companyId) {
       await this.promotePlanByCode(planCode, payment.companyId);
     }
+  }
+
+  /** True when the charge is for the amount and currency the payment was created with. */
+  private chargeMatchesPayment(
+    tx: { amount?: unknown; currency?: unknown },
+    payment: { amount: number; currency: string | null },
+  ): boolean {
+    const paidUnits = Number(tx.amount);
+    const expectedUnits = Math.round(Number(payment.amount) * 100);
+    const currencyOk = String(tx.currency ?? 'ZAR').toUpperCase() === String(payment.currency ?? 'ZAR').toUpperCase();
+    return Number.isInteger(paidUnits) && paidUnits === expectedUnits && currencyOk;
   }
 
   private async handleSubscriptionCreated(data: any) {
