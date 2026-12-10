@@ -212,8 +212,9 @@ export class LogisticsOpsService {
       findLiveShipment(tx, waybillId, companyId));
     // The reporter may name the driver whose failure it reports. A trip keeps its id when its driver
     // is reassigned, so the attempt count alone cannot tell two drivers' reports apart.
-    if (dto.expectedDriverId !== undefined && dto.expectedDriverId !== null) {
-      if ((holderAtRead?.driverId ?? null) !== dto.expectedDriverId) {
+    // null names "no LIVE trip", so it must match a parcel with none. Omitted (service callers only) skips the check.
+    if (dto.expectedDriverId !== undefined) {
+      if ((holderAtRead?.driverId ?? null) !== (dto.expectedDriverId ?? null)) {
         throw new ConflictException(
           'The driver of this parcel is not the driver this failure was reported for. Refresh and report it on the current trip.',
         );

@@ -328,6 +328,18 @@ describe('LogisticsOpsService.recordFailedAttempt', () => {
     expect(db.waybill.attemptCount).toBe(0);
   });
 
+  it('REGRESSION: a failure that names no live trip is refused while the parcel has a live holder', async () => {
+    const { svc, db, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+    const holder = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date(1000) };
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not !== undefined ? null : holder));
+    tx.shipment.updateMany = jest.fn(async () => ({ count: 1 }));
+    await expect(
+      svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', expectedDriverId: null }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(db.waybill.attemptCount).toBe(0);
+  });
+
   it('a failure naming the current holder driver is recorded', async () => {
     const { svc, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
     const holder = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date(1000) };

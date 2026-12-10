@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Patch, Delete, Body, Param, Query } from '@nestjs/common';
+import { BadRequestException, Controller, Get, Post, Patch, Delete, Body, Param, Query } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 import { LogisticsOpsService } from './logistics-ops.service';
 import { CurrentUser } from '../common/decorators/user.decorator';
@@ -54,7 +54,21 @@ export class LogisticsOpsController {
       expectedDriverId?: string;
     },
   ) {
-    return this.svc.recordFailedAttempt(id, u.companyId, body);
+    // Both binding fields are required of every caller. A report that names neither acts on whatever
+    // trip is present when it runs, so a retry of a lost response can consume another attempt on the
+    // successor trip. expectedDriverId is null when the parcel has no LIVE trip.
+    const b = body ?? ({} as typeof body);
+    if (!Number.isInteger(b.expectedAttemptCount) || (b.expectedAttemptCount as number) < 0) {
+      throw new BadRequestException(
+        'expectedAttemptCount is required: the attempt count the reporter saw, a whole number of 0 or more.',
+      );
+    }
+    if (!('expectedDriverId' in b) || (b.expectedDriverId !== null && typeof b.expectedDriverId !== 'string')) {
+      throw new BadRequestException(
+        'expectedDriverId is required: the driver this failure is reported for, or null when the parcel has no live trip.',
+      );
+    }
+    return this.svc.recordFailedAttempt(id, u.companyId, b);
   }
 
   /** POST /waybills/:id/exception-action — acknowledge the next ops action. */
