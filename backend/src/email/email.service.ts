@@ -18,6 +18,11 @@ export interface SendEmailParams {
   html: string;
   text?: string;
   attachments?: EmailAttachmentInput[];
+  /**
+   * The body carries a secret, such as a one-time code. Its text is never logged,
+   * not even as a preview, when the provider is unavailable.
+   */
+  sensitive?: boolean;
 }
 
 @Injectable()
@@ -56,10 +61,14 @@ export class EmailService {
 
   async send(params: SendEmailParams): Promise<boolean> {
     if (!this.isConfigured) {
+      // A sensitive message (for example a one-time code) must never reach the logs.
+      const preview = params.sensitive
+        ? '[body withheld: sensitive]'
+        : (params.text ?? params.html.replace(/<[^>]+>/g, '').slice(0, 200));
       this.logger.warn(
         `[EMAIL NOT SENT — ${this.provider} not configured]\n` +
         `To: ${params.to}\nSubject: ${params.subject}\n` +
-        `Body preview: ${params.text ?? params.html.replace(/<[^>]+>/g, '').slice(0, 200)}`,
+        `Body preview: ${preview}`,
       );
       return false;
     }
