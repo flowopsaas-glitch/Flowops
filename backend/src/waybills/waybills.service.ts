@@ -945,7 +945,11 @@ export class WaybillsService {
             'The parcel was reassigned while this proof of delivery was being captured. Reload and capture again.',
           );
         }
-        if (now.kind === 'ops' && pre.kind === 'ops' && now.liveId !== pre.liveId) {
+        if (
+          now.kind === 'ops' &&
+          pre.kind === 'ops' &&
+          (now.liveId !== pre.liveId || now.liveDriverId !== pre.liveDriverId)
+        ) {
           throw new ConflictException(
             'The parcel was reassigned while this proof of delivery was being captured. Reload and capture again.',
           );
@@ -1033,19 +1037,25 @@ export class WaybillsService {
     id: string,
     companyId: string,
     caller: { isDriverCaller: boolean; userId?: string; recipient: string; capturedAt: Date | null; shipmentId: string | null },
-  ): Promise<{ kind: 'holder'; shipmentId: string } | { kind: 'replay' } | { kind: 'ops'; liveId: string | null }> {
+  ): Promise<
+    | { kind: 'holder'; shipmentId: string }
+    | { kind: 'replay' }
+    | { kind: 'ops'; liveId: string | null; liveDriverId: string | null }
+  > {
     if (!caller.isDriverCaller) {
       // An operations caller may name the trip it records for. If that is no longer the LIVE trip,
       // the proof belongs to a trip that has gone and must not complete the current one.
       // The LIVE trip seen here (or its absence) is returned, so the locked write can compare it:
       // a caller that named no trip must not complete a trip assigned while its proof uploaded.
+      // The driver is returned too. assignDriver can change the driver of the same trip (same id),
+      // which an id-only comparison would miss, and the proof would then complete the new driver's trip.
       const liveNow = pickLiveShipment(await findShipmentRows(tx, id, companyId));
       if (caller.shipmentId !== null && liveNow?.id !== caller.shipmentId) {
         throw new ConflictException(
           'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
         );
       }
-      return { kind: 'ops', liveId: liveNow?.id ?? null };
+      return { kind: 'ops', liveId: liveNow?.id ?? null, liveDriverId: liveNow?.driverId ?? null };
     }
     const driver = caller.userId
       ? await tx.driver.findFirst({ where: { userId: caller.userId, companyId, isActive: true }, select: { id: true } })

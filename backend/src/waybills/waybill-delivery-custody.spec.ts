@@ -364,6 +364,23 @@ describe('recordDelivery — an operations proof that names no trip completes on
     expect(h.shipments.find((s: any) => s.id === 's-new').status).toBe('IN_TRANSIT');
     expect(h.storage.delete).toHaveBeenCalledWith(h.storage.upload.mock.calls[0][0]);
   });
+
+  it('REGRESSION: the trip keeps its id while its driver is reassigned during an operations upload; the proof is refused', async () => {
+    // assignDriver changes the driver of the LIVE trip (same shipment id) while the signature uploads.
+    // An id-only comparison passes and would complete the new driver's trip with the earlier proof.
+    const h: any = makeService('OUT_FOR_DELIVERY', [{ id: 's-live', driverId: DRIVER_A, status: 'IN_TRANSIT', createdAt: new Date(1000), waybillId: 'wb-1', companyId: CO }], () => {
+      const live = h.shipments.find((s: any) => s.id === 's-live');
+      live.driverId = DRIVER_B;
+    });
+
+    await expect(
+      h.svc.recordDelivery('wb-1', CO, { recipient: 'T. Mokoena', signatureBase64: PNG_1PX }, undefined, { userId: 'u-ops', role: 'MANAGER' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    expect(h.waybill.status).toBe('OUT_FOR_DELIVERY');
+    expect(h.shipments.find((s: any) => s.id === 's-live').status).toBe('IN_TRANSIT');
+    expect(h.storage.delete).toHaveBeenCalledWith(h.storage.upload.mock.calls[0][0]);
+  });
 });
 
 describe('recordDelivery — the write lands only on a parcel a driver holds, and on the trip named', () => {
