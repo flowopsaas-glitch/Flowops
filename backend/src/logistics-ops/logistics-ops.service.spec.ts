@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { LogisticsOpsService } from './logistics-ops.service';
 import { tenantAware, txWithFallback } from '../testing/tenant-double';
 import { fakeWaybillLock } from '../testing/where-matcher';
@@ -434,7 +434,7 @@ const FAILED_PRIOR = {
   id: 'shp-failed', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-0',
   status: 'FAILED', createdAt: new Date('2026-12-01T09:00:00Z'),
 };
-const MANAGER = { id: 'u-1', role: 'MANAGER' };
+const DISPATCHER = { id: 'u-1', role: 'DISPATCH' };
 // expectedAttemptCount: the failure the operator saw (the fixture's attemptCount is 0).
 const REATTEMPT = { driverId: 'drv-1', reason: 'Customer confirmed a gate code and a Saturday window', expectedAttemptCount: 0 };
 const REATTEMPT_EVENTS = (db: any) => db.events.filter((e: any) => String(e.event).includes('REATTEMPT'));
@@ -444,7 +444,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
     tx.shipment.findMany.mockResolvedValue([FAILED_PRIOR]);
 
-    await svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', new Date().toISOString(), MANAGER, REATTEMPT);
+    await svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', new Date().toISOString(), DISPATCHER, REATTEMPT);
 
     expect(tx.shipment.create).toHaveBeenCalledTimes(1);
     expect(tx.shipment.create.mock.calls[0][0].data).toMatchObject({
@@ -465,7 +465,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     const { svc, tx, db } = makeHarness({ status: 'FAILED_DELIVERY' });
     tx.shipment.findMany.mockResolvedValue([]);
 
-    await svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT);
+    await svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, DISPATCHER, REATTEMPT);
 
     expect(tx.shipment.create.mock.calls[0][0].data.reattemptOfId).toBeNull();
     expect(db.waybill.status).toBe('OUT_FOR_DELIVERY');
@@ -475,7 +475,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
 
     await expect(
-      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, { reason: REATTEMPT.reason }),
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, DISPATCHER, { reason: REATTEMPT.reason }),
     ).rejects.toBeInstanceOf(BadRequestException);
 
     expect(tx.shipment.create).not.toHaveBeenCalled();
@@ -488,7 +488,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
 
     await expect(
-      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, { driverId: 'drv-1', reason: 'again' }),
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, DISPATCHER, { driverId: 'drv-1', reason: 'again' }),
     ).rejects.toThrow(/what has changed/i);
 
     expect(tx.shipment.create).not.toHaveBeenCalled();
@@ -499,7 +499,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
 
     await expect(
-      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, { driverId: 'drv-1', reason: REATTEMPT.reason }),
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, DISPATCHER, { driverId: 'drv-1', reason: REATTEMPT.reason }),
     ).rejects.toThrow(/not identified/i);
 
     expect(tx.shipment.create).not.toHaveBeenCalled();
@@ -512,7 +512,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY', attemptCount: 1 });
 
     await expect(
-      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, DISPATCHER, REATTEMPT),
     ).rejects.toBeInstanceOf(ConflictException);
 
     expect(tx.shipment.create).not.toHaveBeenCalled();
@@ -525,7 +525,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     tx.driver.findFirst.mockResolvedValue(null);
 
     await expect(
-      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, DISPATCHER, REATTEMPT),
     ).rejects.toBeInstanceOf(NotFoundException);
 
     expect(tx.driver.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'drv-1', companyId: 'co-1' } }));
@@ -538,7 +538,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     compliance.assertDispatchable.mockRejectedValueOnce(new BadRequestException('Dispatch blocked: licence expired'));
 
     await expect(
-      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, DISPATCHER, REATTEMPT),
     ).rejects.toThrow(/licence expired/);
 
     expect(tx.shipment.create).not.toHaveBeenCalled();
@@ -553,7 +553,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not === liveHolder.id ? null : liveHolder));
 
     await expect(
-      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, DISPATCHER, REATTEMPT),
     ).rejects.toBeInstanceOf(ConflictException);
 
     expect(tx.shipment.create).not.toHaveBeenCalled();
@@ -580,7 +580,7 @@ describe('LogisticsOpsService — a reattempt creates a NEW linked shipment', ()
     });
 
     await expect(
-      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, MANAGER, REATTEMPT),
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, DISPATCHER, REATTEMPT),
     ).rejects.toThrow(/already actioned by someone else/i);
 
     expect(REATTEMPT_EVENTS(db)).toHaveLength(0);
@@ -695,7 +695,7 @@ describe('LogisticsOpsService — failed attempt closes the shipment that was ou
     expect(harness.db.waybill.status).toBe('FAILED_DELIVERY');
 
     // The operator now sees the failure that was just recorded (count 1), so they confirm that one.
-    await harness.svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', new Date().toISOString(), MANAGER, { ...REATTEMPT, expectedAttemptCount: 1 });
+    await harness.svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', new Date().toISOString(), DISPATCHER, { ...REATTEMPT, expectedAttemptCount: 1 });
 
     const created = rows.find((s) => s.id !== 'shp-out');
     expect(created).toMatchObject({ status: 'IN_TRANSIT', driverId: 'drv-1', reattemptOfId: 'shp-out' });
@@ -770,5 +770,23 @@ describe('LogisticsOpsService — failed attempt closes the shipment that was ou
     expect(tx.waybill.updateMany).not.toHaveBeenCalled();
     expect(tx.shipment.updateMany).not.toHaveBeenCalled();
     expect(db.waybill.attemptCount).toBe(0);
+  });
+});
+
+describe('LogisticsOpsService — who may send a parcel out again with a driver', () => {
+  it.each([['WAREHOUSE'], ['MANAGER']])('refuses %s, and writes nothing', async (role) => {
+    const { svc, db, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
+    tx.shipment.findMany.mockResolvedValue([FAILED_PRIOR]);
+    await expect(
+      svc.acknowledgeException('wb-1', 'co-1', 'REATTEMPT_CONFIRMED', 'booked again', undefined, { id: 'u-9', role }, REATTEMPT),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(tx.shipment.create).not.toHaveBeenCalled();
+    expect(db.waybill.status).toBe('FAILED_DELIVERY');
+  });
+
+  it('still lets warehouse acknowledge a failed delivery without choosing a driver', async () => {
+    const { svc, tx } = makeHarness({ status: 'FAILED_DELIVERY' });
+    await svc.acknowledgeException('wb-1', 'co-1', 'REVIEWED', 'seen at the depot', undefined, { id: 'u-9', role: 'WAREHOUSE' });
+    expect(tx.shipment.create).not.toHaveBeenCalled();
   });
 });

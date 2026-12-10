@@ -27,6 +27,8 @@ export const FAILED_DELIVERY_REASONS: readonly string[] = [
 ];
 
 const EXCEPTION_ACTIONS = ['REVIEWED', 'ESCALATION_STARTED', 'REATTEMPT_CONFIRMED', 'RETURN_CONFIRMED'] as const;
+/** Roles that may choose the driver of a reattempt: dispatch and the tenant owner. */
+const DRIVER_ASSIGNING_ROLES: readonly string[] = ['ADMIN', 'COMPANY_ADMIN', 'DISPATCH'];
 type ExceptionAction = typeof EXCEPTION_ACTIONS[number];
 
 /** Hub intake/arrival are the only transitions this service may perform. */
@@ -352,6 +354,12 @@ export class LogisticsOpsService {
     const privilegedActions = ['ESCALATION_STARTED', 'REATTEMPT_CONFIRMED', 'RETURN_CONFIRMED'];
     if (privilegedActions.includes(normalised) && !['ADMIN', 'COMPANY_ADMIN', 'MANAGER', 'DISPATCH'].includes(role)) {
       throw new ForbiddenException('Only operations staff may confirm this exception action');
+    }
+    // Sending a parcel out again names a driver, which is a dispatch decision. It is the tenant owner's
+    // and dispatch's to make. Warehouse can acknowledge an exception but cannot choose a driver for it,
+    // and neither can a manager. The canonical assignment routes stay as they are.
+    if (normalised === 'REATTEMPT_CONFIRMED' && !DRIVER_ASSIGNING_ROLES.includes(role)) {
+      throw new ForbiddenException('Only dispatch or the tenant owner may send a parcel out again with a driver');
     }
 
     const parsedNextAttempt = nextAttemptAt ? new Date(nextAttemptAt) : new Date();
