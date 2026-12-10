@@ -6,6 +6,7 @@ import { pickAllowed } from '../common/pick-allowed.util';
 import { assertFleetDispatchAllowed } from '../fleet-maintenance/fleet-compliance';
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
 import { withoutCapabilityTokens } from '../common/security/waybill-redaction.util';
+import { withRedactedDriver } from '../common/security/driver-redaction.util';
 import {
   assertNoOtherLiveShipment,
   assertWaybillLocked,
@@ -206,7 +207,8 @@ export class ShipmentsService {
     if (!s) throw new NotFoundException('Shipment not found');
     // The nested waybill is a full row: it carries the rating, live-tracking and
     // return capabilities. This route is open to USER, WAREHOUSE and AGENT too.
-    return { ...s, waybill: s.waybill ? withoutCapabilityTokens(s.waybill) : s.waybill };
+    // The driver is a whole row too: PIN hash, rating token and session state.
+    return withRedactedDriver({ ...s, waybill: s.waybill ? withoutCapabilityTokens(s.waybill) : s.waybill });
   }
 
   async create(companyId: string, dto: any) {

@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { withoutCapabilityTokens } from '../common/security/waybill-redaction.util';
+import { withRedactedDriver } from '../common/security/driver-redaction.util';
 
 /**
  * A manifest's waybill links come back with the whole waybill row, and that row carries
@@ -58,7 +59,7 @@ export class ManifestsService {
       }),
     );
     if (!m) throw new NotFoundException('Manifest not found');
-    return withRedactedWaybills(m);
+    return withRedactedDriver(withRedactedWaybills(m));
   }
 
   /**
