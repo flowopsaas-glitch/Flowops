@@ -1,10 +1,11 @@
-import { BadRequestException, Controller, Get, Post, Body, Param, Query, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Controller, Get, Post, Body, Headers, Param, Query, NotFoundException } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { PrismaService } from '../prisma/prisma.service';
 import { GeocodingService } from '../geocoding/geocoding.service';
 import { Public } from '../common/decorators/public.decorator';
 import { buildWaybillTrackWhere } from '../common/security/portal-lookup.util';
+import { InvoiceAccessService, INVOICE_SESSION_HEADER } from './invoice-access.service';
 
 /**
  * Customer Self-Service Portal — PUBLIC endpoints (no auth).
@@ -18,6 +19,7 @@ export class CustomerPortalController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly geo: GeocodingService,
+    private readonly invoiceAccess: InvoiceAccessService,
   ) {}
 
   private requireCompanyId(companyId: string): string {
@@ -107,32 +109,53 @@ export class CustomerPortalController {
   }
 
   /**
-   * GET /portal/:companyId/invoices?phone=...&email=...&clientName=...
-   * Returns invoices for a given client.
+   * POST /portal/:companyId/invoice-access/request-code
+   * Mails a one-time code to the address on file for this tenant. The response is
+   * the same whether or not the email has invoices.
+   */
+  @Post(':companyId/invoice-access/request-code')
+  @Throttle({ default: { limit: 20, ttl: 60 * 60_000 } })
+  async requestInvoiceCode(
+    @Param('companyId') companyId: string,
+    @Body() body: { email?: string },
+  ) {
+    const id = this.requireCompanyId(companyId);
+    return this.invoiceAccess.requestCode(id, body?.email);
+  }
+
+  /**
+   * POST /portal/:companyId/invoice-access/verify
+   * Exchanges a correct code for a 15-minute session token. The token goes back in
+   * the x-invoice-session header, never in a URL.
+   */
+  @Post(':companyId/invoice-access/verify')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  async verifyInvoiceCode(
+    @Param('companyId') companyId: string,
+    @Body() body: { email?: string; code?: string },
+  ) {
+    const id = this.requireCompanyId(companyId);
+    return this.invoiceAccess.verifyCode(id, body?.email, body?.code);
+  }
+
+  /**
+   * GET /portal/:companyId/invoices
+   * Requires a session from invoice-access/verify. An email on its own no longer
+   * opens the list: the session is what proves the caller controls that address.
    */
   @Get(':companyId/invoices')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   async getInvoices(
     @Param('companyId') companyId: string,
-    @Query('email') email?: string,
+    @Headers(INVOICE_SESSION_HEADER) sessionToken?: string,
   ) {
     const id = this.requireCompanyId(companyId);
-    // Security: this is a PUBLIC endpoint. It must require an EXACT client
-    // email match — never a free-text `clientName contains` search, which let
-    // anyone enumerate a tenant's invoices (e.g. ?clientName=a returned every
-    // invoice whose name contains "a", exposing client names/emails/amounts).
-    // Matching on the exact email a client already knows is the minimum bar for
-    // an unauthenticated lookup.
-    const trimmed = (email ?? '').trim();
-    if (!trimmed || !trimmed.includes('@')) {
-      return { invoices: [], count: 0, message: 'Provide the exact client email to view invoices.' };
-    }
+    const { email } = await this.invoiceAccess.resolveSession(id, sessionToken);
 
     const invoices = await this.prisma.withTenant(id, (tx) =>
       tx.invoice.findMany({
-        where: { companyId: id, clientEmail: { equals: trimmed, mode: 'insensitive' } },
-        // The caller already supplied the email, so it is not echoed back. Client name
-        // is not released by an email lookup either.
+        where: { companyId: id, clientEmail: { equals: email, mode: 'insensitive' } },
+        // Client name and email are not echoed back. The caller already holds the email.
         select: {
           id: true, invoiceNumber: true, status: true,
           subtotal: true, tax: true, total: true,

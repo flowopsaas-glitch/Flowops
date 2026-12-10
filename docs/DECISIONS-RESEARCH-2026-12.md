@@ -61,7 +61,18 @@ Migration `20261207093000` (WMS child-table RLS) must be tested on staging first
 
 **Caveat (research):** NIST SP 800-63B-4 says email must not be used for out-of-band authentication. Its exemption covers address validation, not gating financial data. A code emailed to gate invoice access is therefore weaker than the standard requires for authentication. Stronger options, in order: (a) a per-invoice secret link issued by the tenant and sent to the registered contact; (b) a real customer login with a password or passkey. I recommend the code now (it closes the open hole), and (a) or (b) as the next step.
 
-**Build:** one new table (additive migration, with rehearsal), two endpoints, one frontend form. Needs approval of the design, including the caveat.
+**Build (status, 2026-11-08):** built, with one deliberate change from the plan above.
+- **State is in Redis, not a new table.** `OtpService` already keeps hashed codes in Redis with TTL and atomic verification, so the invoice codes follow that pattern. Codes and sessions are short-lived, so they need no migration, and no unreleased migration is added. The "one new table" in the plan is therefore not done. Revisit it only if codes must survive a Redis flush.
+- Endpoints: `POST /portal/:companyId/invoice-access/request-code` and `POST /portal/:companyId/invoice-access/verify`. `GET /portal/:companyId/invoices` now requires the `x-invoice-session` header. The `?email=` query no longer opens the list. Nothing in the frontend still sends it.
+- Code: HMAC-hashed, CSPRNG, 10 minutes, single use. Sends go to the address on file, through `EmailService`, and never through a staff mailbox.
+- Attempts: 5 wrong guesses lock the code for the 15-minute window. The counter is keyed to tenant and email, and a resend does not reset it.
+- Requests: 5 per tenant and email per 15 minutes, and 20 per IP per hour. Over the limit, the response is the same and nothing is sent.
+- Enumeration: the response, the database read and the Redis writes are identical whether or not the address is on file. The mail is sent in the background, so latency does not leak the answer.
+- Session: 15 minutes, random 256-bit, stored as a SHA-256 hash, bound to one tenant and one email, sent in a header.
+- Tests: `src/customer-portal/invoice-access.service.spec.ts` (21), `customer-portal.controller.spec.ts` (11), `CustomerPortal.test.tsx` (8). `test/integration/invoice-access.redis.spec.ts` runs the real Lua against Redis in CI's backend job. It is skipped without `REDIS_HOST`, so it was not run locally.
+- Known gap: the in-memory Redis double does not execute the Lua. The integration spec is the only proof that the scripts are right. Until CI shows it green, treat the Lua as unproven.
+- Caveat stands: NIST SP 800-63B-4 advises against email for out-of-band authentication. This control is a stopgap. Option (a) is the next step: the per-invoice link already exists (`publicToken`, a `randomUUID()` in the URL, with no expiry). It has the same URL-exposure weakness, so it needs a decision of its own before it can be presented as stronger.
+- Still open: whether to add expiry and rotation to `publicToken`, and whether to keep the code flow after (a) lands.
 
 **you:** confirm the code design now, and whether to plan (a) or (b) next.
 

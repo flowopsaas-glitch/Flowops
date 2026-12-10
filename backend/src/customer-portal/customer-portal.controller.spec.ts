@@ -1,6 +1,8 @@
 import 'reflect-metadata';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { CustomerPortalController } from './customer-portal.controller';
+import { InvoiceAccessService } from './invoice-access.service';
+import { makeInvoiceAccessRedis } from '../testing/invoice-access-redis-double';
 
 const CO_A = 'co-a';
 const CO_B = 'co-b';
@@ -128,11 +130,20 @@ function makeHarness(seed: {
     }),
   };
 
-  const controller = new CustomerPortalController(prisma, geo as any);
+  const email = { send: jest.fn(async (_params: any) => true) };
+  const config: any = { get: (key: string) => (key === 'OTP_HMAC_SECRET' ? 'x'.repeat(40) : undefined) };
+  // The invoice-access helper reads through scoped(); give the harness the same tenant read.
+  const scopedPrisma = {
+    ...prisma,
+    scoped: async (companyId: string, _tx: unknown, fn: (db: any) => Promise<any>) => prisma.withTenant(companyId, fn),
+  };
+  const invoiceAccess = new InvoiceAccessService(config, email as any, scopedPrisma as any, makeInvoiceAccessRedis().redis);
+  const controller = new CustomerPortalController(prisma, geo as any, invoiceAccess);
   return {
     controller,
     prisma,
     geo,
+    email,
     collections,
     bareOps,
     txOps,
@@ -155,6 +166,17 @@ function project(row: any, select?: Record<string, unknown>) {
     if (select[key]) out[key] = row[key];
   }
   return out;
+}
+
+/** Requests a code, reads it from the mail mock and exchanges it for a session. */
+async function verifiedSession(h: ReturnType<typeof makeHarness>, companyId: string, email: string): Promise<string> {
+  await h.controller.requestInvoiceCode(companyId, { email });
+  await new Promise((resolve) => setImmediate(resolve));
+  const sent = h.email.send.mock.calls;
+  const text: string = sent[sent.length - 1][0].text;
+  const code = text.match(/is: (\d{6})\n/)![1];
+  const res = await h.controller.verifyInvoiceCode(companyId, { email, code });
+  return res.sessionToken;
 }
 
 describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
@@ -235,13 +257,27 @@ describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
     });
     h.enableRlsStrict();
 
-    const res: any = await h.controller.getInvoices(CO_A, 'client@example.com');
+    const token = await verifiedSession(h, CO_A, 'client@example.com');
+    const res: any = await h.controller.getInvoices(CO_A, token);
     expect(res.invoices[0].invoiceNumber).toBe('INV-1');
     expect(res.invoices[0]).not.toHaveProperty('clientEmail');
     expect(res.invoices[0]).not.toHaveProperty('clientName');
   });
 
-  it('reads invoices inside withTenant with exact insensitive email match only', async () => {
+  it('an invoice list needs a verified session; an email alone opens nothing', async () => {
+    const h = makeHarness({
+      invoices: [{ id: 'i1', companyId: CO_A, clientEmail: 'client@example.com', invoiceNumber: 'INV-1' }],
+    });
+    h.enableRlsStrict();
+
+    await expect(h.controller.getInvoices(CO_A, undefined)).rejects.toThrow(UnauthorizedException);
+    // The old query-string email is not a credential.
+    await expect(h.controller.getInvoices(CO_A, 'client@example.com')).rejects.toThrow(UnauthorizedException);
+    expect(h.txOps).toEqual([]);
+    expect(h.tenantsOpened).toEqual([]);
+  });
+
+  it('lists only the verified email invoices in the tenant, with exact insensitive match', async () => {
     const h = makeHarness({
       invoices: [
         { id: 'i1', companyId: CO_A, clientEmail: 'Client@Example.com' },
@@ -251,15 +287,31 @@ describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
     });
     h.enableRlsStrict();
 
-    const invalid = await h.controller.getInvoices(CO_A, 'invalid-no-at');
-    expect(invalid.invoices).toEqual([]);
-    expect(h.tenantsOpened).toEqual([]);
-
-    const res = await h.controller.getInvoices(CO_A, 'client@example.com');
+    const token = await verifiedSession(h, CO_A, 'client@example.com');
+    const before = h.txOps.length;
+    const res = await h.controller.getInvoices(CO_A, token);
     expect(res.count).toBe(1);
     expect(res.invoices[0].id).toBe('i1');
     expect(h.bareOps).toEqual([]);
-    expect(h.txOps).toEqual(['invoice.findMany']);
+    // Only the list itself runs for this call. The session setup has its own lookup.
+    expect(h.txOps.slice(before)).toEqual(['invoice.findMany']);
+  });
+
+  it('a session issued for one tenant opens nothing at another', async () => {
+    const h = makeHarness({
+      companies: [
+        { id: CO_A, name: 'Acme', country: 'ZA', isActive: true },
+        { id: CO_B, name: 'Beta', country: 'ZA', isActive: true },
+      ],
+      invoices: [
+        { id: 'i1', companyId: CO_A, clientEmail: 'client@example.com' },
+        { id: 'i3', companyId: CO_B, clientEmail: 'client@example.com' },
+      ],
+    });
+    h.enableRlsStrict();
+
+    const token = await verifiedSession(h, CO_A, 'client@example.com');
+    await expect(h.controller.getInvoices(CO_B, token)).rejects.toThrow(UnauthorizedException);
   });
 
   it('geocodes outside withTenant and creates the pickup collection inside withTenant', async () => {
@@ -336,5 +388,9 @@ describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
     expect(trackLimit).toBeLessThanOrEqual(20);
     expect(invLimit).toBeLessThanOrEqual(20);
     expect(bookLimit).toBeLessThanOrEqual(10);
+    const requestLimit = Reflect.getMetadata('THROTTLER:LIMITdefault', CustomerPortalController.prototype.requestInvoiceCode);
+    const verifyLimit = Reflect.getMetadata('THROTTLER:LIMITdefault', CustomerPortalController.prototype.verifyInvoiceCode);
+    expect(requestLimit).toBeLessThanOrEqual(20);
+    expect(verifyLimit).toBeLessThanOrEqual(20);
   });
 });

@@ -1,0 +1,278 @@
+import {
+  BadRequestException,
+  HttpException,
+  HttpStatus,
+  Inject,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { createHash, createHmac, randomBytes, randomInt } from 'crypto';
+import Redis from 'ioredis';
+import { EmailService } from '../email/email.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { REDIS_CLIENT } from '../redis/redis.module';
+
+/**
+ * Passwordless access to a customer's invoice list.
+ *
+ * The email address is an identifier, not a secret. A six-digit code is mailed
+ * only to the address already on file for an invoice of that tenant. Everything
+ * is keyed by (tenant, email), so a code or session for one tenant opens nothing
+ * at another. State lives in Redis, as in OtpService, so codes and sessions expire
+ * without a migration.
+ */
+
+export const INVOICE_CODE_TTL_MS = 10 * 60_000;
+export const INVOICE_SESSION_TTL_MS = 15 * 60_000;
+export const INVOICE_WINDOW_MS = 15 * 60_000;
+export const INVOICE_MAX_CODE_REQUESTS = 5;
+export const INVOICE_MAX_WRONG_GUESSES = 5;
+export const INVOICE_SESSION_HEADER = 'x-invoice-session';
+
+const CODE_LENGTH = 6;
+
+/** Same wording and status whether or not the address is on file. */
+export const INVOICE_CODE_REQUEST_RESPONSE = Object.freeze({
+  success: true,
+  message:
+    'If this email address has invoices with us, a verification code has been sent to the address on file. The code expires in 10 minutes.',
+});
+
+// Counts code requests for this (tenant, email) within the window. The counter is
+// incremented on every request, so it cannot be reset by asking for a new code.
+const INCREMENT_WINDOWED_SCRIPT = `
+local n = redis.call('INCR', KEYS[1])
+if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+return n
+`;
+
+// Atomic check of one code. Returns {outcome, value}:
+//   1  correct (code and failure counter deleted, single use)
+//   0  wrong (value = failures so far)
+//  -1  no live code
+//  -2  locked by too many wrong guesses in this window
+// The failure counter is not touched by a new code request, so resending
+// does not reset it.
+const VERIFY_CODE_SCRIPT = `
+local fails = tonumber(redis.call('GET', KEYS[2]) or '0')
+if fails >= tonumber(ARGV[2]) then return {-2, fails} end
+local stored = redis.call('GET', KEYS[1])
+if not stored then return {-1, fails} end
+if stored == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  redis.call('DEL', KEYS[2])
+  return {1, fails}
+end
+local n = redis.call('INCR', KEYS[2])
+if n == 1 then redis.call('PEXPIRE', KEYS[2], ARGV[3]) end
+if n >= tonumber(ARGV[2]) then redis.call('DEL', KEYS[1]) end
+return {0, n}
+`;
+
+export type InvoiceAccessSession = { companyId: string; email: string };
+
+@Injectable()
+export class InvoiceAccessService {
+  private readonly logger = new Logger(InvoiceAccessService.name);
+
+  constructor(
+    private readonly config: ConfigService,
+    private readonly email: EmailService,
+    private readonly prisma: PrismaService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+  ) {}
+
+  private normalizeEmail(rawEmail: unknown): string {
+    const email = String(rawEmail ?? '').trim().toLowerCase();
+    if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new BadRequestException('A valid email address is required.');
+    }
+    return email;
+  }
+
+  private hmacSecret(): Buffer {
+    const secret = this.config.get<string>('OTP_HMAC_SECRET') || this.config.get<string>('JWT_SECRET');
+    if (!secret || Buffer.byteLength(secret, 'utf8') < 32) {
+      throw new ServiceUnavailableException('Invoice access is not configured.');
+    }
+    // Domain-separated from the login OTP key and from the signing key.
+    return createHmac('sha256', secret).update('flowops:invoice-access-key:v1').digest();
+  }
+
+  private subjectHash(companyId: string, email: string): string {
+    return createHash('sha256').update(`invoice-access\0${companyId}\0${email}`).digest('hex');
+  }
+
+  private codeHash(companyId: string, email: string, code: string): string {
+    return createHmac('sha256', this.hmacSecret())
+      .update(`invoice-code\0${companyId}\0${email}\0${code}`)
+      .digest('hex');
+  }
+
+  private keys(companyId: string, email: string) {
+    const hash = this.subjectHash(companyId, email);
+    return {
+      code: `flowops:invoice-access:v1:code:${hash}`,
+      fails: `flowops:invoice-access:v1:fails:${hash}`,
+      sends: `flowops:invoice-access:v1:sends:${hash}`,
+    };
+  }
+
+  private generateCode(): string {
+    return randomInt(0, 1_000_000).toString().padStart(CODE_LENGTH, '0');
+  }
+
+  private maskEmail(email: string): string {
+    const [local, domain] = email.split('@');
+    return `${local.slice(0, 2)}***@${domain}`;
+  }
+
+  /** The address on file for this tenant, or null. Runs in every request path. */
+  private async registeredContact(companyId: string, email: string): Promise<string | null> {
+    // A helper called from request code uses `scoped`; `withTenant` is for the outermost point.
+    const rows = await this.prisma.scoped(companyId, undefined, (db) =>
+      db.invoice.findMany({
+        where: { companyId, clientEmail: { equals: email, mode: 'insensitive' } },
+        select: { clientEmail: true },
+        orderBy: { createdAt: 'desc' },
+        take: 1,
+      }),
+    );
+    const contact = rows[0]?.clientEmail;
+    return typeof contact === 'string' && contact.trim() ? contact.trim() : null;
+  }
+
+  private async deliver(to: string, code: string): Promise<void> {
+    try {
+      const sent = await this.email.send({
+        to,
+        subject: 'Your FlowOps invoice verification code',
+        text: `Your verification code to view your invoices is: ${code}\n\nIt expires in 10 minutes and can be used once. If you did not ask for this, ignore this email.`,
+        html: `<p>Your verification code to view your invoices is:</p><p style="font-size:28px;font-weight:700;letter-spacing:6px">${code}</p><p>It expires in 10 minutes and can be used once. If you did not ask for this, ignore this email.</p>`,
+      });
+      if (!sent) this.logger.warn(`Invoice access code not delivered to ${this.maskEmail(to)}`);
+    } catch (error: any) {
+      this.logger.error(`Invoice access code delivery failed: ${error?.message ?? 'unknown error'}`);
+    }
+  }
+
+  /**
+   * Issues a code. The response, the database read and the Redis writes are the
+   * same whether or not the address is on file. Only the background send differs.
+   */
+  async requestCode(companyId: string, rawEmail: unknown): Promise<typeof INVOICE_CODE_REQUEST_RESPONSE> {
+    const email = this.normalizeEmail(rawEmail);
+    const { code: codeKey, sends: sendsKey } = this.keys(companyId, email);
+
+    let count: number;
+    try {
+      count = Number(await this.redis.eval(INCREMENT_WINDOWED_SCRIPT, 1, sendsKey, INVOICE_WINDOW_MS));
+    } catch (error: any) {
+      this.logger.error(`Invoice access store unavailable: ${error?.message ?? 'unknown error'}`);
+      throw new ServiceUnavailableException('Verification is temporarily unavailable. Please try again.');
+    }
+
+    // Over the limit: no new code and no send. Same response, so the limit reveals nothing.
+    if (count > INVOICE_MAX_CODE_REQUESTS) return INVOICE_CODE_REQUEST_RESPONSE;
+
+    const contact = await this.registeredContact(companyId, email);
+    const code = this.generateCode();
+    try {
+      await this.redis.set(codeKey, this.codeHash(companyId, email, code), 'PX', INVOICE_CODE_TTL_MS);
+    } catch (error: any) {
+      this.logger.error(`Invoice access store unavailable: ${error?.message ?? 'unknown error'}`);
+      throw new ServiceUnavailableException('Verification is temporarily unavailable. Please try again.');
+    }
+
+    // Not awaited: the send must not add latency that reveals whether the address is on file.
+    if (contact) void this.deliver(contact, code);
+    return INVOICE_CODE_REQUEST_RESPONSE;
+  }
+
+  /** Checks a code and, when it is right, issues a 15-minute session token. */
+  async verifyCode(
+    companyId: string,
+    rawEmail: unknown,
+    rawCode: unknown,
+  ): Promise<{ verified: true; sessionToken: string; expiresInSeconds: number }> {
+    const email = this.normalizeEmail(rawEmail);
+    const code = String(rawCode ?? '').trim();
+    if (!new RegExp(`^\\d{${CODE_LENGTH}}$`).test(code)) {
+      throw new BadRequestException(`Enter the ${CODE_LENGTH}-digit verification code.`);
+    }
+
+    const { code: codeKey, fails: failsKey } = this.keys(companyId, email);
+    let result: unknown;
+    try {
+      result = await this.redis.eval(
+        VERIFY_CODE_SCRIPT,
+        2,
+        codeKey,
+        failsKey,
+        this.codeHash(companyId, email, code),
+        INVOICE_MAX_WRONG_GUESSES,
+        INVOICE_WINDOW_MS,
+      );
+    } catch (error: any) {
+      this.logger.error(`Invoice access store unavailable: ${error?.message ?? 'unknown error'}`);
+      throw new ServiceUnavailableException('Verification is temporarily unavailable. Please try again.');
+    }
+
+    const outcome = Array.isArray(result) ? Number(result[0]) : Number(result);
+    const value = Array.isArray(result) ? Number(result[1]) : 0;
+
+    if (outcome === 1) {
+      const sessionToken = randomBytes(32).toString('base64url');
+      const session: InvoiceAccessSession = { companyId, email };
+      await this.redis.set(
+        this.sessionKey(sessionToken),
+        JSON.stringify(session),
+        'PX',
+        INVOICE_SESSION_TTL_MS,
+      );
+      return { verified: true, sessionToken, expiresInSeconds: INVOICE_SESSION_TTL_MS / 1000 };
+    }
+    if (outcome === -2) {
+      throw new HttpException(
+        'Too many incorrect attempts. Please try again in 15 minutes.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (outcome === -1) {
+      throw new BadRequestException('No verification code found or it has expired. Please request a new one.');
+    }
+    if (outcome === 0) {
+      throw new BadRequestException(
+        `Incorrect code. ${Math.max(0, INVOICE_MAX_WRONG_GUESSES - value)} attempts remaining.`,
+      );
+    }
+    throw new ServiceUnavailableException('Verification is temporarily unavailable. Please try again.');
+  }
+
+  private sessionKey(token: string): string {
+    return `flowops:invoice-access:v1:session:${createHash('sha256').update(token).digest('hex')}`;
+  }
+
+  /** Resolves a session header to its tenant and email. Only the tenant in the URL is accepted. */
+  async resolveSession(companyId: string, token: unknown): Promise<InvoiceAccessSession> {
+    if (typeof token !== 'string' || token.length < 20 || token.length > 128) {
+      throw new UnauthorizedException('Verify your email address to view invoices.');
+    }
+    let raw: string | null;
+    try {
+      raw = await this.redis.get(this.sessionKey(token));
+    } catch (error: any) {
+      this.logger.error(`Invoice access store unavailable: ${error?.message ?? 'unknown error'}`);
+      throw new ServiceUnavailableException('Verification is temporarily unavailable. Please try again.');
+    }
+    if (!raw) throw new UnauthorizedException('Your session has expired. Please verify again.');
+    const session = JSON.parse(raw) as InvoiceAccessSession;
+    if (session.companyId !== companyId) {
+      throw new UnauthorizedException('Your session has expired. Please verify again.');
+    }
+    return session;
+  }
+}
