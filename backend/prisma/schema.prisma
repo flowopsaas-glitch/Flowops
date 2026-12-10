@@ -694,10 +694,15 @@ model Driver {
   ratingToken         String?   @unique
   ratingRequestedAt   DateTime?
 
-  // Last known GPS position
-  lastLat  Float?
-  lastLng  Float?
-  lastSeen DateTime?
+  // Last known GPS position. `lastSeen` is when the server last heard from the
+  // driver (receipt time). `positionFixedAt` is when the phone's GNSS receiver
+  // recorded the position that `lastLat`/`lastLng` hold (fix time). They differ
+  // when a fix is buffered offline and arrives late; the live marker only ever
+  // moves to a newer fix.
+  lastLat          Float?
+  lastLng          Float?
+  lastSeen         DateTime?
+  positionFixedAt  DateTime?
 
   // Driver portal auth (phone + hashed 4-digit PIN)
   driverPin String?

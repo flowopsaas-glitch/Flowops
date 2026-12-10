@@ -19,6 +19,7 @@ import {
 } from './dto/driver-portal.dto';
 import { JourneyService } from '../journeys/journey.service';
 import { SendJourneyUpdateDto } from '../journeys/dto/journey.dto';
+import { DriverGpsPingDto } from './dto/driver-gps.dto';
 
 /** Real client IP behind Cloudflare -> nginx -> Docker (see auth.controller). */
 function clientIp(req: any): string | undefined {
@@ -148,9 +149,9 @@ export class DriverPortalController {
   @Public()
   @UseGuards(DriverAuthGuard)
   @Post('gps')
-  async updateGps(@Req() req: any, @Body() body: { lat: number; lng: number; speed?: number }) {
-    await this.svc.updateGps(req.driver.id, body.lat, body.lng);
-    return { ok: true };
+  async updateGps(@Req() req: any, @Body() body: DriverGpsPingDto) {
+    const result = await this.svc.updateGps(req.driver.id, body);
+    return { ok: true, ...result };
   }
 
   /** POST /driver-portal/pod — capture proof of delivery. */

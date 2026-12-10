@@ -1,0 +1,24 @@
+-- drivers: the fix time of the live position, separate from the receipt time.
+--
+-- WHAT IS BROKEN TODAY
+--
+-- A driver ping stamps `lastSeen` with the server's clock at arrival, and it
+-- overwrites the position unconditionally. A phone that was out of coverage
+-- buffers its fixes and sends them later, so a fix recorded an hour ago arrives
+-- now, is written as the driver's current position, and is shown as current on
+-- the dispatch and field maps, which show no age. A late fix can also overwrite
+-- a newer live one.
+--
+-- WHAT THIS ADDS
+--
+-- `positionFixedAt` holds the GNSS fix time of the position in `lastLat` and
+-- `lastLng`. The write path moves the live position only to a fix that is newer
+-- than this value, and `lastSeen` keeps its meaning of receipt time.
+--
+-- SAFETY
+--
+-- - Additive and nullable. No row is rewritten and no default is set.
+-- - NO BACKFILL. Existing positions have no recorded fix time. They stay null
+--   until the next ping, and a null fix time is the only value that accepts any
+--   fix. The map shows an unknown age for them rather than inventing one.
+ALTER TABLE "drivers" ADD COLUMN "positionFixedAt" TIMESTAMP(3);
