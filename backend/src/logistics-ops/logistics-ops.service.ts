@@ -300,7 +300,10 @@ export class LogisticsOpsService {
     this.logger.log(
       `Failed attempt ${newAttemptCount}/${maxAttempts} for ${wb.trackingNumber}: [${reasonCode}] ${dto.reason}`,
     );
-    return { ...updated, exhausted, nextAttemptAt, reasonCode };
+    // The row goes out without its capability tokens. A WAREHOUSE caller can read this response,
+    // and a returnToken in it would let them start a customer return. The raw row above is what
+    // the notification received.
+    return { ...withoutCapabilityTokens(updated), exhausted, nextAttemptAt, reasonCode };
   }
 
   /**

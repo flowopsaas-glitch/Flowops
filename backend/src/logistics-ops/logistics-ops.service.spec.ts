@@ -740,4 +740,21 @@ describe('LogisticsOpsService — failed attempt closes the shipment that was ou
     expect(rows.find((s) => s.id === 'shp-out')!.status).toBe('IN_TRANSIT');
     expect(rows.find((s) => s.id === 'shp-2')!.status).toBe('IN_TRANSIT');
   });
+
+  it('REGRESSION: the failed-attempt response carries no capability token, and the notification still gets the row', async () => {
+    // A WAREHOUSE caller reads this response. A returnToken in it would let them start a customer return.
+    const { svc, db, tx } = makeHarness({
+      status: 'OUT_FOR_DELIVERY', attemptCount: 0, returnToken: 'ret-secret', liveTrackingToken: 'live-secret', ratingToken: 'rate-secret',
+    });
+    const holder = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date(1000) };
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not !== undefined ? null : holder));
+    tx.shipment.updateMany = jest.fn(async () => ({ count: 1 }));
+    const result: any = await svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', expectedDriverId: 'drv-1' });
+    expect(result).toMatchObject({ attemptCount: 1, exhausted: false });
+    expect(result).not.toHaveProperty('returnToken');
+    expect(result).not.toHaveProperty('liveTrackingToken');
+    expect(result).not.toHaveProperty('ratingToken');
+    expect(JSON.stringify(result)).not.toContain('ret-secret');
+    expect(db.waybill.returnToken).toBe('ret-secret');
+  });
 });
