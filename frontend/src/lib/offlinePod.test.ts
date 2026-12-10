@@ -349,4 +349,40 @@ describe('offlinePod sync writes back only what it processed', () => {
     expect(post).toHaveBeenCalledTimes(1);
     expect(getPodQueue()).toEqual([]);
   });
+
+  it('sends a proof queued while a sync is running, without waiting for the next online event', async () => {
+    queuePod(pod('wb-A'));
+    const release = holdNextPost();
+    const first = syncPodQueue();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+
+    // Queued after the running sync read the queue, then reported by a second caller that joins it.
+    queuePod(pod('wb-B'));
+    const joined = syncPodQueue();
+    release();
+    await Promise.all([first, joined]);
+
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls.map((c) => c[0])).toEqual(['/waybills/wb-A/deliver', '/waybills/wb-B/deliver']);
+    expect(getPodQueue()).toEqual([]);
+  });
+
+  it('does not retry at once a proof whose send failed transiently in the running sync', async () => {
+    queuePod(pod('wb-A'));
+    let fail!: () => void;
+    post.mockImplementationOnce(() => new Promise<void>((_, reject) => {
+      fail = () => reject(Object.assign(new Error('Service unavailable'), { status: 503 }));
+    }));
+    const first = syncPodQueue();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+
+    queuePod(pod('wb-B'));
+    const joined = syncPodQueue();
+    fail();
+    await Promise.all([first, joined]);
+
+    // wb-B is sent by the follow-up; wb-A is not sent again until the next trigger.
+    expect(post.mock.calls.map((c) => c[0])).toEqual(['/waybills/wb-A/deliver', '/waybills/wb-B/deliver']);
+    expect(getPodQueue().map((p) => p.waybillId)).toEqual(['wb-A']);
+  });
 });

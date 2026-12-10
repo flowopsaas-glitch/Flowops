@@ -175,17 +175,34 @@ function isPermanentHttpError(err: unknown): { permanent: boolean; status?: numb
  * the same proof twice, so a second call joins the first.
  */
 let podSyncInFlight: Promise<number> | null = null;
+/** Set when a caller joined a sync that was already running. */
+let podFollowUpWanted = false;
 
 /** Replay every queued POD. Returns how many synced successfully. */
 export function syncPodQueue(): Promise<number> {
-  if (podSyncInFlight) return podSyncInFlight;
-  podSyncInFlight = runPodSync().finally(() => {
+  if (podSyncInFlight) {
+    // A caller that joins mid-sync may be reporting a proof the running sync never read. It gets one
+    // follow-up pass for those. The proofs the running sync already attempted are not retried by it.
+    podFollowUpWanted = true;
+    return podSyncInFlight;
+  }
+  podSyncInFlight = runPodSyncLoop().finally(() => {
     podSyncInFlight = null;
   });
   return podSyncInFlight;
 }
 
-async function runPodSync(): Promise<number> {
+async function runPodSyncLoop(): Promise<number> {
+  const attempted = new Set<string>();
+  let total = 0;
+  do {
+    podFollowUpWanted = false;
+    total += await runPodSync(attempted);
+  } while (podFollowUpWanted);
+  return total;
+}
+
+async function runPodSync(attempted: Set<string>): Promise<number> {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return 0;
   const queue = getPodQueue();
   if (queue.length === 0) return 0;
@@ -199,6 +216,10 @@ async function runPodSync(): Promise<number> {
   const newRefusals: RejectedPod[] = [];
 
   for (const item of queue) {
+    // Attempted by an earlier pass of this sync. Left exactly as stored, so a transient failure waits
+    // for the next trigger rather than being retried straight away.
+    if (attempted.has(item.id)) continue;
+    attempted.add(item.id);
     if (item.refusal) {
       // Already refused. Archive the record now if storage can take it; otherwise keep the proof once.
       const { refusal, ...evidence } = item;
