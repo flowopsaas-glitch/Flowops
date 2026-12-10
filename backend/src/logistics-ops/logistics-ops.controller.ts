@@ -45,7 +45,14 @@ export class LogisticsOpsController {
   recordFailedAttempt(
     @Param('id') id: string,
     @CurrentUser() u: any,
-    @Body() body: { reason: string; reasonCode?: string; rescheduleHours?: number; expectedAttemptCount?: number },
+    @Body()
+    body: {
+      reason: string;
+      reasonCode?: string;
+      rescheduleHours?: number;
+      expectedAttemptCount?: number;
+      expectedDriverId?: string;
+    },
   ) {
     return this.svc.recordFailedAttempt(id, u.companyId, body);
   }

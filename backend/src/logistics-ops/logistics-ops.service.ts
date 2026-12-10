@@ -139,7 +139,13 @@ export class LogisticsOpsService {
   async recordFailedAttempt(
     waybillId: string,
     companyId: string,
-    dto: { reason: string; reasonCode?: string; rescheduleHours?: number; expectedAttemptCount?: number },
+    dto: {
+      reason: string;
+      reasonCode?: string;
+      rescheduleHours?: number;
+      expectedAttemptCount?: number;
+      expectedDriverId?: string | null;
+    },
   ) {
     const wb = await this.prisma.withTenant(companyId, (tx) =>
       tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
@@ -204,6 +210,15 @@ export class LogisticsOpsService {
     // would then close the later trip for a failure that was about the earlier one.
     const holderAtRead = await this.prisma.withTenant(companyId, (tx) =>
       findLiveShipment(tx, waybillId, companyId));
+    // The reporter may name the driver whose failure it reports. A trip keeps its id when its driver
+    // is reassigned, so the attempt count alone cannot tell two drivers' reports apart.
+    if (dto.expectedDriverId !== undefined && dto.expectedDriverId !== null) {
+      if ((holderAtRead?.driverId ?? null) !== dto.expectedDriverId) {
+        throw new ConflictException(
+          'The driver of this parcel is not the driver this failure was reported for. Refresh and report it on the current trip.',
+        );
+      }
+    }
 
     const updated = await this.prisma.withTenant(companyId, async (tx) => {
       // Lock first, then re-read the state the checks above were made on. Those
@@ -221,7 +236,10 @@ export class LogisticsOpsService {
       // The same trip must still hold the parcel. The lock covers the waybill row, so this
       // read is stable until commit.
       const holderNow = await liveHolderToClose(tx, waybillId, companyId);
-      if ((holderNow?.id ?? null) !== (holderAtRead?.id ?? null)) {
+      if (
+        (holderNow?.id ?? null) !== (holderAtRead?.id ?? null) ||
+        (holderNow?.driverId ?? null) !== (holderAtRead?.driverId ?? null)
+      ) {
         throw new ConflictException('This delivery changed while the failed attempt was recorded. Refresh and try again.');
       }
       // Optimistic concurrency on attemptCount: two drivers tapping "failed"

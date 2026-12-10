@@ -292,6 +292,51 @@ describe('LogisticsOpsService.recordFailedAttempt', () => {
     expect(db.waybill.attemptCount).toBe(1);
   });
 
+  it('REGRESSION: a failure reported for a driver other than the current holder is refused, and writes nothing', async () => {
+    // The trip kept its id when the parcel was reassigned to drv-2. The report concerns drv-1.
+    const { svc, db, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+    const holder = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-2', status: 'IN_TRANSIT', createdAt: new Date(1000) };
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not !== undefined ? null : holder));
+    tx.shipment.updateMany = jest.fn(async () => ({ count: 1 }));
+    await expect(
+      svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', expectedDriverId: 'drv-1' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.waybill.updateMany).not.toHaveBeenCalled();
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(db.waybill.attemptCount).toBe(0);
+  });
+
+  it('REGRESSION: a driver reassigned on the same trip id between the read and the lock is refused', async () => {
+    // assignDriver keeps the trip id and changes its driver. The id-only lock check would pass.
+    const { svc, db, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+    const first = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date(1000) };
+    let holder: any = first;
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not !== undefined ? null : holder));
+    tx.shipment.updateMany = jest.fn(async () => ({ count: 1 }));
+    const realLock = tx.$queryRaw;
+    let swapped = false;
+    tx.$queryRaw = async (...args: any[]) => {
+      if (!swapped) {
+        swapped = true;
+        holder = { ...first, driverId: 'drv-2' };
+      }
+      return realLock(...args);
+    };
+    await expect(svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home' })).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(tx.trackingEvent.create).not.toHaveBeenCalled();
+    expect(db.waybill.attemptCount).toBe(0);
+  });
+
+  it('a failure naming the current holder driver is recorded', async () => {
+    const { svc, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+    const holder = { id: 'shp-1', waybillId: 'wb-1', companyId: 'co-1', driverId: 'drv-1', status: 'IN_TRANSIT', createdAt: new Date(1000) };
+    tx.shipment.findFirst.mockImplementation(async ({ where }: any) => (where?.id?.not !== undefined ? null : holder));
+    tx.shipment.updateMany = jest.fn(async () => ({ count: 1 }));
+    const result = await svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', expectedDriverId: 'drv-1' });
+    expect(result).toMatchObject({ attemptCount: 1 });
+  });
+
   it('a report that names the current attempt count is recorded', async () => {
     const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 1 });
     const result = await svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', expectedAttemptCount: 1 });
