@@ -606,6 +606,15 @@ export function parseFunctionStatement(text) {
  * `ctx.guarded` is set while a statement runs inside a guard that makes it apply
  * only when the database lacks the object (`IF NOT EXISTS ... THEN`).
  */
+/**
+ * Records that existing rows of `table.column` may hold a value. The record is keyed by name,
+ * not by column object: a later CREATE TABLE IF NOT EXISTS on an external table replaces the
+ * column objects, and an object-keyed record would be lost. Sticky by name is conservative.
+ */
+function markMayHoldValues(state, table, column) {
+  state.mayHoldValues.add(JSON.stringify([pgIdentifier(table), pgIdentifier(column)]));
+}
+
 function applyStatement(state, ctx, rawText) {
   const text = rawText.trim();
   const unsupported = (message) => state.unsupported.push(message);
@@ -774,10 +783,10 @@ function applyStatement(state, ctx, rawText) {
     if (column.default !== null && !isSupportedDefault(column.default)) {
       unsupported(`Unsupported default for "${match[1]}"."${column.name}": ${column.default}`);
     }
-    if (column.default !== null) columnsMayHoldValues.add(column);
+    if (column.default !== null) markMayHoldValues(state, match[1], column.name);
     // A generated column is computed for every existing row (GENERATED ALWAYS AS (...) STORED),
     // so it holds a value even though its default is null. Its NULLs cannot be assumed.
-    if (/\bGENERATED\b/i.test(match[3])) columnsMayHoldValues.add(column);
+    if (/\bGENERATED\b/i.test(match[3])) markMayHoldValues(state, match[1], column.name);
     const table = ensureTable(match[1]);
     const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
     if (existing !== -1) {
@@ -814,7 +823,7 @@ function applyStatement(state, ctx, rawText) {
     } else if ((match = /^TYPE ([\s\S]+?)(?: USING ([\s\S]*))?$/i.exec(clause))) {
       column.type = normalizeType(match[1]);
       // A USING expression is evaluated on every existing row, so it can turn a NULL into a value.
-      if (match[2] !== undefined) columnsMayHoldValues.add(column);
+      if (match[2] !== undefined) markMayHoldValues(state, table.name, column.name);
     } else {
       unsupported(`Unsupported ALTER COLUMN clause on "${table.name}"."${column.name}": ${clause.slice(0, 80)}`);
     }
@@ -1048,6 +1057,8 @@ export function parseHistory(entries, options = {}) {
     unsupported: [],
     // `table.constraint` for each foreign key added NOT VALID and not yet validated.
     notValid: new Map(),
+    // Keys of columns whose existing rows may hold a value (see markMayHoldValues).
+    mayHoldValues: new Set(),
   };
   for (const entry of entries) {
     // Only a released, pinned migration may have its data statements recorded. The
@@ -1075,6 +1086,7 @@ export function parseHistory(entries, options = {}) {
         (key) => `Foreign key ${key} is added NOT VALID and the history never validates it`,
       ),
     ],
+    mayHoldValues: [...state.mayHoldValues],
   });
 }
 
@@ -1996,7 +2008,6 @@ function failureDetail(error) {
  *    every existing row, so a NULL can become a value (`USING 'missing'`).
  * Keyed on the column object, which truncateIdentifiers keeps (it renames in place).
  */
-const columnsMayHoldValues = new WeakSet();
 
 /**
  * True when the foreign key cannot be violated by existing rows because they hold NULL in
@@ -2015,7 +2026,10 @@ function newColumnHoldsOnlyNulls(table, column, migration, comparison) {
   const declared = migration.tables
     .find((candidate) => candidate.name === table)
     ?.columns.find((candidate) => candidate.name === column);
-  return declared !== undefined && !columnsMayHoldValues.has(declared);
+  // A history without the record cannot prove the column is NULL-only, so the query runs.
+  if (!Array.isArray(migration.mayHoldValues)) return false;
+  const key = JSON.stringify([pgIdentifier(table), pgIdentifier(column)]);
+  return declared !== undefined && !migration.mayHoldValues.includes(key);
 }
 
 function newColumnLeavesKeyNull(fk, migration, comparison) {

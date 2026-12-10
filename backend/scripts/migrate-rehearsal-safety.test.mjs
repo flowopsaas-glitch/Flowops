@@ -1294,3 +1294,26 @@ test("a key the clone already validates is not re-queried for orphans", async ()
   assert.equal(client.calls.filter((sql) => sql.includes("NOT EXISTS")).length, 0);
 });
 
+// REGRESSION (review of 94e4652f): a column first added WITH a DEFAULT, then redeclared by
+// CREATE TABLE IF NOT EXISTS on the external table, must still count as possibly holding values.
+// The record used to be keyed by column object, and the redeclaration replaces those objects,
+// so the NULL-only shortcut wrongly skipped the query.
+test("a column that once had a DEFAULT stays 'may hold values' after its table is redeclared", async () => {
+  const history = parseHistory([
+    {
+      name: "20261209000000_earlier",
+      sql: `ALTER TABLE "Widget" ADD COLUMN "ref" TEXT DEFAULT 'x';\nCREATE TABLE IF NOT EXISTS "Widget" ("id" TEXT NOT NULL, "ref" TEXT);`,
+    },
+  ]);
+  assert.ok(history.mayHoldValues.includes(JSON.stringify(["Widget", "ref"])), "the record must survive the redeclaration");
+});
+
+test("a history without the may-hold record never proves a new column NULL-only", async () => {
+  const m = newUniqueMigration('"ref" TEXT', "");
+  delete m.mayHoldValues;
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = notFoundForRef();
+  await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "an unknown history must query, not skip");
+});
