@@ -19,20 +19,20 @@ Status: research and design only. Nothing in this file is deployed. Items marked
    - Check the effective production settings first: `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml config | grep -E 'CORS_ORIGINS|APP_URL|API_PUBLIC_URL|OTEL_EXPORTER_OTLP_ENDPOINT'`. None of them may show `localhost`, and the OTel endpoint must not be empty.
    - Recreate: `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml up -d --force-recreate api`.
 8. **Verify that the running API has the new key, without typing a key into a command.** Typed keys are saved in shell history. Use a hidden prompt on your own machine:
-   - Fingerprint the new key: `read -rs -p 'New Paystack key: ' NEW; printf '%s' "$NEW" | sha256sum; unset NEW` (on macOS, use `shasum -a 256`).
+   - Fingerprint the new key: `printf 'New Paystack key: '; stty -echo; read -r NEW; stty echo; echo; printf '%s' "$NEW" | sha256sum; unset NEW` (on macOS, use `shasum -a 256`). This works in bash and zsh; `read -p` does not prompt in zsh.
    - Fingerprint the key inside the container, on the host, with the same three files: `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml exec -T api sh -c 'printf %s "$PAYSTACK_SECRET_KEY" | sha256sum'`.
-   - The two hashes must match. Then check the old key is refused: `read -rs -p 'Old Paystack key: ' OLD; curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $OLD" https://api.paystack.co/balance; unset OLD`. Paystack should answer 401.
+   - The two hashes must match. Then check the old key is refused: `printf 'Old Paystack key: '; stty -echo; read -r OLD; stty echo; echo; curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $OLD" https://api.paystack.co/balance; unset OLD`. Paystack should answer 401.
 9. Tell me when done. I will then remove the file from the working tree if it is still there, and record the rotation in the evidence matrix.
 
 **Open question:** you wrote "use the same key". I do not know which key that means (the SSH key, the Paystack key, or a deploy key). Please say which, so I do not guess.
 
 ## 2. P0-07: Paystack webhook (built)
 
-Done in `f16de33e` (CI green). Source-IP allowlist defaults to Paystack's three published webhook addresses and fails closed. A charge whose amount or currency differs from the payment is never marked paid, on either path (`434306fa`). The webhook logs the mismatch and answers 200. The verify route answers 409. In both cases the payment keeps its current status (SUCCESS, FAILED or PENDING). Remaining items:
+Done in `f16de33e` (CI green). Source-IP allowlist defaults to Paystack's three published webhook addresses and fails closed. A charge whose amount or currency differs from the payment is never marked paid, on either path (`434306fa`). The webhook logs the mismatch and answers 200. The verify route answers 409. In both cases the payment keeps its current status (SUCCESS, FAILED or PENDING). One exception: a charge whose payment is already SUCCESS is skipped as a duplicate before the amount check, so a mismatched duplicate logs no mismatch error. Remaining items:
 
 - **you:** confirm the live IP list in the Paystack dashboard. Confirm the webhook URL points at the production host.
 - **build (later):** the newer `Paystack-Signature` scheme (`t=`, `v1=`, 300-second window). It needs a webhook signing secret, which is a key step. Until you create one, the legacy HMAC still verifies.
-- **build (later):** a review queue for amount mismatches. Today the error is logged and the payment keeps its status. A FAILED or SUCCESS payment with a mismatch is not in the PENDING list, so the queue must cover every status.
+- **build (later):** a review queue for amount mismatches. Today the error is logged and the payment keeps its status. A FAILED payment with a mismatch is not in the PENDING list, so the queue must cover every status. A mismatched duplicate on a SUCCESS payment logs nothing today, so the queue must read the charge log directly for that case.
 
 ## 3. Staging deploy and production check (you)
 
