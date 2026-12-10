@@ -168,7 +168,8 @@ export class EpodService {
     const liveHolderId = liveHolder?.id ?? null;
     const liveHolderDriverId = liveHolder?.driverId ?? null;
     // Attribution only, for an ops capture with no driver named: the newest trip, even if it is history.
-    const assignedDriverId = liveHolderDriverId ?? pickCurrentShipment(shipmentRows as any)?.driverId ?? null;
+    const attributionSnapshot = pickCurrentShipment(shipmentRows as any);
+    const assignedDriverId = liveHolderDriverId ?? attributionSnapshot?.driverId ?? null;
     const isOps = actor.role ? OPS_CAPTURE_ROLES.has(String(actor.role).toUpperCase()) : false;
 
     let callerDriverId: string | null = null;
@@ -282,8 +283,21 @@ export class EpodService {
       // holder read earlier, outside this transaction, may be stale: a
       // reassignment in between would record this POD against a driver who
       // no longer holds the parcel. assignDriver takes the same lock first.
-      const holderNowRow = pickLiveShipment(await findShipmentRows(tx, dto.waybillId, companyId));
+      const rowsNow = await findShipmentRows(tx, dto.waybillId, companyId);
+      const holderNowRow = pickLiveShipment(rowsNow);
       if ((holderNowRow?.id ?? null) !== liveHolderId || (holderNowRow?.driverId ?? null) !== liveHolderDriverId) {
+        throw new ConflictException(
+          'The delivery was reassigned while this proof of delivery was being captured. Reload and capture again.',
+        );
+      }
+      // With no LIVE holder, the proof is attributed to the newest trip (attributedDriverId). That
+      // trip is re-read under the lock too. A reattempt that starts and fails in between, by another
+      // driver, changes the attribution without changing the holder. Refuse rather than name the old driver.
+      const attributionNow = pickCurrentShipment(rowsNow);
+      if (
+        (attributionNow?.id ?? null) !== (attributionSnapshot?.id ?? null) ||
+        (attributionNow?.driverId ?? null) !== (attributionSnapshot?.driverId ?? null)
+      ) {
         throw new ConflictException(
           'The delivery was reassigned while this proof of delivery was being captured. Reload and capture again.',
         );

@@ -277,6 +277,22 @@ describe('EpodService.capture — custody and state', () => {
     expect(pod.status).toBe('CAPTURED');
   });
 
+  it('REGRESSION: an ops capture with no holder is refused if a reattempt by another driver starts and fails before the claim', async () => {
+    // Attribution at read: the newest trip, S1 (drv-1, FAILED). No LIVE holder.
+    // Before the claim, a reattempt by drv-2 starts and fails: S2 is newest, still no LIVE holder.
+    // The holder check passes, so only the attribution re-read can refuse the stale driver.
+    const { svc, tx, db } = makeHarness({
+      shipments: [{ id: 'shp-1', driverId: 'drv-1', status: 'FAILED', createdAt: new Date('2026-11-08T08:00:00Z') }],
+    });
+    (tx.shipment.findMany as jest.Mock).mockResolvedValueOnce([
+      { id: 'shp-2', driverId: 'drv-2', status: 'FAILED', createdAt: new Date('2026-11-08T09:00:00Z') },
+      { id: 'shp-1', driverId: 'drv-1', status: 'FAILED', createdAt: new Date('2026-11-08T08:00:00Z') },
+    ]);
+    await expect(svc.capture('co-1', DTO, { userId: 'u-dispatch', role: 'DISPATCH' })).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.electronicPod.create).not.toHaveBeenCalled();
+    expect(db.pods).toHaveLength(0);
+  });
+
   it('refuses an ops capture naming a driver from another company', async () => {
     const { svc, prisma } = makeHarness();
     (prisma.driver.findFirst as jest.Mock).mockResolvedValue(null);
