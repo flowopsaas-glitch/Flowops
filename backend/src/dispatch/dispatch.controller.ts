@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, NotFoundException, Param, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AutoDispatchService, DispatchMode } from './auto-dispatch.service';
 import { LiveTrackingLinkService } from './live-tracking-link.service';
@@ -89,6 +89,23 @@ export class DispatchController {
   @ApiOperation({ summary: 'Customer live tracking page data — driver position, ETA, stops remaining (public, no auth)' })
   liveTrack(@Param('token') token: string) {
     return this.liveTracking.getTrackingData(token);
+  }
+
+  /**
+   * Staff-issued RETURN link (and the QR on a return label). Authenticated, tenant from
+   * the caller's session. Idempotent: a reprint returns the same link, so nothing already
+   * with a customer is rotated. Separate from the tracking link on purpose.
+   */
+  @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH)
+  @Post('return-link/:waybillId')
+  @ApiOperation({ summary: 'Issue the return link for a parcel (staff; idempotent; used for the return label QR)' })
+  async generateReturnLink(
+    @CurrentUser() u: AuthenticatedUser,
+    @Param('waybillId') waybillId: string,
+  ) {
+    const link = await this.liveTracking.returnLinkFor(u.companyId, waybillId);
+    if (!link) throw new NotFoundException('Waybill not found');
+    return link;
   }
 
   @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH)

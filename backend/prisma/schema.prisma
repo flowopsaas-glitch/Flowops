@@ -1327,6 +1327,11 @@ model Waybill {
   /// (GET /dispatch/live/:token). Unique so a token resolves to exactly one
   /// parcel — a duplicate would show one customer another customer's delivery.
   liveTrackingToken   String?   @unique
+  /// Capability that opens a return on this parcel (GET/POST /returns-portal/...).
+  /// Separate from liveTrackingToken, which is only a tracking notification: a
+  /// tracking SMS must not be able to act on the parcel. Unique for the same
+  /// reason as above.
+  returnToken         String?   @unique
   ratingToken         String?   @unique
   ratingRequestedAt   DateTime?
 

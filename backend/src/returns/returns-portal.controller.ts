@@ -19,7 +19,7 @@ import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service'
  *
  * The QR code and the return link contain
  * `https://app.flowop.work/returns/{returnToken}`, where the token is the
- * waybill's `liveTrackingToken` — random, unguessable, never printed on the
+ * waybill's `returnToken` — random, unguessable, never printed on the
  * parcel, and unique across every tenant.
  *
  * The tracking number cannot do that job. It is `FO<yy><6 digits>` off a
@@ -88,8 +88,9 @@ export class ReturnsPortalController {
    * available without knowing the tenant.
    *
    * The durable fix is a globally unique, unguessable token, and it now
-   * exists: `return/:returnToken` resolves a `liveTrackingToken`, and only
-   * that token can open a return. This lookup remains for the customer who
+   * exists: `return/:returnToken` resolves a `returnToken`, and only
+   * that token can open a return. A tracking SMS carries a different token and
+   * cannot. This lookup remains for the customer who
    * was given a tracking number rather than a link, and it answers with a
    * token — so the enumerable route is a way to obtain the capability, never
    * a way to exercise it.
@@ -148,7 +149,7 @@ export class ReturnsPortalController {
   @Get('return/:returnToken')
   @ApiOperation({ summary: 'Get order info for returns by return token (public — from QR code)' })
   async getOrderForReturnByToken(@Param('returnToken') returnToken: string) {
-    const waybill = await this.trackingLinks.resolveToken(returnToken);
+    const waybill = await this.trackingLinks.resolveReturnToken(returnToken);
     if (!waybill) throw new NotFoundException('Order not found');
 
     return this.buildReturnContext(waybill.id, waybill.companyId, 'token');
@@ -268,7 +269,7 @@ export class ReturnsPortalController {
         // `ensureToken` only fills a missing one. It joins this transaction,
         // because nesting `withTenant` would hold two pooled connections.
         ...(full
-          ? { returnToken: await this.trackingLinks.ensureToken(companyId, waybill.id, tx) }
+          ? { returnToken: await this.trackingLinks.ensureReturnToken(companyId, waybill.id, tx) }
           : { returnTokenRequired: true as const }),
       };
     });
@@ -299,7 +300,7 @@ export class ReturnsPortalController {
       // for a missing field makes a client bug look like a wrong QR code.
       throw new BadRequestException('A return token is required');
     }
-    const waybill = await this.trackingLinks.resolveToken(body.returnToken);
+    const waybill = await this.trackingLinks.resolveReturnToken(body.returnToken);
 
     if (!waybill) throw new NotFoundException('Order not found');
     if (waybill.status !== 'DELIVERED') {
@@ -467,7 +468,7 @@ export class ReturnsPortalController {
     // A tracking number is printed on the parcel, so that handed a return-authorising
     // capability to anyone who could read a label. The QR on a printed label and the link
     // sent to the customer are issued by an authenticated staff route instead
-    // (POST /dispatch/live-link/:waybillId). This endpoint now confirms the parcel and
+    // (POST /dispatch/return-link/:waybillId). This endpoint now confirms the parcel and
     // points the customer to the link they were sent.
     return {
       trackingNumber: waybill.trackingNumber,

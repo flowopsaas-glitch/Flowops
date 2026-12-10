@@ -143,6 +143,52 @@ export class LiveTrackingLinkService {
   }
 
   /**
+   * The waybill's RETURN token, minted once and never rotated. Same contract as
+   * ensureToken: a stable token once issued, a compare-and-swap on `returnToken IS
+   * NULL` so two concurrent issuers converge on one value, and it joins the caller's
+   * transaction when given one. It writes only `returnToken`, never liveTrackingToken.
+   */
+  async ensureReturnToken(
+    companyId: string,
+    waybillId: string,
+    tx?: Prisma.TransactionClient,
+  ): Promise<string | null> {
+    return this.prisma.scoped(companyId, tx, async (db) => {
+      const waybill = await db.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: { id: true, returnToken: true },
+      });
+      if (!waybill) return null;
+      if (waybill.returnToken) return waybill.returnToken;
+
+      const token = this.mintToken();
+      const claimed = await db.waybill.updateMany({
+        where: { id: waybillId, companyId, returnToken: null },
+        data: { returnToken: token },
+      });
+      if (claimed.count > 0) return token;
+
+      const after = await db.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: { returnToken: true },
+      });
+      return after?.returnToken ?? null;
+    });
+  }
+
+  /**
+   * Staff-issued return link for a waybill. Authenticated (see the dispatch
+   * controller). Idempotent: a reprint returns the same link, and nothing that is
+   * already in a customer's hands is rotated.
+   */
+  async returnLinkFor(companyId: string, waybillId: string): Promise<{ url: string } | null> {
+    const token = await this.ensureReturnToken(companyId, waybillId);
+    if (!token) return null;
+    const appUrl = this.config.get('APP_URL', 'https://app.flowop.work');
+    return { url: `${appUrl}/returns/${token}` };
+  }
+
+  /**
    * Generate a live tracking link for a waybill.
    * Creates a unique token and optionally sends it via SMS/WhatsApp.
    */
@@ -162,16 +208,12 @@ export class LiveTrackingLinkService {
 
       // Generate unique tracking token.
       //
-      // NOTE, because the column is shared: this REPLACES any token already
-      // on the waybill. `liveTrackingToken` is single-slot and the returns
-      // portal reads the same column, so regenerating a tracking link for a
-      // delivered parcel invalidates the return QR and the return link that
-      // customer is already holding — silently, and with no error anywhere.
+      // This REPLACES any token already on the waybill. That is correct for an
+      // operator reissuing a tracking link. It no longer touches the return
+      // capability: returns use `returnToken`, so reissuing a tracking link cannot
+      // break a return link the customer already holds.
       //
-      // That is the right behaviour for an operator deliberately reissuing a
-      // link, which is why it is not `ensureToken`. It is the wrong call if
-      // the goal is only to obtain a token, so check before reaching for this
-      // from a new caller.
+      // It is not `ensureToken`, because it deliberately rotates.
       const token = this.mintToken();
 
       // Persist the token. This used to be `data: { liveTrackingToken: token } as
@@ -212,6 +254,31 @@ export class LiveTrackingLinkService {
    * Unscoped by construction: a token is the only way in, and the tenant is
    * the answer rather than a filter.
    */
+  /**
+   * Resolve a RETURN token. Separate column from the tracking token: a tracking SMS
+   * carries liveTrackingToken, and that must never open a return. Same rules as
+   * resolveToken: refuse absent input, and the unique column resolves one parcel.
+   */
+  async resolveReturnToken(token: string): Promise<{
+    id: string;
+    companyId: string;
+    trackingNumber: string;
+    status: string;
+    recipientName: string;
+  } | null> {
+    if (typeof token !== 'string' || token.trim() === '') return null;
+    return this.platform.waybill.findFirst({
+      where: { returnToken: token },
+      select: {
+        id: true,
+        companyId: true,
+        trackingNumber: true,
+        status: true,
+        recipientName: true,
+      },
+    });
+  }
+
   async resolveToken(token: string): Promise<{
     id: string;
     companyId: string;

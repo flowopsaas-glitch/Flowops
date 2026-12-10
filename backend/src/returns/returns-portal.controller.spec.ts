@@ -29,7 +29,7 @@ import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service'
  * 3. WHAT AUTHORISES THE WRITE. A tracking number is a label, not a
  *    permission — it is printed on the parcel and readable by everyone who
  *    handles it. `initiate` therefore takes the waybill's
- *    `liveTrackingToken`: random, never printed, and self-describing as to
+ *    `returnToken`: random, never printed, and self-describing as to
  *    tenant. The tests pin that down from the direction that matters — a
  *    guessed or enumerated number must not be enough to open a return, and a
  *    token must never be re-minted out from under a customer already holding
@@ -52,7 +52,7 @@ const WAYBILL = {
   companyId: COMPANY,
   trackingNumber: 'FO25000001',
   status: 'DELIVERED',
-  liveTrackingToken: TOKEN,
+  returnToken: TOKEN,
   recipientName: 'Thandi Mokoena',
   recipientPhone: '0820000000',
   recipientAddress: '14 Oxford Road, Johannesburg',
@@ -103,19 +103,19 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
         waybills.find((w) =>
           (where?.id === undefined || w.id === where.id) &&
           (where?.companyId === undefined || w.companyId === where.companyId) &&
-          (where?.liveTrackingToken === undefined || w.liveTrackingToken === where.liveTrackingToken),
+          (where?.returnToken === undefined || w.returnToken === where.returnToken),
         ) ?? null,
       updateMany: async ({ where, data }: any = {}) => {
         const hits = waybills.filter((w) =>
           (where?.id === undefined || w.id === where.id) &&
           (where?.companyId === undefined || w.companyId === where.companyId) &&
-          // `liveTrackingToken: null` is a real predicate here — the
+          // `returnToken: null` is a real predicate here — the
           // compare-and-swap that makes concurrent minting safe — not the
           // "no filter" that an undefined field would mean.
-          (!('liveTrackingToken' in (where ?? {})) ||
-            (where.liveTrackingToken === null
-              ? w.liveTrackingToken == null
-              : w.liveTrackingToken === where.liveTrackingToken)),
+          (!('returnToken' in (where ?? {})) ||
+            (where.returnToken === null
+              ? w.returnToken == null
+              : w.returnToken === where.returnToken)),
         );
         for (const w of hits) Object.assign(w, data);
         return { count: hits.length };
@@ -488,15 +488,15 @@ describe('ReturnsPortalController — what authorises the write', () => {
     // token it is, not the first row in the table.
     const prisma = makeTwoView({
       waybills: [
-        { ...WAYBILL, id: 'wb-1', companyId: COMPANY, liveTrackingToken: 'flw-co1token000000a' },
-        { ...WAYBILL, id: 'wb-2', companyId: OTHER, liveTrackingToken: 'flw-co2token000000b' },
+        { ...WAYBILL, id: 'wb-1', companyId: COMPANY, returnToken: 'flw-co1token000000a' },
+        { ...WAYBILL, id: 'wb-2', companyId: OTHER, returnToken: 'flw-co2token000000b' },
       ],
     });
     const result: any = await build(prisma).getOrderForReturnByToken('flw-co2token000000b');
 
     expect(result.trackingNumber).toBe('FO25000001');
     expect(prisma.withTenant).toHaveBeenCalledWith(OTHER, expect.any(Function));
-    expect(prisma.__waybills.find((w: any) => w.id === 'wb-2').liveTrackingToken)
+    expect(prisma.__waybills.find((w: any) => w.id === 'wb-2').returnToken)
       .toBe('flw-co2token000000b');
   });
 
@@ -519,7 +519,7 @@ describe('ReturnsPortalController — what authorises the write', () => {
     // derived, not supplied. If a future change reintroduces a body field
     // that can steer the insert, this assertion is what catches it.
     const prisma = makeTwoView({
-      waybills: [{ ...WAYBILL, companyId: OTHER, liveTrackingToken: 'flw-othercotoken1234' }],
+      waybills: [{ ...WAYBILL, companyId: OTHER, returnToken: 'flw-othercotoken1234' }],
     });
 
     await build(prisma).initiateReturn({
@@ -548,7 +548,7 @@ describe('ReturnsPortalController — what authorises the write', () => {
 });
 
 describe('ReturnsPortalController — the token itself', () => {
-  it('relies on liveTrackingToken being globally unique — and it is', async () => {
+  it('relies on returnToken being globally unique — and it is', async () => {
     // THE ASSUMPTION THE WHOLE DESIGN RESTS ON.
     //
     // `resolveToken` is deliberately unscoped: the token is the only way in,
@@ -566,14 +566,14 @@ describe('ReturnsPortalController — the token itself', () => {
       SCHEMA.search(/^model\s+Waybill\s+\{/m),
       SCHEMA.indexOf('\n}', SCHEMA.search(/^model\s+Waybill\s+\{/m)),
     );
-    expect(body).toMatch(/^\s{2}liveTrackingToken\s+String\?\s+@unique\s*$/m);
+    expect(body).toMatch(/^\s{2}returnToken\s+String\?\s+@unique\s*$/m);
   });
 
   it('a tracking-number lookup mints nothing and returns no token', async () => {
     // A tracking number is a label, printed on the parcel. Minting on that lookup handed the
     // return capability to anyone who could read one. The lookup must write nothing, and the
     // token must not appear in its response.
-    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, returnToken: undefined }] });
     const controller = build(prisma);
 
     const first: any = await controller.getOrderForReturn('FO25000001');
@@ -582,11 +582,11 @@ describe('ReturnsPortalController — the token itself', () => {
     expect(first.returnToken).toBeUndefined();
     expect(second.returnToken).toBeUndefined();
     expect(first.returnTokenRequired).toBe(true);
-    expect(prisma.__waybills.filter((w) => w.liveTrackingToken).length).toBe(0);
+    expect(prisma.__waybills.filter((w) => w.returnToken).length).toBe(0);
   });
 
   it('a burst of tracking-number lookups writes no token at all', async () => {
-    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, returnToken: undefined }] });
     const controller = build(prisma);
 
     const results = await Promise.all([
@@ -596,7 +596,20 @@ describe('ReturnsPortalController — the token itself', () => {
     ]);
 
     for (const r of results) expect((r as any).returnToken).toBeUndefined();
-    expect(prisma.__waybills.filter((w) => w.liveTrackingToken).length).toBe(0);
+    expect(prisma.__waybills.filter((w) => w.returnToken).length).toBe(0);
+  });
+
+  it('a tracking token does not open the return view or a return', async () => {
+    // The tracking SMS carries liveTrackingToken. It is a notification, so it must not
+    // act on the parcel. Only returnToken opens a return.
+    const trackingOnly = { ...WAYBILL, returnToken: undefined, liveTrackingToken: 'flw-trackingonly0001' };
+    const prisma = makeTwoView({ waybills: [trackingOnly] });
+
+    await expect(build(prisma).getOrderForReturnByToken('flw-trackingonly0001')).rejects.toThrow(NotFoundException);
+    await expect(
+      build(prisma).initiateReturn({ returnToken: 'flw-trackingonly0001', reason: 'DAMAGED', customerPhone: '0820000000' } as any),
+    ).rejects.toThrow(NotFoundException);
+    expect(prisma.__returns).toEqual([]);
   });
 
   it('opens the same view from a token as from a tracking number', async () => {
@@ -621,14 +634,14 @@ describe('ReturnsPortalController — the token itself', () => {
     // It used to mint the token and build the return URL from it. Anyone who could read a
     // label could then open a return. The QR on a printed label is issued by an authenticated
     // route instead, so this endpoint returns no capability at all.
-    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, returnToken: undefined }] });
     const result: any = await build(prisma).getQrData('FO25000001');
 
     expect(result.returnUrl).toBeUndefined();
     expect(result.qrContent).toBeUndefined();
     expect(result.returnToken).toBeUndefined();
     expect(JSON.stringify(result)).not.toContain('flw');
-    expect(prisma.__waybills.filter((w) => w.liveTrackingToken).length).toBe(0);
+    expect(prisma.__waybills.filter((w) => w.returnToken).length).toBe(0);
   });
 });
 
