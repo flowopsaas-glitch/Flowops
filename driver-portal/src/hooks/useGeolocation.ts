@@ -4,6 +4,10 @@ export type GeoState = {
   latitude: number | null;
   longitude: number | null;
   speed: number | null;
+  /** When the device recorded this fix (ms since the epoch). The server needs it to order late fixes. */
+  fixedAt: number | null;
+  /** Horizontal accuracy radius in metres. */
+  accuracy: number | null;
   loading: boolean;
   error: string | null;
 };
@@ -14,7 +18,7 @@ export type GeoState = {
  */
 export function useGeolocation(active: boolean, intervalMs = 30000): GeoState {
   const [state, setState] = useState<GeoState>({
-    latitude: null, longitude: null, speed: null, loading: true, error: null,
+    latitude: null, longitude: null, speed: null, fixedAt: null, accuracy: null, loading: true, error: null,
   });
 
   useEffect(() => {
@@ -32,6 +36,8 @@ export function useGeolocation(active: boolean, intervalMs = 30000): GeoState {
           latitude: pos.coords.latitude,
           longitude: pos.coords.longitude,
           speed: pos.coords.speed ?? null,
+          fixedAt: pos.timestamp ?? null,
+          accuracy: pos.coords.accuracy ?? null,
           loading: false,
           error: null,
         });

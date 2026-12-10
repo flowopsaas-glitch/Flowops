@@ -7,6 +7,7 @@ import {
 import api from '../services/api';
 import { clearSession, getStoredDriver } from '../services/auth';
 import { useGeolocation } from '../hooks/useGeolocation';
+import { buildGpsPing } from '../lib/gpsPing';
 import {
   cacheJobs, getCachedJobs, getNeedsTripMutations, getRejectedMutations, onMutationsChange, queueCoalesced, removeMutation,
   type PendingMutation,
@@ -101,8 +102,8 @@ export default function Dashboard() {
   }), [driverId]);
 
   useEffect(() => {
-    if (geo.latitude != null && geo.longitude != null) {
-      const body = { lat: geo.latitude, lng: geo.longitude, speed: geo.speed ?? 0 };
+    const body = buildGpsPing(geo);
+    if (body) {
       // Only the latest fix matters, so an offline ping COALESCES into the one
       // queued row rather than appending. Queuing each fix individually meant an
       // hour in a notspot produced 120 stale rows that all replayed ahead of the
@@ -113,7 +114,7 @@ export default function Dashboard() {
         void queueCoalesced('gps', '/driver-portal/gps', body);
       }
     }
-  }, [geo.latitude, geo.longitude, geo.speed]);
+  }, [geo.latitude, geo.longitude, geo.speed, geo.fixedAt]);
 
   async function load() {
     setLoading(true);
