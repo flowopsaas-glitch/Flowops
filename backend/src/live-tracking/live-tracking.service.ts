@@ -1,6 +1,14 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { StartTrackingDto, UpdateLocationDto, StopCompletedDto } from './dto/live-tracking.dto';
+
+/**
+ * The fastest a vehicle is taken to have covered the ground between two pings. A road or rail
+ * vehicle does not do more, so a jump faster than this is a bad fix, not movement.
+ */
+const MAX_IMPLIED_KPH = 250;
+/** Pings closer than this are timed as this long, so jitter in one second is not read as speed. */
+const MIN_INTERVAL_S = 10;
 
 @Injectable()
 export class LiveTrackingService {
@@ -64,9 +72,21 @@ export class LiveTrackingService {
       });
       if (!session) throw new NotFoundException('Active tracking session not found');
 
+      // `!= null`, not truthiness: a position at latitude 0 or longitude 0 is a real position.
       let distanceIncrement = 0;
-      if (session.currentLat && session.currentLng) {
+      if (session.currentLat != null && session.currentLng != null) {
         distanceIncrement = this.haversine(session.currentLat, session.currentLng, dto.lat, dto.lng);
+        const now = Date.now();
+        if (session.lastPingAt) {
+          const seconds = Math.max((now - new Date(session.lastPingAt).getTime()) / 1000, MIN_INTERVAL_S);
+          const impliedKph = distanceIncrement / (seconds / 3600);
+          // Refused, not stored: storing it would move the live marker, and the next good fix
+          // would then be measured from the bad point. The device gets a 422 and the last good
+          // position stays. A genuine position after a long gap implies a low speed and passes.
+          if (impliedKph > MAX_IMPLIED_KPH) {
+            throw new UnprocessableEntityException('Position implies an impossible speed; it was not recorded');
+          }
+        }
       }
 
       return tx.liveTrackingSession.update({
