@@ -69,4 +69,10 @@ describe("buildWaybillTrackWhere", () => {
   it("requires a company id", () => {
     expect(buildWaybillTrackWhere("", { phone: "0825551234" })).toBeNull();
   });
+
+  it("counts digits only, so a '+' prefix does not make a short number pass the minimum", () => {
+    // "+27825551" is 8 digits. With the "+" counted it is 9, and the search would run.
+    expect(buildWaybillTrackWhere("acme", { phone: "+27825551" })).toBeNull();
+    expect(buildWaybillTrackWhere("acme", { phone: "+2782555123" })).not.toBeNull();
+  });
 });

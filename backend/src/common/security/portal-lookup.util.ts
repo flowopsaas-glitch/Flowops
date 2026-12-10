@@ -40,7 +40,8 @@ export function buildWaybillTrackWhere(
   const phone =
     typeof query.phone === "string" ? query.phone.replace(/\s+/g, "") : "";
   // An empty or punctuation-only phone must never become `contains: ''`.
-  if (phone.replace(/[^0-9+]/g, "").length >= MIN_PHONE_DIGITS) {
+  // Digits only: a leading "+" is not a digit, so "+27825551" (8 digits) must not pass a 9-digit minimum.
+  if (phone.replace(/\D/g, "").length >= MIN_PHONE_DIGITS) {
     OR.push({ senderPhone: { contains: phone } });
     OR.push({ recipientPhone: { contains: phone } });
   }
