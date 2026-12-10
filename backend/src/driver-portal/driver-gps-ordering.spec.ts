@@ -4,6 +4,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { DriverPortalService } from './driver-portal.service';
 import { DriverGpsPingDto } from './dto/driver-gps.dto';
+import { tenantAware } from '../testing/tenant-double';
 
 /**
  * A driver's live position moves only to a newer GNSS fix. A phone out of coverage sends
@@ -36,9 +37,7 @@ const makeStore = (initial: Partial<Row> = {}) => {
       return { count: 1 };
     }),
   };
-  const prisma = {
-    withTenant: jest.fn(async (_c: string, fn: any) => fn({ driver })),
-  } as any;
+  const prisma = tenantAware({} as any, { driver });
   const safety = { checkPosition: jest.fn().mockResolvedValue(undefined) };
   const svc = Object.create(DriverPortalService.prototype) as DriverPortalService;
   Object.assign(svc as any, { prisma, safety, logger: { warn: jest.fn() } });
