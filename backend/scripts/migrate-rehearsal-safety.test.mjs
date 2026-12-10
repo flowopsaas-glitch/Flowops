@@ -1068,6 +1068,53 @@ test("MATCH SIMPLE: a partly NULL key is skipped, as the default requires, and n
   assert.equal(findings.filter((f) => f.kind === "foreign-key" && /some but not all/.test(f.detail)).length, 0);
 });
 
+// A UNIQUE index on a column this migration adds. The clone does not have the column until the
+// migration applies, so a query on it throws 42703. The existing rows hold NULL (no DEFAULT), and
+// a default UNIQUE index admits any number of NULLs, so the check is recorded without querying.
+const newUniqueMigration = (addColumn, index) =>
+  pairMigration(`ALTER TABLE "Widget" ADD COLUMN ${addColumn};\nCREATE UNIQUE INDEX "Widget_ref_key" ON "Widget"("ref")${index};`);
+const notFoundForRef = () =>
+  fakeClient((sql) => {
+    if (sql.includes('"ref"')) throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+
+test("a UNIQUE index on a new column with no DEFAULT is verified without querying the clone", async () => {
+  // REGRESSION: the rehearsal queried the column before it existed, threw 42703, and reported an
+  // unverifiable finding. That blocked the migration (CI run 48486686028).
+  const m = newUniqueMigration('"ref" TEXT', "");
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  assert.equal(c.indexesOnlyInMigration.length, 1);
+  const client = notFoundForRef();
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.equal(client.calls.filter((sql) => sql.includes('"ref"')).length, 0, "no query on the new column");
+  assert.equal(findings.filter((f) => f.kind === "unique-index" || f.kind === "unique-index-unknown").length, 0);
+  assert.equal(findings.filter((f) => f.severity !== "blocking" && f.severity !== "info").length, 0);
+});
+
+test("a UNIQUE index on a new column WITH a DEFAULT still queries, since existing rows hold that value", async () => {
+  const m = newUniqueMigration(`"ref" TEXT DEFAULT 'x'`, "");
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = notFoundForRef();
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "a DEFAULT must run the query");
+  assert.ok(findings.length > 0, "the failed query must surface, not pass silently");
+});
+
+test("a UNIQUE index NULLS NOT DISTINCT on a new column still queries, since NULLs collide", async () => {
+  const m = newUniqueMigration('"ref" TEXT', " NULLS NOT DISTINCT");
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  assert.equal(c.indexesOnlyInMigration[0].nullsNotDistinct, true);
+  const client = notFoundForRef();
+  await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "NULLS NOT DISTINCT must run the query");
+});
+
 test("a column added WITH a DEFAULT that a later DROP DEFAULT clears still runs the query", async () => {
   // The rows written at ADD COLUMN time hold 'missing'. Dropping the default later does not change them.
   const m = newKeyMigration(

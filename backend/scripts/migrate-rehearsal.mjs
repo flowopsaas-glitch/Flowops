@@ -2007,17 +2007,19 @@ const columnsMayHoldValues = new WeakSet();
  * - MATCH FULL: a row with SOME NULL key columns is a violation, so every key column must
  *   be a new column with no DEFAULT. Otherwise the query runs and decides.
  */
+function newColumnHoldsOnlyNulls(table, column, migration, comparison) {
+  const added = comparison.columnsOnlyInMigration.some(
+    (candidate) => candidate.table === table && candidate.column === column,
+  );
+  if (!added) return false;
+  const declared = migration.tables
+    .find((candidate) => candidate.name === table)
+    ?.columns.find((candidate) => candidate.name === column);
+  return declared !== undefined && !columnsMayHoldValues.has(declared);
+}
+
 function newColumnLeavesKeyNull(fk, migration, comparison) {
-  const leavesNull = (column) => {
-    const added = comparison.columnsOnlyInMigration.some(
-      (candidate) => candidate.table === fk.table && candidate.column === column,
-    );
-    if (!added) return false;
-    const declared = migration.tables
-      .find((table) => table.name === fk.table)
-      ?.columns.find((candidate) => candidate.name === column);
-    return declared !== undefined && !columnsMayHoldValues.has(declared);
-  };
+  const leavesNull = (column) => newColumnHoldsOnlyNulls(fk.table, column, migration, comparison);
   const matchFull = /\bMATCH\s+FULL\b/i.test(fk.actions ?? '');
   return matchFull ? fk.columns.every(leavesNull) : fk.columns.some(leavesNull);
 }
@@ -2056,6 +2058,19 @@ export async function safetyChecks(client, migration, rawComparison, inventory, 
   for (const index of comparison.indexesOnlyInMigration) {
     if (!index.unique || !dbTables.has(index.table)) continue;
     const target = `${index.table}(${index.columns.join(', ')})`;
+    // A key with one column this migration adds (no DEFAULT) holds NULL in every existing
+    // row. A UNIQUE index with the default NULLS DISTINCT admits any number of NULLs, so it
+    // cannot fail on existing rows. The query would also throw: the column is not in the
+    // clone until the migration applies. So the check is recorded as performed, as for the
+    // MATCH SIMPLE foreign key above. NULLS NOT DISTINCT is excluded, since NULLs collide
+    // there. A column with a DEFAULT is excluded, because existing rows hold that value.
+    if (
+      !index.nullsNotDistinct &&
+      index.columns.some((column) => newColumnHoldsOnlyNulls(index.table, column, migration, comparison))
+    ) {
+      await run('unique-index', target, async () => {});
+      continue;
+    }
     await run('unique-index', target, async () => {
       // PostgreSQL's UNIQUE allows many NULLs, and a partial unique index only
       // constrains rows matching its predicate. Count exactly the rows it indexes.
