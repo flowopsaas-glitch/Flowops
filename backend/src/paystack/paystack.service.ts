@@ -4,6 +4,7 @@ import {
   BadRequestException,
   NotFoundException,
   Optional,
+  ConflictException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
@@ -166,7 +167,7 @@ export class PaystackService {
       await this.prisma.withTenant(companyId, async (txDb) => {
         const payment = await txDb.payment.findFirst({
           where: { reference, companyId },
-          select: { id: true, status: true, invoiceId: true, companyId: true },
+          select: { id: true, status: true, invoiceId: true, companyId: true, amount: true, currency: true },
         });
         if (!payment) {
           // Fail closed. A reference that does not belong to this company is
@@ -175,6 +176,17 @@ export class PaystackService {
           throw new NotFoundException(
             `No payment with reference ${reference} for this company.`,
           );
+        }
+
+        // The amount and currency Paystack charged must be the ones this payment was created with.
+        // Paystack's status alone says the charge succeeded, not that it was for this invoice.
+        // A mismatch is refused before any write, and the payment stays PENDING for review.
+        if (!this.chargeMatchesPayment(tx, payment)) {
+          this.logger.error(
+            `verify for ${reference} returned ${tx.amount} ${tx.currency ?? '?'} against ` +
+              `${payment.amount} ${payment.currency}. Not marked paid; needs review.`,
+          );
+          throw new ConflictException('The amount paid does not match this payment. It has not been marked paid.');
         }
 
         // Cheap early-out: an already-SUCCESS payment needs no write at all.

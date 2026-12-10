@@ -1,6 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
-import { NotFoundException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
 import axios from 'axios';
 import { PaystackService } from './paystack.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -237,6 +237,8 @@ describe('PaystackService.verifyPayment (HTTP callback path)', () => {
     status?: string;
     invoiceStatus?: string;
     invoiceId?: string | null;
+    paymentAmount?: number;
+    paymentCurrency?: string;
   }) {
     const db = {
       payment: {
@@ -245,6 +247,9 @@ describe('PaystackService.verifyPayment (HTTP callback path)', () => {
         status: opts.status ?? 'PENDING',
         invoiceId: opts.invoiceId === undefined ? 'inv-1' : opts.invoiceId,
         companyId: opts.paymentCompanyId,
+        // ZAR 500.00 is the amount the mocked Paystack transaction (50_000 kobo) settles.
+        amount: opts.paymentAmount ?? 500,
+        currency: opts.paymentCurrency ?? 'ZAR',
         paidAt: null as Date | null,
       },
       invoice: {
@@ -352,6 +357,45 @@ describe('PaystackService.verifyPayment (HTTP callback path)', () => {
     expect(db.payment.status).toBe('SUCCESS');
     expect(db.payment.paidAt).toBeInstanceOf(Date);
     expect(db.invoiceWrites).toHaveLength(1);
+    expect(db.invoice.status).toBe('PAID');
+  });
+
+  it('refuses a verified charge for a different amount: payment stays PENDING, invoice untouched', async () => {
+    // A success status from Paystack proves a charge succeeded, not that it paid this invoice.
+    const { prisma, db } = makeHarness({ paymentCompanyId: CO, paymentAmount: 750 });
+    const svc = await service(prisma);
+
+    await expect(svc.verifyPayment(REF, CO)).rejects.toThrow(ConflictException);
+
+    expect(db.payment.status).toBe('PENDING');
+    expect(db.paymentWrites).toHaveLength(0);
+    expect(db.invoiceWrites).toHaveLength(0);
+    expect(db.invoice.status).toBe('SENT');
+  });
+
+  it('refuses a verified charge in another currency', async () => {
+    mockedAxios.get.mockResolvedValueOnce({
+      data: {
+        status: true,
+        data: { status: 'success', reference: REF, amount: 50_000, currency: 'USD', channel: 'card', customer: {} },
+      },
+    });
+    const { prisma, db } = makeHarness({ paymentCompanyId: CO });
+    const svc = await service(prisma);
+
+    await expect(svc.verifyPayment(REF, CO)).rejects.toThrow(ConflictException);
+
+    expect(db.payment.status).toBe('PENDING');
+    expect(db.invoiceWrites).toHaveLength(0);
+  });
+
+  it('still marks paid when the verified amount and currency match', async () => {
+    const { prisma, db } = makeHarness({ paymentCompanyId: CO, paymentAmount: 500 });
+    const svc = await service(prisma);
+
+    await svc.verifyPayment(REF, CO);
+
+    expect(db.payment.status).toBe('SUCCESS');
     expect(db.invoice.status).toBe('PAID');
   });
 
