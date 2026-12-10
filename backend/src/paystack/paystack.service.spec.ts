@@ -373,6 +373,17 @@ describe('PaystackService.verifyPayment (HTTP callback path)', () => {
     expect(db.invoice.status).toBe('SENT');
   });
 
+  it('refuses a mismatched charge even when the payment is already SUCCESS, and changes nothing', async () => {
+    const { prisma, db } = makeHarness({ paymentCompanyId: CO, status: 'SUCCESS', paymentAmount: 750 });
+    const svc = await service(prisma);
+
+    await expect(svc.verifyPayment(REF, CO)).rejects.toThrow(ConflictException);
+
+    expect(db.payment.status).toBe('SUCCESS');
+    expect(db.paymentWrites).toHaveLength(0);
+    expect(db.invoiceWrites).toHaveLength(0);
+  });
+
   it('refuses a verified charge in another currency', async () => {
     mockedAxios.get.mockResolvedValueOnce({
       data: {

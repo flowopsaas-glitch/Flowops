@@ -15,19 +15,24 @@ Status: research and design only. Nothing in this file is deployed. Items marked
 4. Remove the old public key from `authorized_keys` on every host. Confirm the old key is refused.
 5. Review logs from 2026-08-01 to today for logins using that key. Record the result.
 6. If the key could reach any secret on a host (`.env` files, database passwords, Paystack keys), rotate those too. Paystack: revoke and reissue in the dashboard, then update the host `.env`.
-7. **Recreate the API container so it reads the new Paystack key.** Compose reads `PAYSTACK_SECRET_KEY` from the host `.env` when it creates the `api` container, so editing `.env` alone changes nothing. From the project directory on the host, run `docker compose up -d --force-recreate api`. Do not use `restart`: it keeps the old environment.
-8. **Verify that the running API has the new key.** Do not print either key. Compare fingerprints: `docker compose exec -T api sh -c 'printf %s "$PAYSTACK_SECRET_KEY" | sha256sum'` on the host, and `printf %s '<new key>' | sha256sum` on your own machine. The two hashes must match. Then send a request with the old key to `https://api.paystack.co/balance`; Paystack should refuse it with 401.
+7. **Recreate the API container so it reads the new Paystack key.** Compose reads `PAYSTACK_SECRET_KEY` from the host `.env` when it creates the `api` container, so editing `.env` alone changes nothing, and a restart keeps the old environment. Use the same three files as `deploy/vps-deploy.sh`, from the project directory on the host:
+   - Check the effective production settings first: `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml config | grep -E 'CORS_ORIGINS|APP_URL|API_PUBLIC_URL|OTEL_EXPORTER_OTLP_ENDPOINT'`. None of them may show `localhost`, and the OTel endpoint must not be empty.
+   - Recreate: `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml up -d --force-recreate api`.
+8. **Verify that the running API has the new key, without typing a key into a command.** Typed keys are saved in shell history. Use a hidden prompt on your own machine:
+   - Fingerprint the new key: `read -rs -p 'New Paystack key: ' NEW; printf '%s' "$NEW" | sha256sum; unset NEW` (on macOS, use `shasum -a 256`).
+   - Fingerprint the key inside the container, on the host, with the same three files: `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml exec -T api sh -c 'printf %s "$PAYSTACK_SECRET_KEY" | sha256sum'`.
+   - The two hashes must match. Then check the old key is refused: `read -rs -p 'Old Paystack key: ' OLD; curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $OLD" https://api.paystack.co/balance; unset OLD`. Paystack should answer 401.
 9. Tell me when done. I will then remove the file from the working tree if it is still there, and record the rotation in the evidence matrix.
 
 **Open question:** you wrote "use the same key". I do not know which key that means (the SSH key, the Paystack key, or a deploy key). Please say which, so I do not guess.
 
 ## 2. P0-07: Paystack webhook (built)
 
-Done in `f16de33e` (CI green). Source-IP allowlist defaults to Paystack's three published webhook addresses and fails closed. Charges whose amount or currency differ from the payment are refused on both the webhook and the HTTP verify path (`434306fa`). Remaining items:
+Done in `f16de33e` (CI green). Source-IP allowlist defaults to Paystack's three published webhook addresses and fails closed. A charge whose amount or currency differs from the payment is never marked paid, on either path (`434306fa`). The webhook logs the mismatch and answers 200. The verify route answers 409. In both cases the payment keeps its current status (SUCCESS, FAILED or PENDING). Remaining items:
 
 - **you:** confirm the live IP list in the Paystack dashboard. Confirm the webhook URL points at the production host.
 - **build (later):** the newer `Paystack-Signature` scheme (`t=`, `v1=`, 300-second window). It needs a webhook signing secret, which is a key step. Until you create one, the legacy HMAC still verifies.
-- **build (later):** a review queue for amount mismatches. Today the payment stays PENDING, an error is logged, and the verify route answers 409.
+- **build (later):** a review queue for amount mismatches. Today the error is logged and the payment keeps its status. A FAILED or SUCCESS payment with a mismatch is not in the PENDING list, so the queue must cover every status.
 
 ## 3. Staging deploy and production check (you)
 
