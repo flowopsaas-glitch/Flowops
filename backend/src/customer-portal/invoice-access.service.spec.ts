@@ -16,7 +16,18 @@ const CO_B = 'co-b';
 const SECRET = 'x'.repeat(40);
 const ON_FILE = 'Client.Name@Example.com';
 
-function makeHarness(seed: { invoices?: any[]; email?: { send: jest.Mock } } = {}) {
+/** ILIKE as PostgreSQL runs it: case-insensitive, with _ and % as wildcards. */
+function likeInsensitive(actual: unknown, pattern: string): boolean {
+  let source = '^';
+  for (const c of pattern) {
+    if (c === '_') source += '.';
+    else if (c === '%') source += '.*';
+    else source += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`${source}$`, 'i').test(String(actual ?? ''));
+}
+
+function makeHarness(seed: { invoices?: any[]; email?: { send: jest.Mock; isConfigured?: boolean } } = {}) {
   const invoices = (seed.invoices ?? [{ id: 'i1', companyId: CO_A, clientEmail: ON_FILE, invoiceNumber: 'INV-1' }]).map(
     (inv) => ({ ...inv }),
   );
@@ -24,11 +35,7 @@ function makeHarness(seed: { invoices?: any[]; email?: { send: jest.Mock } } = {
     invoice: {
       findMany: jest.fn(async ({ where, take }: any) =>
         invoices
-          .filter(
-            (inv) =>
-              inv.companyId === where.companyId &&
-              String(inv.clientEmail ?? '').toLowerCase() === String(where.clientEmail.equals).toLowerCase(),
-          )
+          .filter((inv) => inv.companyId === where.companyId && likeInsensitive(inv.clientEmail, where.clientEmail.equals))
           .slice(0, take ?? undefined)
           .map((inv) => ({ ...inv })),
       ),
@@ -38,7 +45,7 @@ function makeHarness(seed: { invoices?: any[]; email?: { send: jest.Mock } } = {
     withTenant: jest.fn(async (_companyId: string, fn: (db: any) => Promise<any>) => fn(tx)),
     scoped: jest.fn(async (_companyId: string, _tx: unknown, fn: (db: any) => Promise<any>) => fn(tx)),
   };
-  const email = seed.email ?? { send: jest.fn(async () => true) };
+  const email = seed.email ?? { send: jest.fn(async () => true), isConfigured: true };
   const config: any = { get: (key: string) => (key === 'OTP_HMAC_SECRET' ? SECRET : undefined) };
   const store = makeInvoiceAccessRedis();
   const service = new InvoiceAccessService(config, email as any, prisma, store.redis);
@@ -87,13 +94,13 @@ describe('InvoiceAccessService — code to the registered contact', () => {
 
   it('does not wait for the mail provider, so a slow send cannot reveal the answer', async () => {
     const hang = new Promise(() => undefined);
-    const h = makeHarness({ email: { send: jest.fn(() => hang) } });
+    const h = makeHarness({ email: { send: jest.fn(() => hang), isConfigured: true } });
 
     await expect(h.service.requestCode(CO_A, ON_FILE)).resolves.toEqual(INVOICE_CODE_REQUEST_RESPONSE);
   });
 
   it('a failed mail send is logged and does not change the response', async () => {
-    const h = makeHarness({ email: { send: jest.fn(async () => { throw new Error('provider down'); }) } });
+    const h = makeHarness({ email: { send: jest.fn(async () => { throw new Error('provider down'); }), isConfigured: true } });
 
     await expect(h.service.requestCode(CO_A, ON_FILE)).resolves.toEqual(INVOICE_CODE_REQUEST_RESPONSE);
     await flush();
@@ -140,6 +147,44 @@ describe('InvoiceAccessService — code to the registered contact', () => {
     h.redis.eval.mockRejectedValueOnce(new Error('ECONNREFUSED'));
     await expect(h.service.requestCode(CO_A, ON_FILE)).rejects.toThrow(ServiceUnavailableException);
     expect(h.email.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('InvoiceAccessService — exact address and provider checks', () => {
+  it('a wildcard-style neighbour is not treated as the address on file', async () => {
+    // ILIKE reads _ as "any character", so a_b@ would match axb@. Only the exact address may receive a code.
+    const h = makeHarness({
+      invoices: [{ id: 'i1', companyId: CO_A, clientEmail: 'axb@example.com' }],
+    });
+
+    await h.service.requestCode(CO_A, 'a_b@example.com');
+    await flush();
+
+    expect(h.email.send).not.toHaveBeenCalled();
+  });
+
+  it('refuses before any lookup when no mail provider is configured', async () => {
+    const h = makeHarness({ email: { send: jest.fn(async () => true), isConfigured: false } });
+
+    await expect(h.service.requestCode(CO_A, ON_FILE)).rejects.toThrow(ServiceUnavailableException);
+    // Nothing is looked up or stored, so the answer cannot depend on the address.
+    expect(h.prisma.withTenant).not.toHaveBeenCalled();
+    expect(h.prisma.scoped).not.toHaveBeenCalled();
+    expect(h.redis.eval).not.toHaveBeenCalled();
+  });
+
+  it('a failed session write leaves the code usable for a retry', async () => {
+    const h = makeHarness();
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    const code = mailedCode(h.email);
+
+    // The script writes the session and deletes the code together. A failure of the whole script
+    // therefore leaves the code in place.
+    h.redis.eval.mockRejectedValueOnce(new Error('ECONNRESET'));
+    await expect(h.service.verifyCode(CO_A, ON_FILE, code)).rejects.toThrow(ServiceUnavailableException);
+
+    await expect(h.service.verifyCode(CO_A, ON_FILE, code)).resolves.toMatchObject({ verified: true });
   });
 });
 
@@ -250,6 +295,9 @@ describe('InvoiceAccessService — verifying the code', () => {
     const h = makeHarness();
     await h.service.requestCode(CO_A, 'nobody@example.com');
     await flush();
+    // The stored code is random, so pin the generator to a known value. The wrong guess is then never the real code.
+    jest.spyOn(h.service as any, 'generateCode').mockReturnValue('654321');
+    await h.service.requestCode(CO_A, 'nobody@example.com');
     await expect(h.service.verifyCode(CO_A, 'nobody@example.com', '000000')).rejects.toThrow('Incorrect code. 4 attempts remaining.');
     expect(h.email.send).not.toHaveBeenCalled();
   });

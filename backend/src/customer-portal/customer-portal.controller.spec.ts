@@ -38,7 +38,14 @@ function makeHarness(seed: {
     if (typeof filter === 'string') return actual === filter;
     if (filter && typeof filter === 'object' && 'equals' in filter) {
       if (filter.mode === 'insensitive') {
-        return String(actual ?? '').toLowerCase() === String(filter.equals).toLowerCase();
+        // ILIKE as PostgreSQL runs it: _ and % are wildcards. The exact check lives in the code under test.
+        let source = '^';
+        for (const c of String(filter.equals)) {
+          if (c === '_') source += '.';
+          else if (c === '%') source += '.*';
+          else source += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        }
+        return new RegExp(`${source}$`, 'i').test(String(actual ?? ''));
       }
       return actual === filter.equals;
     }
@@ -130,7 +137,7 @@ function makeHarness(seed: {
     }),
   };
 
-  const email = { send: jest.fn(async (_params: any) => true) };
+  const email = { send: jest.fn(async (_params: any) => true), isConfigured: true };
   const config: any = { get: (key: string) => (key === 'OTP_HMAC_SECRET' ? 'x'.repeat(40) : undefined) };
   // The invoice-access helper reads through scoped(); give the harness the same tenant read.
   const scopedPrisma = {
@@ -295,6 +302,20 @@ describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
     expect(h.bareOps).toEqual([]);
     // Only the list itself runs for this call. The session setup has its own lookup.
     expect(h.txOps.slice(before)).toEqual(['invoice.findMany']);
+  });
+
+  it('does not list an invoice whose address only matches through an underscore wildcard', async () => {
+    const h = makeHarness({
+      invoices: [
+        { id: 'i1', companyId: CO_A, clientEmail: 'a_b@example.com' },
+        { id: 'i2', companyId: CO_A, clientEmail: 'axb@example.com' },
+      ],
+    });
+    h.enableRlsStrict();
+
+    const token = await verifiedSession(h, CO_A, 'a_b@example.com');
+    const res = await h.controller.getInvoices(CO_A, token);
+    expect(res.invoices.map((inv: any) => inv.id)).toEqual(['i1']);
   });
 
   it('a session issued for one tenant opens nothing at another', async () => {

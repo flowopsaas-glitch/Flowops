@@ -48,14 +48,17 @@ export function makeInvoiceAccessRedis() {
         return n;
       }
       if (script.includes("redis.call('GET', KEYS[2])")) {
-        // Code verification.
-        const [codeKey, failsKey] = args as [string, string];
-        const [codeHash, max, windowMs] = args.slice(2) as [string, number, number];
+        // Code verification. KEYS: code, failures, session. ARGV: hash, max, window, session JSON, session TTL.
+        const [codeKey, failsKey, sessionKey] = args.slice(0, 3) as [string, string, string];
+        const [codeHash, max, windowMs, sessionJson, sessionTtl] = args.slice(3) as [string, number, number, string, number];
         const fails = Number(get(failsKey) ?? 0);
         if (fails >= Number(max)) return [-2, fails];
         const stored = get(codeKey);
         if (stored === undefined) return [-1, fails];
         if (stored === codeHash) {
+          // Session and consume happen together, as in the real script.
+          values.set(sessionKey, sessionJson);
+          expiresAt.set(sessionKey, now + Number(sessionTtl));
           del(codeKey);
           del(failsKey);
           return [1, fails];

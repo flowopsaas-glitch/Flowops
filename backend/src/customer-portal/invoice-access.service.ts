@@ -33,6 +33,8 @@ export const INVOICE_MAX_WRONG_GUESSES = 5;
 export const INVOICE_SESSION_HEADER = 'x-invoice-session';
 
 const CODE_LENGTH = 6;
+/** Candidate rows read before the exact-match check. */
+export const CANDIDATE_LIMIT = 200;
 
 /** Same wording and status whether or not the address is on file. */
 export const INVOICE_CODE_REQUEST_RESPONSE = Object.freeze({
@@ -49,8 +51,10 @@ if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
 return n
 `;
 
-// Atomic check of one code. Returns {outcome, value}:
-//   1  correct (code and failure counter deleted, single use)
+// Atomic check of one code. KEYS: code, failures, session. ARGV: code hash,
+// max wrong guesses, window ms, session JSON, session TTL ms. Returns {outcome, value}:
+//   1  correct: the session is written and the code deleted in one step (single use).
+//      If the session write fails, the script fails as a whole and the code stays usable.
 //   0  wrong (value = failures so far)
 //  -1  no live code
 //  -2  locked by too many wrong guesses in this window
@@ -62,6 +66,7 @@ if fails >= tonumber(ARGV[2]) then return {-2, fails} end
 local stored = redis.call('GET', KEYS[1])
 if not stored then return {-1, fails} end
 if stored == ARGV[1] then
+  redis.call('SET', KEYS[3], ARGV[4], 'PX', ARGV[5])
   redis.call('DEL', KEYS[1])
   redis.call('DEL', KEYS[2])
   return {1, fails}
@@ -73,6 +78,15 @@ return {0, n}
 `;
 
 export type InvoiceAccessSession = { companyId: string; email: string };
+
+/**
+ * Exact address equality, case-insensitive. Prisma's `mode: 'insensitive'` runs as
+ * ILIKE on PostgreSQL, where `_` and `%` are wildcards, so a database match is only a
+ * candidate. Callers confirm it with this check before they release anything.
+ */
+export function sameAddress(stored: unknown, email: string): boolean {
+  return typeof stored === 'string' && stored.trim().toLowerCase() === email.trim().toLowerCase();
+}
 
 @Injectable()
 export class InvoiceAccessService {
@@ -130,7 +144,12 @@ export class InvoiceAccessService {
     return `${local.slice(0, 2)}***@${domain}`;
   }
 
-  /** The address on file for this tenant, or null. Runs in every request path. */
+  /**
+   * The address on file for this tenant, or null. Runs in every request path.
+   * Database rows are candidates only; sameAddress() makes the final decision.
+   * If an address has more than the candidate limit of wildcard matches, its own
+   * invoice can be missed. That fails closed: no code is sent.
+   */
   private async registeredContact(companyId: string, email: string): Promise<string | null> {
     // A helper called from request code uses `scoped`; `withTenant` is for the outermost point.
     const rows = await this.prisma.scoped(companyId, undefined, (db) =>
@@ -138,17 +157,18 @@ export class InvoiceAccessService {
         where: { companyId, clientEmail: { equals: email, mode: 'insensitive' } },
         select: { clientEmail: true },
         orderBy: { createdAt: 'desc' },
-        take: 1,
+        take: CANDIDATE_LIMIT,
       }),
     );
-    const contact = rows[0]?.clientEmail;
-    return typeof contact === 'string' && contact.trim() ? contact.trim() : null;
+    const match = rows.map((r) => r.clientEmail).find((v) => sameAddress(v, email));
+    return typeof match === 'string' ? match.trim() : null;
   }
 
   private async deliver(to: string, code: string): Promise<void> {
     try {
       const sent = await this.email.send({
         to,
+        sensitive: true,
         subject: 'Your FlowOps invoice verification code',
         text: `Your verification code to view your invoices is: ${code}\n\nIt expires in 10 minutes and can be used once. If you did not ask for this, ignore this email.`,
         html: `<p>Your verification code to view your invoices is:</p><p style="font-size:28px;font-weight:700;letter-spacing:6px">${code}</p><p>It expires in 10 minutes and can be used once. If you did not ask for this, ignore this email.</p>`,
@@ -165,6 +185,14 @@ export class InvoiceAccessService {
    */
   async requestCode(companyId: string, rawEmail: unknown): Promise<typeof INVOICE_CODE_REQUEST_RESPONSE> {
     const email = this.normalizeEmail(rawEmail);
+    // Checked before any account lookup, so the answer is the same for every address.
+    // Without a provider nothing can be sent, and a generic success would leave the
+    // customer waiting for a code that never comes.
+    if (!this.email.isConfigured) {
+      throw new ServiceUnavailableException(
+        'Email verification is not available right now. Please contact the company that issued your invoice.',
+      );
+    }
     const { code: codeKey, sends: sendsKey } = this.keys(companyId, email);
 
     let count: number;
@@ -205,16 +233,21 @@ export class InvoiceAccessService {
     }
 
     const { code: codeKey, fails: failsKey } = this.keys(companyId, email);
+    const sessionToken = randomBytes(32).toString('base64url');
+    const session: InvoiceAccessSession = { companyId, email };
     let result: unknown;
     try {
       result = await this.redis.eval(
         VERIFY_CODE_SCRIPT,
-        2,
+        3,
         codeKey,
         failsKey,
+        this.sessionKey(sessionToken),
         this.codeHash(companyId, email, code),
         INVOICE_MAX_WRONG_GUESSES,
         INVOICE_WINDOW_MS,
+        JSON.stringify(session),
+        INVOICE_SESSION_TTL_MS,
       );
     } catch (error: any) {
       this.logger.error(`Invoice access store unavailable: ${error?.message ?? 'unknown error'}`);
@@ -225,14 +258,6 @@ export class InvoiceAccessService {
     const value = Array.isArray(result) ? Number(result[1]) : 0;
 
     if (outcome === 1) {
-      const sessionToken = randomBytes(32).toString('base64url');
-      const session: InvoiceAccessSession = { companyId, email };
-      await this.redis.set(
-        this.sessionKey(sessionToken),
-        JSON.stringify(session),
-        'PX',
-        INVOICE_SESSION_TTL_MS,
-      );
       return { verified: true, sessionToken, expiresInSeconds: INVOICE_SESSION_TTL_MS / 1000 };
     }
     if (outcome === -2) {

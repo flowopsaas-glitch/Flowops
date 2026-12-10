@@ -39,6 +39,8 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
         mailed.push(params);
         return true;
       }),
+
+      isConfigured: true,
     };
     const db: any = {
       invoice: {
