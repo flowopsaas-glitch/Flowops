@@ -24,7 +24,7 @@ import {
  * is caller-controlled at creation time**, including:
  *
  *   `ratingToken`        a bearer capability. It is the token behind the
- *                        customer's public rating link (see withoutRatingToken,
+ *                        customer's public rating link (see withoutCapabilityTokens,
  *                        which strips it from every response precisely because
  *                        it is a secret). Choosing it at create time means
  *                        holding it, which means forging the customer's rating.

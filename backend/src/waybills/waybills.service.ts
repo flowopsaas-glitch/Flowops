@@ -15,7 +15,7 @@ import { assertFleetDispatchAllowed } from '../fleet-maintenance/fleet-complianc
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
 import { AuditService } from '../audit/audit.service';
 import { FileUploadValidator } from '../common/guards/file-upload.guard';
-import { withoutRatingToken } from '../common/security/waybill-redaction.util';
+import { withoutCapabilityTokens } from '../common/security/waybill-redaction.util';
 import { claimTransition } from '../common/state-transition';
 import {
   isLiveShipment,
@@ -132,7 +132,7 @@ export class WaybillsService {
           take: 20,
         });
       });
-      return rows.map(withoutRatingToken);
+      return rows.map(withoutCapabilityTokens);
     }
 
     // Fallback (no driver link yet): return company's active waybills
@@ -142,7 +142,7 @@ export class WaybillsService {
         orderBy: { updatedAt: 'desc' },
         take: 20,
       }));
-    return rows.map(withoutRatingToken);
+    return rows.map(withoutCapabilityTokens);
   }
 
   // ── CRUD ──────────────────────────────────────────────────────────────
@@ -170,7 +170,7 @@ export class WaybillsService {
         })),
       this.prisma.withTenant(companyId, (tx) => tx.waybill.count({ where })),
     ]);
-    return { data: items.map(withoutRatingToken), total, page, limit };
+    return { data: items.map(withoutCapabilityTokens), total, page, limit };
   }
 
   async findRecent(companyId: string) {
@@ -182,7 +182,7 @@ export class WaybillsService {
         }));
     // Served to API-key holders as GET /public/v1/waybills, i.e. to code
     // outside this repository - the last place a rating token should land.
-    return rows.map(withoutRatingToken);
+    return rows.map(withoutCapabilityTokens);
   }
 
   /**
@@ -307,7 +307,7 @@ export class WaybillsService {
       return { ...waybill, currentShipmentId: offered };
     });
     if (!w) throw new NotFoundException('Waybill not found');
-    return withoutRatingToken(w);
+    return withoutCapabilityTokens(w);
   }
 
   async create(companyId: string, dto: any) {
@@ -319,7 +319,7 @@ export class WaybillsService {
     // ── BOOKING CONFIRMATION — notify recipient their parcel is on the way ──
     void this.notifications.notifyWaybillStatus(waybill);
 
-    return withoutRatingToken(waybill);
+    return withoutCapabilityTokens(waybill);
   }
 
   async update(id: string, companyId: string, dto: any) {
@@ -465,7 +465,7 @@ export class WaybillsService {
       );
     }
 
-    return withoutRatingToken(updated);
+    return withoutCapabilityTokens(updated);
   }
 
   /**
@@ -886,7 +886,7 @@ export class WaybillsService {
     const pre = await this.prisma.withTenant(companyId, (tx) =>
       this.decideDeliveryCustody(tx, id, companyId, caller));
     if (pre.kind === 'replay') {
-      return withoutRatingToken(await this.prisma.withTenant(companyId, (tx) =>
+      return withoutCapabilityTokens(await this.prisma.withTenant(companyId, (tx) =>
         tx.waybill.findFirst({ where: { id, companyId } })));
     }
     // A legacy duplicate LIVE trip is refused before any upload, not closed by this write.
@@ -993,7 +993,7 @@ export class WaybillsService {
         // The delivery was already recorded by an earlier request. Nothing is
         // attached, so the objects uploaded for this request are removed below.
         await this.removeUploads(uploaded);
-        return withoutRatingToken(await this.prisma.withTenant(companyId, (tx) =>
+        return withoutCapabilityTokens(await this.prisma.withTenant(companyId, (tx) =>
           tx.waybill.findFirst({ where: { id, companyId } })));
       }
       delivered = outcome.row;
@@ -1017,7 +1017,7 @@ export class WaybillsService {
     );
     // The notification fan-out above gets the raw row (it needs the token to
     // build the rating link); only the response is redacted.
-    return withoutRatingToken(delivered);
+    return withoutCapabilityTokens(delivered);
   }
 
   /**

@@ -1,26 +1,32 @@
 /**
- * A `Waybill` row carries `ratingToken`: the bearer token behind the customer's
- * public rating link (`GET /rate/:token` → `getPublicRating`, `submitRating`).
- * Whoever holds it can submit that delivery's customer rating, and a fabricated
- * five-star rating is indistinguishable from a real one in every scorecard that
- * reads `customerRating`.
+ * A `Waybill` row carries three bearer capabilities, each with one job:
  *
- * The token is meant to reach exactly two places: the customer (through
- * `NotificationsService.sendRatingRequest`, which emails/SMSes the link) and the
- * dispatcher who deliberately asks for it (`requestRating` answers with an
- * explicit `{ success, token }`). It was also riding along on every row-shaped
- * response - the waybill list, the waybill detail, the driver's active-waybill
- * feed and the create / update / delivery / risk / proof-of-collection writes -
- * because Prisma's `include:` narrows relations but still returns every scalar
- * column.
+ *  - `ratingToken`: the public rating link (`GET /rate/:token`). Whoever holds it
+ *    can file that delivery's customer rating, and a fabricated five-star rating
+ *    is indistinguishable from a real one in every scorecard.
+ *  - `liveTrackingToken`: the live tracking page (`GET /dispatch/live/:token`).
+ *    It shows where the parcel is, and it is shared with the customer.
+ *  - `returnToken`: the return view and, for a delivered parcel, a return request
+ *    (`GET /returns-portal/return/:token`). Staff mint it once and send it out.
+ *
+ * Each is meant to reach a named audience through a named route: the customer (by
+ * SMS, email or the link the dispatcher hands over), and the staff member who
+ * deliberately asks for it. Prisma's `include:` narrows relations but still
+ * returns every scalar column, so all three rode along on every row-shaped
+ * response - the waybill list and detail, the driver's active-waybill feed, and
+ * the create / update / delivery / risk / proof-of-collection writes. The detail
+ * route is open to DRIVER, USER, WAREHOUSE and AGENT, so the staff role that mints
+ * a credential is not the only role that could read it afterwards.
  *
  * Strip at the response boundary only. Internal consumers - the notification
- * fan-out, the Shopify push, the websocket emit, `requestRating`'s own write -
- * must keep receiving the row they were handed, or the rating email silently
- * stops going out.
+ * fan-out, the Shopify push, the websocket emit, a route's own write - must keep
+ * receiving the row they were handed, or the outbound link silently stops going out.
  */
-export function withoutRatingToken<T>(row: T): T {
+export const CAPABILITY_TOKEN_FIELDS = ['ratingToken', 'liveTrackingToken', 'returnToken'] as const;
+
+export function withoutCapabilityTokens<T>(row: T): T {
   if (!row || typeof row !== 'object') return row;
-  const { ratingToken, ...safe } = row as Record<string, unknown>;
+  const safe: Record<string, unknown> = { ...(row as Record<string, unknown>) };
+  for (const field of CAPABILITY_TOKEN_FIELDS) delete safe[field];
   return safe as T;
 }

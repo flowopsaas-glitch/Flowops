@@ -17,6 +17,8 @@ import { WaybillsService } from './waybills.service';
  * gone, and the two deliberate paths still work.
  */
 const TOKEN = 'FO26000001-3f1c9a2e-0d3b-4c11-9d0f-8a2b6c4d5e6f';
+const LIVE = 'live-7c1e0b9a-4f2d-4e8b-9a61-2d5f3b7e8c90';
+const RETURN = 'ret-a9d2f4e6-1b3c-4d5e-8f70-6a7b8c9d0e1f';
 
 const waybillRow = (over: Record<string, unknown> = {}) => ({
   id: 'wb-1',
@@ -27,6 +29,8 @@ const waybillRow = (over: Record<string, unknown> = {}) => ({
   recipientName: 'Acme Holdings',
   recipientEmail: 'acme@example.com',
   ratingToken: TOKEN,
+  liveTrackingToken: LIVE,
+  returnToken: RETURN,
   customerRating: null,
   ...over,
 });
@@ -50,7 +54,7 @@ const makePrisma = (waybill: Record<string, jest.Mock>) => {
   return prisma;
 };
 
-describe('Waybill rating token is not served on row-shaped responses', () => {
+describe('Waybill capability tokens (rating, live tracking, return) are not served on row-shaped responses', () => {
   it('GET /waybills: the page of waybills carries no rating token', async () => {
     const prisma = makePrisma({
       findMany: jest.fn().mockResolvedValue([waybillRow(), waybillRow({ id: 'wb-2' })]),
@@ -62,6 +66,8 @@ describe('Waybill rating token is not served on row-shaped responses', () => {
     expect(res.data).toHaveLength(2);
     for (const row of res.data) {
       expect(row).not.toHaveProperty('ratingToken');
+      expect(row).not.toHaveProperty('liveTrackingToken');
+      expect(row).not.toHaveProperty('returnToken');
       expect(row.trackingNumber).toBe('FO26000001');
       expect(row.recipientName).toBe('Acme Holdings');
     }
@@ -73,6 +79,8 @@ describe('Waybill rating token is not served on row-shaped responses', () => {
 
     const one: any = await svc.findOne('wb-1', 'co-1');
     expect(one).not.toHaveProperty('ratingToken');
+    expect(one).not.toHaveProperty('liveTrackingToken');
+    expect(one).not.toHaveProperty('returnToken');
     expect(one.id).toBe('wb-1');
     expect(findFirst).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: 'wb-1', companyId: 'co-1' } }),
@@ -94,6 +102,9 @@ describe('Waybill rating token is not served on row-shaped responses', () => {
     const own: any = await svc.findOne('wb-1', 'co-1', { userId: 'usr-drv-1', role: 'DRIVER' });
     expect(own.id).toBe('wb-1');
     expect(own).not.toHaveProperty('ratingToken');
+    // A driver reads the detail too, and must not be handed a return or live credential.
+    expect(own).not.toHaveProperty('returnToken');
+    expect(own).not.toHaveProperty('liveTrackingToken');
 
     prisma.driver.findFirst.mockResolvedValueOnce({ id: 'drv-other' });
     await expect(
@@ -230,13 +241,13 @@ describe('Waybill rating token is not served on row-shaped responses', () => {
      */
     const source = fs.readFileSync(path.join(__dirname, 'waybills.service.ts'), 'utf8');
     const notifyAt = source.indexOf('void this.notifications.notifyWaybillStatus(delivered);');
-    const returnAt = source.indexOf('return withoutRatingToken(delivered);');
+    const returnAt = source.indexOf('return withoutCapabilityTokens(delivered);');
 
     expect(notifyAt).toBeGreaterThan(-1);
     expect(returnAt).toBeGreaterThan(-1);
     expect(notifyAt).toBeLessThan(returnAt);
-    expect(source).not.toMatch(/notifyWaybillStatus\(withoutRatingToken/);
-    expect(source).not.toMatch(/pushStatusToShopify\(withoutRatingToken/);
+    expect(source).not.toMatch(/notifyWaybillStatus\(withoutCapabilityTokens/);
+    expect(source).not.toMatch(/pushStatusToShopify\(withoutCapabilityTokens/);
   });
 
   it('the public rating lookup never selects the token into its response', () => {

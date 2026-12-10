@@ -7,7 +7,7 @@ import { guardTransition, isLegalTransition } from '../waybills/waybill-status.m
 import { WaybillStatus, FailedDeliveryReason, PrismaClient, Prisma } from '@prisma/client';
 import { assertFleetDispatchAllowed } from '../fleet-maintenance/fleet-compliance';
 import { withCompanyId } from '../common/security/tenant.util';
-import { withoutRatingToken } from '../common/security/waybill-redaction.util';
+import { withoutCapabilityTokens } from '../common/security/waybill-redaction.util';
 import {
   REATTEMPT_REASON_MIN_LENGTH,
   assertWaybillLocked,
@@ -129,7 +129,7 @@ export class LogisticsOpsService {
     });
 
     this.logger.log(`POC captured for ${wb.trackingNumber}: sender=${dto.senderName ?? 'n/a'}`);
-    return withoutRatingToken(updated);
+    return withoutCapabilityTokens(updated);
   }
 
   // ══════════════════════════════════════════════════════════════════════════

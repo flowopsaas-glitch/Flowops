@@ -5,7 +5,7 @@ import { EventsGateway } from '../gateway/events.gateway';
 import { pickAllowed } from '../common/pick-allowed.util';
 import { assertFleetDispatchAllowed } from '../fleet-maintenance/fleet-compliance';
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
-import { withoutRatingToken } from '../common/security/waybill-redaction.util';
+import { withoutCapabilityTokens } from '../common/security/waybill-redaction.util';
 import {
   assertNoOtherLiveShipment,
   assertWaybillLocked,
@@ -204,7 +204,9 @@ export class ShipmentsService {
         include: { waybill: true, driver: true },
       }));
     if (!s) throw new NotFoundException('Shipment not found');
-    return s;
+    // The nested waybill is a full row: it carries the rating, live-tracking and
+    // return capabilities. This route is open to USER, WAREHOUSE and AGENT too.
+    return { ...s, waybill: s.waybill ? withoutCapabilityTokens(s.waybill) : s.waybill };
   }
 
   async create(companyId: string, dto: any) {
@@ -406,6 +408,6 @@ export class ShipmentsService {
       riskLevel: updated.riskLevel,
       riskScore: updated.riskScore,
     }));
-    return withoutRatingToken(updated);
+    return withoutCapabilityTokens(updated);
   }
 }
