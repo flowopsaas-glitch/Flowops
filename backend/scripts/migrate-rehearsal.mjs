@@ -787,6 +787,13 @@ function applyStatement(state, ctx, rawText) {
     // A generated column is computed for every existing row (GENERATED ALWAYS AS (...) STORED),
     // so it holds a value even though its default is null. Its NULLs cannot be assumed.
     if (/\bGENERATED\b/i.test(match[3])) markMayHoldValues(state, match[1], column.name);
+    // SERIAL, BIGSERIAL and SMALLSERIAL carry an implicit nextval() default, so the column has values.
+    if (/^(SMALL|BIG)?SERIAL$/i.test(column.type ?? '')) markMayHoldValues(state, match[1], column.name);
+    // Positive record: the history itself adds this column NULL-only. The check needs this record
+    // as well as the absence of a mark, so a column the history never adds cannot be certified.
+    if (!state.mayHoldValues.has(JSON.stringify([pgIdentifier(match[1]), pgIdentifier(column.name)]))) {
+      state.nullOnlyAdds.add(JSON.stringify([pgIdentifier(match[1]), pgIdentifier(column.name)]));
+    }
     const table = ensureTable(match[1]);
     const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
     if (existing !== -1) {
@@ -1059,6 +1066,8 @@ export function parseHistory(entries, options = {}) {
     notValid: new Map(),
     // Keys of columns whose existing rows may hold a value (see markMayHoldValues).
     mayHoldValues: new Set(),
+    // Keys of columns this history adds with no DEFAULT, no generated expression and no SERIAL.
+    nullOnlyAdds: new Set(),
   };
   for (const entry of entries) {
     // Only a released, pinned migration may have its data statements recorded. The
@@ -1087,6 +1096,7 @@ export function parseHistory(entries, options = {}) {
       ),
     ],
     mayHoldValues: [...state.mayHoldValues],
+    nullOnlyAdds: [...state.nullOnlyAdds],
   });
 }
 
@@ -2026,10 +2036,15 @@ function newColumnHoldsOnlyNulls(table, column, migration, comparison) {
   const declared = migration.tables
     .find((candidate) => candidate.name === table)
     ?.columns.find((candidate) => candidate.name === column);
-  // A history without the record cannot prove the column is NULL-only, so the query runs.
-  if (!Array.isArray(migration.mayHoldValues)) return false;
+  // The history must positively record a NULL-preserving ADD COLUMN, and no later statement may
+  // have given the column values. A history without either record cannot prove it, so the query runs.
+  if (!Array.isArray(migration.nullOnlyAdds) || !Array.isArray(migration.mayHoldValues)) return false;
   const key = JSON.stringify([pgIdentifier(table), pgIdentifier(column)]);
-  return declared !== undefined && !migration.mayHoldValues.includes(key);
+  return (
+    declared !== undefined &&
+    migration.nullOnlyAdds.includes(key) &&
+    !migration.mayHoldValues.includes(key)
+  );
 }
 
 function newColumnLeavesKeyNull(fk, migration, comparison) {

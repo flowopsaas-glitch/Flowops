@@ -1317,3 +1317,27 @@ test("a history without the may-hold record never proves a new column NULL-only"
   await safetyChecks(client, m, c, i, []);
   assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "an unknown history must query, not skip");
 });
+
+// REVIEW (40b8ae05): SERIAL carries an implicit nextval() default, so existing rows hold values.
+test("a UNIQUE index on a new SERIAL column still queries, since its rows hold sequence values", async () => {
+  const m = newUniqueMigration('"ref" SERIAL', "");
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = notFoundForRef();
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "a SERIAL column must run the query");
+  assert.ok(findings.length > 0, "the failed query must surface, not pass silently");
+});
+
+// REVIEW (40b8ae05): the shortcut needs a positive record that the history added the column
+// NULL-only, not merely the absence of a mark.
+test("a UNIQUE index is not certified without the history's record that it adds the column NULL-only", async () => {
+  const m = newUniqueMigration('"ref" TEXT', "");
+  delete m.nullOnlyAdds;
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = notFoundForRef();
+  await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "no positive record means the query runs");
+});
