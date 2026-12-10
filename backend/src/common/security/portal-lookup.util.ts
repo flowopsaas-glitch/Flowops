@@ -40,7 +40,7 @@ export function buildWaybillTrackWhere(
   const phone =
     typeof query.phone === "string" ? query.phone.replace(/\s+/g, "") : "";
   // An empty or punctuation-only phone must never become `contains: ''`.
-  if (phone.replace(/[^0-9+]/g, "").length >= 4) {
+  if (phone.replace(/[^0-9+]/g, "").length >= MIN_PHONE_DIGITS) {
     OR.push({ senderPhone: { contains: phone } });
     OR.push({ recipientPhone: { contains: phone } });
   }
@@ -57,5 +57,10 @@ export function buildWaybillTrackWhere(
   return where;
 }
 
-/** Minimum digits required before a phone search is considered specific. */
-export const MIN_PHONE_DIGITS = 4;
+/**
+ * Minimum digits before a phone search runs. A full South African mobile number is 10
+ * digits, or 11 with the country code. A 4-digit fragment matched a substring of many
+ * customers' numbers, so an attacker could enumerate a tenant. 9 is the shortest that
+ * still means one person, and the lookup returns progress only (see the controller).
+ */
+export const MIN_PHONE_DIGITS = 9;

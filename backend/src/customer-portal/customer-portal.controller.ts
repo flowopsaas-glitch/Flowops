@@ -88,11 +88,14 @@ export class CustomerPortalController {
     const waybills = await this.prisma.withTenant(id, (tx) =>
       tx.waybill.findMany({
         where,
+        // Public response: progress, and the names a sender or recipient already knows.
+        // Addresses, weight, contents and COD are NOT returned on a phone or email lookup.
+        // DHL's public tier works the same way: sender and recipient names and shipment
+        // progress are public; addresses need a second factor (postcode) or a logged-in
+        // recipient. Here the second factor is the tokenised link, not this endpoint.
         select: {
           id: true, trackingNumber: true, status: true,
-          senderName: true, senderAddress: true,
-          recipientName: true, recipientAddress: true,
-          weight: true, description: true, codAmount: true,
+          senderName: true, recipientName: true,
           podDeliveredAt: true, createdAt: true, updatedAt: true,
         },
         orderBy: { createdAt: 'desc' },
@@ -128,9 +131,10 @@ export class CustomerPortalController {
     const invoices = await this.prisma.withTenant(id, (tx) =>
       tx.invoice.findMany({
         where: { companyId: id, clientEmail: { equals: trimmed, mode: 'insensitive' } },
+        // The caller already supplied the email, so it is not echoed back. Client name
+        // is not released by an email lookup either.
         select: {
           id: true, invoiceNumber: true, status: true,
-          clientName: true, clientEmail: true,
           subtotal: true, tax: true, total: true,
           dueDate: true, paidAt: true, sentAt: true, createdAt: true,
         },

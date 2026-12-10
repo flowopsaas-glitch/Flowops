@@ -21,6 +21,15 @@ describe("buildWaybillTrackWhere", () => {
     expect(buildWaybillTrackWhere("acme", { phone: "12" })).toBeNull();
   });
 
+  it("refuses a 4-to-8 digit fragment: a substring that matches many customers", () => {
+    // Before this, four digits ran a search. An attacker could enumerate a tenant
+    // one fragment at a time. Nine is the floor.
+    expect(buildWaybillTrackWhere("acme", { phone: "0825" })).toBeNull();
+    expect(buildWaybillTrackWhere("acme", { phone: "082555" })).toBeNull();
+    expect(buildWaybillTrackWhere("acme", { phone: "08255512" })).toBeNull();
+    expect(buildWaybillTrackWhere("acme", { phone: "082555123" })).not.toBeNull();
+  });
+
   it("always scopes to the company", () => {
     const where = buildWaybillTrackWhere("acme", {
       phone: "0825551234",

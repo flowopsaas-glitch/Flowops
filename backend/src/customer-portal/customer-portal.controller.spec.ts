@@ -56,7 +56,7 @@ function makeHarness(seed: {
         }),
       },
       waybill: {
-        findMany: jest.fn(async ({ where }: any = {}) => {
+        findMany: jest.fn(async ({ where, select }: any = {}) => {
           sink.push('waybill.findMany');
           return waybills.filter((w) => {
             if (!canSee(w.companyId, bare)) return false;
@@ -68,17 +68,17 @@ function makeHarness(seed: {
               );
             }
             return true;
-          });
+          }).map((w) => project(w, select));
         }),
       },
       invoice: {
-        findMany: jest.fn(async ({ where }: any = {}) => {
+        findMany: jest.fn(async ({ where, select }: any = {}) => {
           sink.push('invoice.findMany');
           return invoices.filter((inv) => {
             if (!canSee(inv.companyId, bare)) return false;
             if (where?.companyId && inv.companyId !== where.companyId) return false;
             return matchStr(inv.clientEmail, where?.clientEmail);
-          });
+          }).map((inv) => project(inv, select));
         }),
       },
       collection: {
@@ -144,6 +144,19 @@ function makeHarness(seed: {
   };
 }
 
+/**
+ * Honour `select` the way Prisma does. A fake that returns the whole row lets a
+ * response leak a column the real query would never return, and the test passes.
+ */
+function project(row: any, select?: Record<string, unknown>) {
+  if (!select) return row;
+  const out: any = {};
+  for (const key of Object.keys(select)) {
+    if (select[key]) out[key] = row[key];
+  }
+  return out;
+}
+
 describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
   it('reads waybills inside withTenant under Phase 2 strict RLS and isolates tenants', async () => {
     const h = makeHarness({
@@ -177,6 +190,55 @@ describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
       NotFoundException,
     );
     expect(h.tenantsOpened).toEqual([]);
+  });
+
+  it('a public track response carries progress and names only, never addresses, weight or COD', async () => {
+    const h = makeHarness({
+      waybills: [
+        {
+          id: 'w1', companyId: CO_A, trackingNumber: 'FO-100', recipientEmail: 'a@x.com',
+          senderName: 'Acme', recipientName: 'Thandi', senderAddress: '1 Warehouse Way',
+          recipientAddress: '14 Oxford Road', weight: 2.5, description: 'Ceramic lamp', codAmount: 900,
+          status: 'IN_TRANSIT',
+        },
+      ],
+    });
+    h.enableRlsStrict();
+
+    const res: any = await h.controller.trackShipments(CO_A, undefined, 'a@x.com');
+    const wb = res.waybills[0];
+
+    expect(wb.trackingNumber).toBe('FO-100');
+    expect(wb.status).toBe('IN_TRANSIT');
+    expect(wb.recipientName).toBe('Thandi');
+    expect(JSON.stringify(res)).not.toContain('Oxford Road');
+    expect(JSON.stringify(res)).not.toContain('Warehouse Way');
+    expect(wb).not.toHaveProperty('weight');
+    expect(wb).not.toHaveProperty('description');
+    expect(wb).not.toHaveProperty('codAmount');
+  });
+
+  it('a phone lookup under nine digits never reaches the database', async () => {
+    const h = makeHarness({
+      waybills: [{ id: 'w1', companyId: CO_A, senderPhone: '0825551234', recipientPhone: '0825551234' }],
+    });
+    h.enableRlsStrict();
+
+    const partial = await h.controller.trackShipments(CO_A, '0825');
+    expect(partial.waybills).toEqual([]);
+    expect(h.tenantsOpened).toEqual([]);
+  });
+
+  it('an invoice response does not echo the client name or email', async () => {
+    const h = makeHarness({
+      invoices: [{ id: 'i1', companyId: CO_A, clientEmail: 'client@example.com', clientName: 'Thandi M', invoiceNumber: 'INV-1', total: 100 }],
+    });
+    h.enableRlsStrict();
+
+    const res: any = await h.controller.getInvoices(CO_A, 'client@example.com');
+    expect(res.invoices[0].invoiceNumber).toBe('INV-1');
+    expect(res.invoices[0]).not.toHaveProperty('clientEmail');
+    expect(res.invoices[0]).not.toHaveProperty('clientName');
   });
 
   it('reads invoices inside withTenant with exact insensitive email match only', async () => {
