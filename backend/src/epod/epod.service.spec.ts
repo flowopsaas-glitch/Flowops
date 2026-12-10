@@ -241,14 +241,17 @@ describe('EpodService.capture — custody and state', () => {
     expect(tx.shipment.updateMany).not.toHaveBeenCalled();
   });
 
-  it('REGRESSION: an operations capture on a parcel with no live holder does not rewrite the failed trip', async () => {
-    const { svc, tx } = makeHarness({
+  it('REGRESSION: an operations capture on a failed parcel with no live trip is refused (409), and writes nothing', async () => {
+    // A proof names a trip. After a failed attempt there is none, so the capture waits for a reattempt.
+    const { svc, db, tx } = makeHarness({
       status: 'FAILED_DELIVERY',
-      shipments: [{ id: 'shp-1', driverId: 'drv-1', status: 'FAILED' }],
+      shipments: [{ id: 'shp-1', driverId: 'drv-1', status: 'FAILED', createdAt: new Date('2026-11-08T08:00:00Z') }],
     });
-    const pod = await svc.capture('co-1', DTO, { userId: 'u-dispatch', role: 'DISPATCH' });
-    expect(pod.status).toBe('CAPTURED');
+    await expect(svc.capture('co-1', DTO, { userId: 'u-dispatch', role: 'DISPATCH' })).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.electronicPod.create).not.toHaveBeenCalled();
     expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(tx.waybill.updateMany).not.toHaveBeenCalled();
+    expect(db.pods).toHaveLength(0);
   });
 
   it('lets an operations role capture on behalf of the assigned driver', async () => {
@@ -275,22 +278,6 @@ describe('EpodService.capture — custody and state', () => {
     const { svc } = makeHarness();
     const pod = await svc.capture('co-1', { ...DTO, shipmentId: 'shp-1' }, { userId: 'u-dispatch', role: 'DISPATCH' });
     expect(pod.status).toBe('CAPTURED');
-  });
-
-  it('REGRESSION: an ops capture with no holder is refused if a reattempt by another driver starts and fails before the claim', async () => {
-    // Attribution at read: the newest trip, S1 (drv-1, FAILED). No LIVE holder.
-    // Before the claim, a reattempt by drv-2 starts and fails: S2 is newest, still no LIVE holder.
-    // The holder check passes, so only the attribution re-read can refuse the stale driver.
-    const { svc, tx, db } = makeHarness({
-      shipments: [{ id: 'shp-1', driverId: 'drv-1', status: 'FAILED', createdAt: new Date('2026-11-08T08:00:00Z') }],
-    });
-    (tx.shipment.findMany as jest.Mock).mockResolvedValueOnce([
-      { id: 'shp-2', driverId: 'drv-2', status: 'FAILED', createdAt: new Date('2026-11-08T09:00:00Z') },
-      { id: 'shp-1', driverId: 'drv-1', status: 'FAILED', createdAt: new Date('2026-11-08T08:00:00Z') },
-    ]);
-    await expect(svc.capture('co-1', DTO, { userId: 'u-dispatch', role: 'DISPATCH' })).rejects.toBeInstanceOf(ConflictException);
-    expect(tx.electronicPod.create).not.toHaveBeenCalled();
-    expect(db.pods).toHaveLength(0);
   });
 
   it('refuses an ops capture naming a driver from another company', async () => {

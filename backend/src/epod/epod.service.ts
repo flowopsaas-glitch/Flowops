@@ -19,7 +19,6 @@ import {
 import {
   findShipmentRows,
   LIVE_SHIPMENT_STATUSES,
-  pickCurrentShipment,
   assertSingleLiveTrip,
   pickLiveShipment,
 } from '../shipments/shipment-custody';
@@ -167,9 +166,7 @@ export class EpodService {
     const liveHolder = pickLiveShipment(shipmentRows as any);
     const liveHolderId = liveHolder?.id ?? null;
     const liveHolderDriverId = liveHolder?.driverId ?? null;
-    // Attribution only, for an ops capture with no driver named: the newest trip, even if it is history.
-    const attributionSnapshot = pickCurrentShipment(shipmentRows as any);
-    const assignedDriverId = liveHolderDriverId ?? attributionSnapshot?.driverId ?? null;
+    const assignedDriverId = liveHolderDriverId;
     const isOps = actor.role ? OPS_CAPTURE_ROLES.has(String(actor.role).toUpperCase()) : false;
 
     let callerDriverId: string | null = null;
@@ -213,6 +210,14 @@ export class EpodService {
     if (!CAPTURABLE_WAYBILL_STATUSES.includes(waybill.status)) {
       throw new BadRequestException(
         `Waybill ${waybill.trackingNumber} is ${waybill.status}; a POD can only be captured for ${CAPTURABLE_WAYBILL_STATUSES.join('/')}.`,
+      );
+    }
+    // A POD is proof of a trip. A parcel with no LIVE trip (a failed attempt not yet reattempted)
+    // has none to name, so an operations capture would either invent one or rewrite history. The
+    // capture is refused until a reattempt trip exists. Drivers were refused above.
+    if (!liveHolderId) {
+      throw new ConflictException(
+        'This parcel has no live trip. Create a reattempt trip for it, then capture the proof on that trip.',
       );
     }
     const transitionCtx = {
@@ -290,18 +295,7 @@ export class EpodService {
           'The delivery was reassigned while this proof of delivery was being captured. Reload and capture again.',
         );
       }
-      // With no LIVE holder, the proof is attributed to the newest trip (attributedDriverId). That
-      // trip is re-read under the lock too. A reattempt that starts and fails in between, by another
-      // driver, changes the attribution without changing the holder. Refuse rather than name the old driver.
-      const attributionNow = pickCurrentShipment(rowsNow);
-      if (
-        (attributionNow?.id ?? null) !== (attributionSnapshot?.id ?? null) ||
-        (attributionNow?.driverId ?? null) !== (attributionSnapshot?.driverId ?? null)
-      ) {
-        throw new ConflictException(
-          'The delivery was reassigned while this proof of delivery was being captured. Reload and capture again.',
-        );
-      }
+
       // A second LIVE trip would be completed by the status write below, with no proof of its own.
       // Refused, as recordDelivery refuses it. Nothing is closed.
       await assertSingleLiveTrip(tx, dto.waybillId, companyId);
