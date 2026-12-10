@@ -260,6 +260,23 @@ describe('EpodService.capture — custody and state', () => {
     );
   });
 
+  it('REGRESSION: an ops capture naming a trip that is not the LIVE holder is refused (409), and writes nothing', async () => {
+    // Ops may omit the trip, but a named trip that is not the holder must not take the proof.
+    const { svc, db, tx } = makeHarness();
+    await expect(
+      svc.capture('co-1', { ...DTO, shipmentId: 'shp-old' }, { userId: 'u-dispatch', role: 'DISPATCH' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.electronicPod.create).not.toHaveBeenCalled();
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(db.pods).toHaveLength(0);
+  });
+
+  it('an ops capture naming the LIVE holder trip is accepted', async () => {
+    const { svc } = makeHarness();
+    const pod = await svc.capture('co-1', { ...DTO, shipmentId: 'shp-1' }, { userId: 'u-dispatch', role: 'DISPATCH' });
+    expect(pod.status).toBe('CAPTURED');
+  });
+
   it('refuses an ops capture naming a driver from another company', async () => {
     const { svc, prisma } = makeHarness();
     (prisma.driver.findFirst as jest.Mock).mockResolvedValue(null);

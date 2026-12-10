@@ -196,11 +196,16 @@ export class EpodService {
       if (!dto.shipmentId) {
         throw new BadRequestException('shipmentId is required: name the trip the proof was captured on');
       }
-      if (dto.shipmentId !== liveHolderId) {
-        throw new ConflictException(
-          'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
-        );
-      }
+    }
+
+    // A named trip must be the LIVE holder for every caller. The operations role may omit the
+    // trip, but a named trip that is not the holder (a failed trip, or the old trip after a
+    // reattempt) must not take the proof. The locked recheck below cannot catch it: both reads
+    // see the same newer holder, so it would pass.
+    if (dto.shipmentId && dto.shipmentId !== liveHolderId) {
+      throw new ConflictException(
+        'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
+      );
     }
 
     // ── Lifecycle: a parcel can only be delivered from a valid prior state ──
