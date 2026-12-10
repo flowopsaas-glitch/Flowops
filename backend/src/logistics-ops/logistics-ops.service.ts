@@ -139,7 +139,7 @@ export class LogisticsOpsService {
   async recordFailedAttempt(
     waybillId: string,
     companyId: string,
-    dto: { reason: string; reasonCode?: string; rescheduleHours?: number },
+    dto: { reason: string; reasonCode?: string; rescheduleHours?: number; expectedAttemptCount?: number },
   ) {
     const wb = await this.prisma.withTenant(companyId, (tx) =>
       tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
@@ -158,6 +158,20 @@ export class LogisticsOpsService {
     const reasonCode = this.normaliseFailReason(dto.reasonCode);
 
     const attemptCount = wb.attemptCount ?? 0;
+    // The reporter may name the attempt count it saw. A report that names an older count is a retry of
+    // a failure already recorded, or a report about a trip that has since been replaced. Refusing it
+    // stops a lost response from consuming another attempt or closing the successor trip. Callers that
+    // omit the count keep the previous behaviour.
+    if (dto.expectedAttemptCount !== undefined && dto.expectedAttemptCount !== null) {
+      if (!Number.isInteger(dto.expectedAttemptCount) || dto.expectedAttemptCount < 0) {
+        throw new BadRequestException('expectedAttemptCount must be a non-negative whole number');
+      }
+      if (dto.expectedAttemptCount !== attemptCount) {
+        throw new ConflictException(
+          `This parcel already has ${attemptCount} recorded attempt(s). If this failure was already reported, do not report it again. Otherwise refresh and report it on the current trip.`,
+        );
+      }
+    }
     const newAttemptCount = attemptCount + 1;
     const maxAttempts = wb.maxAttempts ?? 3;
     const exhausted = newAttemptCount >= maxAttempts;

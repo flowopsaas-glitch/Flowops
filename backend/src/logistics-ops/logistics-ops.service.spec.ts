@@ -278,6 +278,35 @@ describe('LogisticsOpsService.recordFailedAttempt', () => {
     expect(tx.shipment.updateMany).toHaveBeenCalledWith({ where: { id: 'shp-1', companyId: 'co-1', status: 'IN_TRANSIT' }, data: { status: 'FAILED' } });
   });
 
+  it('REGRESSION: a retry of a failure already recorded is refused (409) and closes nothing', async () => {
+    // The first report recorded attempt 1 and closed its trip. A reattempt is now out (count still 1).
+    // The lost first report is retried naming the count it saw (0). It must not record attempt 2.
+    const { svc, db, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 1 });
+    tx.shipment.updateMany = jest.fn(async () => ({ count: 1 }));
+    await expect(
+      svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', expectedAttemptCount: 0 }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.waybill.updateMany).not.toHaveBeenCalled();
+    expect(tx.shipment.updateMany).not.toHaveBeenCalled();
+    expect(tx.trackingEvent.create).not.toHaveBeenCalled();
+    expect(db.waybill.attemptCount).toBe(1);
+  });
+
+  it('a report that names the current attempt count is recorded', async () => {
+    const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 1 });
+    const result = await svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'Nobody home', expectedAttemptCount: 1 });
+    expect(result).toMatchObject({ attemptCount: 2 });
+    expect(db.waybill.attemptCount).toBe(2);
+  });
+
+  it('refuses a malformed expectedAttemptCount', async () => {
+    const { svc, db } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 0 });
+    await expect(
+      svc.recordFailedAttempt('wb-1', 'co-1', { reason: 'x', expectedAttemptCount: -1 }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(db.waybill.attemptCount).toBe(0);
+  });
+
   it('REGRESSION: two concurrent failed attempts cannot both increment the count', async () => {
     const { svc, tx } = makeHarness({ status: 'OUT_FOR_DELIVERY', attemptCount: 1 });
     tx.waybill.updateMany.mockResolvedValueOnce({ count: 0 }); // the other attempt won
