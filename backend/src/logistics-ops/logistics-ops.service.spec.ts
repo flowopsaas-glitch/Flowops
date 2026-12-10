@@ -68,7 +68,10 @@ function makeHarness(waybillOverrides: Row = {}) {
   };
 
   const base = {
-    waybill: { findFirst: jest.fn(async () => ({ ...db.waybill })) },
+    waybill: {
+      findFirst: jest.fn(async () => ({ ...db.waybill })),
+      findMany: jest.fn(async () => [{ ...db.waybill }]),
+    },
     trackingEvent: {
       findMany: jest.fn(async () => db.events),
       create: jest.fn(async ({ data }: any) => {
@@ -303,6 +306,22 @@ describe('LogisticsOpsService address book', () => {
 });
 
 describe('LogisticsOpsService.getTrackingTimeline (public feed)', () => {
+  it('refuses a tracking number that two companies share, instead of showing one of them', async () => {
+    // Two companies each issued FO-0001. The public feed must not pick one.
+    const { svc, db, prisma } = makeHarness();
+    (prisma as any).waybill.findMany.mockResolvedValueOnce([
+      { ...db.waybill, id: 'wb-a', companyId: 'co-a' },
+      { ...db.waybill, id: 'wb-b', companyId: 'co-b' },
+    ]);
+    await expect(svc.getTrackingTimeline('FO-0001')).rejects.toThrow(/more than one company/);
+  });
+
+  it('404s on an unknown tracking number', async () => {
+    const { svc, prisma } = makeHarness();
+    (prisma as any).waybill.findMany.mockResolvedValueOnce([]);
+    await expect(svc.getTrackingTimeline('FO-NOPE')).rejects.toThrow(/Waybill not found/);
+  });
+
   it('returns the journey without recipient names, addresses or coordinates', async () => {
     const { svc, db } = makeHarness();
     db.events.push({ event: 'COLLECTED', status: 'COLLECTED', createdAt: new Date(), location: '12 Main Rd, Sandton' });

@@ -238,6 +238,20 @@ describe('ReturnsPortalController — resolving a tracking number to a tenant', 
     expect(JSON.stringify(resolved ?? {})).not.toContain('Other Tenant Customer');
   });
 
+  it('a tracking-number view carries no phone, no address and no token; the token view keeps them', async () => {
+    // Contact details are released by the token, the capability, and not by a number anyone can read.
+    const byNumber: any = await build(makeTwoView({ waybills: [{ ...WAYBILL }] })).getOrderForReturn('FO25000001');
+    expect(byNumber.recipient).toEqual({ name: 'Thandi Mokoena' });
+    expect(byNumber.sender).toEqual({ name: 'Acme Retail' });
+    expect(JSON.stringify(byNumber)).not.toContain('0820000000');
+    expect(JSON.stringify(byNumber)).not.toContain('Oxford Road');
+    expect(byNumber.returnToken).toBeUndefined();
+
+    const byToken: any = await build(makeTwoView({ waybills: [{ ...WAYBILL }] })).getOrderForReturnByToken(TOKEN);
+    expect(byToken.recipient).toEqual({ name: 'Thandi Mokoena', phone: '0820000000', address: '14 Oxford Road, Johannesburg' });
+    expect(byToken.returnToken).toBe(TOKEN);
+  });
+
   it('serves the order when the number resolves to exactly one company', async () => {
     const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
     const result: any = await build(prisma).getOrderForReturn('FO25000001');
@@ -276,11 +290,11 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
 
     expect(prisma.__leaked).toEqual([]);
     expect(prisma.__unscoped).toEqual(['waybill.findMany']);
-    // One context, opened once, holding the waybill reload, the duplicate
-    // check and the token read. Not three transactions — see the note on
-    // `ensureToken` about nested `withTenant` exhausting the pool.
+    // One context, opened once, holding the waybill reload and the duplicate
+    // check. The tracking path no longer reads or mints a token (that read was the
+    // capability leak), so no third statement. Not three transactions.
     expect(prisma.__finished).toEqual([
-      ['waybill.findFirst', 'return.findFirst', 'waybill.findFirst'],
+      ['waybill.findFirst', 'return.findFirst'],
     ]);
     expect(prisma.withTenant).toHaveBeenCalledTimes(1);
   });
@@ -555,36 +569,34 @@ describe('ReturnsPortalController — the token itself', () => {
     expect(body).toMatch(/^\s{2}liveTrackingToken\s+String\?\s+@unique\s*$/m);
   });
 
-  it('mints a token for a waybill that has none, and keeps it', async () => {
-    // Rotation is the trap. `liveTrackingToken` is one column shared by the
-    // live-tracking link and the return label, so re-minting on every read
-    // would silently break whichever link the customer is already holding.
+  it('a tracking-number lookup mints nothing and returns no token', async () => {
+    // A tracking number is a label, printed on the parcel. Minting on that lookup handed the
+    // return capability to anyone who could read one. The lookup must write nothing, and the
+    // token must not appear in its response.
     const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
     const controller = build(prisma);
 
     const first: any = await controller.getOrderForReturn('FO25000001');
     const second: any = await controller.getOrderForReturn('FO25000001');
 
-    expect(first.returnToken).toMatch(/^flw_[0-9a-f]{16}$/);
-    expect(second.returnToken).toBe(first.returnToken);
+    expect(first.returnToken).toBeUndefined();
+    expect(second.returnToken).toBeUndefined();
+    expect(first.returnTokenRequired).toBe(true);
+    expect(prisma.__waybills.filter((w) => w.liveTrackingToken).length).toBe(0);
   });
 
-  it('converges on one token when two labels are minted at once', async () => {
-    // Both callers read "no token" and both try to write. The loser's
-    // `updateMany` matches no row — it is a compare-and-swap on
-    // `liveTrackingToken IS NULL` — so it re-reads and returns the winner's
-    // token instead of its own. Without that, the first QR code printed
-    // would resolve to nothing forever.
+  it('a burst of tracking-number lookups writes no token at all', async () => {
     const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
     const controller = build(prisma);
 
-    const [a, b] = await Promise.all([
+    const results = await Promise.all([
+      controller.getOrderForReturn('FO25000001'),
       controller.getOrderForReturn('FO25000001'),
       controller.getOrderForReturn('FO25000001'),
     ]);
 
-    expect((a as any).returnToken).toBe((b as any).returnToken);
-    expect(prisma.__waybills.filter((w) => w.liveTrackingToken).length).toBe(1);
+    for (const r of results) expect((r as any).returnToken).toBeUndefined();
+    expect(prisma.__waybills.filter((w) => w.liveTrackingToken).length).toBe(0);
   });
 
   it('opens the same view from a token as from a tracking number', async () => {
@@ -605,17 +617,18 @@ describe('ReturnsPortalController — the token itself', () => {
     expect(prisma.withTenant).not.toHaveBeenCalled();
   });
 
-  it('puts the token in the QR, not the tracking number', async () => {
-    // Printed on a box the token buys nothing over the number printed beside
-    // it. The reason to key the URL on it is the copy that is not printed —
-    // the same string goes into an SMS and an email, where a guessable
-    // tracking number is the only other thing a customer could be sent.
-    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+  it('the QR endpoint keyed by tracking number carries no token and no return URL', async () => {
+    // It used to mint the token and build the return URL from it. Anyone who could read a
+    // label could then open a return. The QR on a printed label is issued by an authenticated
+    // route instead, so this endpoint returns no capability at all.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
     const result: any = await build(prisma).getQrData('FO25000001');
 
-    expect(result.returnUrl).toBe(`https://app.flowop.work/returns/${TOKEN}`);
-    expect(result.qrContent).toBe(result.returnUrl);
-    expect(result.returnUrl).not.toContain('FO25000001');
+    expect(result.returnUrl).toBeUndefined();
+    expect(result.qrContent).toBeUndefined();
+    expect(result.returnToken).toBeUndefined();
+    expect(JSON.stringify(result)).not.toContain('flw');
+    expect(prisma.__waybills.filter((w) => w.liveTrackingToken).length).toBe(0);
   });
 });
 

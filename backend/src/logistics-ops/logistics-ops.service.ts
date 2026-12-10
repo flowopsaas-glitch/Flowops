@@ -536,7 +536,11 @@ export class LogisticsOpsService {
     // be found by its tracking number first. That makes this lookup the one
     // unavoidable unscoped read, the same shape as a Paystack callback
     // arriving with a reference.
-    const wb = await this.platform.waybill.findFirst({
+    // A tracking number is unique per company, not across them: every company's first
+    // waybill is FO25000001. An unguarded findFirst served whichever tenant's row came first,
+    // so the public timeline could show another company's parcel. Read two rows and refuse
+    // a collision, the same rule as /track and the returns portal.
+    const matches = await this.platform.waybill.findMany({
       where: { trackingNumber },
       select: {
         // Carried through so everything AFTER this lookup can be scoped: the
@@ -546,8 +550,15 @@ export class LogisticsOpsService {
         attemptCount: true, maxAttempts: true, returnToSender: true,
         createdAt: true, updatedAt: true,
       },
+      take: 2,
     });
-    if (!wb) throw new NotFoundException('Waybill not found');
+    if (matches.length === 0) throw new NotFoundException('Waybill not found');
+    if (matches.length > 1) {
+      throw new NotFoundException(
+        'That tracking number is used by more than one company. Please use the direct tracking link sent with your order.',
+      );
+    }
+    const wb = matches[0];
 
     // Everything below runs in the tenant of the waybill just resolved.
     const events = await this.prisma.withTenant(wb.companyId, (tx) =>
