@@ -90,10 +90,9 @@ export class ReturnsPortalController {
    * The durable fix is a globally unique, unguessable token, and it now
    * exists: `return/:returnToken` resolves a `returnToken`, and only
    * that token can open a return. A tracking SMS carries a different token and
-   * cannot. This lookup remains for the customer who
-   * was given a tracking number rather than a link, and it answers with a
-   * token — so the enumerable route is a way to obtain the capability, never
-   * a way to exercise it.
+   * cannot. This lookup remains for the customer who was given a tracking
+   * number rather than a link. It answers without a token (`returnTokenRequired`),
+   * so the enumerable route never hands out the capability.
    *
    * A customer whose number collides across companies still gets a 404 here.
    * That is the only safe answer while the tenant is unknown, and it is not a
