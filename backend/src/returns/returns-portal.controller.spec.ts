@@ -81,6 +81,15 @@ const WAYBILL = {
  * the `unscoped` case would log nothing at all for a service with no scoping
  * whatsoever and the suite would stay green.
  */
+/** Status filter as Prisma reads it: a plain value, or { notIn } / { in }. */
+function statusMatches(status: string, filter: any): boolean {
+  if (filter === undefined) return true;
+  if (typeof filter === 'string') return status === filter;
+  if (Array.isArray(filter?.notIn)) return !filter.notIn.includes(status);
+  if (Array.isArray(filter?.in)) return filter.in.includes(status);
+  throw new Error('statusMatches: unsupported status filter in the fake');
+}
+
 function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[] } = {}) {
   const waybills: any[] = over.waybills ?? [];
   const returns: any[] = over.returns ?? [];
@@ -125,7 +134,8 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
       findFirst: async ({ where }: any = {}) =>
         returns.find((r) =>
           (where?.id === undefined || r.id === where.id) &&
-          (where?.waybillId === undefined || r.waybillId === where.waybillId),
+          (where?.waybillId === undefined || r.waybillId === where.waybillId) &&
+          statusMatches(r.status, where?.status),
         ) ?? null,
       create: async ({ data }: any) => {
         const row = { id: `ret-${returns.length + 1}`, status: 'REQUESTED', ...data };
@@ -733,5 +743,37 @@ describe('ReturnsPortalController — the initiate body is validated before any 
       customerPhone: '0820000000',
       customerEmail: 'buyer@example.com',
     }));
+  });
+});
+
+describe('ReturnsPortalController — the return page agrees with the POST about what is open', () => {
+  it('a COMPLETED return does not block a new request', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [{ id: 'ret-done', waybillId: 'wb-1', status: 'COMPLETED', companyId: COMPANY }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.existingReturn).toBeNull();
+    expect(result.canReturn).toBe(true);
+  });
+
+  it('a CANCELLED return does not block a new request', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [{ id: 'ret-cx', waybillId: 'wb-1', status: 'CANCELLED', companyId: COMPANY }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.existingReturn).toBeNull();
+    expect(result.canReturn).toBe(true);
+  });
+
+  it('an open return is shown and blocks a new request, as the POST refuses it', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [{ id: 'ret-open', waybillId: 'wb-1', status: 'COLLECTION_SCHEDULED', companyId: COMPANY, createdAt: new Date('2026-11-03T08:00:00Z') }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.canReturn).toBe(false);
+    expect(result.existingReturn).toEqual(expect.objectContaining({ status: 'COLLECTION_SCHEDULED' }));
   });
 });

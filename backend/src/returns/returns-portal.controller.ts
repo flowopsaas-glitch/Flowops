@@ -237,8 +237,12 @@ export class ReturnsPortalController {
       // schema's only uniqueness on a return is its own id. Under strict RLS an
       // unscoped read returns NOTHING, so this would have emptied the portal's
       // "already requested" state rather than leaked it.
+      // Only an OPEN return blocks a new request. This is the same rule as the
+      // duplicate check in initiateReturn. Matching it matters: a COMPLETED or
+      // CANCELLED return used to make this page report "already in progress"
+      // while the POST would have accepted a new request.
       const existingReturn = await tx.return.findFirst({
-        where: { waybillId: waybill.id },
+        where: { waybillId: waybill.id, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
         select: { id: true, status: true, createdAt: true },
       });
 
@@ -262,7 +266,7 @@ export class ReturnsPortalController {
             ? { id: existingReturn.id, status: existingReturn.status, createdAt: existingReturn.createdAt }
             : { status: existingReturn.status, createdAt: existingReturn.createdAt })
           : null,
-        canReturn: !existingReturn || existingReturn.status === 'CANCELLED',
+        canReturn: !existingReturn,
         // What the client sends back to act on this parcel. Only the token path
         // gets it. A token is the capability, so the tracking-number path must
         // never receive one. On the token path it already exists, and
