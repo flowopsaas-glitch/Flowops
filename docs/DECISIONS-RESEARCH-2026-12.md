@@ -14,14 +14,16 @@ Status: research and design only. Nothing in this file is deployed. Items marked
 3. Add the new public key to the hosts. Test a login with the new key.
 4. Remove the old public key from `authorized_keys` on every host. Confirm the old key is refused.
 5. Review logs from 2026-08-01 to today for logins using that key. Record the result.
-6. If the key could reach any secret on a host (`.env` files, database passwords, Paystack keys), rotate those too. Paystack: revoke and reissue in the dashboard, then update the host `.env`.
+6. If the key could reach any secret on a host (`.env` files, database passwords, Paystack keys), rotate those too. Paystack: record the old key's fingerprint (step 8), then revoke and reissue in the dashboard, then update the host `.env`.
 7. **Recreate the API container so it reads the new Paystack key.** Compose reads `PAYSTACK_SECRET_KEY` from the host `.env` when it creates the `api` container, so editing `.env` alone changes nothing, and a restart keeps the old environment. Use the same three files as `deploy/vps-deploy.sh`, from the project directory on the host:
    - Check the effective production settings first: `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml config | grep -E 'CORS_ORIGINS|APP_URL|API_PUBLIC_URL|OTEL_EXPORTER_OTLP_ENDPOINT'`. None of them may show `localhost`, and the OTel endpoint must not be empty.
    - Recreate: `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml up -d --force-recreate api`.
 8. **Verify that the running API has the new key, without typing a key into a command.** Typed keys are saved in shell history. Use a hidden prompt on your own machine:
    - Fingerprint the new key: `printf 'New Paystack key: '; stty -echo; read -r NEW; stty echo; echo; printf '%s' "$NEW" | sha256sum; unset NEW` (on macOS, use `shasum -a 256`). This works in bash and zsh; `read -p` does not prompt in zsh.
    - Fingerprint the key inside the container, on the host, with the same three files: `docker compose -f docker-compose.yml -f deploy/docker-compose.vps.yml -f docker-compose.otel.yml exec -T api sh -c 'printf %s "$PAYSTACK_SECRET_KEY" | sha256sum'`.
-   - The two hashes must match. Then check the old key is refused: `printf 'Old Paystack key: '; stty -echo; read -r OLD; stty echo; echo; curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $OLD" https://api.paystack.co/balance; unset OLD`. Paystack should answer 401.
+   - The two hashes must match. Then prove the old key is refused. Before you revoke the old key, record its fingerprint with the same hidden prompt (`printf 'Old Paystack key: '; stty -echo; read -r OLD; stty echo; echo; printf '%s' "$OLD" | sha256sum; unset OLD`) and keep the hash with the rotation notes. After rotating, run this check. Empty input tests nothing, so the script refuses it:
+     `printf 'Old Paystack key: '; stty -echo; read -r OLD; stty echo; echo; if [ -z "$OLD" ]; then echo 'empty input: nothing tested'; else printf '%s' "$OLD" | sha256sum; curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $OLD" https://api.paystack.co/balance; fi; unset OLD`
+     A 401 counts only when the printed hash equals the hash recorded before revocation. Otherwise the test used the wrong key.
 9. Tell me when done. I will then remove the file from the working tree if it is still there, and record the rotation in the evidence matrix.
 
 **Open question:** you wrote "use the same key". I do not know which key that means (the SSH key, the Paystack key, or a deploy key). Please say which, so I do not guess.
