@@ -329,6 +329,11 @@ export class ReturnsPortalController {
     // so under strict RLS the row's WITH CHECK rejects an unscoped write
     // outright. This endpoint would have started throwing on every submit.
     const outcome = await this.prisma.withTenant(waybill.companyId, async (tx) => {
+      // Serialises submissions for one parcel. At the default isolation level, two
+      // requests from two devices could both pass the check below before either
+      // committed, and both would create an open return. The lock is taken first,
+      // so the second request's check runs after the first has committed.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`return-open:${waybill.id}`}))`;
       const existing = await tx.return.findFirst({
         where: { waybillId: waybill.id, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
       });

@@ -817,3 +817,19 @@ describe('ReturnsPortalController — the public insert always carries an RMA nu
     expect(created.rmaNumber.endsWith('-0003')).toBe(true);
   });
 });
+
+describe('ReturnsPortalController — two submissions for one parcel', () => {
+  it('takes the per-parcel lock before it checks for an open return', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    await build(prisma).initiateReturn({ returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any);
+
+    const lock = prisma.__tx.$executeRaw as jest.Mock;
+    expect(lock).toHaveBeenCalled();
+    const lockOrder = lock.mock.invocationCallOrder[0];
+    const checkOrder = prisma.__tx.return.findFirst.mock.invocationCallOrder[0];
+    expect(lockOrder).toBeLessThan(checkOrder);
+    // The key names the parcel, so two different parcels never wait on each other.
+    const keyParts = lock.mock.calls[0].slice(1).join('');
+    expect(keyParts).toContain(`return-open:${WAYBILL.id}`);
+  });
+});
