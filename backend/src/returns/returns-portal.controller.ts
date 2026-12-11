@@ -7,6 +7,7 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { Public } from '../common/decorators/public.decorator';
 import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
 import { validateReturnRequest } from './return-request.validation';
+import { allocateRmaNumber } from './rma-number';
 
 /**
  * Consumer Returns Portal — PUBLIC endpoints (no auth required).
@@ -339,9 +340,15 @@ export class ReturnsPortalController {
         };
       }
 
+      // rmaNumber is required and has no default. It is allocated here, inside the
+      // same transaction as the duplicate check and the insert, so the number is
+      // unique and the row is never written without one.
+      const rmaNumber = await allocateRmaNumber(tx, waybill.companyId, new Date());
       const created = await tx.return.create({
         data: {
+          rmaNumber,
           waybillId: waybill.id,
+          trackingNumber: waybill.trackingNumber,
           companyId: waybill.companyId,
           reason: input.reason,
           reasonNote: input.description ?? null,

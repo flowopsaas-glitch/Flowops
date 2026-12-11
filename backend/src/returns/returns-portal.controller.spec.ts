@@ -137,6 +137,12 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
           (where?.waybillId === undefined || r.waybillId === where.waybillId) &&
           statusMatches(r.status, where?.status),
         ) ?? null,
+      // Same filter the RMA allocator sends: company and createdAt >= month start.
+      count: async ({ where }: any = {}) =>
+        returns.filter((r) =>
+          (where?.companyId === undefined || r.companyId === where.companyId) &&
+          (where?.createdAt?.gte === undefined || !r.createdAt || new Date(r.createdAt) >= where.createdAt.gte),
+        ).length,
       create: async ({ data }: any) => {
         const row = { id: `ret-${returns.length + 1}`, status: 'REQUESTED', ...data };
         returns.push(row);
@@ -166,7 +172,9 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
     return out;
   };
 
-  const tx = view('tx');
+  const tx: any = view('tx');
+  // The RMA allocator takes an advisory lock with a tagged-template raw query.
+  tx.$executeRaw = jest.fn(async () => 0);
   const prisma: any = {
     ...view('client'),
     withTenant: jest.fn(async (companyId: string, fn: any) => {
@@ -358,7 +366,8 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
     expect(result.success).toBe(true);
     expect(prisma.__leaked).toEqual([]);
     expect(prisma.__unscoped).toEqual(['waybill.findFirst']);
-    expect(prisma.__finished).toEqual([['return.findFirst', 'return.create']]);
+    // The RMA number is counted inside the same transaction, between the check and the insert.
+    expect(prisma.__finished).toEqual([['return.findFirst', 'return.count', 'return.create']]);
   });
 
   it('scopes the insert to the waybill’s company, not a caller-supplied one', async () => {
@@ -775,5 +784,36 @@ describe('ReturnsPortalController — the return page agrees with the POST about
     const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
     expect(result.canReturn).toBe(false);
     expect(result.existingReturn).toEqual(expect.objectContaining({ status: 'COLLECTION_SCHEDULED' }));
+  });
+});
+
+describe('ReturnsPortalController — the public insert always carries an RMA number', () => {
+  it('allocates an RMA reference and the tracking number in the same write', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const result: any = await build(prisma).initiateReturn({
+      returnToken: TOKEN,
+      reason: 'DAMAGED',
+      customerPhone: '0820000000',
+    } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created.rmaNumber).toMatch(/^RMA-\d{4}-0001$/);
+    expect(created.trackingNumber).toBe(WAYBILL.trackingNumber);
+    expect(result.success).toBe(true);
+  });
+
+  it('numbers the next return after the existing ones for the same company and month', async () => {
+    const now = new Date();
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [
+        { id: 'ret-a', waybillId: 'wb-x', status: 'COMPLETED', companyId: COMPANY, createdAt: now },
+        { id: 'ret-b', waybillId: 'wb-y', status: 'CANCELLED', companyId: COMPANY, createdAt: now },
+      ],
+    });
+    await build(prisma).initiateReturn({ returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created.rmaNumber.endsWith('-0003')).toBe(true);
   });
 });
