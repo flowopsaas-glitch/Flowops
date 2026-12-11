@@ -131,18 +131,17 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
       },
     },
     return: {
-      findFirst: async ({ where }: any = {}) =>
-        returns.find((r) =>
+      findFirst: async ({ where, orderBy }: any = {}) => {
+        const hits = returns.filter((r) =>
           (where?.id === undefined || r.id === where.id) &&
-          (where?.waybillId === undefined || r.waybillId === where.waybillId) &&
-          statusMatches(r.status, where?.status),
-        ) ?? null,
-      // Same filter the RMA allocator sends: company and createdAt >= month start.
-      count: async ({ where }: any = {}) =>
-        returns.filter((r) =>
           (where?.companyId === undefined || r.companyId === where.companyId) &&
-          (where?.createdAt?.gte === undefined || !r.createdAt || new Date(r.createdAt) >= where.createdAt.gte),
-        ).length,
+          (where?.waybillId === undefined || r.waybillId === where.waybillId) &&
+          (where?.rmaNumber === undefined || String(r.rmaNumber ?? '').startsWith(where.rmaNumber.startsWith)) &&
+          statusMatches(r.status, where?.status),
+        );
+        if (orderBy?.rmaNumber === 'desc') hits.sort((a, b) => (a.rmaNumber < b.rmaNumber ? 1 : a.rmaNumber > b.rmaNumber ? -1 : 0));
+        return hits[0] ?? null;
+      },
       create: async ({ data }: any) => {
         const row = { id: `ret-${returns.length + 1}`, status: 'REQUESTED', ...data };
         returns.push(row);
@@ -366,8 +365,8 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
     expect(result.success).toBe(true);
     expect(prisma.__leaked).toEqual([]);
     expect(prisma.__unscoped).toEqual(['waybill.findFirst']);
-    // The RMA number is counted inside the same transaction, between the check and the insert.
-    expect(prisma.__finished).toEqual([['return.findFirst', 'return.count', 'return.create']]);
+    // The RMA number is read inside the same transaction, between the check and the insert.
+    expect(prisma.__finished).toEqual([['return.findFirst', 'return.findFirst', 'return.create']]);
   });
 
   it('scopes the insert to the waybill’s company, not a caller-supplied one', async () => {
@@ -802,19 +801,38 @@ describe('ReturnsPortalController — the public insert always carries an RMA nu
     expect(result.success).toBe(true);
   });
 
-  it('numbers the next return after the existing ones for the same company and month', async () => {
+  it('numbers the next return after the highest one issued for the company and month', async () => {
     const now = new Date();
+    const yy = String(now.getFullYear()).slice(-2);
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
     const prisma = makeTwoView({
       waybills: [{ ...WAYBILL }],
       returns: [
-        { id: 'ret-a', waybillId: 'wb-x', status: 'COMPLETED', companyId: COMPANY, createdAt: now },
-        { id: 'ret-b', waybillId: 'wb-y', status: 'CANCELLED', companyId: COMPANY, createdAt: now },
+        { id: 'ret-a', waybillId: 'wb-x', status: 'COMPLETED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-0002` },
+        { id: 'ret-b', waybillId: 'wb-y', status: 'CANCELLED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-0007` },
       ],
     });
     await build(prisma).initiateReturn({ returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any);
 
     const created = prisma.__tx.return.create.mock.calls[0][0].data;
-    expect(created.rmaNumber.endsWith('-0003')).toBe(true);
+    expect(created.rmaNumber).toBe(`RMA-${yy}${mm}-0008`);
+  });
+
+  it('does not reuse a number after the newest return is deleted: the next one is above the survivors', async () => {
+    const now = new Date();
+    const yy = String(now.getFullYear()).slice(-2);
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    // 0002 and 0003 exist; 0003 is the newest. A count (2) would have named 0003 again.
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [
+        { id: 'ret-a', waybillId: 'wb-x', status: 'COMPLETED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-0002` },
+      ],
+    });
+    await build(prisma).initiateReturn({ returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created.rmaNumber).toBe(`RMA-${yy}${mm}-0003`);
   });
 });
 

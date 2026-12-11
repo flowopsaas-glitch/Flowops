@@ -16,10 +16,17 @@ export async function allocateRmaNumber(
 ): Promise<string> {
   const yy = String(now.getFullYear()).slice(-2);
   const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+  const prefix = `RMA-${yy}${mm}-`;
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`rma:${companyId}:${yy}${mm}`}))`;
-  const seq = await tx.return.count({
-    where: { companyId, createdAt: { gte: monthStart } },
+  // Next after the highest number already issued, not the row count. A count
+  // breaks once a return is deleted: count-plus-one can name a number that
+  // still exists, and the unique constraint then rejects the insert on every
+  // retry. Numbers are zero-padded to four digits, so string order is numeric order.
+  const last = await tx.return.findFirst({
+    where: { companyId, rmaNumber: { startsWith: prefix } },
+    orderBy: { rmaNumber: 'desc' },
+    select: { rmaNumber: true },
   });
-  return `RMA-${yy}${mm}-${String(seq + 1).padStart(4, '0')}`;
+  const seq = last ? Number(last.rmaNumber.slice(prefix.length)) : 0;
+  return `${prefix}${String(seq + 1).padStart(4, '0')}`;
 }

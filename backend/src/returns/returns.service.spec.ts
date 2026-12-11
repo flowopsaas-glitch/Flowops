@@ -26,6 +26,7 @@ function makePrisma() {
         // it is an object, but not the member's type. The fake only ever sees
         // numbers here, so state that rather than leaving it `unknown`.
         if ('gte' in v) return (row as any)[k] >= (v as { gte: number }).gte;
+        if ('startsWith' in v) return String((row as any)[k] ?? '').startsWith((v as { startsWith: string }).startsWith);
       }
       return (row as any)[k] === v;
     });
@@ -37,7 +38,11 @@ function makePrisma() {
       rows.push(row);
       return { ...row };
     }),
-    findFirst: jest.fn(async ({ where }: any) => rows.find((r) => match(r, where)) ?? null),
+    findFirst: jest.fn(async ({ where, orderBy }: any = {}) => {
+      const hits = rows.filter((r) => match(r, where));
+      if (orderBy?.rmaNumber === 'desc') hits.sort((a, b) => (a.rmaNumber < b.rmaNumber ? 1 : a.rmaNumber > b.rmaNumber ? -1 : 0));
+      return hits[0] ?? null;
+    }),
     findMany: jest.fn(async ({ where }: any) => rows.filter((r) => match(r, where))),
     update: jest.fn(async ({ where, data }: any) => {
       const row = rows.find((r) => r.id === where.id);
@@ -491,8 +496,9 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
   });
 
   it('create allocates the RMA number inside the caller’s transaction', async () => {
-    // The count is advisory-locked and must share the transaction with the
-    // insert, or the lock is released before the number it protects is used.
+    // The highest existing number is read under an advisory lock, and it must share
+    // the transaction with the insert, or the lock is released before the number it
+    // protects is used.
     const prisma = makeTwoView();
     await build(prisma).create(COMPANY, {
       reason: 'DAMAGED',
@@ -501,7 +507,7 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
 
     expectFullyScoped(prisma);
     expect(prisma.__finished).toHaveLength(1);
-    expect(prisma.__finished[0]).toContain('return.count');
+    expect(prisma.__finished[0]).toContain('return.findFirst');
     expect(prisma.__finished[0]).toContain('return.create');
   });
 
@@ -521,7 +527,7 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
     expectFullyScoped(prisma);
     expect(prisma.__finished).toHaveLength(1);
     expect(prisma.__finished[0].sort()).toEqual(
-      ['waybill.findFirst', 'return.count', 'return.create'].sort(),
+      ['waybill.findFirst', 'return.findFirst', 'return.create'].sort(),
     );
   });
 
@@ -541,7 +547,7 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
     expectFullyScoped(prisma);
     expect(prisma.__finished).toHaveLength(1);
     expect(prisma.__finished[0].sort()).toEqual(
-      ['waybill.findFirst', 'return.count', 'return.create'].sort(),
+      ['waybill.findFirst', 'return.findFirst', 'return.create'].sort(),
     );
   });
 
