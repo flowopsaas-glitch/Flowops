@@ -6,6 +6,7 @@ import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { Public } from '../common/decorators/public.decorator';
 import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
+import { validateReturnRequest } from './return-request.validation';
 
 /**
  * Consumer Returns Portal — PUBLIC endpoints (no auth required).
@@ -299,6 +300,9 @@ export class ReturnsPortalController {
       // for a missing field makes a client bug look like a wrong QR code.
       throw new BadRequestException('A return token is required');
     }
+    // Validated before any lookup, so a bad body costs no database work and
+    // never reaches the insert. See return-request.validation.ts.
+    const input = validateReturnRequest(body as unknown as Record<string, unknown>);
     const waybill = await this.trackingLinks.resolveReturnToken(body.returnToken);
 
     if (!waybill) throw new NotFoundException('Order not found');
@@ -335,10 +339,11 @@ export class ReturnsPortalController {
         data: {
           waybillId: waybill.id,
           companyId: waybill.companyId,
-          reason: body.reason as any,
+          reason: input.reason,
+          reasonNote: input.description ?? null,
           customerName: waybill.recipientName,
-          customerPhone: body.customerPhone,
-          customerEmail: body.customerEmail,
+          customerPhone: input.customerPhone,
+          customerEmail: input.customerEmail ?? null,
           status: 'REQUESTED',
         } as any,
       });

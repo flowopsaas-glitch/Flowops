@@ -702,3 +702,36 @@ describe('ReturnsPortalController — rate limits', () => {
     expect(cls).toBeLessThan(600);
   });
 });
+
+describe('ReturnsPortalController — the initiate body is validated before any write', () => {
+  it('rejects an unknown reason without opening a tenant transaction', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    await expect(
+      build(prisma).initiateReturn({
+        returnToken: TOKEN,
+        reason: 'DROP TABLE',
+        customerPhone: '0820000000',
+      } as any),
+    ).rejects.toThrow(/Choose a reason/);
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+  });
+
+  it('stores the validated description as reasonNote and the trimmed contact details', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    await build(prisma).initiateReturn({
+      returnToken: TOKEN,
+      reason: 'DAMAGED',
+      customerPhone: ' 0820000000 ',
+      customerEmail: ' buyer@example.com ',
+      description: '  Cracked lid  ',
+    } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created).toEqual(expect.objectContaining({
+      reason: 'DAMAGED',
+      reasonNote: 'Cracked lid',
+      customerPhone: '0820000000',
+      customerEmail: 'buyer@example.com',
+    }));
+  });
+});
