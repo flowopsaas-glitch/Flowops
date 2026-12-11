@@ -28,7 +28,6 @@ type TrackData = {
   deliveredAt: string | null;
   branding: { brandName: string; logoUrl: string | null; primaryColor: string };
   updatedAt: string;
-  ratingToken?: string | null;
 };
 
 const STATUS_STEPS = [
@@ -365,16 +364,9 @@ export default function TrackingPage() {
                 </div>
                 <p className="font-black text-white mb-1">How was your delivery?</p>
                 <p className="text-sm text-white/50 mb-4">Your feedback helps us improve</p>
-                {data.ratingToken ? (
-                  <Link
-                    to={`/rate/${data.ratingToken}`}
-                    className="inline-flex items-center gap-2 rounded-2xl bg-amber-500 px-6 py-2.5 text-sm font-black text-white hover:bg-amber-400 transition-colors"
-                  >
-                    <Star className="h-4 w-4" /> Rate your delivery
-                  </Link>
-                ) : (
-                  <p className="text-xs text-white/30">Rating link sent to your email</p>
-                )}
+                {/* The rating link is sent to the customer on delivery. It is not shown here, because
+                    anyone with the tracking number could open it and reach the POD detail. */}
+                <p className="text-xs text-white/30">Use the rating link we sent you when your parcel was delivered.</p>
               </div>
             )}
 

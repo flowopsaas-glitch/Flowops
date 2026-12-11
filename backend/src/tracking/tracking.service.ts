@@ -179,9 +179,9 @@ export class TrackingService {
       etaSource,
       estimatedDelivery: shipment?.estimatedDelivery ?? null,
       deliveredAt: waybill.podDeliveredAt ?? null,
-      // Only expose the rating token once the parcel is delivered — prevents
-      // customers from accessing the rating page before they've received it.
-      ratingToken: delivered ? (waybill.ratingToken ?? null) : null,
+      // The rating token is NOT returned here. Tracking is open to anyone who knows a
+      // tracking number, and the token also opens the POD detail (recipient address, signature,
+      // images). The rating link is sent to the customer on delivery instead.
       timeline,
       branding: {
         brandName: brand?.brandName || brand?.name || 'FlowOps',

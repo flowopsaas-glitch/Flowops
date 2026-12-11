@@ -193,6 +193,25 @@ describe('TrackingService ETA provenance & Phase 2 isolation', () => {
     expect(h.txOps).toEqual([]);
   });
 
+  it('never returns the rating token, even for a delivered parcel', async () => {
+    // The token unlocks the POD detail (recipient address, signature, images) on the public
+    // view, so a tracking number alone must never reveal it.
+    const h = makeHarness([
+      baseWaybill({
+        status: 'DELIVERED',
+        podDeliveredAt: new Date(),
+        ratingToken: 'rt-secret-token-value',
+      }),
+    ]);
+    h.enableRlsStrict();
+    global.fetch = jest.fn().mockRejectedValue(new Error('network down')) as any;
+
+    const result: any = await h.svc.track('FO-1');
+
+    expect(result).not.toHaveProperty('ratingToken');
+    expect(JSON.stringify(result)).not.toContain('rt-secret-token-value');
+  });
+
   it('rejects empty or whitespace tracking numbers before querying the database', async () => {
     const h = makeHarness();
     await expect(h.svc.track('   ')).rejects.toThrow(NotFoundException);

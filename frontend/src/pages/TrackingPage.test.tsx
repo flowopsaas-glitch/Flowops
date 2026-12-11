@@ -134,6 +134,22 @@ describe("TrackingPage", () => {
     expect(screen.getByText("FO-12345")).toBeInTheDocument();
   });
 
+  it("never links to the rating page from the public tracking view, even when delivered", async () => {
+    // The rating link is sent to the customer on delivery. A tracking number alone must not reveal it.
+    fetchMock.mockResolvedValueOnce(okResponse({
+      ...trackingRecord,
+      status: "DELIVERED",
+      statusLabel: "Delivered",
+      delivered: true,
+      deliveredAt: "2026-10-17T09:00:00.000Z",
+    }));
+    const { container } = renderTracking();
+
+    expect(await screen.findByText(/Use the rating link we sent you/)).toBeInTheDocument();
+    expect(container.querySelector('a[href*="/rate/"]')).toBeNull();
+    expect(screen.queryByText(/Rate your delivery/)).toBeNull();
+  });
+
   it("does not render a map when neither location contains valid coordinates", async () => {
     fetchMock.mockResolvedValueOnce(okResponse({
       ...trackingRecord,
