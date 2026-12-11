@@ -38,11 +38,7 @@ function makePrisma() {
       rows.push(row);
       return { ...row };
     }),
-    findFirst: jest.fn(async ({ where, orderBy }: any = {}) => {
-      const hits = rows.filter((r) => match(r, where));
-      if (orderBy?.rmaNumber === 'desc') hits.sort((a, b) => (a.rmaNumber < b.rmaNumber ? 1 : a.rmaNumber > b.rmaNumber ? -1 : 0));
-      return hits[0] ?? null;
-    }),
+    findFirst: jest.fn(async ({ where }: any) => rows.find((r) => match(r, where)) ?? null),
     findMany: jest.fn(async ({ where }: any) => rows.filter((r) => match(r, where))),
     update: jest.fn(async ({ where, data }: any) => {
       const row = rows.find((r) => r.id === where.id);
@@ -84,6 +80,7 @@ function makePrisma() {
           create: model.create,
           updateMany: model.updateMany,
           findFirst: model.findFirst,
+          findMany: model.findMany,
           update: model.update,
           delete: model.delete,
         },
@@ -507,7 +504,7 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
 
     expectFullyScoped(prisma);
     expect(prisma.__finished).toHaveLength(1);
-    expect(prisma.__finished[0]).toContain('return.findFirst');
+    expect(prisma.__finished[0]).toContain('return.findMany');
     expect(prisma.__finished[0]).toContain('return.create');
   });
 
@@ -527,7 +524,7 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
     expectFullyScoped(prisma);
     expect(prisma.__finished).toHaveLength(1);
     expect(prisma.__finished[0].sort()).toEqual(
-      ['waybill.findFirst', 'return.findFirst', 'return.create'].sort(),
+      ['waybill.findFirst', 'return.findMany', 'return.create'].sort(),
     );
   });
 
@@ -547,7 +544,7 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
     expectFullyScoped(prisma);
     expect(prisma.__finished).toHaveLength(1);
     expect(prisma.__finished[0].sort()).toEqual(
-      ['waybill.findFirst', 'return.findFirst', 'return.create'].sort(),
+      ['waybill.findFirst', 'return.findMany', 'return.create'].sort(),
     );
   });
 

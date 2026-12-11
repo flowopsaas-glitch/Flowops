@@ -131,17 +131,19 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
       },
     },
     return: {
-      findFirst: async ({ where, orderBy }: any = {}) => {
-        const hits = returns.filter((r) =>
+      findFirst: async ({ where }: any = {}) =>
+        returns.find((r) =>
           (where?.id === undefined || r.id === where.id) &&
           (where?.companyId === undefined || r.companyId === where.companyId) &&
           (where?.waybillId === undefined || r.waybillId === where.waybillId) &&
-          (where?.rmaNumber === undefined || String(r.rmaNumber ?? '').startsWith(where.rmaNumber.startsWith)) &&
           statusMatches(r.status, where?.status),
-        );
-        if (orderBy?.rmaNumber === 'desc') hits.sort((a, b) => (a.rmaNumber < b.rmaNumber ? 1 : a.rmaNumber > b.rmaNumber ? -1 : 0));
-        return hits[0] ?? null;
-      },
+        ) ?? null,
+      // The RMA allocator reads every number issued for the company and month prefix.
+      findMany: async ({ where }: any = {}) =>
+        returns.filter((r) =>
+          (where?.companyId === undefined || r.companyId === where.companyId) &&
+          (where?.rmaNumber === undefined || String(r.rmaNumber ?? '').startsWith(where.rmaNumber.startsWith)),
+        ),
       create: async ({ data }: any) => {
         const row = { id: `ret-${returns.length + 1}`, status: 'REQUESTED', ...data };
         returns.push(row);
@@ -366,7 +368,7 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
     expect(prisma.__leaked).toEqual([]);
     expect(prisma.__unscoped).toEqual(['waybill.findFirst']);
     // The RMA number is read inside the same transaction, between the check and the insert.
-    expect(prisma.__finished).toEqual([['return.findFirst', 'return.findFirst', 'return.create']]);
+    expect(prisma.__finished).toEqual([['return.findFirst', 'return.findMany', 'return.create']]);
   });
 
   it('scopes the insert to the waybill’s company, not a caller-supplied one', async () => {
@@ -816,6 +818,24 @@ describe('ReturnsPortalController — the public insert always carries an RMA nu
 
     const created = prisma.__tx.return.create.mock.calls[0][0].data;
     expect(created.rmaNumber).toBe(`RMA-${yy}${mm}-0008`);
+  });
+
+  it('keeps counting numerically past four digits: after 9999 and 10000 exist, 10001 is next', async () => {
+    const now = new Date();
+    const yy = String(now.getFullYear()).slice(-2);
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    // A text sort would rank 9999 above 10000 and name 10000 again.
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [
+        { id: 'ret-a', waybillId: 'wb-x', status: 'COMPLETED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-9999` },
+        { id: 'ret-b', waybillId: 'wb-y', status: 'COMPLETED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-10000` },
+      ],
+    });
+    await build(prisma).initiateReturn({ returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created.rmaNumber).toBe(`RMA-${yy}${mm}-10001`);
   });
 
   it('does not reuse a number after the newest return is deleted: the next one is above the survivors', async () => {

@@ -21,12 +21,16 @@ export async function allocateRmaNumber(
   // Next after the highest number already issued, not the row count. A count
   // breaks once a return is deleted: count-plus-one can name a number that
   // still exists, and the unique constraint then rejects the insert on every
-  // retry. Numbers are zero-padded to four digits, so string order is numeric order.
-  const last = await tx.return.findFirst({
+  // retry. The maximum is taken numerically: the text sort puts 9999 above 10000,
+  // which would propose a number that already exists once the suffix passes four digits.
+  const issued = await tx.return.findMany({
     where: { companyId, rmaNumber: { startsWith: prefix } },
-    orderBy: { rmaNumber: 'desc' },
     select: { rmaNumber: true },
   });
-  const seq = last ? Number(last.rmaNumber.slice(prefix.length)) : 0;
-  return `${prefix}${String(seq + 1).padStart(4, '0')}`;
+  let highest = 0;
+  for (const row of issued) {
+    const n = Number(row.rmaNumber.slice(prefix.length));
+    if (Number.isInteger(n) && n > highest) highest = n;
+  }
+  return `${prefix}${String(highest + 1).padStart(4, '0')}`;
 }
