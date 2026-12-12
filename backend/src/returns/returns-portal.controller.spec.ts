@@ -60,7 +60,8 @@ const WAYBILL = {
   senderAddress: '1 Warehouse Way, Kempton Park',
   description: 'Ceramic lamp',
   weight: 2.5,
-  podDeliveredAt: new Date('2026-11-01T10:00:00Z'),
+  // Relative to now: a literal date would pass the 30-day window once, and then start failing.
+  podDeliveredAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
   company: {
     id: COMPANY,
     name: 'Acme Logistics',
@@ -214,8 +215,11 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
  * rules are the whole point of routing the write through a token, so they are
  * exercised for real here.
  */
-const build = (prisma: any) =>
-  new ReturnsPortalController(prisma, new LiveTrackingLinkService(prisma, {} as any));
+/** Entitled by default. The entitlement tests below switch it off. */
+const billingFor = (returns = true) => ({ hasFeature: jest.fn(async () => returns) }) as any;
+
+const build = (prisma: any, billing: any = billingFor()) =>
+  new ReturnsPortalController(prisma, new LiveTrackingLinkService(prisma, {} as any), billing);
 
 describe('ReturnsPortalController — resolving a tracking number to a tenant', () => {
   it('refuses when the tracking number belongs to more than one company', async () => {
@@ -456,6 +460,69 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
 
     expect(result.error).toBe(true);
     // Rejected before any context is opened — nothing to roll back.
+    expect(prisma.__finished).toEqual([]);
+  });
+});
+
+describe('ReturnsPortalController — the returns entitlement and the 30-day window', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const body = { returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any;
+
+  it('refuses to open a return for a tenant without the returns entitlement, and writes nothing', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const billing = billingFor(false);
+    const result: any = await build(prisma, billing).initiateReturn(body);
+
+    expect(result.error).toBe(true);
+    expect(billing.hasFeature).toHaveBeenCalledWith(COMPANY, 'returns');
+    expect(prisma.__finished).toEqual([]);
+  });
+
+  it('shows no return view and no token to a tenant without the entitlement', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const result: any = await build(prisma, billingFor(false)).getOrderForReturnByToken(TOKEN);
+
+    expect(result.error).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(JSON.stringify(result)).not.toContain('Thandi');
+  });
+
+  it('refuses a return 31 days after delivery, and writes nothing', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: new Date(Date.now() - 31 * DAY) }],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBe(true);
+    expect(result.message).toMatch(/30-day return window/);
+    expect(prisma.__finished).toEqual([]);
+  });
+
+  it('still accepts a return on day 29', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: new Date(Date.now() - 29 * DAY) }],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBeUndefined();
+  });
+
+  it('refuses the token view after the window closes, without a token or contact details', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: new Date(Date.now() - 31 * DAY) }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+
+    expect(result.error).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(JSON.stringify(result)).not.toContain('Thandi');
+  });
+
+  it('refuses a delivery with no recorded time, because the window cannot be measured', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, podDeliveredAt: null }] });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBe(true);
     expect(prisma.__finished).toEqual([]);
   });
 });

@@ -265,6 +265,7 @@ export class LiveTrackingLinkService {
     trackingNumber: string;
     status: string;
     recipientName: string;
+    podDeliveredAt: Date | null;
   } | null> {
     if (typeof token !== 'string' || token.trim() === '') return null;
     return this.platform.waybill.findFirst({
@@ -275,6 +276,7 @@ export class LiveTrackingLinkService {
         trackingNumber: true,
         status: true,
         recipientName: true,
+        podDeliveredAt: true,
       },
     });
   }

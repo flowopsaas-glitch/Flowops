@@ -6,6 +6,8 @@ import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { Public } from '../common/decorators/public.decorator';
 import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
+import { BillingService } from '../billing/billing.service';
+import { isWithinReturnWindow, RETURN_WINDOW_DAYS } from './return-window';
 import { validateReturnRequest } from './return-request.validation';
 import { allocateRmaNumber } from './rma-number';
 
@@ -59,8 +61,16 @@ export class ReturnsPortalController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly trackingLinks: LiveTrackingLinkService,
+    private readonly billing: BillingService,
     @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {}
+
+  /** Said to the customer when the tenant has no returns entitlement. No detail about the parcel. */
+  private static readonly RETURNS_UNAVAILABLE_MESSAGE =
+    'Returns are not available for this order. Please contact the company that sent it.';
+
+  private static readonly WINDOW_CLOSED_MESSAGE =
+    `The ${RETURN_WINDOW_DAYS}-day return window for this order has closed. Please contact the company that sent it.`;
 
   private get platform(): PrismaClient {
     return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
@@ -207,6 +217,11 @@ export class ReturnsPortalController {
     // A tracking number is only a label, printed on the parcel and visible to everyone
     // who handles it. So the tracking path gets no contact details and no token.
     const full = access === 'token';
+    // A tenant without the returns entitlement gets no customer return requests on either path.
+    // Checked before the tenant read below, so the two never nest a connection.
+    if (!(await this.billing.hasFeature(companyId, 'returns'))) {
+      return { error: true, message: ReturnsPortalController.RETURNS_UNAVAILABLE_MESSAGE };
+    }
     return this.prisma.withTenant(companyId, async (tx) => {
       const waybill = await tx.waybill.findFirst({
         where: { id: waybillId, companyId },
@@ -225,6 +240,16 @@ export class ReturnsPortalController {
         return {
           error: true,
           message: 'Returns can only be initiated for delivered orders.',
+          status: waybill.status,
+          trackingNumber: waybill.trackingNumber,
+        };
+      }
+      // The window runs from delivery. Past it, the link still resolves but refuses, so an old
+      // link stops working without anyone revoking it.
+      if (!isWithinReturnWindow(waybill.podDeliveredAt)) {
+        return {
+          error: true,
+          message: ReturnsPortalController.WINDOW_CLOSED_MESSAGE,
           status: waybill.status,
           trackingNumber: waybill.trackingNumber,
         };
@@ -313,6 +338,13 @@ export class ReturnsPortalController {
     if (!waybill) throw new NotFoundException('Order not found');
     if (waybill.status !== 'DELIVERED') {
       return { error: true, message: 'Returns can only be initiated for delivered orders.' };
+    }
+    // Refused before any write, so a closed window or a disabled tenant opens nothing.
+    if (!(await this.billing.hasFeature(waybill.companyId, 'returns'))) {
+      return { error: true, message: ReturnsPortalController.RETURNS_UNAVAILABLE_MESSAGE };
+    }
+    if (!isWithinReturnWindow(waybill.podDeliveredAt)) {
+      return { error: true, message: ReturnsPortalController.WINDOW_CLOSED_MESSAGE };
     }
 
     // The duplicate check and the insert now share ONE transaction.
