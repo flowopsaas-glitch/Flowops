@@ -41,7 +41,9 @@ const baseWaybill = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-function makeHarness(rows: any[] = [baseWaybill()]) {
+function makeHarness(rows: any[] = [baseWaybill()], opts: { scans?: any[]; returns?: boolean } = {}) {
+  const scans: any[] = opts.scans ?? [];
+  const billing = { hasFeature: jest.fn(async () => opts.returns ?? true) };
   let activeTenant: string | null = null;
   let rlsStrict = false;
   let inTx = false;
@@ -82,6 +84,19 @@ function makeHarness(rows: any[] = [baseWaybill()]) {
           return row ? { ...row } : null;
         }),
       },
+      // The first DELIVERED scan, for a parcel whose proof-of-delivery time is missing.
+      trackingEvent: {
+        findFirst: jest.fn(async (args: any = {}) => {
+          sink.push('trackingEvent.findFirst');
+          const hits = scans.filter((e) =>
+            (args.where?.waybillId === undefined || e.waybillId === args.where.waybillId) &&
+            (args.where?.companyId === undefined || e.companyId === args.where.companyId) &&
+            (args.where?.event === undefined || e.event === args.where.event),
+          );
+          hits.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+          return hits[0] ? { ...hits[0] } : null;
+        }),
+      },
     };
   };
 
@@ -111,7 +126,7 @@ function makeHarness(rows: any[] = [baseWaybill()]) {
     }),
   };
 
-  const svc = new TrackingService(prisma);
+  const svc = new TrackingService(prisma, undefined, billing as any);
   return {
     svc,
     prisma,
@@ -210,6 +225,71 @@ describe('TrackingService ETA provenance & Phase 2 isolation', () => {
 
     expect(result).not.toHaveProperty('ratingToken');
     expect(JSON.stringify(result)).not.toContain('rt-secret-token-value');
+  });
+
+  describe('returns.availableUntil — a date only, never a link', () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const delivered = (over: Record<string, unknown> = {}) =>
+      baseWaybill({ status: 'DELIVERED', podDeliveredAt: new Date(Date.now() - 2 * DAY), ...over });
+    // Day 30 closes at 23:59:59.999 Johannesburg time, which is 21:59:59.999Z on that date.
+    const endsAtSastEndOfDay = (iso: string) => /T21:59:59\.999Z$/.test(iso);
+
+    it('shows the close of the window for a delivered parcel, for a tenant that offers returns', async () => {
+      const h = makeHarness([delivered()]);
+      h.enableRlsStrict();
+      global.fetch = jest.fn().mockRejectedValue(new Error('network down')) as any;
+
+      const result: any = await h.svc.track('FO-1');
+
+      expect(result.returns.availableUntil).toEqual(expect.any(String));
+      expect(endsAtSastEndOfDay(result.returns.availableUntil)).toBe(true);
+    });
+
+    it('shows nothing for a tenant without the returns entitlement', async () => {
+      const h = makeHarness([delivered()], { returns: false });
+      h.enableRlsStrict();
+      global.fetch = jest.fn().mockRejectedValue(new Error('network down')) as any;
+
+      const result: any = await h.svc.track('FO-1');
+
+      expect(result.returns.availableUntil).toBeNull();
+    });
+
+    it('shows nothing once the window has closed, and nothing before delivery', async () => {
+      const closed = makeHarness([delivered({ podDeliveredAt: new Date(Date.now() - 45 * DAY) })]);
+      closed.enableRlsStrict();
+      global.fetch = jest.fn().mockRejectedValue(new Error('network down')) as any;
+      expect(((await closed.svc.track('FO-1')) as any).returns.availableUntil).toBeNull();
+
+      const inTransit = makeHarness([baseWaybill({ status: 'IN_TRANSIT' })]);
+      inTransit.enableRlsStrict();
+      expect(((await inTransit.svc.track('FO-1')) as any).returns.availableUntil).toBeNull();
+    });
+
+    it('uses the first DELIVERED scan when the proof-of-delivery time is missing', async () => {
+      const h = makeHarness(
+        [delivered({ podDeliveredAt: null })],
+        { scans: [{ waybillId: 'wb-1', companyId: CO_A, event: 'DELIVERED', createdAt: new Date(Date.now() - 3 * DAY) }] },
+      );
+      h.enableRlsStrict();
+      global.fetch = jest.fn().mockRejectedValue(new Error('network down')) as any;
+
+      const result: any = await h.svc.track('FO-1');
+
+      expect(endsAtSastEndOfDay(result.returns.availableUntil)).toBe(true);
+    });
+
+    it('never puts a return token in the public response, even when a window is open', async () => {
+      const h = makeHarness([delivered({ returnToken: 'flw_SECRETSECRETSECRETSECRETSECRETSECRETSECRE' })]);
+      h.enableRlsStrict();
+      global.fetch = jest.fn().mockRejectedValue(new Error('network down')) as any;
+
+      const result: any = await h.svc.track('FO-1');
+
+      expect(result.returns.availableUntil).not.toBeNull();
+      expect(JSON.stringify(result)).not.toContain('flw_SECRET');
+      expect(JSON.stringify(result)).not.toMatch(/returnToken|\/returns\//);
+    });
   });
 
   it('rejects empty or whitespace tracking numbers before querying the database', async () => {

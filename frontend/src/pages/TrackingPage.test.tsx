@@ -150,6 +150,39 @@ describe("TrackingPage", () => {
     expect(screen.queryByText(/Rate your delivery/)).toBeNull();
   });
 
+  it("shows the date a return can be started until, and no link", async () => {
+    fetchMock.mockResolvedValueOnce(okResponse({
+      ...trackingRecord,
+      status: "DELIVERED",
+      statusLabel: "Delivered",
+      delivered: true,
+      deliveredAt: "2026-10-17T09:00:00.000Z",
+      returns: { availableUntil: "2026-11-16T21:59:59.999Z" },
+    }));
+    const { container } = renderTracking();
+
+    expect(await screen.findByText(/You can start a return until/)).toBeInTheDocument();
+    expect(screen.getByText(/Use the return link in the delivery email/)).toBeInTheDocument();
+    // The return link is a capability. A tracking number alone must not reveal it.
+    expect(container.querySelector('a[href*="/returns/"]')).toBeNull();
+    expect(container.textContent).not.toMatch(/flw_|\/returns\//);
+  });
+
+  it("shows no return line when the window is closed, the tenant has no returns, or the parcel is not delivered", async () => {
+    fetchMock.mockResolvedValueOnce(okResponse({
+      ...trackingRecord,
+      status: "DELIVERED",
+      statusLabel: "Delivered",
+      delivered: true,
+      deliveredAt: "2026-10-17T09:00:00.000Z",
+      returns: { availableUntil: null },
+    }));
+    renderTracking();
+
+    expect(await screen.findByText(/Use the rating link we sent you/)).toBeInTheDocument();
+    expect(screen.queryByText(/You can start a return until/)).toBeNull();
+  });
+
   it("does not render a map when neither location contains valid coordinates", async () => {
     fetchMock.mockResolvedValueOnce(okResponse({
       ...trackingRecord,

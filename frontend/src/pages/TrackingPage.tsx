@@ -26,6 +26,8 @@ type TrackData = {
   etaSource?: "osrm" | "haversine" | null;
   estimatedDelivery: string | null;
   deliveredAt: string | null;
+  /** Availability only: when the return window closes, or null. The link itself is never sent here. */
+  returns?: { availableUntil: string | null } | null;
   branding: { brandName: string; logoUrl: string | null; primaryColor: string };
   updatedAt: string;
 };
@@ -351,6 +353,24 @@ export default function TrackingPage() {
               <div role="status" className="flex items-center gap-3 rounded-2xl border border-amber-400/20 bg-amber-500/10 p-4 text-sm text-amber-200">
                 <MapPin className="h-5 w-5 shrink-0" />
                 <span>Map unavailable — this tracking record has no valid current or destination coordinates.</span>
+              </div>
+            )}
+
+            {/* Return availability. A date only: the link is in the delivery email, and never on this page. */}
+            {data.delivered && data.returns?.availableUntil && (
+              <div className="rounded-[28px] border border-sky-400/20 bg-sky-500/10 p-6">
+                <p className="font-black text-white mb-1">Need to send it back?</p>
+                <p className="text-sm text-white/60 mb-2">
+                  You can start a return until{" "}
+                  <strong className="text-white">
+                    {new Date(data.returns.availableUntil).toLocaleDateString("en-ZA", {
+                      timeZone: "Africa/Johannesburg",
+                      dateStyle: "medium",
+                    })}
+                  </strong>
+                  .
+                </p>
+                <p className="text-xs text-white/40">Use the return link in the delivery email we sent you.</p>
               </div>
             )}
 
