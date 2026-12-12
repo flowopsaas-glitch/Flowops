@@ -55,17 +55,17 @@ return n
 // max wrong guesses, window ms, session JSON, session TTL ms. Returns {outcome, value}:
 //   1  correct: the session is written and the code deleted in one step (single use).
 //      If the session write fails, the script fails as a whole and the code stays usable.
-//   0  wrong (value = failures so far)
-//  -1  no live code
+//   0  not correct (value = failures so far). A wrong code and no code take this same path,
+//      with the same counting, so the reply cannot show whether a code was ever sent.
 //  -2  locked by too many wrong guesses in this window
+// A stored value is "<64-hex hash>.<issuance id>". Only the hash is compared here.
 // The failure counter is not touched by a new code request, so resending
 // does not reset it.
-const VERIFY_CODE_SCRIPT = `
+export const VERIFY_CODE_SCRIPT = `
 local fails = tonumber(redis.call('GET', KEYS[2]) or '0')
 if fails >= tonumber(ARGV[2]) then return {-2, fails} end
 local stored = redis.call('GET', KEYS[1])
-if not stored then return {-1, fails} end
-if stored == ARGV[1] then
+if stored and string.sub(stored, 1, 64) == ARGV[1] then
   redis.call('SET', KEYS[3], ARGV[4], 'PX', ARGV[5])
   redis.call('DEL', KEYS[1])
   redis.call('DEL', KEYS[2])
@@ -75,6 +75,14 @@ local n = redis.call('INCR', KEYS[2])
 if n == 1 then redis.call('PEXPIRE', KEYS[2], ARGV[3]) end
 if n >= tonumber(ARGV[2]) then redis.call('DEL', KEYS[1]) end
 return {0, n}
+`;
+
+// Deletes an undelivered code only if it is still the one this request stored. One
+// step, so a cleanup that is late cannot remove a code issued after it. KEYS: code.
+// ARGV: the stored value of that issuance.
+export const RELEASE_UNDELIVERED_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
 `;
 
 export type InvoiceAccessSession = { companyId: string; email: string };
@@ -169,15 +177,15 @@ export class InvoiceAccessService {
    * than wait out the ten-minute life of a code they never received. Deletes only the
    * code this request wrote, so an earlier failure never removes a later code.
    */
-  private async releaseUndelivered(codeKey: string, hash: string): Promise<void> {
+  private async releaseUndelivered(codeKey: string, issued: string): Promise<void> {
     try {
-      if ((await this.redis.get(codeKey)) === hash) await this.redis.del(codeKey);
+      await this.redis.eval(RELEASE_UNDELIVERED_SCRIPT, 1, codeKey, issued);
     } catch (error: any) {
       this.logger.error(`Invoice access could not release an undelivered code: ${error?.message ?? 'unknown error'}`);
     }
   }
 
-  private async deliver(to: string, code: string, codeKey: string, hash: string): Promise<void> {
+  private async deliver(to: string, code: string, codeKey: string, issued: string): Promise<void> {
     try {
       const sent = await this.email.send({
         to,
@@ -188,11 +196,11 @@ export class InvoiceAccessService {
       });
       if (!sent) {
         this.logger.warn(`Invoice access code not delivered to ${this.maskEmail(to)}`);
-        await this.releaseUndelivered(codeKey, hash);
+        await this.releaseUndelivered(codeKey, issued);
       }
     } catch (error: any) {
       this.logger.error(`Invoice access code delivery failed: ${error?.message ?? 'unknown error'}`);
-      await this.releaseUndelivered(codeKey, hash);
+      await this.releaseUndelivered(codeKey, issued);
     }
   }
 
@@ -232,10 +240,12 @@ export class InvoiceAccessService {
     // cannot both send. The answer is the same either way, so the customer cannot tell
     // that a code was already live.
     const code = this.generateCode();
-    const hash = this.codeHash(companyId, email, code);
+    // The issuance id binds a release to this issuance and no other, even if a later code
+    // happens to hash the same.
+    const issued = `${this.codeHash(companyId, email, code)}.${randomBytes(16).toString('hex')}`;
     let written: string | null;
     try {
-      written = await this.redis.set(codeKey, hash, 'PX', INVOICE_CODE_TTL_MS, 'NX');
+      written = await this.redis.set(codeKey, issued, 'PX', INVOICE_CODE_TTL_MS, 'NX');
     } catch (error: any) {
       this.logger.error(`Invoice access store unavailable: ${error?.message ?? 'unknown error'}`);
       throw new ServiceUnavailableException('Verification is temporarily unavailable. Please try again.');
@@ -243,7 +253,7 @@ export class InvoiceAccessService {
     if (written !== 'OK') return INVOICE_CODE_REQUEST_RESPONSE;
 
     // Not awaited: the send must not add latency that reveals whether the address is on file.
-    if (contact) void this.deliver(contact, code, codeKey, hash);
+    if (contact) void this.deliver(contact, code, codeKey, issued);
     return INVOICE_CODE_REQUEST_RESPONSE;
   }
 
@@ -293,12 +303,10 @@ export class InvoiceAccessService {
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
-    if (outcome === -1) {
-      throw new BadRequestException('No verification code found or it has expired. Please request a new one.');
-    }
     if (outcome === 0) {
+      // Also covers an expired or never-sent code, so the reply does not reveal which.
       throw new BadRequestException(
-        `Incorrect code. ${Math.max(0, INVOICE_MAX_WRONG_GUESSES - value)} attempts remaining.`,
+        `Incorrect or expired code. ${Math.max(0, INVOICE_MAX_WRONG_GUESSES - value)} attempts remaining.`,
       );
     }
     throw new ServiceUnavailableException('Verification is temporarily unavailable. Please try again.');

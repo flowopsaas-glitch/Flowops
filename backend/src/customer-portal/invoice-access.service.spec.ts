@@ -130,6 +130,43 @@ describe('InvoiceAccessService — code to the registered contact', () => {
     expect(h.keys().some((k) => k.includes(':code:'))).toBe(false);
   });
 
+  it('a registered address whose mail failed answers a guess exactly as an unknown address does', async () => {
+    const failing = makeHarness({ email: { send: jest.fn(async () => { throw new Error('provider down'); }), isConfigured: true } });
+    await failing.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    const unknown = makeHarness();
+    await unknown.service.requestCode(CO_A, 'nobody@example.com');
+    await flush();
+
+    const a: any = await failing.service.verifyCode(CO_A, ON_FILE, '123456').catch((e) => e);
+    const b: any = await unknown.service.verifyCode(CO_A, 'nobody@example.com', '123456').catch((e) => e);
+    expect(a.getStatus()).toBe(b.getStatus());
+    expect(a.message).toBe(b.message);
+  });
+
+  it('a late send failure cannot release a code that was issued after it', async () => {
+    const h = makeHarness();
+    let failFirst: (e: Error) => void = () => undefined;
+    let calls = 0;
+    h.email.send.mockImplementation(() => {
+      calls += 1;
+      if (calls === 1) return new Promise((_resolve, reject) => { failFirst = reject; });
+      return Promise.resolve(true);
+    });
+
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    h.advance(INVOICE_CODE_TTL_MS + 1);
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    const newer = mailedCode(h.email, 1);
+
+    failFirst(new Error('late provider failure'));
+    await flush();
+
+    await expect(h.service.verifyCode(CO_A, ON_FILE, newer)).resolves.toMatchObject({ verified: true });
+  });
+
   it('a request while a code is live sends nothing and keeps that code working', async () => {
     const h = makeHarness();
     await h.service.requestCode(CO_A, ON_FILE);
@@ -251,7 +288,7 @@ describe('InvoiceAccessService — verifying the code', () => {
     // While the code is pending, it is stored as an HMAC and not as the six digits.
     const pending = [...h.redis.values.entries()].find(([k]) => k.includes(':code:'))![1];
     expect(pending).not.toBe(code);
-    expect(pending).toMatch(/^[0-9a-f]{64}$/);
+    expect(pending).toMatch(/^[0-9a-f]{64}\.[0-9a-f]{32}$/);
 
     const { sessionToken } = await h.service.verifyCode(CO_A, ON_FILE, code);
     const stored = [...h.redis.values.entries()].map(([k, v]) => `${k} ${v}`).join('\n');
@@ -268,9 +305,9 @@ describe('InvoiceAccessService — verifying the code', () => {
     const wrong = real === '000000' ? '111111' : '000000';
 
     for (let i = 0; i < 4; i += 1) {
-      await expect(h.service.verifyCode(CO_A, ON_FILE, wrong)).rejects.toThrow('Incorrect code. ');
+      await expect(h.service.verifyCode(CO_A, ON_FILE, wrong)).rejects.toThrow('Incorrect or expired code. ');
     }
-    await expect(h.service.verifyCode(CO_A, ON_FILE, wrong)).rejects.toThrow('Incorrect code. 0 attempts remaining.');
+    await expect(h.service.verifyCode(CO_A, ON_FILE, wrong)).rejects.toThrow('Incorrect or expired code. 0 attempts remaining.');
 
     // A new code is issued, and the correct one for it still fails.
     await h.service.requestCode(CO_A, ON_FILE);
@@ -304,7 +341,7 @@ describe('InvoiceAccessService — verifying the code', () => {
     const code = mailedCode(h.email);
 
     h.advance(INVOICE_CODE_TTL_MS + 1);
-    await expect(h.service.verifyCode(CO_A, ON_FILE, code)).rejects.toThrow('No verification code found');
+    await expect(h.service.verifyCode(CO_A, ON_FILE, code)).rejects.toThrow('Incorrect or expired code.');
   });
 
   it('a code for one tenant does not verify at another', async () => {
@@ -337,7 +374,7 @@ describe('InvoiceAccessService — verifying the code', () => {
     // The stored code is random, so pin the generator to a known value. The wrong guess is then never the real code.
     jest.spyOn(h.service as any, 'generateCode').mockReturnValue('654321');
     await h.service.requestCode(CO_A, 'nobody@example.com');
-    await expect(h.service.verifyCode(CO_A, 'nobody@example.com', '000000')).rejects.toThrow('Incorrect code. 4 attempts remaining.');
+    await expect(h.service.verifyCode(CO_A, 'nobody@example.com', '000000')).rejects.toThrow('Incorrect or expired code. 4 attempts remaining.');
     expect(h.email.send).not.toHaveBeenCalled();
   });
 });

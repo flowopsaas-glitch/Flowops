@@ -1,5 +1,6 @@
-// Test double for InvoiceAccessService. Lua scripts are matched by text and
+// Test double for InvoiceAccessService. Lua scripts are matched by identity and
 // reproduced line for line; keep this in step with invoice-access.service.ts.
+import { RELEASE_UNDELIVERED_SCRIPT } from '../customer-portal/invoice-access.service';
 
 /**
  * In-memory stand-in for the Redis commands InvoiceAccessService uses. The Lua
@@ -51,6 +52,13 @@ export function makeInvoiceAccessRedis() {
       return 'OK';
     }),
     eval: jest.fn(async (script: string, _numKeys: number, ...args: any[]) => {
+      if (script === RELEASE_UNDELIVERED_SCRIPT) {
+        // Compare-and-delete: only the issuance that is still stored is removed.
+        const [key, issued] = args as [string, string];
+        if (get(key) !== issued) return 0;
+        del(key);
+        return 1;
+      }
       if (script.includes("redis.call('INCR', KEYS[1])") && !script.includes('KEYS[2]')) {
         // Windowed request counter.
         const key = args[0] as string;
@@ -66,8 +74,8 @@ export function makeInvoiceAccessRedis() {
         const fails = Number(get(failsKey) ?? 0);
         if (fails >= Number(max)) return [-2, fails];
         const stored = get(codeKey);
-        if (stored === undefined) return [-1, fails];
-        if (stored === codeHash) {
+        // Only the hash part of "<hash>.<issuance>" is compared.
+        if (stored !== undefined && stored.slice(0, 64) === codeHash) {
           // Session and consume happen together, as in the real script.
           values.set(sessionKey, sessionJson);
           expiresAt.set(sessionKey, now + Number(sessionTtl));
@@ -75,6 +83,7 @@ export function makeInvoiceAccessRedis() {
           del(failsKey);
           return [1, fails];
         }
+        // A missing code and a wrong code take this path, as in the real script.
         const n = Number(get(failsKey) ?? 0) + 1;
         values.set(failsKey, String(n));
         if (n === 1) pexpire(failsKey, Number(windowMs));

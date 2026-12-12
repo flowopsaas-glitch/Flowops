@@ -132,7 +132,7 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
     const { code: codeKey } = keysFor(companyId, email);
 
     const stored = await redis.get(codeKey);
-    expect(stored).toMatch(/^[0-9a-f]{64}$/);
+    expect(stored).toMatch(/^[0-9a-f]{64}\.[0-9a-f]{32}$/);
     expect(stored).not.toBe(code);
     const codeTtl = await redis.pttl(codeKey);
     expect(codeTtl).toBeGreaterThan(0);
@@ -183,6 +183,37 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
 
     await service.requestCode(companyId, email);
     await until(() => mailed.length === original + 1);
+  });
+
+  it('a late release removes only the issuance it was given, in one atomic step', async () => {
+    const { companyId, email } = account();
+    const { code: codeKey } = keysFor(companyId, email);
+    await service.requestCode(companyId, email);
+    await until(async () => (await redis.get(codeKey)) !== null);
+    const older = (await redis.get(codeKey)) as string;
+
+    // A newer issuance takes the key before the older release runs.
+    const newer = `${'a'.repeat(64)}.${'b'.repeat(32)}`;
+    await redis.set(codeKey, newer, 'PX', INVOICE_CODE_TTL_MS);
+
+    await (service as any).releaseUndelivered(codeKey, older);
+    expect(await redis.get(codeKey)).toBe(newer);
+
+    await (service as any).releaseUndelivered(codeKey, newer);
+    expect(await redis.exists(codeKey)).toBe(0);
+  });
+
+  it('a guess with no live code is counted and answered as a wrong guess', async () => {
+    const { companyId, email } = account();
+    const { code: codeKey, fails: failsKey } = keysFor(companyId, email);
+    await service.requestCode(companyId, email);
+    await until(async () => (await redis.get(codeKey)) !== null);
+    await redis.del(codeKey);
+
+    await expect(service.verifyCode(companyId, email, '123456')).rejects.toThrow(
+      'Incorrect or expired code. 4 attempts remaining.',
+    );
+    expect(await redis.get(failsKey)).toBe('1');
   });
 
   it('counts every request in the window, and only sends when no code is live', async () => {
