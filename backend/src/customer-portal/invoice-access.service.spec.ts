@@ -9,6 +9,7 @@ import {
   INVOICE_SESSION_TTL_MS,
   INVOICE_WINDOW_MS,
   InvoiceAccessService,
+  sameAddress,
 } from './invoice-access.service';
 
 const CO_A = 'co-a';
@@ -16,26 +17,23 @@ const CO_B = 'co-b';
 const SECRET = 'x'.repeat(40);
 const ON_FILE = 'Client.Name@Example.com';
 
-/** ILIKE as PostgreSQL runs it: case-insensitive, with _ and % as wildcards. */
-function likeInsensitive(actual: unknown, pattern: string): boolean {
-  let source = '^';
-  for (const c of pattern) {
-    if (c === '_') source += '.';
-    else if (c === '%') source += '.*';
-    else source += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  }
-  return new RegExp(`${source}$`, 'i').test(String(actual ?? ''));
-}
-
 function makeHarness(seed: { invoices?: any[]; email?: { send: jest.Mock; isConfigured?: boolean } } = {}) {
   const invoices = (seed.invoices ?? [{ id: 'i1', companyId: CO_A, clientEmail: ON_FILE, invoiceNumber: 'INV-1' }]).map(
     (inv) => ({ ...inv }),
   );
   const tx: any = {
+    // Emulates invoiceIdsForAddress: same tenant, lower(trim()) equal, newest first, limited.
+    $queryRaw: jest.fn(async (_strings: TemplateStringsArray, companyId: string, email: string, limit: number) =>
+      invoices
+        .filter((inv) => inv.companyId === companyId && sameAddress(inv.clientEmail, email))
+        .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
+        .slice(0, limit)
+        .map((inv) => ({ id: inv.id })),
+    ),
     invoice: {
       findMany: jest.fn(async ({ where, take }: any) =>
         invoices
-          .filter((inv) => inv.companyId === where.companyId && likeInsensitive(inv.clientEmail, where.clientEmail.equals))
+          .filter((inv) => inv.companyId === where.companyId && (where.id?.in ? where.id.in.includes(inv.id) : true))
           .slice(0, take ?? undefined)
           .map((inv) => ({ ...inv })),
       ),

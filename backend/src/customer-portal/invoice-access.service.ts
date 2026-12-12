@@ -13,6 +13,7 @@ import { createHash, createHmac, randomBytes, randomInt } from 'crypto';
 import Redis from 'ioredis';
 import { EmailService } from '../email/email.service';
 import { PrismaService } from '../prisma/prisma.service';
+import type { Prisma } from '@prisma/client';
 import { REDIS_CLIENT } from '../redis/redis.module';
 
 /**
@@ -88,6 +89,28 @@ export function sameAddress(stored: unknown, email: string): boolean {
   return typeof stored === 'string' && stored.trim().toLowerCase() === email.trim().toLowerCase();
 }
 
+/**
+ * Ids of this tenant's invoices whose stored address is `email`, ignoring case and surrounding
+ * spaces, newest first, at most CANDIDATE_LIMIT.
+ *
+ * Raw SQL on purpose. Prisma's insensitive `equals` compiles to ILIKE, where `_` and `%` are
+ * wildcards: it matches other addresses, and those rows can push the real one past the limit.
+ * lower(trim()) compares the two strings literally, the same way sameAddress() does.
+ */
+export async function invoiceIdsForAddress(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  companyId: string,
+  email: string,
+): Promise<string[]> {
+  const rows = await db.$queryRaw<{ id: string }[]>`
+    SELECT "id" FROM "invoices"
+    WHERE "companyId" = ${companyId}
+      AND lower(trim("clientEmail")) = lower(trim(${email}))
+    ORDER BY "createdAt" DESC
+    LIMIT ${CANDIDATE_LIMIT}`;
+  return rows.map((r) => r.id);
+}
+
 @Injectable()
 export class InvoiceAccessService {
   private readonly logger = new Logger(InvoiceAccessService.name);
@@ -152,14 +175,15 @@ export class InvoiceAccessService {
    */
   private async registeredContact(companyId: string, email: string): Promise<string | null> {
     // A helper called from request code uses `scoped`; `withTenant` is for the outermost point.
-    const rows = await this.prisma.scoped(companyId, undefined, (db) =>
-      db.invoice.findMany({
-        where: { companyId, clientEmail: { equals: email, mode: 'insensitive' } },
+    const rows = await this.prisma.scoped(companyId, undefined, async (db) => {
+      const ids = await invoiceIdsForAddress(db, companyId, email);
+      if (ids.length === 0) return [];
+      return db.invoice.findMany({
+        where: { companyId, id: { in: ids } },
         select: { clientEmail: true },
         orderBy: { createdAt: 'desc' },
-        take: CANDIDATE_LIMIT,
-      }),
-    );
+      });
+    });
     const match = rows.map((r) => r.clientEmail).find((v) => sameAddress(v, email));
     return typeof match === 'string' ? match.trim() : null;
   }

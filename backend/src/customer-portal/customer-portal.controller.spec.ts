@@ -58,6 +58,16 @@ function makeHarness(seed: {
   const buildClient = (bare: boolean) => {
     const sink = bare ? bareOps : txOps;
     return {
+      // Emulates invoiceIdsForAddress: same tenant, lower(trim()) equal, newest first, limited.
+      $queryRaw: jest.fn(async (_strings: TemplateStringsArray, companyId: string, email: string, limit: number) => {
+        sink.push('invoice.$queryRaw');
+        return invoices
+          .filter((inv) => canSee(inv.companyId, bare) && inv.companyId === companyId)
+          .filter((inv) => typeof inv.clientEmail === 'string' && inv.clientEmail.trim().toLowerCase() === email.trim().toLowerCase())
+          .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
+          .slice(0, limit)
+          .map((inv) => ({ id: inv.id }));
+      }),
       company: {
         findUnique: jest.fn(async ({ where }: any) => {
           sink.push('company.findUnique');
@@ -86,7 +96,8 @@ function makeHarness(seed: {
           return invoices.filter((inv) => {
             if (!canSee(inv.companyId, bare)) return false;
             if (where?.companyId && inv.companyId !== where.companyId) return false;
-            return matchStr(inv.clientEmail, where?.clientEmail);
+            if (where?.id?.in && !where.id.in.includes(inv.id)) return false;
+            return where?.clientEmail ? matchStr(inv.clientEmail, where.clientEmail) : true;
           }).map((inv) => project(inv, select));
         }),
       },
@@ -300,8 +311,8 @@ describe('CustomerPortalController — Phase 2 RLS + public boundary', () => {
     expect(res.count).toBe(1);
     expect(res.invoices[0].id).toBe('i1');
     expect(h.bareOps).toEqual([]);
-    // Only the list itself runs for this call. The session setup has its own lookup.
-    expect(h.txOps.slice(before)).toEqual(['invoice.findMany']);
+    // Only the list itself runs for this call: the id lookup, then the rows. The session setup has its own lookup.
+    expect(h.txOps.slice(before)).toEqual(['invoice.$queryRaw', 'invoice.findMany']);
   });
 
   it('does not list an invoice whose address only matches through an underscore wildcard', async () => {

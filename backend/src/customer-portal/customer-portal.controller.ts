@@ -5,7 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { GeocodingService } from '../geocoding/geocoding.service';
 import { Public } from '../common/decorators/public.decorator';
 import { buildWaybillTrackWhere } from '../common/security/portal-lookup.util';
-import { CANDIDATE_LIMIT, InvoiceAccessService, INVOICE_SESSION_HEADER, sameAddress } from './invoice-access.service';
+import { InvoiceAccessService, INVOICE_SESSION_HEADER, invoiceIdsForAddress, sameAddress } from './invoice-access.service';
 
 /**
  * Customer Self-Service Portal — PUBLIC endpoints (no auth).
@@ -152,9 +152,11 @@ export class CustomerPortalController {
     const id = this.requireCompanyId(companyId);
     const { email } = await this.invoiceAccess.resolveSession(id, sessionToken);
 
-    const candidates = await this.prisma.withTenant(id, (tx) =>
-      tx.invoice.findMany({
-        where: { companyId: id, clientEmail: { equals: email, mode: 'insensitive' } },
+    const candidates = await this.prisma.withTenant(id, async (tx) => {
+      const ids = await invoiceIdsForAddress(tx, id, email);
+      if (ids.length === 0) return [];
+      return tx.invoice.findMany({
+        where: { companyId: id, id: { in: ids } },
         // clientEmail is selected only to confirm the exact match, and is removed below.
         select: {
           id: true, invoiceNumber: true, status: true,
@@ -163,11 +165,10 @@ export class CustomerPortalController {
           clientEmail: true,
         },
         orderBy: { createdAt: 'desc' },
-        take: CANDIDATE_LIMIT,
-      }),
-    );
+      });
+    });
 
-    // ILIKE treats _ and % as wildcards, so a candidate is released only on an exact match.
+    // The SQL match is already exact (lower/trim, not ILIKE). sameAddress() stays as the last check.
     // The client name and email are not echoed back.
     const invoices = candidates
       .filter((inv) => sameAddress(inv.clientEmail, email))
