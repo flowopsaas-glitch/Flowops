@@ -132,9 +132,12 @@ describe('InvoiceAccessService — code to the registered contact', () => {
 
   it('a registered address whose mail failed answers a guess exactly as an unknown address does', async () => {
     const failing = makeHarness({ email: { send: jest.fn(async () => { throw new Error('provider down'); }), isConfigured: true } });
+    const unknown = makeHarness();
+    // Pin the generated code, so the guess below is always a wrong one.
+    jest.spyOn(failing.service as any, 'generateCode').mockReturnValue('000000');
+    jest.spyOn(unknown.service as any, 'generateCode').mockReturnValue('000000');
     await failing.service.requestCode(CO_A, ON_FILE);
     await flush();
-    const unknown = makeHarness();
     await unknown.service.requestCode(CO_A, 'nobody@example.com');
     await flush();
 
