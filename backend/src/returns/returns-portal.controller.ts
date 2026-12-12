@@ -10,6 +10,7 @@ import { BillingService } from '../billing/billing.service';
 import { deliveryAnchor, isWithinReturnWindow, RETURN_WINDOW_DAYS } from './return-window';
 import { validateReturnRequest } from './return-request.validation';
 import { allocateRmaNumber } from './rma-number';
+import { CLOSED_RETURN_STATUSES, openReturnLockKey } from './open-return';
 
 /**
  * Consumer Returns Portal — PUBLIC endpoints (no auth required).
@@ -290,7 +291,7 @@ export class ReturnsPortalController {
       // CANCELLED return used to make this page report "already in progress"
       // while the POST would have accepted a new request.
       const existingReturn = await tx.return.findFirst({
-        where: { waybillId: waybill.id, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
+        where: { waybillId: waybill.id, status: { notIn: [...CLOSED_RETURN_STATUSES] } },
         select: { id: true, status: true, createdAt: true },
       });
 
@@ -401,9 +402,9 @@ export class ReturnsPortalController {
       // requests from two devices could both pass the check below before either
       // committed, and both would create an open return. The lock is taken first,
       // so the second request's check runs after the first has committed.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`return-open:${waybill.id}`}))`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${openReturnLockKey(waybill.id)}))`;
       const existing = await tx.return.findFirst({
-        where: { waybillId: waybill.id, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
+        where: { waybillId: waybill.id, status: { notIn: [...CLOSED_RETURN_STATUSES] } },
       });
       if (existing) {
         return {
