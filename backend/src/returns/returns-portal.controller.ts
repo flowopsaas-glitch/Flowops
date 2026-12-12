@@ -168,7 +168,7 @@ export class ReturnsPortalController {
     const waybill = await this.trackingLinks.resolveReturnToken(returnToken);
     if (!waybill) throw new NotFoundException('Order not found');
 
-    return this.buildReturnContext(waybill.id, waybill.companyId, 'token');
+    return this.buildReturnContext(waybill.id, waybill.companyId, 'token', returnToken);
   }
 
   /**
@@ -217,7 +217,12 @@ export class ReturnsPortalController {
    * one row having matched. If the two ever disagree, this returns nothing
    * instead of serving another tenant's customer data.
    */
-  private async buildReturnContext(waybillId: string, companyId: string, access: 'token' | 'tracking') {
+  private async buildReturnContext(
+    waybillId: string,
+    companyId: string,
+    access: 'token' | 'tracking',
+    presentedToken?: string,
+  ) {
     // A token is the capability: it authorises a return and unlocks contact details.
     // A tracking number is only a label, printed on the parcel and visible to everyone
     // who handles it. So the tracking path gets no contact details and no token.
@@ -231,7 +236,7 @@ export class ReturnsPortalController {
       const waybill = await tx.waybill.findFirst({
         where: { id: waybillId, companyId },
         select: {
-          id: true, trackingNumber: true, status: true,
+          id: true, trackingNumber: true, status: true, returnToken: true,
           recipientName: true, recipientPhone: true, recipientAddress: true,
           senderName: true, senderAddress: true,
           description: true, weight: true, podDeliveredAt: true,
@@ -239,6 +244,11 @@ export class ReturnsPortalController {
         },
       });
       if (!waybill) return null;
+      // The token must still be the one that was presented. A rotation between the lookup and this
+      // read replaces it; answering would then hand the replacement to a caller who held the revoked one.
+      if (full && (!presentedToken || waybill.returnToken !== presentedToken)) {
+        throw new NotFoundException('Order not found');
+      }
 
       // Only allow returns on delivered orders
       if (waybill.status !== 'DELIVERED') {
@@ -317,12 +327,11 @@ export class ReturnsPortalController {
           : null,
         canReturn: !existingReturn,
         // What the client sends back to act on this parcel. Only the token path
-        // gets it. A token is the capability, so the tracking-number path must
-        // never receive one. On the token path it already exists, and
-        // `ensureToken` only fills a missing one. It joins this transaction,
-        // because nesting `withTenant` would hold two pooled connections.
+        // gets it, and it is the token that was just verified against the stored
+        // one, so a rotation cannot change what is returned. A tracking-number
+        // caller must never receive a token.
         ...(full
-          ? { returnToken: await this.trackingLinks.ensureReturnToken(companyId, waybill.id, tx) }
+          ? { returnToken: presentedToken as string }
           : { returnTokenRequired: true as const }),
       };
     });

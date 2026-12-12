@@ -884,6 +884,26 @@ describe('ReturnsPortalController — the initiate body is validated before any 
   });
 });
 
+describe('ReturnsPortalController — a token rotated during the lookup', () => {
+  it('does not disclose the replacement token to the holder of the revoked one', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    // The revoke commits after the lookup resolved the presented token and before the tenant read.
+    const billing = {
+      hasFeature: jest.fn(async () => {
+        prisma.__waybills[0].returnToken = 'flw-rotated00000001';
+        return true;
+      }),
+    } as any;
+    await expect(build(prisma, billing).getOrderForReturnByToken(TOKEN)).rejects.toThrow(NotFoundException);
+  });
+
+  it('returns the presented token when it is still the stored one', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.returnToken).toBe(TOKEN);
+  });
+});
+
 describe('ReturnsPortalController — the return page agrees with the POST about what is open', () => {
   it('a COMPLETED return does not block a new request', async () => {
     const prisma = makeTwoView({
