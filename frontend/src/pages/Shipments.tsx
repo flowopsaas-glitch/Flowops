@@ -23,6 +23,9 @@ import { exportCsv, csvFilename } from "../lib/exportCsv";
 import { printWaybillLabels } from "../lib/labelPrint";
 import { TiltCard } from "../components/premium/TiltCard";
 import { useToast } from "../components/toast-context";
+import ReturnLinkControl from "../components/ReturnLinkControl";
+import { REVOKE_ROLES } from "../lib/returnLink";
+import { useAuth } from "../contexts/auth-context";
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -146,6 +149,8 @@ export default function Shipments() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const { showToast } = useToast();
+  const { user } = useAuth();
+  const canRevokeReturnLink = !!user?.role && (REVOKE_ROLES as readonly string[]).includes(user.role);
   // Bulk parcel-label printing — set of selected waybill ids.
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [isPrinting, setIsPrinting] = useState(false);
@@ -420,6 +425,7 @@ export default function Shipments() {
                 <th className="px-5 py-3">Status</th>
                 <th className="px-5 py-3">ETA</th>
                 <th className="px-5 py-3">GPS</th>
+                <th className="px-5 py-3">Return</th>
                 <th className="px-5 py-3 text-right">Updated</th>
               </tr>
             </thead>
@@ -436,7 +442,7 @@ export default function Shipments() {
                 ))
               ) : visible.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-5 py-16 text-center">
+                  <td colSpan={9} className="px-5 py-16 text-center">
                     <Package className="mx-auto h-10 w-10 text-white/10 mb-3" />
                     <div className="text-white/40 font-bold">
                       {shipments.length === 0
@@ -542,6 +548,18 @@ export default function Shipments() {
                       ) : (
                         <span className="text-white/20 text-xs">No GPS</span>
                       )}
+                    </td>
+
+                    {/* Return link (delivered parcels only; staff controls) */}
+                    <td className="px-5 py-4">
+                      {s.waybillId ? (
+                        <ReturnLinkControl
+                          waybillId={s.waybillId}
+                          trackingNumber={s.waybill?.trackingNumber ?? s.waybillId}
+                          delivered={s.status === "DELIVERED"}
+                          canRevoke={canRevokeReturnLink}
+                        />
+                      ) : null}
                     </td>
 
                     {/* Updated */}

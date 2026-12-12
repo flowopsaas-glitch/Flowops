@@ -1,0 +1,96 @@
+import { useState } from "react";
+import { api } from "../api/client";
+import { useToast } from "./toast-context";
+import { describeReturnLinkResult, type ReturnLinkResult } from "../lib/returnLink";
+
+/**
+ * Staff controls for a delivered parcel's return link.
+ *
+ * Reissue sends a fresh link to the recipient. Revoke also kills every link already out. The server
+ * decides who may do either: DISPATCH may reissue, and only ADMIN, COMPANY_ADMIN and MANAGER may
+ * revoke. `canRevoke` only hides the button, so a hidden control is never the only check.
+ *
+ * The link URL comes back to staff only. It is shown for copying when the email did not go out.
+ */
+
+export default function ReturnLinkControl({
+  waybillId,
+  trackingNumber,
+  delivered,
+  canRevoke,
+}: {
+  waybillId: string;
+  trackingNumber: string;
+  delivered: boolean;
+  canRevoke: boolean;
+}) {
+  const { showToast } = useToast();
+  const [busy, setBusy] = useState(false);
+  const [last, setLast] = useState<ReturnLinkResult | null>(null);
+
+  if (!delivered) return <span className="text-white/20 text-xs">—</span>;
+
+  async function run(action: "reissue" | "revoke") {
+    if (action === "revoke") {
+      const ok = window.confirm(
+        `Revoke the return link for ${trackingNumber}? Every link already sent stops working at once.`,
+      );
+      if (!ok) return;
+    }
+    setBusy(true);
+    try {
+      const path = action === "revoke"
+        ? `/dispatch/return-link/${waybillId}/revoke`
+        : `/dispatch/return-link/${waybillId}`;
+      const body = await api.post(path, {});
+      const result = ((body as { data?: ReturnLinkResult } | null)?.data ?? body) as ReturnLinkResult;
+      setLast(result);
+      showToast(describeReturnLinkResult(action, result), result.sent ? "success" : "error");
+    } catch (e) {
+      const message = e instanceof Error && e.message ? e.message : "Return link request failed.";
+      showToast(message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copy() {
+    if (!last?.url || !navigator.clipboard) return;
+    await navigator.clipboard.writeText(last.url);
+    showToast("Return link copied.", "success");
+  }
+
+  return (
+    <div className="flex flex-col items-start gap-1.5">
+      <div className="flex flex-wrap gap-1.5">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void run("reissue")}
+          className="rounded-lg border border-sky-400/20 bg-sky-500/10 px-2 py-1 text-[11px] font-bold text-sky-300 hover:bg-sky-500/20 disabled:opacity-40"
+        >
+          Return link
+        </button>
+        {canRevoke && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void run("revoke")}
+            className="rounded-lg border border-rose-400/20 bg-rose-500/10 px-2 py-1 text-[11px] font-bold text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+          >
+            Revoke
+          </button>
+        )}
+        {last?.url && (
+          <button
+            type="button"
+            onClick={() => void copy()}
+            className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] font-bold text-white/70 hover:bg-white/10"
+          >
+            Copy link
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
