@@ -87,6 +87,16 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
     return (service as any).keys(companyId, email) as { code: string; fails: string; sends: string };
   }
 
+  /** Polls until a condition holds. Used where Redis round trips, not microtasks, set the timing. */
+  async function until(condition: () => boolean | Promise<boolean>, ms = 3000): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (await condition()) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('condition not met in time');
+  }
+
   it('a correct code is accepted once, then refused', async () => {
     const { companyId, email } = account();
 
@@ -158,19 +168,21 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
     const { companyId, email } = account();
     const { code: codeKey } = keysFor(companyId, email);
     const original = mailed.length;
-    const failing = mailer.send;
+    const working = mailer.send;
     mailer.send = jest.fn(async () => {
       throw new Error('provider down');
     });
 
-    await service.requestCode(companyId, email);
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(await redis.exists(codeKey)).toBe(0);
+    try {
+      await service.requestCode(companyId, email);
+      // The release is two Redis round trips after the failed send, so wait for its outcome.
+      await until(async () => (await redis.exists(codeKey)) === 0);
+    } finally {
+      mailer.send = working;
+    }
 
-    mailer.send = failing;
     await service.requestCode(companyId, email);
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(mailed.length).toBe(original + 1);
+    await until(() => mailed.length === original + 1);
   });
 
   it('counts every request in the window, and only sends when no code is live', async () => {
