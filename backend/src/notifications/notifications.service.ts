@@ -186,7 +186,7 @@ export class NotificationsService {
     status: string;
     recipientEmail?: string | null;
     podDeliveredAt?: Date | string | null;
-  }): Promise<{ url: string; waybillId: string } | null> {
+  }): Promise<{ url: string; waybillId: string; token: string } | null> {
     if (waybill.status !== 'DELIVERED' || !waybill.recipientEmail || !waybill.id) return null;
     const waybillId: string = waybill.id;
     try {
@@ -221,7 +221,7 @@ export class NotificationsService {
         }),
       );
       if (claimed.count !== 1) return null;
-      return { url: link.url, waybillId };
+      return { url: link.url, waybillId, token: link.token };
     } catch (err: any) {
       this.logger.warn(`Return link left out of the delivery email: ${err?.message ?? err}`);
       return null;
@@ -234,11 +234,19 @@ export class NotificationsService {
    * DELIVERED notification can send it. A write that fails after an accepted send leaves the lease
    * to run out, and the waybill is not stuck.
    */
-  private async settleReturnLinkClaim(companyId: string, waybillId: string, emailed: boolean): Promise<void> {
+  private async settleReturnLinkClaim(
+    companyId: string,
+    waybillId: string,
+    token: string,
+    emailed: boolean,
+  ): Promise<void> {
     try {
       await this.prisma.withTenant(companyId, (tx) =>
         tx.waybill.updateMany({
-          where: { id: waybillId, companyId },
+          // Only the token that was sent is settled. If staff rotated the link while this send was
+          // pending, the send carried a revoked token. Recording it would stop the current link
+          // from being sent, so a stale send matches no row and the lease runs out.
+          where: { id: waybillId, companyId, returnToken: token },
           data: emailed
             ? { returnLinkEmailedAt: new Date(), returnLinkClaimedUntil: null }
             : { returnLinkClaimedUntil: null },
@@ -389,7 +397,9 @@ export class NotificationsService {
           this.logger.warn(`Recipient email failed: ${err?.message ?? err}`);
           return false;
         });
-      if (returnClaim) await this.settleReturnLinkClaim(waybill.companyId, returnClaim.waybillId, emailed);
+      if (returnClaim) {
+        await this.settleReturnLinkClaim(waybill.companyId, returnClaim.waybillId, returnClaim.token, emailed);
+      }
     }
 
     // Send to SENDER (confirmation that their shipment status changed)

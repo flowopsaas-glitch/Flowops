@@ -181,20 +181,24 @@ describe('NotificationsService — the return link in the delivery email', () =>
   const DAY = 24 * 60 * 60 * 1000;
   const LINK = 'https://app.example/returns/tok-abc';
 
-  function setup(over: { returns?: boolean; linkFails?: boolean; sendResult?: boolean; sendThrows?: boolean; emailedAt?: Date | null; claimedUntil?: Date | null } = {}) {
+  function setup(over: { returns?: boolean; linkFails?: boolean; sendResult?: boolean; sendThrows?: boolean; emailedAt?: Date | null; claimedUntil?: Date | null; rotateDuringSend?: boolean } = {}) {
+    const row: { returnLinkEmailedAt: Date | null; returnLinkClaimedUntil: Date | null; returnToken: string } = {
+      returnLinkEmailedAt: over.emailedAt ?? null,
+      returnLinkClaimedUntil: over.claimedUntil ?? null,
+      returnToken: 'tok-abc',
+    };
     const email = {
       send: jest.fn(async () => {
+        // Staff revoke while the delivery email is in flight: the stored token changes.
+        if (over.rotateDuringSend) row.returnToken = 'tok-new';
         if (over.sendThrows) throw new Error('provider down');
         return over.sendResult ?? true;
       }),
     };
-    // The waybill's return-link marker and claim, held in one row so each test can read what the
-    // service wrote. updateMany honours the claim predicate the way the database does.
-    const row: { returnLinkEmailedAt: Date | null; returnLinkClaimedUntil: Date | null } = {
-      returnLinkEmailedAt: over.emailedAt ?? null,
-      returnLinkClaimedUntil: over.claimedUntil ?? null,
-    };
+    // The waybill's return-link marker, claim and stored token, held in one row so each test can read
+    // what the service wrote. updateMany honours the claim and token predicates the way the database does.
     const waybillUpdateMany = jest.fn(async ({ where, data }: any) => {
+      if (where.returnToken !== undefined && where.returnToken !== row.returnToken) return { count: 0 };
       const notEmailed = where.returnLinkEmailedAt === null ? row.returnLinkEmailedAt == null : true;
       const claimFree = !where.OR || where.OR.some((c: any) => {
         if (c.returnLinkClaimedUntil === null) return row.returnLinkClaimedUntil == null;
@@ -208,7 +212,7 @@ describe('NotificationsService — the return link in the delivery email', () =>
     const returnLinks = {
       returnLinkFor: jest.fn(async () => {
         if (over.linkFails) throw new Error('db down');
-        return { url: LINK };
+        return { url: LINK, token: 'tok-abc' };
       }),
     };
     const billing = { hasFeature: jest.fn(async () => over.returns ?? true) };
@@ -318,6 +322,14 @@ describe('NotificationsService — the return link in the delivery email', () =>
       expect(mailTo(email, 'thandi@example.co.za')).toBeDefined();
       expect(mailTo(email, 'thandi@example.co.za').html).not.toContain(LINK);
       expect(row.returnLinkEmailedAt).not.toBeNull();
+    });
+
+    it('does not record a link as emailed when the token was rotated while the send was pending', async () => {
+      const { svc, row } = setup({ rotateDuringSend: true });
+      await svc.notifyWaybillStatus(delivered() as any);
+
+      // The email carried the revoked token. Recording it would stop the current link from being sent.
+      expect(row.returnLinkEmailedAt).toBeNull();
     });
 
     it('leaves the link out while another send holds a live claim, and sends the email anyway', async () => {

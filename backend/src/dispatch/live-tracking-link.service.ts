@@ -217,11 +217,12 @@ export class LiveTrackingLinkService {
    * controller). Idempotent: a reprint returns the same link, and nothing that is
    * already in a customer's hands is rotated.
    */
-  async returnLinkFor(companyId: string, waybillId: string): Promise<{ url: string } | null> {
+  async returnLinkFor(companyId: string, waybillId: string): Promise<{ url: string; token: string } | null> {
     const token = await this.ensureReturnToken(companyId, waybillId);
     if (!token) return null;
     const appUrl = this.config.get('APP_URL', 'https://app.flowop.work');
-    return { url: `${appUrl}/returns/${token}` };
+    // The token comes back too, so a caller can tie what it sent to the stored token later.
+    return { url: `${appUrl}/returns/${token}`, token };
   }
 
   /**
