@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { ConfigService } from '@nestjs/config';
 import { v4 as uuid } from 'uuid';
+import { randomBytes } from 'crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 
 /**
@@ -80,6 +81,15 @@ export class LiveTrackingLinkService {
    */
   private mintToken(): string {
     return `flw_${uuid().replace(/-/g, '').slice(0, 16)}`;
+  }
+
+  /**
+   * A return token is a capability: anyone holding it can open a return on one parcel. It is drawn
+   * from the CSPRNG at 256 bits. The tracking token keeps its existing generator, because it is not
+   * a capability to act.
+   */
+  private mintReturnToken(): string {
+    return `flw_${randomBytes(32).toString('base64url')}`;
   }
 
   /**
@@ -161,7 +171,7 @@ export class LiveTrackingLinkService {
       if (!waybill) return null;
       if (waybill.returnToken) return waybill.returnToken;
 
-      const token = this.mintToken();
+      const token = this.mintReturnToken();
       const claimed = await db.waybill.updateMany({
         where: { id: waybillId, companyId, returnToken: null },
         data: { returnToken: token },
@@ -173,6 +183,32 @@ export class LiveTrackingLinkService {
         select: { returnToken: true },
       });
       return after?.returnToken ?? null;
+    });
+  }
+
+  /**
+   * Replaces the waybill's return token, so every link already emailed or printed stops resolving.
+   * It swaps `returnToken` only, and only when the old value is still the one read: a concurrent
+   * rotation loses cleanly and is reported as 'raced', not silently overwritten. The tracking token
+   * is never touched.
+   */
+  async rotateReturnToken(
+    companyId: string,
+    waybillId: string,
+  ): Promise<'not-found' | 'none-issued' | 'rotated' | 'raced'> {
+    return this.prisma.scoped(companyId, undefined, async (db) => {
+      const waybill = await db.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: { returnToken: true },
+      });
+      if (!waybill) return 'not-found';
+      if (!waybill.returnToken) return 'none-issued';
+
+      const swapped = await db.waybill.updateMany({
+        where: { id: waybillId, companyId, returnToken: waybill.returnToken },
+        data: { returnToken: this.mintReturnToken() },
+      });
+      return swapped.count === 1 ? 'rotated' : 'raced';
     });
   }
 

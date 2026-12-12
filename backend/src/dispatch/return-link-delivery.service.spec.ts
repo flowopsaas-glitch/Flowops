@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { ConflictException } from '@nestjs/common';
 import { ReturnLinkDeliveryService } from './return-link-delivery.service';
 import { tenantAware } from '../testing/tenant-double';
 
@@ -6,7 +7,7 @@ const CO = 'co-1';
 const LINK = 'https://app.example/returns/tok-abc';
 const DAY = 24 * 60 * 60 * 1000;
 
-function setup(over: { waybill?: Record<string, unknown> | null; returns?: boolean; sendResult?: unknown; sendThrows?: boolean; scan?: Date | null } = {}) {
+function setup(over: { waybill?: Record<string, unknown> | null; returns?: boolean; sendResult?: unknown; sendThrows?: boolean; scan?: Date | null; rotate?: 'not-found' | 'none-issued' | 'rotated' | 'raced' } = {}) {
   const waybill =
     over.waybill === undefined
       ? {
@@ -43,10 +44,14 @@ function setup(over: { waybill?: Record<string, unknown> | null; returns?: boole
       return over.sendResult === undefined ? true : over.sendResult;
     }),
   };
-  const links = { returnLinkFor: jest.fn(async () => ({ url: LINK })) };
+  const links = {
+    returnLinkFor: jest.fn(async () => ({ url: LINK })),
+    rotateReturnToken: jest.fn(async () => over.rotate ?? 'rotated'),
+  };
+  const audit = { record: jest.fn(async () => 'audit-1') };
   const billing = { hasFeature: jest.fn(async () => over.returns ?? true) };
-  const service = new ReturnLinkDeliveryService(prisma, { get: () => undefined } as any, email as any, billing as any, links as any);
-  return { service, email, links, billing, markEmailed };
+  const service = new ReturnLinkDeliveryService(prisma, { get: () => undefined } as any, email as any, billing as any, links as any, audit as any);
+  return { service, email, links, billing, markEmailed, audit };
 }
 
 describe('ReturnLinkDeliveryService — staff reissue', () => {
@@ -188,5 +193,70 @@ describe('ReturnLinkDeliveryService — staff reissue', () => {
 
     expect(html).not.toContain('<img');
     expect(html).toContain('FO&lt;1&gt;');
+  });
+});
+
+describe('ReturnLinkDeliveryService — revoke and reissue', () => {
+  const ACTOR = { id: 'user-7', email: 'admin@acme.example' };
+
+  it('revokes the old link, then sends the replacement to the recipient on file', async () => {
+    const h = setup({ rotate: 'rotated' });
+    const out: any = await h.service.revokeAndReissue(ACTOR, CO, 'wb-1');
+
+    expect(h.links.rotateReturnToken).toHaveBeenCalledWith(CO, 'wb-1');
+    expect(out).toEqual({ url: LINK, sent: true, revoked: true });
+    expect(h.email.send).toHaveBeenCalledTimes(1);
+    expect(h.markEmailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports revoked as false when nothing had been issued, and still issues one', async () => {
+    const h = setup({ rotate: 'none-issued' });
+    const out: any = await h.service.revokeAndReissue(ACTOR, CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: true, revoked: false });
+  });
+
+  it('returns nothing, sends nothing and audits nothing for a waybill in another tenant', async () => {
+    const h = setup({ rotate: 'not-found' });
+    const out = await h.service.revokeAndReissue(ACTOR, 'co-2', 'wb-1');
+
+    expect(out).toBeNull();
+    expect(h.email.send).not.toHaveBeenCalled();
+    expect(h.audit.record).not.toHaveBeenCalled();
+  });
+
+  it('refuses a concurrent revoke as a conflict, rather than overwriting the other one', async () => {
+    const h = setup({ rotate: 'raced' });
+
+    await expect(h.service.revokeAndReissue(ACTOR, CO, 'wb-1')).rejects.toBeInstanceOf(ConflictException);
+    expect(h.email.send).not.toHaveBeenCalled();
+    expect(h.audit.record).not.toHaveBeenCalled();
+  });
+
+  it('writes one audit row naming the actor, the parcel and the company, and no token', async () => {
+    const h = setup({ rotate: 'rotated' });
+    await h.service.revokeAndReissue(ACTOR, CO, 'wb-1');
+
+    expect(h.audit.record).toHaveBeenCalledTimes(1);
+    const entry = (h.audit.record.mock.calls[0] as any[])[0] as any;
+    expect(entry).toMatchObject({
+      action: 'return_link.revoked',
+      actorType: 'tenant',
+      actorId: 'user-7',
+      actorEmail: 'admin@acme.example',
+      targetType: 'waybill',
+      targetId: 'wb-1',
+      metadata: { companyId: CO, previouslyIssued: true },
+    });
+    expect(JSON.stringify(entry)).not.toContain(LINK);
+  });
+
+  it('revokes even for a tenant without the returns entitlement, so a leaked link can always be killed', async () => {
+    const h = setup({ rotate: 'rotated', returns: false });
+    const out: any = await h.service.revokeAndReissue(ACTOR, CO, 'wb-1');
+
+    expect(h.links.rotateReturnToken).toHaveBeenCalledWith(CO, 'wb-1');
+    expect(out).toEqual({ url: LINK, sent: false, reason: 'returns-not-enabled', revoked: true });
+    expect(h.email.send).not.toHaveBeenCalled();
   });
 });

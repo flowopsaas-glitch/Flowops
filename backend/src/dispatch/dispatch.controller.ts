@@ -110,6 +110,26 @@ export class DispatchController {
     return link;
   }
 
+  /**
+   * Revokes a parcel's return link and sends a replacement. Narrower than reissue: dispatch can
+   * reissue, but only ADMIN, COMPANY_ADMIN and MANAGER can kill a link that may have leaked.
+   */
+  @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER)
+  @Post('return-link/:waybillId/revoke')
+  @ApiOperation({ summary: "Revoke a parcel's return link and send a replacement (staff; audited; token is never returned in the audit trail)" })
+  async revokeReturnLink(
+    @CurrentUser() u: AuthenticatedUser,
+    @Param('waybillId') waybillId: string,
+  ) {
+    const link = await this.returnLinkDelivery.revokeAndReissue(
+      { id: u.id, email: u.email },
+      u.companyId,
+      waybillId,
+    );
+    if (!link) throw new NotFoundException('Waybill not found');
+    return link;
+  }
+
   @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH)
   @Post('live-link/:waybillId')
   @ApiOperation({ summary: 'Generate a live tracking link for a customer (sends via SMS/WhatsApp)' })

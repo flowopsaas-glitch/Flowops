@@ -151,11 +151,43 @@ describe('LiveTrackingLinkService', () => {
     const { service, row } = makeHarness({ liveTrackingToken: 'flw-trackingaaaaaaaa' });
     const rt = await service.ensureReturnToken('cmp-a', 'wb-1');
 
-    expect(rt).toMatch(/^flw_[0-9a-f]{16}$/);
+    // 256 bits, base64url: 43 characters after the prefix.
+    expect(rt).toMatch(/^flw_[A-Za-z0-9_-]{43}$/);
     expect(row.returnToken).toBe(rt);
     // Issuing a return link must not touch the tracking token a customer already holds.
     expect(row.liveTrackingToken).toBe('flw-trackingaaaaaaaa');
     expect(rt).not.toBe('flw-trackingaaaaaaaa');
+  });
+
+  it('rotates the return token: the old one stops resolving, the tracking token is untouched', async () => {
+    const { service, row } = makeHarness({ liveTrackingToken: 'flw-trackingaaaaaaaa', returnToken: 'flw_OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD' });
+    await expect(service.resolveReturnToken('flw_OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD')).resolves.toMatchObject({ id: 'wb-1' });
+
+    await expect(service.rotateReturnToken('cmp-a', 'wb-1')).resolves.toBe('rotated');
+
+    expect(row.returnToken).not.toBe('flw_OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD');
+    expect(row.returnToken).toMatch(/^flw_[A-Za-z0-9_-]{43}$/);
+    await expect(service.resolveReturnToken('flw_OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD')).resolves.toBeNull();
+    expect(row.liveTrackingToken).toBe('flw-trackingaaaaaaaa');
+  });
+
+  it('loses cleanly to a concurrent rotation: the swap matches nothing and the result is raced', async () => {
+    const { service, row, prisma } = makeHarness({ returnToken: 'flw_RACERACERACERACERACERACERACERACERACERACERAC' });
+    // Another request rotated the token between this read and this write.
+    prisma.waybill.updateMany.mockImplementationOnce(async () => ({ count: 0 }));
+
+    await expect(service.rotateReturnToken('cmp-a', 'wb-1')).resolves.toBe('raced');
+    expect(row.returnToken).toBe('flw_RACERACERACERACERACERACERACERACERACERACERAC');
+  });
+
+  it('reports none-issued, not-found and another tenant without changing anything', async () => {
+    const none = makeHarness({ returnToken: null });
+    await expect(none.service.rotateReturnToken('cmp-a', 'wb-1')).resolves.toBe('none-issued');
+    expect(none.row.returnToken).toBeNull();
+
+    const other = makeHarness({ returnToken: 'flw_KEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEE' });
+    await expect(other.service.rotateReturnToken('cmp-other', 'wb-1')).resolves.toBe('not-found');
+    expect(other.row.returnToken).toBe('flw_KEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEE');
   });
 
   it('never resolves a tracking token as a return token', async () => {
@@ -175,7 +207,7 @@ describe('LiveTrackingLinkService', () => {
     const a = await service.returnLinkFor('cmp-a', 'wb-1');
     const b = await service.returnLinkFor('cmp-a', 'wb-1');
 
-    expect(a?.url).toMatch(/\/returns\/flw_[0-9a-f]{16}$/);
+    expect(a?.url).toMatch(/\/returns\/flw_[A-Za-z0-9_-]{43}$/);
     expect(b?.url).toBe(a?.url);
     expect(row.returnToken).toBe(a?.url?.split('/').pop());
   });

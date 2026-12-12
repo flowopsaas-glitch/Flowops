@@ -1,9 +1,10 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
 import { EmailService } from '../email/email.service';
 import { BillingService } from '../billing/billing.service';
 import { LiveTrackingLinkService } from './live-tracking-link.service';
+import { AuditService } from '../audit/audit.service';
 import { deliveryAnchor, isWithinReturnWindow, RETURN_WINDOW_DAYS } from '../returns/return-window';
 
 /**
@@ -38,7 +39,38 @@ export class ReturnLinkDeliveryService {
     private readonly email: EmailService,
     private readonly billing: BillingService,
     private readonly links: LiveTrackingLinkService,
+    private readonly audit: AuditService,
   ) {}
+
+  /**
+   * Revokes the parcel's return link, then issues and sends a replacement. Every link already out
+   * stops resolving at once, including one that leaked. Revoking is not gated by the returns
+   * entitlement or the window: killing a link must always work. The reissue step reports why no
+   * replacement went out. Each revoke is audited, with no token in the record.
+   */
+  async revokeAndReissue(
+    actor: { id: string; email: string },
+    companyId: string,
+    waybillId: string,
+  ): Promise<(ReissuedReturnLink & { revoked: boolean }) | null> {
+    const outcome = await this.links.rotateReturnToken(companyId, waybillId);
+    if (outcome === 'not-found') return null;
+    if (outcome === 'raced') {
+      throw new ConflictException('This return link was changed a moment ago. Try again.');
+    }
+    await this.audit.record({
+      action: 'return_link.revoked',
+      actorType: 'tenant',
+      actorId: actor.id,
+      actorEmail: actor.email,
+      targetType: 'waybill',
+      targetId: waybillId,
+      metadata: { companyId, previouslyIssued: outcome === 'rotated' },
+    });
+    const reissued = await this.reissue(companyId, waybillId);
+    if (!reissued) return null;
+    return { ...reissued, revoked: outcome === 'rotated' };
+  }
 
   async reissue(companyId: string, waybillId: string): Promise<ReissuedReturnLink | null> {
     const link = await this.links.returnLinkFor(companyId, waybillId);
