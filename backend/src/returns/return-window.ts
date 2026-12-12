@@ -21,6 +21,12 @@ const SAST_OFFSET_MS = 2 * 60 * 60 * 1000;
  */
 const CLOCK_SKEW_MS = 60 * 1000;
 
+/**
+ * How long one automatic delivery email holds the link claim. A send normally settles in seconds;
+ * the lease only has to outlive a slow send, so a crashed one cannot hold the waybill for long.
+ */
+export const RETURN_LINK_CLAIM_LEASE_MS = 5 * 60 * 1000;
+
 function toMillis(value: Date | string | null | undefined): number | null {
   if (value == null) return null;
   const ms = new Date(value).getTime();

@@ -20,12 +20,15 @@ function setup(over: { waybill?: Record<string, unknown> | null; returns?: boole
           company: { name: 'Acme Logistics', brandName: 'Acme' },
         }
       : over.waybill;
+  // Records the emailed marker after an accepted reissue.
+  const markEmailed = jest.fn(async () => ({ count: 1 }));
   const tx = {
     waybill: {
       findFirst: jest.fn(async ({ where }: any) => {
         if (!waybill) return null;
         return where.companyId === waybill.companyId && where.id === waybill.id ? { ...waybill } : null;
       }),
+      updateMany: markEmailed,
     },
     // The first DELIVERED scan, read only when the proof-of-delivery time is missing.
     trackingEvent: {
@@ -43,7 +46,7 @@ function setup(over: { waybill?: Record<string, unknown> | null; returns?: boole
   const links = { returnLinkFor: jest.fn(async () => ({ url: LINK })) };
   const billing = { hasFeature: jest.fn(async () => over.returns ?? true) };
   const service = new ReturnLinkDeliveryService(prisma, { get: () => undefined } as any, email as any, billing as any, links as any);
-  return { service, email, links, billing };
+  return { service, email, links, billing, markEmailed };
 }
 
 describe('ReturnLinkDeliveryService — staff reissue', () => {
@@ -142,6 +145,32 @@ describe('ReturnLinkDeliveryService — staff reissue', () => {
 
     const thrown = setup({ sendThrows: true });
     expect(await thrown.service.reissue(CO, 'wb-1')).toEqual({ url: LINK, sent: false, reason: 'send-failed' });
+  });
+
+  it('records the link as emailed after an accepted reissue', async () => {
+    const h = setup();
+    await h.service.reissue(CO, 'wb-1');
+
+    expect(h.markEmailed).toHaveBeenCalledTimes(1);
+    const call = (h.markEmailed.mock.calls[0] as any[])[0] as any;
+    expect(call.where).toEqual({ id: 'wb-1', companyId: CO });
+    expect(call.data.returnLinkEmailedAt).toBeInstanceOf(Date);
+    expect(call.data.returnLinkClaimedUntil).toBeNull();
+  });
+
+  it('does not record the link as emailed when the send is refused', async () => {
+    const h = setup({ sendResult: false });
+    await h.service.reissue(CO, 'wb-1');
+
+    expect(h.markEmailed).not.toHaveBeenCalled();
+  });
+
+  it('a staff reissue sends again even after the automatic send has recorded the link', async () => {
+    const h = setup();
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: true });
+    expect(h.email.send).toHaveBeenCalledTimes(1);
   });
 
   it('returns nothing for a waybill in another tenant, and sends nothing', async () => {

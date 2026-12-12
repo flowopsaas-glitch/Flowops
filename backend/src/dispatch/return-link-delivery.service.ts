@@ -99,10 +99,30 @@ export class ReturnLinkDeliveryService {
           `<p><a href="${url}">Start a return</a></p>` +
           `<p style="color:#64748b;font-size:12px">The link works only during that time.</p>`,
       });
-      return sent === true ? { url, sent: true } : { url, sent: false, reason: 'send-failed' };
+      if (sent !== true) return { url, sent: false, reason: 'send-failed' };
+      await this.recordEmailed(companyId, waybillId);
+      return { url, sent: true };
     } catch (err: any) {
       this.logger.warn(`Reissued return link not emailed: ${err?.message ?? err}`);
       return { url, sent: false, reason: 'send-failed' };
+    }
+  }
+
+  /**
+   * Marks the link as emailed, so the automatic delivery send does not send it again. A staff reissue
+   * is a deliberate resend and is not gated by this marker. A failed write after an accepted send is
+   * logged and left at that: the email went, and the reissue result already says so.
+   */
+  private async recordEmailed(companyId: string, waybillId: string): Promise<void> {
+    try {
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.updateMany({
+          where: { id: waybillId, companyId },
+          data: { returnLinkEmailedAt: new Date(), returnLinkClaimedUntil: null },
+        }),
+      );
+    } catch (err: any) {
+      this.logger.warn(`Reissued return link sent but not recorded: ${err?.message ?? err}`);
     }
   }
 }

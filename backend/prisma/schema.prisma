@@ -1337,6 +1337,11 @@ model Waybill {
   /// tracking SMS must not be able to act on the parcel. Unique for the same
   /// reason as above.
   returnToken         String?   @unique
+  /// When the delivery email carrying the return link was accepted by the provider. Set once; the
+  /// automatic send never includes the link again after this. Staff reissue still can.
+  returnLinkEmailedAt    DateTime?
+  /// Lease held while one automatic delivery email with the link is in flight. Expires on its own.
+  returnLinkClaimedUntil DateTime?
   ratingToken         String?   @unique
   ratingRequestedAt   DateTime?
 

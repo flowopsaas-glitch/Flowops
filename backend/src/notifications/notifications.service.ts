@@ -6,7 +6,7 @@ import { OutboxService } from '../webhooks/outbox.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
 import { BillingService } from '../billing/billing.service';
 import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
-import { deliveryAnchor, isWithinReturnWindow, RETURN_WINDOW_DAYS } from '../returns/return-window';
+import { deliveryAnchor, isWithinReturnWindow, RETURN_WINDOW_DAYS, RETURN_LINK_CLAIM_LEASE_MS } from '../returns/return-window';
 
 @Injectable()
 export class NotificationsService {
@@ -186,7 +186,7 @@ export class NotificationsService {
     status: string;
     recipientEmail?: string | null;
     podDeliveredAt?: Date | string | null;
-  }): Promise<string | null> {
+  }): Promise<{ url: string; waybillId: string } | null> {
     if (waybill.status !== 'DELIVERED' || !waybill.recipientEmail || !waybill.id) return null;
     const waybillId: string = waybill.id;
     try {
@@ -204,10 +204,48 @@ export class NotificationsService {
       if (!isWithinReturnWindow(anchor)) return null;
       if (!(await this.billing.hasFeature(waybill.companyId, 'returns'))) return null;
       const link = await this.returnLinks.returnLinkFor(waybill.companyId, waybillId);
-      return link?.url ?? null;
+      if (!link?.url) return null;
+
+      // The claim. Only one automatic send carries the link at a time, and never once one has been
+      // emailed. A lost claim sends the delivery email without the link.
+      const now = new Date();
+      const claimed = await this.prisma.withTenant(waybill.companyId, (tx) =>
+        tx.waybill.updateMany({
+          where: {
+            id: waybillId,
+            companyId: waybill.companyId,
+            returnLinkEmailedAt: null,
+            OR: [{ returnLinkClaimedUntil: null }, { returnLinkClaimedUntil: { lt: now } }],
+          },
+          data: { returnLinkClaimedUntil: new Date(now.getTime() + RETURN_LINK_CLAIM_LEASE_MS) },
+        }),
+      );
+      if (claimed.count !== 1) return null;
+      return { url: link.url, waybillId };
     } catch (err: any) {
       this.logger.warn(`Return link left out of the delivery email: ${err?.message ?? err}`);
       return null;
+    }
+  }
+
+  /**
+   * Settles a claim taken by returnLinkForRecipient. An accepted send records `returnLinkEmailedAt`,
+   * so the link is never sent automatically again. A refused send releases the claim, so the next
+   * DELIVERED notification can send it. A write that fails after an accepted send leaves the lease
+   * to run out, and the waybill is not stuck.
+   */
+  private async settleReturnLinkClaim(companyId: string, waybillId: string, emailed: boolean): Promise<void> {
+    try {
+      await this.prisma.withTenant(companyId, (tx) =>
+        tx.waybill.updateMany({
+          where: { id: waybillId, companyId },
+          data: emailed
+            ? { returnLinkEmailedAt: new Date(), returnLinkClaimedUntil: null }
+            : { returnLinkClaimedUntil: null },
+        }),
+      );
+    } catch (err: any) {
+      this.logger.warn(`Return link claim not settled: ${err?.message ?? err}`);
     }
   }
 
@@ -282,7 +320,8 @@ export class NotificationsService {
 
     // The return link goes to the RECIPIENT only, and only when a return is possible now. See
     // returnLinkForRecipient. When it is left out, the delivery email still goes.
-    const returnLink = await this.returnLinkForRecipient(waybill);
+    const returnClaim = await this.returnLinkForRecipient(waybill);
+    const returnLink = returnClaim?.url ?? null;
     const returnBlock = returnLink ? `
       <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:20px;border-radius:12px;overflow:hidden;border:1px solid #e2e8f0;">
         <tr><td style="background:#eff6ff;padding:16px 20px;">
@@ -335,7 +374,7 @@ export class NotificationsService {
 
     // Send to RECEIVER
     if (waybill.recipientEmail) {
-      await this.email
+      const emailed = await this.email
         .send({
           to: waybill.recipientEmail,
           // A return link is a capability, so its body stays out of the logs.
@@ -345,7 +384,12 @@ export class NotificationsService {
             (returnLink ? `\n\nNeed to send it back? Start a return within ${RETURN_WINDOW_DAYS} days of delivery: ${returnLink}` : ''),
           html: buildEmailHtml(`Hi ${recipientFirst}`, 'receiver'),
         })
-        .catch((err) => this.logger.warn(`Recipient email failed: ${err?.message ?? err}`));
+        .then((ok) => ok === true)
+        .catch((err) => {
+          this.logger.warn(`Recipient email failed: ${err?.message ?? err}`);
+          return false;
+        });
+      if (returnClaim) await this.settleReturnLinkClaim(waybill.companyId, returnClaim.waybillId, emailed);
     }
 
     // Send to SENDER (confirmation that their shipment status changed)
