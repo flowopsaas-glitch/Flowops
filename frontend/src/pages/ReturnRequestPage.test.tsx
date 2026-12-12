@@ -79,6 +79,17 @@ describe("ReturnRequestPage", () => {
     expect(screen.queryByRole("form", { name: "Return request" })).toBeNull();
   });
 
+  it("shows an entitlement refusal as the refusal, not as an invalid link", async () => {
+    api.get.mockResolvedValueOnce({
+      data: { error: true, message: "Returns are not available for this company." },
+    });
+    renderPage();
+
+    expect(await screen.findByText("Returns are not available for this company.")).toBeInTheDocument();
+    expect(screen.queryByText(/This return link is not valid/)).toBeNull();
+    expect(screen.queryByRole("form", { name: "Return request" })).toBeNull();
+  });
+
   it("offers a retry, not the invalid-link message, when the load fails for a reason other than a 404", async () => {
     api.get.mockRejectedValueOnce(new ApiError("Too many requests", 429));
     renderPage();

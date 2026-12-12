@@ -105,7 +105,9 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
         if (cancelled) return;
         const envelope = body as { data?: ReturnContext } | ReturnContext | null;
         const payload = (envelope && "data" in envelope && envelope.data ? envelope.data : envelope) as ReturnContext | null;
-        if (!payload || typeof payload.trackingNumber !== "string") {
+        // A refusal (for example, the company has no returns entitlement) has a message and no parcel.
+        // It is shown as the refusal, not as an invalid link.
+        if (!payload || (typeof payload.trackingNumber !== "string" && !payload.error)) {
           setInvalidLink(true);
           return;
         }
