@@ -23,7 +23,7 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
   let redis: Redis;
   let service: InvoiceAccessService;
   let mailed: Array<{ to: string; text: string }>;
-  let invoices: Array<{ companyId: string; clientEmail: string }>;
+  let invoices: Array<{ id: string; companyId: string; clientEmail: string }>;
   let mailer: { send: jest.Mock; isConfigured: boolean };
 
   beforeAll(() => {
@@ -44,15 +44,20 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
     };
     mailer = email;
     const db: any = {
+      // Emulates invoiceIdsForAddress: same tenant, lower(trim()) equal, newest first, limited.
+      $queryRaw: async (_strings: TemplateStringsArray, companyId: string, email: string, limit: number) =>
+        invoices
+          .filter(
+            (inv) =>
+              inv.companyId === companyId &&
+              String(inv.clientEmail).trim().toLowerCase() === String(email).trim().toLowerCase(),
+          )
+          .slice(0, limit)
+          .map((inv) => ({ id: inv.id })),
       invoice: {
-        findMany: async ({ where, take }: any) =>
+        findMany: async ({ where }: any) =>
           invoices
-            .filter(
-              (inv) =>
-                inv.companyId === where.companyId &&
-                inv.clientEmail.toLowerCase() === String(where.clientEmail.equals).toLowerCase(),
-            )
-            .slice(0, take ?? undefined)
+            .filter((inv) => inv.companyId === where.companyId && (where.id?.in ? where.id.in.includes(inv.id) : true))
             .map((inv) => ({ clientEmail: inv.clientEmail })),
       },
     };
@@ -70,7 +75,7 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
 
   /** A fresh tenant and email, with one invoice on file. Each test gets its own keys. */
   function account(companyId = `co-${randomUUID()}`, email = `client-${randomUUID().slice(0, 8)}@example.com`) {
-    invoices.push({ companyId, clientEmail: email });
+    invoices.push({ id: `inv-${randomUUID()}`, companyId, clientEmail: email });
     return { companyId, email };
   }
 
