@@ -29,8 +29,9 @@ function setup(over: { waybill?: Record<string, unknown> | null; returns?: boole
     },
   };
   const prisma: any = tenantAware({}, tx);
+  // The parameter types the calls, so mock.calls[0][0] is a typed tuple and not an empty one.
   const email = {
-    send: jest.fn(async () => {
+    send: jest.fn(async (_mail: Record<string, unknown>) => {
       if (over.sendThrows) throw new Error('provider down');
       return over.sendResult === undefined ? true : over.sendResult;
     }),
