@@ -415,7 +415,9 @@ api.interceptors.response.use(
     // is retried up to MAX_RETRIES with exponential backoff, so login and every
     // other request survive a momentary signal dip instead of failing outright.
     // 4xx responses (invalid credentials, validation, 401/404) are NOT retried.
-    if (isTransient(error)) {
+    // A request marked _noAutoRetry is never replayed by this layer. A revoke rotates the link when it
+    // succeeds on the server, so a lost response must not send the same action again.
+    if (isTransient(error) && !(originalRequest as { _noAutoRetry?: boolean })._noAutoRetry) {
       originalRequest._retryCount = (originalRequest._retryCount ?? 0) + 1;
       if (originalRequest._retryCount <= MAX_RETRIES) {
         const delay = RETRY_BASE_DELAY_MS * 2 ** (originalRequest._retryCount - 1); // 0.6s, 1.2s, 2.4s

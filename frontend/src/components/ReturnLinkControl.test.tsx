@@ -2,7 +2,7 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import ReturnLinkControl from "./ReturnLinkControl";
-import { REVOKE_ROLES, describeReturnLinkResult } from "../lib/returnLink";
+import { REVOKE_REQUEST_CONFIG, REVOKE_ROLES, describeReturnLinkResult } from "../lib/returnLink";
 
 const h = vi.hoisted(() => ({ post: vi.fn(), showToast: vi.fn() }));
 vi.mock("../api/client", () => ({ api: { post: h.post } }));
@@ -80,7 +80,7 @@ describe("ReturnLinkControl", () => {
         "error",
       ),
     );
-    expect(h.post).toHaveBeenCalledWith("/dispatch/return-link/wb-1/revoke", {});
+    expect(h.post).toHaveBeenCalledWith("/dispatch/return-link/wb-1/revoke", {}, REVOKE_REQUEST_CONFIG);
   });
 
   it("offers a copy button only after the server has returned the link to staff", async () => {
@@ -91,6 +91,20 @@ describe("ReturnLinkControl", () => {
     fireEvent.click(screen.getByRole("button", { name: "Return link" }));
 
     expect(await screen.findByRole("button", { name: "Copy link" })).toBeInTheDocument();
+  });
+
+  it("drops the copyable link when a revoke fails, because the old link may already be dead", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    h.post.mockResolvedValueOnce({ url: LINK, sent: true });
+    h.post.mockRejectedValueOnce(new Error("Connection lost."));
+    renderControl();
+
+    fireEvent.click(screen.getByRole("button", { name: "Return link" }));
+    expect(await screen.findByRole("button", { name: "Copy link" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    await waitFor(() => expect(h.showToast).toHaveBeenCalledWith("Connection lost.", "error"));
+    expect(screen.queryByRole("button", { name: "Copy link" })).toBeNull();
   });
 
   it("shows the server's message when the request is refused, such as a concurrent revoke", async () => {

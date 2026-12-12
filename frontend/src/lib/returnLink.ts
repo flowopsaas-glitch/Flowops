@@ -28,3 +28,9 @@ export function describeReturnLinkResult(action: "reissue" | "revoke", result: R
   return action === "revoke" ? `Old link revoked. ${why}` : why;
 }
 
+/**
+ * Request options for the revoke call. The transport must not replay it on a transient failure: the
+ * server may already have rotated the link, and a second revoke would invalidate the replacement that
+ * was just emailed. The marker is read by the response interceptor in api/client.ts.
+ */
+export const REVOKE_REQUEST_CONFIG = { ...({ _noAutoRetry: true } as object) };

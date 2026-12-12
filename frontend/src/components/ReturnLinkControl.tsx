@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api } from "../api/client";
 import { useToast } from "./toast-context";
-import { describeReturnLinkResult, type ReturnLinkResult } from "../lib/returnLink";
+import { REVOKE_REQUEST_CONFIG, describeReturnLinkResult, type ReturnLinkResult } from "../lib/returnLink";
 
 /**
  * Staff controls for a delivered parcel's return link.
@@ -38,11 +38,16 @@ export default function ReturnLinkControl({
       if (!ok) return;
     }
     setBusy(true);
+    // A revoke may take effect on the server before its response arrives or fails. The link copied
+    // before is then dead, so it is dropped now and only a successful response brings one back.
+    if (action === "revoke") setLast(null);
     try {
       const path = action === "revoke"
         ? `/dispatch/return-link/${waybillId}/revoke`
         : `/dispatch/return-link/${waybillId}`;
-      const body = await api.post(path, {});
+      const body = action === "revoke"
+        ? await api.post(path, {}, REVOKE_REQUEST_CONFIG)
+        : await api.post(path, {});
       const result = ((body as { data?: ReturnLinkResult } | null)?.data ?? body) as ReturnLinkResult;
       setLast(result);
       showToast(describeReturnLinkResult(action, result), result.sent ? "success" : "error");
