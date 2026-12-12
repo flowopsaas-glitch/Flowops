@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { NotificationsService } from './notifications.service';
+import { tenantAware } from '../testing/tenant-double';
 
 /**
  * NOTIFICATIONS — the in-app notification centre.
@@ -96,6 +97,8 @@ const build = (prisma: any) =>
     { get: jest.fn((_k: string, d?: any) => d) } as any,
     { enqueue: jest.fn(async () => undefined) } as any,
     { sendMessage: jest.fn(async () => undefined) } as any,
+    { returnLinkFor: jest.fn(async () => ({ url: 'https://app.example/returns/tok' })) } as any,
+    { hasFeature: jest.fn(async () => true) } as any,
   );
 
 describe('NotificationsService — a notification addressed to someone else', () => {
@@ -171,5 +174,109 @@ describe('NotificationsService — tenant isolation', () => {
     const h = makePrisma([{ id: 'n-other', companyId: OTHER, userId: null, read: false }]);
     await build(h.prisma).markAllRead(COMPANY, ME);
     expect(h.__rows[0].read).toBe(false);
+  });
+});
+
+describe('NotificationsService — the return link in the delivery email', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const LINK = 'https://app.example/returns/tok-abc';
+
+  function setup(over: { returns?: boolean; linkFails?: boolean } = {}) {
+    const email = { send: jest.fn(async () => true) };
+    const returnLinks = {
+      returnLinkFor: jest.fn(async () => {
+        if (over.linkFails) throw new Error('db down');
+        return { url: LINK };
+      }),
+    };
+    const billing = { hasFeature: jest.fn(async () => over.returns ?? true) };
+    // tenantAware gives withTenant and scoped together, as the other doubles in this suite do.
+    const prisma = tenantAware({}, { notification: { create: jest.fn(async () => ({})) } });
+    const svc = new NotificationsService(
+      prisma as any,
+      email as any,
+      { get: (_k: string, d?: any) => d } as any,
+      { enqueue: jest.fn(async () => undefined) } as any,
+      { sendMessage: jest.fn(async () => undefined) } as any,
+      returnLinks as any,
+      billing as any,
+    );
+    return { svc, email, returnLinks, billing };
+  }
+
+  const delivered = (over: Record<string, unknown> = {}) => ({
+    id: 'wb-1',
+    companyId: COMPANY,
+    trackingNumber: 'FO25000001',
+    status: 'DELIVERED',
+    recipientName: 'Thandi Mokoena',
+    recipientEmail: 'thandi@example.co.za',
+    senderName: 'Acme',
+    senderEmail: 'ops@acme.example',
+    podDeliveredAt: new Date(Date.now() - 2 * DAY),
+    ...over,
+  });
+
+  const mailTo = (email: { send: jest.Mock }, to: string) =>
+    email.send.mock.calls.map((c) => c[0]).find((m: any) => m.to === to);
+
+  it('puts the return link in the recipient email, with the 30-day window stated', async () => {
+    const { svc, email } = setup();
+    await svc.notifyWaybillStatus(delivered() as any);
+
+    const mail = mailTo(email, 'thandi@example.co.za');
+    expect(mail.html).toContain(LINK);
+    expect(mail.text).toContain(LINK);
+    expect(mail.html).toContain('within 30 days of delivery');
+  });
+
+  it('never puts the return link in the sender email', async () => {
+    const { svc, email } = setup();
+    await svc.notifyWaybillStatus(delivered() as any);
+
+    const mail = mailTo(email, 'ops@acme.example');
+    expect(mail.html).not.toContain(LINK);
+    expect(mail.text).not.toContain(LINK);
+  });
+
+  it('leaves the link out for a tenant without the returns entitlement, and still sends the email', async () => {
+    const { svc, email, returnLinks } = setup({ returns: false });
+    await svc.notifyWaybillStatus(delivered() as any);
+
+    expect(mailTo(email, 'thandi@example.co.za').html).not.toContain(LINK);
+    expect(returnLinks.returnLinkFor).not.toHaveBeenCalled();
+  });
+
+  it('leaves the link out once the 30-day window has closed, and still sends the email', async () => {
+    const { svc, email, returnLinks } = setup();
+    await svc.notifyWaybillStatus(delivered({ podDeliveredAt: new Date(Date.now() - 31 * DAY) }) as any);
+
+    expect(mailTo(email, 'thandi@example.co.za').html).not.toContain(LINK);
+    expect(returnLinks.returnLinkFor).not.toHaveBeenCalled();
+  });
+
+  it('never offers a link for a status other than DELIVERED', async () => {
+    const { svc, email, returnLinks } = setup();
+    await svc.notifyWaybillStatus(delivered({ status: 'OUT_FOR_DELIVERY' }) as any);
+
+    expect(mailTo(email, 'thandi@example.co.za').html).not.toContain(LINK);
+    expect(returnLinks.returnLinkFor).not.toHaveBeenCalled();
+  });
+
+  it('a failure creating the link still sends the delivery email, without the link', async () => {
+    const { svc, email } = setup({ linkFails: true });
+    await expect(svc.notifyWaybillStatus(delivered() as any)).resolves.toBeUndefined();
+
+    const mail = mailTo(email, 'thandi@example.co.za');
+    expect(mail).toBeDefined();
+    expect(mail.html).not.toContain(LINK);
+  });
+
+  it('leaves the link out when the waybill id is not supplied, rather than guessing one', async () => {
+    const { svc, returnLinks } = setup();
+    const { id: _omit, ...withoutId } = delivered();
+    await svc.notifyWaybillStatus(withoutId as any);
+
+    expect(returnLinks.returnLinkFor).not.toHaveBeenCalled();
   });
 });
