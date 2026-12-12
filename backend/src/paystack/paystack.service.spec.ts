@@ -625,7 +625,7 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
   function harness(status = 'PENDING', companyPlan: string | null = null) {
     const payment = {
       id: 'pay-1', reference: REF, status, companyId: CO,
-      amount: 19999, currency: 'ZAR', paidAt: null as Date | null,
+      amount: 19999, currency: 'ZAR', paidAt: null as Date | null, activatedAt: null as Date | null,
     };
     const writes: any[] = [];
     const prisma: any = {
@@ -691,6 +691,33 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
   }
 
   beforeEach(() => jest.clearAllMocks());
+
+  it('records activatedAt on a plan charge in the same transaction that applies the plan', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+    paystackTx();
+
+    await svc.verifyAndActivateSubscription(REF, CO);
+
+    expect(h.payment.activatedAt).toBeInstanceOf(Date);
+  });
+
+  it('a charge with no plan is not reported as an upgrade and records no activation', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+    paystackTx({ plan: undefined });
+
+    const out: any = await svc.verifyAndActivateSubscription(REF, CO);
+
+    expect(out.success).toBe(true);
+    expect(out.upgraded).toBe(false);
+    // No write carries activatedAt: the marker is set only when a plan is applied.
+    expect(h.writes.some((w) => 'activatedAt' in w)).toBe(false);
+    expect(h.prisma.company.update).toHaveBeenCalledWith({
+      where: { id: CO },
+      data: { plan: undefined, trialEndsAt: undefined, isActive: true },
+    });
+  });
 
   it('the invoice verify route settles a plan charge through activation, so no SUCCESS row is left unactivated', async () => {
     const h = harness();

@@ -1841,6 +1841,11 @@ model Payment {
 
   paidAt DateTime?
 
+  // When the plan this charge paid for was applied to the company. Set in the same transaction as
+  // the company change, and only for a charge with a known platform plan. A plan charge with this
+  // null was never applied, which is how a payment stuck before the settlement fix is found.
+  activatedAt DateTime?
+
   // Full webhook payload kept for audit trail
   webhookPayload Json?
 

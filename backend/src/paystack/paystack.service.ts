@@ -344,6 +344,7 @@ export class PaystackService {
           paystackChannel: tx.channel,
           customerEmail: tx.customer?.email,
           paidAt: new Date(),
+          ...(this.planFieldsFor(planCode) ? { activatedAt: new Date() } : {}),
         },
       });
       if (claim.count === 0) return { claimed: false, payment: null };
@@ -645,6 +646,7 @@ export class PaystackService {
     // The claim and the activation commit together (see handleChargeSuccess). Only the claim
     // that moves the row activates, so a repeated callback does not run activation again.
     const planCode = tx.plan?.plan_code || (tx.metadata?.planCode as string) || undefined;
+    const plan = this.planFieldsFor(planCode);
     let activatedNow = false;
     await this.platform.$transaction(async (db) => {
       const claim = await db.payment.updateMany({
@@ -658,13 +660,17 @@ export class PaystackService {
             ? `${tx.customer.first_name} ${tx.customer.last_name || ''}`.trim()
             : undefined,
           paidAt: new Date(),
+          // Recorded with the claim: a plan charge is marked applied only in the transaction that applies it.
+          ...(plan ? { activatedAt: new Date() } : {}),
           webhookPayload: tx,
         },
       });
       if (claim.count === 1) {
         // Re-activates the company too, in case a trial lapse suspended it.
         await this.activateCompany(db, companyId, planCode, true);
-        activatedNow = true;
+        // Only a mapped plan is an activation. A charge with no plan re-activates the company but
+        // changes no plan, so it must not be reported as an upgrade.
+        activatedNow = plan !== undefined;
       }
     });
 

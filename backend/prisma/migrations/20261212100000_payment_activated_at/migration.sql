@@ -1,0 +1,22 @@
+-- payments: record when a plan charge's plan was applied to the company.
+--
+-- WHAT IS BROKEN TODAY
+--
+-- A plan charge could be marked SUCCESS without its plan being applied (the invoice verify route
+-- did this before the settlement fix). Nothing in the row shows that: status says the money came in,
+-- and every later path skips activation for a SUCCESS payment. The only evidence was the company's
+-- plan, and that can be changed for other reasons.
+--
+-- WHAT THIS ADDS
+--
+-- - `activatedAt`: set in the same transaction that applies a plan to the company, and only for a
+--   charge with a known platform plan. A plan charge whose `activatedAt` is null was never applied.
+--
+-- SAFETY
+--
+-- - Additive and nullable. No row is rewritten, no default is set, and no backfill is done. An
+--   existing payment keeps a null marker, so the stuck rows are found by a query, not by a guess.
+--   Auto-activating them could downgrade a company that has since moved to another plan.
+-- - The column is written only by the settlement code in src/paystack.
+
+ALTER TABLE "payments" ADD COLUMN "activatedAt" TIMESTAMP(3);
