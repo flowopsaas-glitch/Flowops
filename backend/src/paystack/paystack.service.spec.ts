@@ -1,6 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import axios from 'axios';
 import { PaystackService } from './paystack.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -527,5 +527,151 @@ describe('PaystackService webhook source addresses', () => {
     const svc = build('198.51.100.7, 198.51.100.8');
     expect(svc.verifyWebhookIp('198.51.100.8')).toBe(true);
     expect(svc.verifyWebhookIp('52.31.139.75')).toBe(false);
+  });
+});
+
+describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => {
+  const REF = 'FO-SUB-ABC123';
+  const CO = 'co-1';
+  const OTHER = 'co-2';
+
+  function harness(status = 'PENDING') {
+    const payment = {
+      id: 'pay-1', reference: REF, status, companyId: CO,
+      amount: 19999, currency: 'ZAR', paidAt: null as Date | null,
+    };
+    const writes: any[] = [];
+    const prisma: any = {
+      payment: {
+        findFirst: jest.fn(async ({ where }: any) => {
+          if (where.reference !== REF) return null;
+          if (where.companyId !== undefined && where.companyId !== payment.companyId) return null;
+          return { ...payment };
+        }),
+        updateMany: jest.fn(async ({ where, data }: any) => {
+          const scopeOk = where.id === payment.id && (!where.companyId || where.companyId === payment.companyId);
+          const statusOk = !(where.status && where.status.not) || payment.status !== where.status.not;
+          if (!scopeOk || !statusOk) return { count: 0 };
+          writes.push(data);
+          Object.assign(payment, data);
+          return { count: 1 };
+        }),
+      },
+      company: { update: jest.fn(async () => ({})) },
+    };
+    return { prisma, payment, writes };
+  }
+
+  function service(prisma: any) {
+    // A placeholder key, so the callback is configured. The axios call is mocked.
+    const config = { get: (k: string, d?: any) => (k === 'PAYSTACK_SECRET_KEY' ? 'test-paystack-key' : d ?? '') };
+    return Test.createTestingModule({
+      providers: [
+        PaystackService,
+        { provide: PrismaService, useValue: prisma },
+        { provide: ConfigService, useValue: config },
+      ],
+    })
+      .compile()
+      .then((mod) => mod.get(PaystackService));
+  }
+
+  /** Paystack's verify answer. The amount is kobo, as Paystack sends it. */
+  function paystackTx(overrides: Record<string, unknown> = {}) {
+    mockedAxios.get.mockResolvedValueOnce({
+      data: {
+        status: true,
+        data: {
+          status: 'success', reference: REF, amount: 1_999_900, currency: 'ZAR', channel: 'card',
+          customer: { email: 'ops@example.co.za' },
+          plan: { plan_code: 'PLN_l3kobthzahnkpf3', name: 'professional' },
+          ...overrides,
+        },
+      },
+    });
+  }
+
+  beforeEach(() => jest.clearAllMocks());
+
+  it('activates the plan on a matching first verification', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+    paystackTx();
+
+    const out: any = await svc.verifyAndActivateSubscription(REF, CO);
+
+    expect(out.success).toBe(true);
+    expect(h.payment.status).toBe('SUCCESS');
+    expect(h.prisma.company.update).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: CO }, data: { isActive: true } }),
+    );
+  });
+
+  it('refuses another company\'s payment as not found, and writes nothing', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+    paystackTx();
+
+    await expect(svc.verifyAndActivateSubscription(REF, OTHER)).rejects.toBeInstanceOf(NotFoundException);
+    expect(h.writes).toHaveLength(0);
+    expect(h.prisma.company.update).not.toHaveBeenCalled();
+  });
+
+  it('refuses a call with no company context before any lookup', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+
+    await expect(svc.verifyAndActivateSubscription(REF, '')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(h.prisma.payment.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('refuses a charge for a different amount before any write, and activates nothing', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+    paystackTx({ amount: 1_999_800 });
+
+    await expect(svc.verifyAndActivateSubscription(REF, CO)).rejects.toBeInstanceOf(ConflictException);
+    expect(h.payment.status).toBe('PENDING');
+    expect(h.writes).toHaveLength(0);
+    expect(h.prisma.company.update).not.toHaveBeenCalled();
+  });
+
+  it('refuses a charge in another currency before any write', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+    paystackTx({ currency: 'USD' });
+
+    await expect(svc.verifyAndActivateSubscription(REF, CO)).rejects.toBeInstanceOf(ConflictException);
+    expect(h.writes).toHaveLength(0);
+    expect(h.prisma.company.update).not.toHaveBeenCalled();
+  });
+
+  it('a repeated callback does not run activation again or move paidAt', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+
+    paystackTx();
+    await svc.verifyAndActivateSubscription(REF, CO);
+    const afterFirst = h.prisma.company.update.mock.calls.length;
+    const paidAt = h.payment.paidAt;
+
+    paystackTx();
+    await svc.verifyAndActivateSubscription(REF, CO);
+
+    expect(h.prisma.company.update.mock.calls.length).toBe(afterFirst);
+    expect(h.writes).toHaveLength(1);
+    expect(h.payment.paidAt).toBe(paidAt);
+  });
+
+  it('a failed read never downgrades a payment that already succeeded', async () => {
+    const h = harness('SUCCESS');
+    const svc = await service(h.prisma);
+    paystackTx({ status: 'failed', gateway_response: 'Declined' });
+
+    const out: any = await svc.verifyAndActivateSubscription(REF, CO);
+
+    expect(out.success).toBe(false);
+    expect(h.payment.status).toBe('SUCCESS');
+    expect(h.writes).toHaveLength(0);
   });
 });

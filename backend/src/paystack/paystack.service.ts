@@ -5,6 +5,7 @@ import {
   NotFoundException,
   Optional,
   ConflictException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
@@ -524,10 +525,13 @@ export class PaystackService {
    *
    * Returns a rich result object suitable for the frontend callback page.
    */
-  async verifyAndActivateSubscription(reference: string) {
+  async verifyAndActivateSubscription(reference: string, companyId: string) {
     if (!this.secretKey) {
       throw new BadRequestException('Paystack is not configured');
     }
+    // Fail closed without a company. An undefined companyId would drop the filter below and match
+    // any tenant's payment, which is the cross-tenant write this method must not allow.
+    if (!companyId) throw new ForbiddenException('No company context for this payment.');
 
     const { data } = await axios.get(
       `${PAYSTACK_BASE}/transaction/verify/${reference}`,
@@ -539,55 +543,86 @@ export class PaystackService {
     const tx = data.data;
     const success = tx.status === 'success';
 
-    // Update payment record
-    await this.platform.payment.updateMany({
-      where: { reference },
+    // The payment must belong to the caller's company. The reference is globally unique, so
+    // without this a company admin could verify, and activate, another company's payment.
+    // A payment that is not theirs is answered as not found, the same as one that does not exist.
+    const payment = await this.platform.payment.findFirst({
+      where: { reference, companyId },
+      select: { id: true, companyId: true, status: true, amount: true, currency: true },
+    });
+    if (!payment) {
+      throw new NotFoundException(`No payment with reference ${reference} for this company.`);
+    }
+
+    if (!success) {
+      // Never downgrade a payment that already succeeded. A failed read only records the outcome
+      // of a payment that has not succeeded.
+      await this.platform.payment.updateMany({
+        where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
+        data: {
+          status: 'FAILED',
+          paystackReference: tx.reference,
+          paystackChannel: tx.channel,
+          webhookPayload: tx,
+        },
+      });
+      return {
+        success: false,
+        reference,
+        message: tx.gateway_response || 'Payment was not successful. Please try again.',
+        status: tx.status,
+      };
+    }
+
+    // Check the amount and currency Paystack charged BEFORE any write, as the webhook and
+    // verifyPayment do. Paystack's status says the charge succeeded, not that it was this payment.
+    // A mismatch changes nothing: no status, no plan, no reactivation.
+    if (!this.chargeMatchesPayment(tx, payment)) {
+      this.logger.error(
+        `verify-subscription for ${reference} returned ${tx.amount} ${tx.currency ?? '?'} against ` +
+          `${payment.amount} ${payment.currency}. Not marked paid; needs review.`,
+      );
+      throw new ConflictException('The amount paid does not match this payment. Its status has not been changed.');
+    }
+
+    // Claim the transition. Only the claim that moves the row promotes and reactivates, so a repeated
+    // callback does not run activation again. Same rule as the webhook.
+    const claimed = await this.platform.payment.updateMany({
+      where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
       data: {
-        status: success ? 'SUCCESS' : 'FAILED',
+        status: 'SUCCESS',
         paystackReference: tx.reference,
         paystackChannel: tx.channel,
         customerEmail: tx.customer?.email,
         customerName: tx.customer?.first_name
           ? `${tx.customer.first_name} ${tx.customer.last_name || ''}`.trim()
           : undefined,
-        paidAt: success ? new Date() : undefined,
+        paidAt: new Date(),
         webhookPayload: tx,
       },
     });
 
-    if (success) {
-      // Promote the company plan
-      const payment = await this.platform.payment.findFirst({ where: { reference } });
-      if (payment?.companyId) {
-        const planCode = tx.plan?.plan_code || (tx.metadata?.planCode as string);
-        if (planCode) {
-          await this.promotePlanByCode(planCode, payment.companyId);
-        }
-
-        // Re-activate the company if it was suspended (trial expired)
-        await this.platform.company.update({
-          where: { id: payment.companyId },
-          data: { isActive: true },
-        });
+    if (claimed.count === 1) {
+      const planCode = tx.plan?.plan_code || (tx.metadata?.planCode as string);
+      if (planCode) {
+        await this.promotePlanByCode(planCode, companyId);
       }
-
-      return {
-        success: true,
-        reference,
-        amount: tx.amount / 100,
-        currency: tx.currency || 'ZAR',
-        planName: tx.plan?.name || tx.metadata?.planName || 'Professional',
-        customerEmail: tx.customer?.email,
-        paidAt: new Date().toISOString(),
-        message: 'Payment successful! Your plan has been upgraded.',
-      };
+      // Re-activate the company if it was suspended (trial expired)
+      await this.platform.company.update({
+        where: { id: companyId },
+        data: { isActive: true },
+      });
     }
 
     return {
-      success: false,
+      success: true,
       reference,
-      message: tx.gateway_response || 'Payment was not successful. Please try again.',
-      status: tx.status,
+      amount: tx.amount / 100,
+      currency: tx.currency || 'ZAR',
+      planName: tx.plan?.name || tx.metadata?.planName || 'Professional',
+      customerEmail: tx.customer?.email,
+      paidAt: new Date().toISOString(),
+      message: 'Payment successful! Your plan has been upgraded.',
     };
   }
 
