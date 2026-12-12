@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { formatMoney } from "../lib/currency";
 import { useParams } from "react-router-dom";
 import {
@@ -182,6 +182,8 @@ function TrackTab({ companyId, accent }: { companyId: string; accent: string }) 
   const [email, setEmail] = useState("");
   const [tracking, setTracking] = useState("");
   const [waybills, setWaybills] = useState<Waybill[]>([]);
+  // The API explains a refused search (for example a partial phone number) in `message`.
+  const [guidance, setGuidance] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [searched, setSearched] = useState(false);
@@ -191,6 +193,7 @@ function TrackTab({ companyId, accent }: { companyId: string; accent: string }) 
     if (!phone && !email && !tracking) return;
     setLoading(true);
     setError("");
+    setGuidance("");
     setSearched(true);
     try {
       const params = new URLSearchParams();
@@ -199,8 +202,9 @@ function TrackTab({ companyId, accent }: { companyId: string; accent: string }) 
       if (tracking) params.set("tracking", tracking);
       const res = await fetch(`${FLOWOPS_API_URL}/portal/${companyId}/track?${params}`);
       if (!res.ok) throw new Error("Unable to fetch shipments.");
-      const data = unwrapApiPayload<{ waybills?: Waybill[] }>(await res.json());
+      const data = unwrapApiPayload<{ waybills?: Waybill[]; message?: string }>(await res.json());
       setWaybills(data?.waybills || []);
+      setGuidance(typeof data?.message === "string" ? data.message : "");
     } catch (err) {
       setError(err.message);
       setWaybills([]);
@@ -263,7 +267,7 @@ function TrackTab({ companyId, accent }: { companyId: string; accent: string }) 
 
       {searched && !loading && !error && waybills.length === 0 && (
         <div className="text-center py-8 text-white/40 text-sm">
-          No shipments found matching your search.
+          {guidance || "No shipments found matching your search."}
         </div>
       )}
 
@@ -297,73 +301,256 @@ function TrackTab({ companyId, accent }: { companyId: string; accent: string }) 
 }
 
 
-/* ─── Invoices Tab ─── */
+/* ─── Invoices Tab ───
+ * Passwordless: the customer gives their email, gets a one-time code by email to
+ * the address on file, and enters it. The session token is kept in memory only
+ * (never in the URL or storage) and sent in a header. The tab never says whether
+ * an address has invoices. */
+type InvoiceStep = "email" | "code" | "list";
+
+async function postJson<T>(url: string, body: unknown): Promise<{ ok: boolean; status: number; data: T | null; message: string }> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const raw = await res.json().catch(() => null);
+  const message = typeof raw?.message === "string" ? raw.message : typeof raw?.data?.message === "string" ? raw.data.message : "";
+  return { ok: res.ok, status: res.status, data: res.ok ? unwrapApiPayload<T>(raw) : null, message };
+}
+
+const EXPIRED_MESSAGE = "Your session has expired. Please verify again.";
+const LIST_UNAVAILABLE = "Invoices are unavailable right now. Your verification is still valid, so press Refresh to try again.";
+
+type InvoiceListResult =
+  | { kind: "ok"; invoices: Invoice[] }
+  | { kind: "expired" }
+  | { kind: "unavailable" };
+
 function InvoicesTab({ companyId, accent }: { companyId: string; accent: string }) {
-  const [clientName, setClientName] = useState("");
+  const [step, setStep] = useState<InvoiceStep>("email");
   const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [searched, setSearched] = useState(false);
+  const [notice, setNotice] = useState("");
 
-  const handleSearch = useCallback(async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!clientName && !email) return;
+  // Every request takes a ticket. Starting over, or signing out, moves the counter on,
+  // so a request that finishes late cannot put an old session or an old list back on screen.
+  const ticket = useRef(0);
+
+  const endSession = useCallback((message: string) => {
+    ticket.current += 1;
+    setSessionToken(null);
+    setInvoices([]);
+    setCode("");
+    setStep("email");
+    setLoading(false);
+    setError(message);
+  }, []);
+
+  const startOver = useCallback(() => {
+    ticket.current += 1;
+    setStep("email");
+    setCode("");
+    setError("");
+    setNotice("");
+  }, []);
+
+  /** Reads the list. Never throws: the caller decides what a failure means for the session. */
+  const fetchInvoices = useCallback(async (token: string): Promise<InvoiceListResult> => {
+    try {
+      const list = await fetch(`${FLOWOPS_API_URL}/portal/${companyId}/invoices`, {
+        headers: { "x-invoice-session": token },
+      });
+      if (list.status === 401) return { kind: "expired" };
+      if (!list.ok) return { kind: "unavailable" };
+      const data = unwrapApiPayload<{ invoices?: Invoice[] }>(await list.json());
+      return { kind: "ok", invoices: data?.invoices || [] };
+    } catch {
+      return { kind: "unavailable" };
+    }
+  }, [companyId]);
+
+  const requestCode = useCallback(async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const address = email.trim();
+    if (!address) return;
+    const mine = ++ticket.current;
     setLoading(true);
     setError("");
-    setSearched(true);
+    setNotice("");
     try {
-      const params = new URLSearchParams();
-      if (clientName) params.set("clientName", clientName);
-      if (email) params.set("email", email);
-      const res = await fetch(`${FLOWOPS_API_URL}/portal/${companyId}/invoices?${params}`);
-      if (!res.ok) throw new Error("Unable to fetch invoices.");
-      const data = unwrapApiPayload<{ invoices?: Invoice[] }>(await res.json());
-      setInvoices(data?.invoices || []);
+      const res = await postJson(`${FLOWOPS_API_URL}/portal/${companyId}/invoice-access/request-code`, { email: address });
+      if (mine !== ticket.current) return;
+      if (!res.ok) throw new Error(res.message || "Unable to send a code right now. Please try again later.");
+      setNotice(
+        res.data && typeof (res.data as { message?: unknown }).message === "string"
+          ? (res.data as { message: string }).message
+          : "If this email address has invoices with us, a verification code has been sent to the address on file. The code expires in 10 minutes.",
+      );
+      setCode("");
+      setStep("code");
     } catch (err) {
-      setError(err.message);
-      setInvoices([]);
+      if (mine === ticket.current) setError(err.message);
     } finally {
-      setLoading(false);
+      if (mine === ticket.current) setLoading(false);
     }
-  }, [companyId, clientName, email]);
+  }, [companyId, email]);
+
+  const verifyCode = useCallback(async (e: React.FormEvent) => {
+    e.preventDefault();
+    const digits = code.trim();
+    if (!/^\d{6}$/.test(digits)) {
+      setError("Enter the 6-digit code from the email.");
+      return;
+    }
+    const mine = ++ticket.current;
+    setLoading(true);
+    setError("");
+    try {
+      const res = await postJson<{ sessionToken: string }>(
+        `${FLOWOPS_API_URL}/portal/${companyId}/invoice-access/verify`,
+        { email: email.trim(), code: digits },
+      );
+      if (mine !== ticket.current) return;
+      if (!res.ok || !res.data?.sessionToken) {
+        throw new Error(res.message || "That code did not work. Please try again.");
+      }
+      const token = res.data.sessionToken;
+      const listed = await fetchInvoices(token);
+      if (mine !== ticket.current) return;
+      if (listed.kind === "expired") {
+        endSession(EXPIRED_MESSAGE);
+        return;
+      }
+      // The code was accepted, so the session is kept even when the list fails. A failed
+      // list is retried with Refresh; it does not send the customer back to the start.
+      setSessionToken(token);
+      setNotice("");
+      setStep("list");
+      if (listed.kind === "ok") {
+        setInvoices(listed.invoices);
+      } else {
+        setInvoices([]);
+        setError(LIST_UNAVAILABLE);
+      }
+    } catch (err) {
+      if (mine === ticket.current) setError(err.message);
+    } finally {
+      if (mine === ticket.current) setLoading(false);
+    }
+  }, [code, companyId, email, endSession, fetchInvoices]);
+
+  const refreshInvoices = useCallback(async () => {
+    if (!sessionToken) return;
+    const mine = ++ticket.current;
+    setLoading(true);
+    setError("");
+    try {
+      const listed = await fetchInvoices(sessionToken);
+      if (mine !== ticket.current) return;
+      if (listed.kind === "expired") {
+        endSession(EXPIRED_MESSAGE);
+        return;
+      }
+      if (listed.kind === "unavailable") {
+        setError(LIST_UNAVAILABLE);
+        return;
+      }
+      setInvoices(listed.invoices);
+    } finally {
+      if (mine === ticket.current) setLoading(false);
+    }
+  }, [endSession, fetchInvoices, sessionToken]);
 
   return (
     <div className="space-y-5">
       <div>
         <h2 className="text-lg font-black text-white mb-1">My Invoices</h2>
-        <p className="text-sm text-white/40">Search by your name or email address</p>
+        <p className="text-sm text-white/40">
+          {step === "list"
+            ? "Your invoices for this email address."
+            : "Enter your email address. We will send a one-time code to the address we hold on file."}
+        </p>
       </div>
-      <form onSubmit={handleSearch} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div className="relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-white/30" />
-          <input
-            value={clientName}
-            onChange={(e) => setClientName(e.target.value)}
-            placeholder="Client / company name"
-            className="w-full rounded-2xl border border-white/10 bg-white/5 pl-9 pr-4 py-3 text-sm text-white placeholder-white/30 outline-none focus:border-white/20"
-          />
-        </div>
-        <div className="relative">
-          <Mail className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-white/30" />
-          <input
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="Email address"
-            className="w-full rounded-2xl border border-white/10 bg-white/5 pl-9 pr-4 py-3 text-sm text-white placeholder-white/30 outline-none focus:border-white/20"
-          />
-        </div>
 
-        <button
-          type="submit"
-          disabled={loading}
-          className="sm:col-span-2 rounded-2xl py-3 text-sm font-black text-white transition-colors flex items-center justify-center gap-2"
-          style={{ background: accent }}
-        >
-          {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
-          Search Invoices
-        </button>
-      </form>
+      {step === "email" && (
+        <form onSubmit={requestCode} className="grid grid-cols-1 gap-3">
+          <div className="relative">
+            <Mail className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-white/30" />
+            <input
+              type="email"
+              autoComplete="email"
+              value={email}
+              disabled={loading}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="Email address"
+              className="w-full rounded-2xl border border-white/10 bg-white/5 pl-9 pr-4 py-3 text-sm text-white placeholder-white/30 outline-none focus:border-white/20"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={loading || !email.trim()}
+            className="rounded-2xl py-3 text-sm font-black text-white transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+            style={{ background: accent }}
+          >
+            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            Send verification code
+          </button>
+        </form>
+      )}
+
+      {step === "code" && (
+        <form onSubmit={verifyCode} className="grid grid-cols-1 gap-3">
+          {notice && (
+            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 text-white/60 text-sm">{notice}</div>
+          )}
+          <input
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            maxLength={6}
+            value={code}
+            onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
+            placeholder="6-digit code"
+            aria-label="Verification code"
+            className="w-full rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-center text-lg tracking-[0.4em] text-white placeholder-white/30 outline-none focus:border-white/20"
+          />
+          <button
+            type="submit"
+            disabled={loading || code.length !== 6}
+            className="rounded-2xl py-3 text-sm font-black text-white transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+            style={{ background: accent }}
+          >
+            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+            View my invoices
+          </button>
+          <p className="text-xs text-white/50">
+            A code stays valid for 10 minutes. While it is valid, asking again sends nothing new, so check your spam folder first.
+          </p>
+          <div className="flex justify-between text-xs text-white/50">
+            <button type="button" onClick={() => requestCode()} disabled={loading} className="underline disabled:opacity-50">
+              Send a new code
+            </button>
+            <button type="button" onClick={startOver} disabled={loading} className="underline disabled:opacity-50">
+              Use a different email
+            </button>
+          </div>
+        </form>
+      )}
+
+      {step === "list" && (
+        <div className="flex items-center justify-between text-xs text-white/50">
+          <button type="button" onClick={refreshInvoices} disabled={loading} className="underline">
+            Refresh
+          </button>
+          <button type="button" onClick={() => endSession("")} className="underline">
+            Finish and sign out
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="flex items-center gap-3 rounded-2xl border border-rose-400/20 bg-rose-500/10 p-4 text-rose-300 text-sm">
@@ -371,13 +558,13 @@ function InvoicesTab({ companyId, accent }: { companyId: string; accent: string 
         </div>
       )}
 
-      {searched && !loading && !error && invoices.length === 0 && (
+      {step === "list" && !loading && !error && invoices.length === 0 && (
         <div className="text-center py-8 text-white/40 text-sm">
-          No invoices found matching your search.
+          No invoices found for this email address.
         </div>
       )}
 
-      {invoices.length > 0 && (
+      {step === "list" && invoices.length > 0 && (
         <div className="space-y-3">
           {invoices.map((inv) => (
             <div key={inv.invoiceNumber} className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">

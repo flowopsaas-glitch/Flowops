@@ -136,7 +136,11 @@ try {
     ],
   });
 
+  // Only the id is asked back. A default create returns every column, including any the
+  // migrations under review have not yet added to the released schema, so the rehearsal
+  // seed would fail before the migration it is meant to test.
   await prisma.driver.create({
+    select: { id: true },
     data: {
       name: 'Sipho LiveDriver',
       phone: '+27829990001',

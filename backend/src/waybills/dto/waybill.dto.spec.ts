@@ -94,7 +94,7 @@ describe('CreateWaybillDto', () => {
   });
 
   it('does not let a caller choose the rating bearer token', async () => {
-    // ratingToken is stripped from every response by withoutRatingToken because
+    // ratingToken is stripped from every response by withoutCapabilityTokens because
     // it is the capability behind the customer's public rating link. Being able
     // to set it at create time means holding it — and therefore forging the
     // customer's rating.

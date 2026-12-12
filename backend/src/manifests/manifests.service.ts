@@ -5,6 +5,24 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { withoutCapabilityTokens } from '../common/security/waybill-redaction.util';
+import { withRedactedDriver } from '../common/security/driver-redaction.util';
+
+/**
+ * A manifest's waybill links come back with the whole waybill row, and that row carries
+ * the rating, live-tracking and return capabilities. Redact each nested waybill at the
+ * response boundary; the write and the notifications keep the row they were handed.
+ */
+function withRedactedWaybills<T extends { waybills?: { waybill?: unknown }[] | null }>(m: T): T {
+  if (!m || !Array.isArray(m.waybills)) return m;
+  return {
+    ...m,
+    waybills: m.waybills.map((link) => ({
+      ...link,
+      waybill: link.waybill ? withoutCapabilityTokens(link.waybill) : link.waybill,
+    })),
+  } as T;
+}
 
 @Injectable()
 export class ManifestsService {
@@ -41,7 +59,7 @@ export class ManifestsService {
       }),
     );
     if (!m) throw new NotFoundException('Manifest not found');
-    return m;
+    return withRedactedDriver(withRedactedWaybills(m));
   }
 
   /**
@@ -109,7 +127,7 @@ export class ManifestsService {
       const count = await tx.manifest.count({ where: { companyId } });
       const code = `MAN-${String(count + 1).padStart(5, '0')}`;
 
-      return tx.manifest
+      const created = await tx.manifest
         .create({
           data: {
             code,
@@ -137,6 +155,7 @@ export class ManifestsService {
               'code. Please retry; if it repeats, a manifest code has drifted out of step.',
           );
         });
+      return withRedactedWaybills(created);
     });
   }
 

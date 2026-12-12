@@ -24,7 +24,7 @@ import {
  * is caller-controlled at creation time**, including:
  *
  *   `ratingToken`        a bearer capability. It is the token behind the
- *                        customer's public rating link (see withoutRatingToken,
+ *                        customer's public rating link (see withoutCapabilityTokens,
  *                        which strips it from every response precisely because
  *                        it is a secret). Choosing it at create time means
  *                        holding it, which means forging the customer's rating.
@@ -191,6 +191,28 @@ export class RecordDeliveryDto {
   @IsString()
   @MaxLength(200)
   recipient: string;
+
+  /**
+   * When the proof was captured on the device (ISO 8601). An offline capture is
+   * queued and sent later, so this is the proof's time, not the upload's. The service
+   * checks only that it is a real time and not in the future. It does not decide
+   * custody: a proof is attributed by shipmentId matching the live trip, so a
+   * device clock that runs slow does not block a valid proof. Required for drivers.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  capturedAt?: string;
+
+  /**
+   * The shipment (trip) the proof was captured on. Required for a driver. The server
+   * refuses the proof unless this is the shipment that holds the parcel when it is
+   * written, so a proof from an earlier trip cannot mark a reattempt delivered.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  shipmentId?: string;
 
   @IsOptional()
   @IsString()

@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { NotificationsService } from './notifications.service';
+import { tenantAware } from '../testing/tenant-double';
 
 /**
  * NOTIFICATIONS — the in-app notification centre.
@@ -96,6 +97,8 @@ const build = (prisma: any) =>
     { get: jest.fn((_k: string, d?: any) => d) } as any,
     { enqueue: jest.fn(async () => undefined) } as any,
     { sendMessage: jest.fn(async () => undefined) } as any,
+    { returnLinkFor: jest.fn(async () => ({ url: 'https://app.example/returns/tok' })) } as any,
+    { hasFeature: jest.fn(async () => true) } as any,
   );
 
 describe('NotificationsService — a notification addressed to someone else', () => {
@@ -171,5 +174,189 @@ describe('NotificationsService — tenant isolation', () => {
     const h = makePrisma([{ id: 'n-other', companyId: OTHER, userId: null, read: false }]);
     await build(h.prisma).markAllRead(COMPANY, ME);
     expect(h.__rows[0].read).toBe(false);
+  });
+});
+
+describe('NotificationsService — the return link in the delivery email', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const LINK = 'https://app.example/returns/tok-abc';
+
+  function setup(over: { returns?: boolean; linkFails?: boolean; sendResult?: boolean; sendThrows?: boolean; emailedAt?: Date | null; claimedUntil?: Date | null } = {}) {
+    const email = {
+      send: jest.fn(async () => {
+        if (over.sendThrows) throw new Error('provider down');
+        return over.sendResult ?? true;
+      }),
+    };
+    // The waybill's return-link marker and claim, held in one row so each test can read what the
+    // service wrote. updateMany honours the claim predicate the way the database does.
+    const row: { returnLinkEmailedAt: Date | null; returnLinkClaimedUntil: Date | null } = {
+      returnLinkEmailedAt: over.emailedAt ?? null,
+      returnLinkClaimedUntil: over.claimedUntil ?? null,
+    };
+    const waybillUpdateMany = jest.fn(async ({ where, data }: any) => {
+      const notEmailed = where.returnLinkEmailedAt === null ? row.returnLinkEmailedAt == null : true;
+      const claimFree = !where.OR || where.OR.some((c: any) => {
+        if (c.returnLinkClaimedUntil === null) return row.returnLinkClaimedUntil == null;
+        if (c.returnLinkClaimedUntil?.lt) return row.returnLinkClaimedUntil != null && row.returnLinkClaimedUntil.getTime() < c.returnLinkClaimedUntil.lt.getTime();
+        return false;
+      });
+      if (!(notEmailed && claimFree)) return { count: 0 };
+      Object.assign(row, data);
+      return { count: 1 };
+    });
+    const returnLinks = {
+      returnLinkFor: jest.fn(async () => {
+        if (over.linkFails) throw new Error('db down');
+        return { url: LINK };
+      }),
+    };
+    const billing = { hasFeature: jest.fn(async () => over.returns ?? true) };
+    // tenantAware gives withTenant and scoped together, as the other doubles in this suite do.
+    const prisma = tenantAware({}, { notification: { create: jest.fn(async () => ({})) }, waybill: { updateMany: waybillUpdateMany } });
+    const svc = new NotificationsService(
+      prisma as any,
+      email as any,
+      { get: (_k: string, d?: any) => d } as any,
+      { enqueue: jest.fn(async () => undefined) } as any,
+      { sendMessage: jest.fn(async () => undefined) } as any,
+      returnLinks as any,
+      billing as any,
+    );
+    return { svc, email, returnLinks, billing, row, waybillUpdateMany };
+  }
+
+  const delivered = (over: Record<string, unknown> = {}) => ({
+    id: 'wb-1',
+    companyId: COMPANY,
+    trackingNumber: 'FO25000001',
+    status: 'DELIVERED',
+    recipientName: 'Thandi Mokoena',
+    recipientEmail: 'thandi@example.co.za',
+    senderName: 'Acme',
+    senderEmail: 'ops@acme.example',
+    podDeliveredAt: new Date(Date.now() - 2 * DAY),
+    ...over,
+  });
+
+  const mailTo = (email: { send: jest.Mock }, to: string) =>
+    email.send.mock.calls.map((c) => c[0]).find((m: any) => m.to === to);
+
+  it('puts the return link in the recipient email, with the 30-day window stated', async () => {
+    const { svc, email } = setup();
+    await svc.notifyWaybillStatus(delivered() as any);
+
+    const mail = mailTo(email, 'thandi@example.co.za');
+    expect(mail.html).toContain(LINK);
+    expect(mail.text).toContain(LINK);
+    expect(mail.html).toContain('within 30 days of delivery');
+  });
+
+  it('never puts the return link in the sender email', async () => {
+    const { svc, email } = setup();
+    await svc.notifyWaybillStatus(delivered() as any);
+
+    const mail = mailTo(email, 'ops@acme.example');
+    expect(mail.html).not.toContain(LINK);
+    expect(mail.text).not.toContain(LINK);
+  });
+
+  it('leaves the link out for a tenant without the returns entitlement, and still sends the email', async () => {
+    const { svc, email, returnLinks } = setup({ returns: false });
+    await svc.notifyWaybillStatus(delivered() as any);
+
+    expect(mailTo(email, 'thandi@example.co.za').html).not.toContain(LINK);
+    expect(returnLinks.returnLinkFor).not.toHaveBeenCalled();
+  });
+
+  it('leaves the link out once the 30-day window has closed, and still sends the email', async () => {
+    const { svc, email, returnLinks } = setup();
+    await svc.notifyWaybillStatus(delivered({ podDeliveredAt: new Date(Date.now() - 31 * DAY) }) as any);
+
+    expect(mailTo(email, 'thandi@example.co.za').html).not.toContain(LINK);
+    expect(returnLinks.returnLinkFor).not.toHaveBeenCalled();
+  });
+
+  it('never offers a link for a status other than DELIVERED', async () => {
+    const { svc, email, returnLinks } = setup();
+    await svc.notifyWaybillStatus(delivered({ status: 'OUT_FOR_DELIVERY' }) as any);
+
+    expect(mailTo(email, 'thandi@example.co.za').html).not.toContain(LINK);
+    expect(returnLinks.returnLinkFor).not.toHaveBeenCalled();
+  });
+
+  it('a failure creating the link still sends the delivery email, without the link', async () => {
+    const { svc, email } = setup({ linkFails: true });
+    await expect(svc.notifyWaybillStatus(delivered() as any)).resolves.toBeUndefined();
+
+    const mail = mailTo(email, 'thandi@example.co.za');
+    expect(mail).toBeDefined();
+    expect(mail.html).not.toContain(LINK);
+  });
+
+  it('leaves the link out when the waybill id is not supplied, rather than guessing one', async () => {
+    const { svc, returnLinks } = setup();
+    const { id: _omit, ...withoutId } = delivered();
+    await svc.notifyWaybillStatus(withoutId as any);
+
+    expect(returnLinks.returnLinkFor).not.toHaveBeenCalled();
+  });
+
+  describe('sent once', () => {
+    it('records the link as emailed once the provider accepts the delivery email, and clears the claim', async () => {
+      const { svc, row } = setup();
+      await svc.notifyWaybillStatus(delivered() as any);
+
+      expect(row.returnLinkEmailedAt).toBeInstanceOf(Date);
+      expect(row.returnLinkClaimedUntil).toBeNull();
+    });
+
+    it('sends the delivery email without the link on a second DELIVERED notification, and still sends it', async () => {
+      const { svc, email, row } = setup({ emailedAt: new Date(Date.now() - 60 * 1000) });
+      await svc.notifyWaybillStatus(delivered() as any);
+
+      expect(mailTo(email, 'thandi@example.co.za')).toBeDefined();
+      expect(mailTo(email, 'thandi@example.co.za').html).not.toContain(LINK);
+      expect(row.returnLinkEmailedAt).not.toBeNull();
+    });
+
+    it('leaves the link out while another send holds a live claim, and sends the email anyway', async () => {
+      const { svc, email, row } = setup({ claimedUntil: new Date(Date.now() + 4 * 60 * 1000) });
+      await svc.notifyWaybillStatus(delivered() as any);
+
+      expect(mailTo(email, 'thandi@example.co.za').html).not.toContain(LINK);
+      expect(row.returnLinkEmailedAt).toBeNull();
+    });
+
+    it('takes over a claim whose lease has run out, so a crashed send cannot hold the waybill', async () => {
+      const { svc, email, row } = setup({ claimedUntil: new Date(Date.now() - 1000) });
+      await svc.notifyWaybillStatus(delivered() as any);
+
+      expect(mailTo(email, 'thandi@example.co.za').html).toContain(LINK);
+      expect(row.returnLinkEmailedAt).toBeInstanceOf(Date);
+    });
+
+    it('releases the claim when the provider refuses the send, so the next DELIVERED notification can send the link', async () => {
+      const { svc, row } = setup({ sendResult: false });
+      await svc.notifyWaybillStatus(delivered() as any);
+
+      expect(row.returnLinkEmailedAt).toBeNull();
+      expect(row.returnLinkClaimedUntil).toBeNull();
+    });
+
+    it('releases the claim when the send throws', async () => {
+      const { svc, row } = setup({ sendThrows: true });
+      await expect(svc.notifyWaybillStatus(delivered() as any)).resolves.toBeUndefined();
+
+      expect(row.returnLinkEmailedAt).toBeNull();
+      expect(row.returnLinkClaimedUntil).toBeNull();
+    });
+
+    it('claims only when the link can actually go out, so an ineligible parcel writes nothing', async () => {
+      const { svc, waybillUpdateMany } = setup({ returns: false });
+      await svc.notifyWaybillStatus(delivered() as any);
+
+      expect(waybillUpdateMany).not.toHaveBeenCalled();
+    });
   });
 });

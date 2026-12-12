@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import pg from "pg";
 import {
+  parseHistory,
   parseMigration,
   compareInventory,
   decide,
@@ -867,4 +868,476 @@ test("the CLI record without a history checks only the file under review", () =>
     history: null,
   });
   assert.deepEqual(Object.keys(m.checksumsByName), ["20260926130650_init"]);
+});
+
+// A pending migration that adds a self-referencing key column and validates it the way
+// a production migration should: NOT VALID first, then VALIDATE CONSTRAINT.
+const NEW_KEY_SQL = `ALTER TABLE "Widget" ADD COLUMN "reattemptOfId" TEXT;
+ALTER TABLE "Widget" ADD CONSTRAINT "Widget_reattemptOfId_fkey" FOREIGN KEY ("reattemptOfId") REFERENCES "Widget"("id") ON DELETE RESTRICT ON UPDATE CASCADE NOT VALID;
+ALTER TABLE "Widget" VALIDATE CONSTRAINT "Widget_reattemptOfId_fkey";`;
+const BASE_WIDGET_SQL = `CREATE TABLE "Widget" (
+    "id" TEXT NOT NULL,
+    CONSTRAINT "Widget_pkey" PRIMARY KEY ("id")
+);`;
+// The clone before the migration: the table exists, the new column and key do not.
+const cloneWithoutNewKey = () => ({
+  tables: structuredClone(parseMigration(BASE_WIDGET_SQL).tables),
+  enums: [],
+  indexes: [],
+  foreignKeys: [],
+  primaryKeys: [{ name: "Widget_pkey", table: "Widget", columns: ["id"] }],
+  migrationBookkeeping: { present: false, readable: true, records: [], applied: [] },
+  unsupported: [],
+});
+const newKeyMigration = (sql = NEW_KEY_SQL) => ({
+  ...parseMigration(`${BASE_WIDGET_SQL}\n${sql}`),
+  path: "/fixture/20261209090000_shipment_reattempt_link/migration.sql",
+  sha256: "c".repeat(64),
+});
+
+test("a key on a column the same migration adds, with no default, is verified without querying the clone", async () => {
+  const m = newKeyMigration(),
+    i = cloneWithoutNewKey(),
+    c = compareInventory(m, i);
+  assert.ok(c.columnsOnlyInMigration.some((col) => col.column === "reattemptOfId"));
+  assert.equal(c.foreignKeysOnlyInMigration.length, 1);
+
+  // A clone without the column would fail any query that names it (42703).
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const checks = [];
+  const findings = await safetyChecks(client, m, c, i, checks);
+
+  assert.equal(findings.filter((f) => f.kind === "foreign-key").length, 0);
+  assert.ok(checks.some((check) => check.kind === "foreign-key"));
+  assert.equal(client.calls.filter((sql) => sql.includes("reattemptOfId")).length, 0);
+});
+
+test("a DEFAULT on the new key column still runs the query, so an unverifiable answer stays unverifiable", async () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace('ADD COLUMN "reattemptOfId" TEXT;', `ADD COLUMN "reattemptOfId" TEXT DEFAULT 'x';`),
+  ),
+    i = cloneWithoutNewKey(),
+    c = compareInventory(m, i);
+
+  // The default is written into every existing row, so existing rows can violate the key.
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")));
+  assert.ok(
+    findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"),
+    "a defaulted key column must not be waved through",
+  );
+});
+
+test("NOT VALID then VALIDATE CONSTRAINT parses to the same key the database will hold", () => {
+  const m = newKeyMigration();
+  assert.deepEqual(m.unsupported, []);
+  assert.equal(m.foreignKeys.length, 1);
+  assert.equal(m.foreignKeys[0].actions, "ON DELETE RESTRICT ON UPDATE CASCADE");
+  assert.ok(!JSON.stringify(m.foreignKeys).includes("NOT VALID"));
+});
+
+test("a key added NOT VALID that the history never validates is unsupported, not validated", () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(/ALTER TABLE "Widget" VALIDATE CONSTRAINT[^\n]*\n?/, ""),
+  );
+  assert.ok(
+    m.unsupported.some((message) => /added NOT VALID and the history never validates it/.test(message)),
+  );
+});
+
+test("VALIDATE CONSTRAINT with no matching NOT VALID key is unsupported", () => {
+  const m = parseMigration(`${BASE_WIDGET_SQL}\nALTER TABLE "Widget" VALIDATE CONSTRAINT "Widget_nope_fkey";`);
+  assert.ok(m.unsupported.some((message) => /does not follow a NOT VALID foreign key/.test(message)));
+});
+
+test("a validated NOT VALID key matches the database key with no drift", () => {
+  const m = newKeyMigration(),
+    i = cloneWithoutNewKey();
+  // The database, after the migration, holds the same key with the same actions.
+  i.tables[0].columns.push({ name: "reattemptOfId", type: "text", notNull: false, default: null });
+  i.foreignKeys = [
+    {
+      name: "Widget_reattemptOfId_fkey",
+      table: "Widget",
+      columns: ["reattemptOfId"],
+      refTable: "Widget",
+      refColumns: ["id"],
+      actions: "ON DELETE RESTRICT ON UPDATE CASCADE",
+    },
+  ];
+  const c = compareInventory(m, i);
+  assert.equal(c.foreignKeysOnlyInMigration.length, 0);
+  assert.equal(c.foreignKeysOnlyInDb.length, 0);
+});
+
+// Foreign keys on a column this migration adds, where the clone already has the other
+// key columns. The DEFAULT, MATCH FULL and two-file cases below each pin one rule.
+const PAIR_BASE_SQL = `CREATE TABLE "Widget" (
+    "id" TEXT NOT NULL,
+    "companyId" TEXT,
+    CONSTRAINT "Widget_pkey" PRIMARY KEY ("id")
+);`;
+const pairClone = () => ({
+  tables: structuredClone(parseMigration(PAIR_BASE_SQL).tables),
+  enums: [],
+  indexes: [],
+  foreignKeys: [],
+  primaryKeys: [{ name: "Widget_pkey", table: "Widget", columns: ["id"] }],
+  migrationBookkeeping: { present: false, readable: true, records: [], applied: [] },
+  unsupported: [],
+});
+const pairMigration = (sql) => ({
+  ...parseMigration(`${PAIR_BASE_SQL}\n${sql}`),
+  path: "/fixture/20261209090000_pair/migration.sql",
+  sha256: "d".repeat(64),
+});
+const notFoundForNewKey = () => {
+  const handler = (sql) => {
+    if (sql.includes("reattemptOfId") || sql.includes("reattemptPair"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  };
+  return fakeClient(handler);
+};
+
+test("MATCH FULL with one column that already exists is NOT waved through: the clone is queried", async () => {
+  // A row with companyId set and reattemptOfId NULL violates MATCH FULL, and an existing
+  // row can have companyId set. So the query must run, and it cannot be recorded as safe.
+  const m = pairMigration(`ALTER TABLE "Widget" ADD COLUMN "reattemptOfId" TEXT;
+ALTER TABLE "Widget" ADD CONSTRAINT "Widget_pair_fkey" FOREIGN KEY ("companyId", "reattemptOfId") REFERENCES "Widget"("companyId", "id") MATCH FULL ON DELETE RESTRICT ON UPDATE CASCADE;`);
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  assert.equal(c.foreignKeysOnlyInMigration.length, 1);
+  assert.match(c.foreignKeysOnlyInMigration[0].actions, /MATCH FULL/);
+
+  const client = notFoundForNewKey();
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")), "MATCH FULL must run the query");
+  assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
+});
+
+test("MATCH FULL where every key column is new with no DEFAULT is verified without querying the clone", async () => {
+  const m = pairMigration(`ALTER TABLE "Widget" ADD COLUMN "reattemptPair" TEXT;
+ALTER TABLE "Widget" ADD COLUMN "reattemptOfId" TEXT;
+ALTER TABLE "Widget" ADD CONSTRAINT "Widget_pair_fkey" FOREIGN KEY ("reattemptPair", "reattemptOfId") REFERENCES "Widget"("id", "id") MATCH FULL ON DELETE RESTRICT ON UPDATE CASCADE;`);
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = notFoundForNewKey();
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.equal(findings.filter((f) => f.kind === "foreign-key").length, 0);
+  assert.equal(client.calls.filter((sql) => sql.includes("reattemptPair") || sql.includes("reattemptOfId")).length, 0);
+});
+
+// A key on two columns the clone already has. Each row is either fully NULL (fine under both
+// match types) or partly NULL, which MATCH FULL rejects and MATCH SIMPLE skips.
+const EXISTING_PAIR_SQL = (match) => `ALTER TABLE "Widget" ADD CONSTRAINT "Widget_pair_fkey" FOREIGN KEY ("companyId", "id") REFERENCES "Widget"("companyId", "id") ${match} ON DELETE RESTRICT ON UPDATE CASCADE;`;
+const PARTIAL_NULL = (sql) => /\(child\."companyId" IS NULL OR child\."id" IS NULL\) AND/.test(sql);
+
+test("MATCH FULL: a row with SOME key columns NULL is blocking, not skipped", async () => {
+  // REGRESSION: the NULL-excluding query missed these rows, so the rehearsal passed a migration
+  // whose constraint would fail on them.
+  const m = pairMigration(EXISTING_PAIR_SQL('MATCH FULL'));
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  assert.equal(c.foreignKeysOnlyInMigration.length, 1);
+  const client = fakeClient((sql) => (PARTIAL_NULL(sql) ? [{ count: "2" }] : undefined));
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some(PARTIAL_NULL), "MATCH FULL must count partially NULL rows");
+  const partial = findings.filter((f) => f.kind === "foreign-key" && f.severity === "blocking");
+  assert.equal(partial.length, 1);
+  assert.match(partial[0].detail, /some but not all of the key columns NULL/);
+  assert.match(partial[0].detail, /MATCH FULL rejects/);
+});
+
+test("MATCH SIMPLE: a partly NULL key is skipped, as the default requires, and no partial query runs", async () => {
+  const m = pairMigration(EXISTING_PAIR_SQL('MATCH SIMPLE'));
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = fakeClient((sql) => (PARTIAL_NULL(sql) ? [{ count: "2" }] : undefined));
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.equal(client.calls.filter(PARTIAL_NULL).length, 0, "SIMPLE must not count partially NULL rows");
+  assert.equal(findings.filter((f) => f.kind === "foreign-key" && /some but not all/.test(f.detail)).length, 0);
+});
+
+// A UNIQUE index on a column this migration adds. The clone does not have the column until the
+// migration applies, so a query on it throws 42703. The existing rows hold NULL (no DEFAULT), and
+// a default UNIQUE index admits any number of NULLs, so the check is recorded without querying.
+const newUniqueMigration = (addColumn, index) =>
+  pairMigration(`ALTER TABLE "Widget" ADD COLUMN ${addColumn};\nCREATE UNIQUE INDEX "Widget_ref_key" ON "Widget"("ref")${index};`);
+const notFoundForRef = () =>
+  fakeClient((sql) => {
+    if (sql.includes('"ref"')) throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+
+test("a UNIQUE index on a new column with no DEFAULT is verified without querying the clone", async () => {
+  // REGRESSION: the rehearsal queried the column before it existed, threw 42703, and reported an
+  // unverifiable finding. That blocked the migration (CI run 48486686028).
+  const m = newUniqueMigration('"ref" TEXT', "");
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  assert.equal(c.indexesOnlyInMigration.length, 1);
+  const client = notFoundForRef();
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.equal(client.calls.filter((sql) => sql.includes('"ref"')).length, 0, "no query on the new column");
+  assert.equal(findings.filter((f) => f.kind === "unique-index" || f.kind === "unique-index-unknown").length, 0);
+  assert.equal(findings.filter((f) => f.severity !== "blocking" && f.severity !== "info").length, 0);
+});
+
+test("a UNIQUE index on a new column WITH a DEFAULT still queries, since existing rows hold that value", async () => {
+  const m = newUniqueMigration(`"ref" TEXT DEFAULT 'x'`, "");
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = notFoundForRef();
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "a DEFAULT must run the query");
+  assert.ok(findings.length > 0, "the failed query must surface, not pass silently");
+});
+
+test("a UNIQUE index NULLS NOT DISTINCT on a new column still queries, since NULLs collide", async () => {
+  const m = newUniqueMigration('"ref" TEXT', " NULLS NOT DISTINCT");
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  assert.equal(c.indexesOnlyInMigration[0].nullsNotDistinct, true);
+  const client = notFoundForRef();
+  await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "NULLS NOT DISTINCT must run the query");
+});
+
+test("a column added WITH a DEFAULT that a later DROP DEFAULT clears still runs the query", async () => {
+  // The rows written at ADD COLUMN time hold 'missing'. Dropping the default later does not change them.
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(
+      'ADD COLUMN "reattemptOfId" TEXT;',
+      `ADD COLUMN "reattemptOfId" TEXT DEFAULT 'missing';\nALTER TABLE "Widget" ALTER COLUMN "reattemptOfId" DROP DEFAULT;`,
+    ),
+  ),
+    i = cloneWithoutNewKey(),
+    c = compareInventory(m, i);
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")), "a dropped default must not skip the query");
+  assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
+});
+
+test("a repeated ADD COLUMN IF NOT EXISTS keeps the USING transform's provenance, so the clone is still queried", async () => {
+  // PostgreSQL keeps the column and the value 'missing' written by the USING retype. The repeated
+  // IF NOT EXISTS does nothing, so the model must not replace the column with an unmarked one.
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(
+      'ADD COLUMN "reattemptOfId" TEXT;',
+      `ADD COLUMN "reattemptOfId" TEXT;\nALTER TABLE "Widget" ALTER COLUMN "reattemptOfId" TYPE TEXT USING 'missing'::text;\nALTER TABLE "Widget" ADD COLUMN IF NOT EXISTS "reattemptOfId" TEXT;`,
+    ),
+  );
+  const i = cloneWithoutNewKey();
+  const c = compareInventory(m, i);
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")), "a repeated ADD must not erase the transform");
+  assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
+});
+
+test("the key is validated in the NEXT migration folder: the history holds it validated with no drift", () => {
+  // Production shape: the key is added NOT VALID in one file and validated in the next.
+  const entries = [
+    { name: "20261209090000_pair", sql: `${PAIR_BASE_SQL}
+ALTER TABLE "Widget" ADD COLUMN "reattemptOfId" TEXT;
+ALTER TABLE "Widget" ADD CONSTRAINT "Widget_reattemptOfId_fkey" FOREIGN KEY ("reattemptOfId") REFERENCES "Widget"("id") ON DELETE RESTRICT ON UPDATE CASCADE NOT VALID;` },
+    { name: "20261209090100_pair_validate", sql: `ALTER TABLE "Widget" VALIDATE CONSTRAINT "Widget_reattemptOfId_fkey";` },
+  ];
+  const parsed = parseHistory(entries, { pendingName: "20261209090100_pair_validate" });
+  assert.deepEqual(parsed.unsupported, []);
+  assert.equal(parsed.foreignKeys.length, 1);
+  assert.equal(parsed.foreignKeys[0].actions, "ON DELETE RESTRICT ON UPDATE CASCADE");
+});
+
+test("validated in a later file but the NOT VALID key is in no file: still unsupported", () => {
+  const entries = [
+    { name: "20261209090000_pair", sql: PAIR_BASE_SQL },
+    { name: "20261209090100_pair_validate", sql: `ALTER TABLE "Widget" VALIDATE CONSTRAINT "Widget_reattemptOfId_fkey";` },
+  ];
+  const parsed = parseHistory(entries, { pendingName: "20261209090100_pair_validate" });
+  assert.ok(parsed.unsupported.some((message) => /does not follow a NOT VALID foreign key/.test(message)));
+});
+
+test("a new column retyped with USING may hold a value in existing rows, so the clone is queried", async () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(
+      'ADD COLUMN "reattemptOfId" TEXT;',
+      `ADD COLUMN "reattemptOfId" TEXT;\nALTER TABLE "Widget" ALTER COLUMN "reattemptOfId" TYPE TEXT USING 'missing'::text;`,
+    ),
+  );
+  const i = cloneWithoutNewKey();
+  const c = compareInventory(m, i);
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")), "a USING retype must not skip the query");
+  assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
+});
+
+test("a new generated column holds a value in every existing row, so the clone is queried", async () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(
+      'ADD COLUMN "reattemptOfId" TEXT;',
+      'ADD COLUMN "reattemptOfId" TEXT GENERATED ALWAYS AS (999) STORED;',
+    ),
+  );
+  const i = cloneWithoutNewKey();
+  const c = compareInventory(m, i);
+  const client = fakeClient((sql) => {
+    if (sql.includes("reattemptOfId"))
+      throw Object.assign(new Error("column does not exist"), { code: "42703" });
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("reattemptOfId")), "a generated column must not skip the query");
+  assert.ok(findings.some((f) => f.kind === "foreign-key" && f.severity === "unknown"));
+});
+
+test("a new column retyped WITHOUT USING keeps its NULLs, so the shortcut still applies", async () => {
+  const m = newKeyMigration(
+    NEW_KEY_SQL.replace(
+      'ADD COLUMN "reattemptOfId" TEXT;',
+      `ADD COLUMN "reattemptOfId" TEXT;\nALTER TABLE "Widget" ALTER COLUMN "reattemptOfId" TYPE TEXT;`,
+    ),
+  );
+  const i = cloneWithoutNewKey();
+  const c = compareInventory(m, i);
+  const client = fakeClient();
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.equal(client.calls.filter((sql) => sql.includes("reattemptOfId")).length, 0);
+  assert.equal(findings.filter((f) => f.kind === "foreign-key").length, 0);
+});
+
+test("the reattempt link as shipped parses with no unsupported statement, and its key is recorded on the new column", () => {
+  const dir = new URL("../prisma/migrations/", import.meta.url);
+  const entries = [
+    { name: "20261209090000_shipment_reattempt_link", sql: readFileSync(new URL("20261209090000_shipment_reattempt_link/migration.sql", dir), "utf8") },
+    { name: "20261209090100_shipment_reattempt_link_validate", sql: readFileSync(new URL("20261209090100_shipment_reattempt_link_validate/migration.sql", dir), "utf8") },
+  ];
+  const parsed = parseHistory(entries, { pendingName: "20261209090100_shipment_reattempt_link_validate" });
+  assert.deepEqual(parsed.unsupported, []);
+  const fk = parsed.foreignKeys.find((k) => k.name === "shipments_reattemptOfId_fkey");
+  assert.ok(fk, "the reattempt key is recorded");
+  assert.deepEqual(fk.columns, ["reattemptOfId"]);
+  assert.deepEqual(fk.refColumns, ["id"]);
+});
+
+// A clone that already holds the key. `validated` is what pg_constraint.convalidated says.
+const cloneWithKey = (validated) => {
+  const i = cloneWithoutNewKey();
+  i.tables[0].columns.push({ name: "reattemptOfId", type: "text", notNull: false, default: null });
+  i.foreignKeys = [
+    {
+      name: "Widget_reattemptOfId_fkey",
+      table: "Widget",
+      columns: ["reattemptOfId"],
+      refTable: "Widget",
+      refColumns: ["id"],
+      actions: "ON DELETE RESTRICT ON UPDATE CASCADE",
+      validated,
+    },
+  ];
+  return i;
+};
+// The history's key, as the pending migration declares it: the same key the clone holds.
+const keyInClone = () => newKeyMigration();
+
+test("a key the clone holds NOT VALID is checked for existing orphans before it is validated", async () => {
+  const m = keyInClone(), i = cloneWithKey(false), c = compareInventory(m, i);
+  // Two child rows point at a parent that does not exist.
+  const client = fakeClient((sql) => {
+    if (sql.includes("NOT EXISTS")) return [{ count: "2" }];
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("NOT EXISTS")), "a NOT VALID key must be checked for orphans");
+  assert.ok(
+    findings.some((f) => f.kind === "foreign-key" && f.severity === "blocking" && /reference a parent that does not exist/.test(f.detail)),
+    "orphans behind a NOT VALID key must block, not pass as already validated",
+  );
+});
+
+test("a key the clone holds NOT VALID with no orphans passes the check: nothing blocking", async () => {
+  const m = keyInClone(), i = cloneWithKey(false), c = compareInventory(m, i);
+  const client = fakeClient((sql) => {
+    if (sql.includes("NOT EXISTS")) return [{ count: "0" }];
+    if (sql.includes("IS NOT NULL")) return [{ count: "5" }];
+  });
+  const findings = await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes("NOT EXISTS")));
+  assert.equal(findings.filter((f) => f.severity === "blocking").length, 0);
+});
+
+test("a key the clone already validates is not re-queried for orphans", async () => {
+  const m = keyInClone(), i = cloneWithKey(true), c = compareInventory(m, i);
+  const client = fakeClient();
+  await safetyChecks(client, m, c, i, []);
+  assert.equal(client.calls.filter((sql) => sql.includes("NOT EXISTS")).length, 0);
+});
+
+// REGRESSION (review of 94e4652f): a column first added WITH a DEFAULT, then redeclared by
+// CREATE TABLE IF NOT EXISTS on the external table, must still count as possibly holding values.
+// The record used to be keyed by column object, and the redeclaration replaces those objects,
+// so the NULL-only shortcut wrongly skipped the query.
+test("a column that once had a DEFAULT stays 'may hold values' after its table is redeclared", async () => {
+  const history = parseHistory([
+    {
+      name: "20261209000000_earlier",
+      sql: `ALTER TABLE "Widget" ADD COLUMN "ref" TEXT DEFAULT 'x';\nCREATE TABLE IF NOT EXISTS "Widget" ("id" TEXT NOT NULL, "ref" TEXT);`,
+    },
+  ]);
+  assert.ok(history.mayHoldValues.includes(JSON.stringify(["Widget", "ref"])), "the record must survive the redeclaration");
+});
+
+test("a history without the may-hold record never proves a new column NULL-only", async () => {
+  const m = newUniqueMigration('"ref" TEXT', "");
+  delete m.mayHoldValues;
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = notFoundForRef();
+  await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "an unknown history must query, not skip");
+});
+
+// REVIEW (40b8ae05): SERIAL carries an implicit nextval() default, so existing rows hold values.
+test("a UNIQUE index on a new SERIAL column still queries, since its rows hold sequence values", async () => {
+  const m = newUniqueMigration('"ref" SERIAL', "");
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = notFoundForRef();
+  const findings = await safetyChecks(client, m, c, i, []);
+
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "a SERIAL column must run the query");
+  assert.ok(findings.length > 0, "the failed query must surface, not pass silently");
+});
+
+// REVIEW (40b8ae05): the shortcut needs a positive record that the history added the column
+// NULL-only, not merely the absence of a mark.
+test("a UNIQUE index is not certified without the history's record that it adds the column NULL-only", async () => {
+  const m = newUniqueMigration('"ref" TEXT', "");
+  delete m.nullOnlyAdds;
+  const i = pairClone();
+  const c = compareInventory(m, i);
+  const client = notFoundForRef();
+  await safetyChecks(client, m, c, i, []);
+  assert.ok(client.calls.some((sql) => sql.includes('"ref"')), "no positive record means the query runs");
 });

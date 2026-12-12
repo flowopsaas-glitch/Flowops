@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { withRedactedDriver } from '../common/security/driver-redaction.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { KpiConsistencyService, KPI_NO_DATA_NOTE } from '../common/kpi/kpi-consistency.service';
 import { GeocodingService } from '../geocoding/geocoding.service';
@@ -865,7 +866,7 @@ export class DashboardService {
         orderBy: { updatedAt: 'desc' },
         take: 100,
       }),
-    );
+    ).then((rows) => rows.map(withRedactedDriver));
   }
 
   // POST /collections-state-sync/bulk-sync

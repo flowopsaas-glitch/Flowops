@@ -4,6 +4,7 @@ import {
   Patch, 
   Body, 
   NotFoundException, 
+  ConflictException,
   ForbiddenException,
   BadRequestException,
   UseGuards,
@@ -120,22 +121,31 @@ export class AiDiagnosticsController {
     // tenant context and the update is scoped by companyId as well as id: the
     // guard above is what confines this endpoint, and the row it approved must
     // be the row that is written.
+    // The victim is never a parcel whose outcome is final: a delivered parcel carries its proof of
+    // delivery, and a returned or cancelled one is closed. Corrupting those would damage evidence
+    // and money, not simulate a fault. The write is scoped by company as well as id, and must hit
+    // exactly one row, so the row that was chosen is the row that changes.
+    const CHAOS_EXCLUDED_STATUSES = [WaybillStatus.DELIVERED, WaybillStatus.RETURNED, WaybillStatus.CANCELLED];
     const targetWaybillId = await this.prisma.withTenant(user.companyId, async (tx) => {
       const targetWaybill = await tx.waybill.findFirst({
-        where: { companyId: user.companyId },
+        where: { companyId: user.companyId, status: { notIn: CHAOS_EXCLUDED_STATUSES } },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       });
 
       if (!targetWaybill) {
-        throw new NotFoundException('No waybills located for your company to simulate against.');
+        throw new NotFoundException('No open waybill located for your company to simulate against.');
       }
 
-      await tx.waybill.update({
-        where: { id: targetWaybill.id },
+      const claimed = await tx.waybill.updateMany({
+        where: { id: targetWaybill.id, companyId: user.companyId, status: targetWaybill.status },
         data: {
           status: WaybillStatus.FAILED_DELIVERY,
           totalAmount: 0
         }
       });
+      if (claimed.count !== 1) {
+        throw new ConflictException('The chosen waybill changed before the simulation ran. Nothing was changed.');
+      }
 
       return targetWaybill.id;
     });

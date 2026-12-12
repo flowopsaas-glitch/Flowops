@@ -589,11 +589,19 @@ export class WhatsAppService {
       ? await this.creds.resolveCompanyByRef('whatsapp', phoneId)
       : null;
 
-    // Legacy single-tenant fallback: only when NO tenant has connected WhatsApp
-    // via the credential store (i.e. an env-configured single-tenant install).
+    // Legacy single-tenant fallback. It may route a message only when the install is
+    // provably single-tenant: no tenant has connected WhatsApp through the credential
+    // store AND exactly one company is active. Before, it took "the first active
+    // company" with no ordering whenever no tenant was connected. A message to a number
+    // nobody owns (signed by the same Meta app) was then filed in an arbitrary tenant's
+    // inbox, with customer content and possibly an AI-created collection. A multi-tenant
+    // install now drops such a message instead.
     if (!companyId && !(await this.creds.anyConfigured('whatsapp'))) {
-      const company = await this.platform.company.findFirst({ where: { isActive: true } });
-      companyId = company?.id ?? null;
+      const activeCount = await this.platform.company.count({ where: { isActive: true } });
+      if (activeCount === 1) {
+        const company = await this.platform.company.findFirst({ where: { isActive: true } });
+        companyId = company?.id ?? null;
+      }
     }
 
     if (!companyId) {

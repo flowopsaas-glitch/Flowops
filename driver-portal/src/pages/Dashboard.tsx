@@ -7,8 +7,9 @@ import {
 import api from '../services/api';
 import { clearSession, getStoredDriver } from '../services/auth';
 import { useGeolocation } from '../hooks/useGeolocation';
+import { buildGpsPing } from '../lib/gpsPing';
 import {
-  cacheJobs, getCachedJobs, getRejectedMutations, onMutationsChange, queueCoalesced, removeMutation,
+  cacheJobs, getCachedJobs, getNeedsTripMutations, getRejectedMutations, onMutationsChange, queueCoalesced, removeMutation,
   type PendingMutation,
 } from '../services/offlineDB';
 import { flushOutbox } from '../services/syncEngine';
@@ -16,6 +17,7 @@ import { enablePush, pushSupported, pushPermission } from '../services/push';
 // Gate windows are time-critical and small, so they are NOT lazy-loaded: a
 // changed terminal window has to be on screen before the driver scrolls.
 import GateWindows from '../components/GateWindows';
+import HeldProofsAlert from '../components/HeldProofsAlert';
 
 // Heavy, occasionally-used panels (leaflet maps, zxing camera scanner) are
 // code-split so the dashboard loads fast on mobile data; they fetch on demand.
@@ -36,6 +38,7 @@ type Tab = 'all' | 'collections' | 'deliveries' | 'map' | 'route' | 'analytics';
 export default function Dashboard() {
   const navigate = useNavigate();
   const driver = getStoredDriver();
+  const driverId = driver?.id;
   const [jobs, setJobs] = useState<Job[]>([]);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<Tab>('all');
@@ -43,6 +46,7 @@ export default function Dashboard() {
   const [scanning, setScanning] = useState(false);
   const [pending, setPending] = useState(0);
   const [rejectedItems, setRejectedItems] = useState<PendingMutation[]>([]);
+  const [heldItems, setHeldItems] = useState<PendingMutation[]>([]);
   const [notice, setNotice] = useState<{ tone: 'info' | 'warn'; text: string } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pushOn, setPushOn] = useState(pushPermission() === 'granted');
@@ -93,11 +97,13 @@ export default function Dashboard() {
     } else {
       setRejectedItems([]);
     }
-  }), []);
+    // Only this driver's held proofs: another driver's evidence on a shared device stays stored, unlisted.
+    void getNeedsTripMutations(driverId).then(setHeldItems);
+  }), [driverId]);
 
   useEffect(() => {
-    if (geo.latitude != null && geo.longitude != null) {
-      const body = { lat: geo.latitude, lng: geo.longitude, speed: geo.speed ?? 0 };
+    const body = buildGpsPing(geo);
+    if (body) {
       // Only the latest fix matters, so an offline ping COALESCES into the one
       // queued row rather than appending. Queuing each fix individually meant an
       // hour in a notspot produced 120 stale rows that all replayed ahead of the
@@ -108,7 +114,7 @@ export default function Dashboard() {
         void queueCoalesced('gps', '/driver-portal/gps', body);
       }
     }
-  }, [geo.latitude, geo.longitude, geo.speed]);
+  }, [geo.latitude, geo.longitude, geo.speed, geo.fixedAt]);
 
   async function load() {
     setLoading(true);
@@ -229,7 +235,7 @@ export default function Dashboard() {
       </div>
 
       {/* Inline alerts (no blocking window.alert dialogs, and rejected offline mutations stay visible) */}
-      {(notice || loadError || rejectedItems.length > 0) && (
+      {(notice || loadError || rejectedItems.length > 0 || heldItems.length > 0) && (
         <div className="px-4 pt-3 space-y-2">
           {notice && (
             <div
@@ -257,6 +263,7 @@ export default function Dashboard() {
               <button type="button" onClick={() => void load()} className="underline font-semibold shrink-0">Retry</button>
             </div>
           )}
+          {heldItems.length > 0 && <HeldProofsAlert items={heldItems} />}
           {rejectedItems.length > 0 && (
             <div role="alert" className="rounded-xl border border-red-500/40 bg-red-500/15 p-3 text-xs text-red-100 space-y-1.5">
               <div className="flex items-center gap-1.5 font-bold text-red-200">

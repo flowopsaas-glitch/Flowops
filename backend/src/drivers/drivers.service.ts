@@ -6,37 +6,8 @@ import { BillingService } from '../billing/billing.service';
 import { FleetMaintenanceService } from '../fleet-maintenance/fleet-maintenance.service';
 import { LogServiceDto } from '../fleet-maintenance/dto/log-service.dto';
 
-/**
- * A `Driver` row carries the driver's PORTAL LOGIN CREDENTIAL.
- *
- * `driverPin` is a bcrypt hash of the 4-6 digit PIN a driver signs in with
- * (AuthService verifies it on POST /auth/driver/login) and `ratingToken` is a
- * bearer capability. A 4-6 digit PIN has at most 10^6 combinations, so cracking
- * that hash offline is seconds rather than years: serving it is much closer to
- * serving the PIN than to serving a password hash.
- *
- * It was being served. `findAll`/`findOne` answered with the whole row, so
- * GET /drivers and GET /drivers/:id returned the hash to every role that can
- * read drivers - ADMIN, COMPANY_ADMIN, MANAGER, DISPATCH and VIEWER - and
- * `create`/`update`/`remove` returned the row they had just written.
- *
- * Nothing needs the value itself: AuthService reads the driver straight from
- * Prisma when it verifies a PIN, and `setPin`/`resetPin` already answered with
- * an explicit `{ id, name, phone }` select. The one client that read it only
- * asked whether it was there, so the redacted row carries a derived `hasPinSet`
- * boolean and `ratingToken` is dropped outright. Every row-shaped return in this
- * service now goes through here.
- */
-export function withoutDriverSecrets<T>(driver: T): T {
-  if (!driver || typeof driver !== 'object') return driver;
-  const { driverPin, ratingToken, ...safe } = driver as Record<string, unknown>;
-  // The drivers screen renders a "PIN SET" / "NO PIN" badge and a Clear button
-  // that were driven by `!!driverPin` - that is, by the presence of the hash
-  // itself. Answer with the derived flag instead: the same shape this repo
-  // already uses for other credentials (SsoConnection -> clientSecretSet,
-  // CustomsEdiCredential -> hasSecret, IntegrationCredential -> secretsSet).
-  return { ...safe, hasPinSet: Boolean(driverPin) } as T;
-}
+export { withoutDriverSecrets } from '../common/security/driver-redaction.util';
+import { withoutDriverSecrets } from '../common/security/driver-redaction.util';
 
 @Injectable()
 export class DriversService {
@@ -70,6 +41,16 @@ export class DriversService {
       }
     }
     return data;
+  }
+
+  /** Active drivers as { id, name }, for naming a driver on an exception action. */
+  async listAssignable(companyId: string): Promise<Array<{ id: string; name: string }>> {
+    return this.prisma.withTenant(companyId, (tx) =>
+      tx.driver.findMany({
+        where: { companyId, isActive: true },
+        select: { id: true, name: true },
+        orderBy: { name: 'asc' },
+      }));
   }
 
   async findAll(companyId: string, query?: any) {

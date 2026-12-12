@@ -1,11 +1,12 @@
-import { BadRequestException, Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
 import { EventsGateway } from '../gateway/events.gateway';
 import { pickAllowed } from '../common/pick-allowed.util';
 import { assertFleetDispatchAllowed } from '../fleet-maintenance/fleet-compliance';
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
-import { withoutRatingToken } from '../common/security/waybill-redaction.util';
+import { withoutCapabilityTokens } from '../common/security/waybill-redaction.util';
+import { withRedactedDriver } from '../common/security/driver-redaction.util';
 import {
   assertNoOtherLiveShipment,
   assertWaybillLocked,
@@ -204,7 +205,10 @@ export class ShipmentsService {
         include: { waybill: true, driver: true },
       }));
     if (!s) throw new NotFoundException('Shipment not found');
-    return s;
+    // The nested waybill is a full row: it carries the rating, live-tracking and
+    // return capabilities. This route is open to USER, WAREHOUSE and AGENT too.
+    // The driver is a whole row too: PIN hash, rating token and session state.
+    return withRedactedDriver({ ...s, waybill: s.waybill ? withoutCapabilityTokens(s.waybill) : s.waybill });
   }
 
   async create(companyId: string, dto: any) {
@@ -236,20 +240,17 @@ export class ShipmentsService {
     // targets `id` alone — safe only because of what the read above returned,
     // which is an argument about this code rather than a fact about the row.
     const updated = await this.prisma.withTenant(companyId, async (tx) => {
-      const select = { id: true, driverId: true, status: true, waybillId: true } as const;
+      const select = { id: true, driverId: true, status: true, waybillId: true, reattemptOfId: true, createdAt: true } as const;
       const before = await tx.shipment.findFirst({ where: { id, companyId }, select });
       if (!before) throw new NotFoundException('Shipment not found');
-
-      // A driver change on this endpoint IS a dispatch: same references check
-      // and same compliance policy as auto-dispatch. Re-setting the same
-      // driver is a no-op, not a new dispatch.
-      const assigning = Boolean(data.driverId) && data.driverId !== before.driverId;
-      await this.assertReferences(companyId, data, assigning, tx);
 
       // Only a change to the waybill, the status or the driver affects custody.
       // A position update (GPS) does not, so it skips the lock.
       const touchesCustody = data.waybillId !== undefined || data.status !== undefined || data.driverId !== undefined;
-      if (!touchesCustody) return tx.shipment.update({ where: { id }, data });
+      if (!touchesCustody) {
+        await this.assertReferences(companyId, data, false, tx);
+        return tx.shipment.update({ where: { id }, data });
+      }
 
       // Lock every waybill this write touches, then read the shipment again
       // under the lock. Otherwise a concurrent move could change waybillId
@@ -258,11 +259,92 @@ export class ShipmentsService {
       assertWaybillLocked(await lockWaybillsForUpdate(tx, [before.waybillId, targetWaybillId], companyId));
       const owned = await tx.shipment.findFirst({ where: { id, companyId }, select });
       if (!owned) throw new NotFoundException('Shipment not found');
+      // The lock above covers the waybills read BEFORE the lock. If a concurrent
+      // move changed this shipment's waybill in between, the lock does not cover
+      // the waybill it now sits on, so the chain check below cannot be trusted.
+      // Refuse rather than check against an unlocked row.
+      if (owned.waybillId !== before.waybillId) {
+        throw new ConflictException('This shipment was moved by someone else first — refresh and try again.');
+      }
+
+      // A driver change on this endpoint IS a dispatch: same references check and same compliance
+      // policy as auto-dispatch. It is judged against the locked row, not the read above, which
+      // can be stale: a concurrent write may have changed the driver since. Re-setting the driver
+      // the shipment already has is a no-op, not a new dispatch.
+      const assigning = Boolean(data.driverId) && data.driverId !== owned.driverId;
+      await this.assertReferences(companyId, data, assigning, tx);
+
+      // A trip that is not LIVE is history, and history stays on its waybill. Moved, a failed trip
+      // could be revived on the new waybill after a newer trip on the old one had superseded it,
+      // because supersession is checked only against the waybill the trip is on at the time.
+      if (targetWaybillId !== owned.waybillId && !isLiveShipment(owned.status)) {
+        throw new ConflictException('A failed or closed trip stays on its waybill and cannot be moved.');
+      }
+
+      // A live trip that moves off its waybill takes its supersession with it. An older FAILED trip on
+      // that waybill was superseded BY this trip, so once this trip leaves, the failed trip would look
+      // current, and a later revive could put it back in custody. Refuse the move that would erase that.
+      if (targetWaybillId !== owned.waybillId && isLiveShipment(owned.status)) {
+        const others = await tx.shipment.findMany({
+          where: { waybillId: owned.waybillId, companyId, id: { not: id } },
+          select: { id: true, createdAt: true, status: true },
+        });
+        const ownTime = owned.createdAt ? new Date(owned.createdAt).getTime() : 0;
+        const erasesFailure = others.some((t) => {
+          if (t.status !== 'FAILED') return false;
+          const time = t.createdAt ? new Date(t.createdAt).getTime() : 0;
+          return time < ownTime || (time === ownTime && t.id < id);
+        });
+        if (erasesFailure) {
+          throw new ConflictException(
+            'This trip supersedes a failed trip on its waybill. Moving it would erase that history, so it cannot move.',
+          );
+        }
+      }
+
+      // A reattempt chain stays on one waybill. Moving a linked shipment, or a
+      // parent that has a reattempt, would split its history from its new trip.
+      // Unlinked shipments move as before.
+      if (targetWaybillId !== owned.waybillId) {
+        const hasReattempt = owned.reattemptOfId != null
+          || (await tx.shipment.findFirst({ where: { reattemptOfId: id, companyId }, select: { id: true } })) !== null;
+        if (hasReattempt) {
+          throw new ConflictException(
+            'This shipment is part of a reattempt chain and cannot move to another waybill.',
+          );
+        }
+      }
 
       const resultingStatus = data.status ?? owned.status;
-      const movesOrRevives =
-        targetWaybillId !== owned.waybillId ||
-        (!isLiveShipment(owned.status) && isLiveShipment(resultingStatus));
+      const revives = !isLiveShipment(owned.status) && isLiveShipment(resultingStatus);
+      // A failed attempt that a later attempt points at is history. Making it live again would
+      // put an older trip back in custody, and proof naming it would be eligible again.
+      if (revives) {
+        const laterAttempt = await tx.shipment.findFirst({
+          where: { reattemptOfId: id, companyId },
+          select: { id: true },
+        });
+        if (laterAttempt) {
+          throw new ConflictException('This shipment has a later reattempt and cannot be made live again.');
+        }
+        // A trip is superseded when any newer trip exists on the waybill, linked or not. Assignment
+        // opens an unlinked trip after a failure, so the reattempt link alone does not show the chain.
+        // Newest first, the same order as the custody rule: createdAt, then id.
+        const trips = await tx.shipment.findMany({
+          where: { waybillId: owned.waybillId, companyId },
+          select: { id: true, createdAt: true },
+        });
+        const ownTime = owned.createdAt ? new Date(owned.createdAt).getTime() : 0;
+        const superseded = trips.some((t) => {
+          if (t.id === id) return false;
+          const time = t.createdAt ? new Date(t.createdAt).getTime() : 0;
+          return time > ownTime || (time === ownTime && t.id > id);
+        });
+        if (superseded) {
+          throw new ConflictException('This shipment has a newer trip on its waybill and cannot be made live again.');
+        }
+      }
+      const movesOrRevives = targetWaybillId !== owned.waybillId || revives;
       if (isLiveShipment(resultingStatus) && movesOrRevives) {
         await assertNoOtherLiveShipment(tx, targetWaybillId, companyId, id);
       }
@@ -353,6 +435,6 @@ export class ShipmentsService {
       riskLevel: updated.riskLevel,
       riskScore: updated.riskScore,
     }));
-    return withoutRatingToken(updated);
+    return withoutCapabilityTokens(updated);
   }
 }

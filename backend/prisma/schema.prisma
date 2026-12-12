@@ -694,10 +694,15 @@ model Driver {
   ratingToken         String?   @unique
   ratingRequestedAt   DateTime?
 
-  // Last known GPS position
-  lastLat  Float?
-  lastLng  Float?
-  lastSeen DateTime?
+  // Last known GPS position. `lastSeen` is when the server last heard from the
+  // driver (receipt time). `positionFixedAt` is when the phone's GNSS receiver
+  // recorded the position that `lastLat`/`lastLng` hold (fix time). They differ
+  // when a fix is buffered offline and arrives late; the live marker only ever
+  // moves to a newer fix.
+  lastLat          Float?
+  lastLng          Float?
+  lastSeen         DateTime?
+  positionFixedAt  DateTime?
 
   // Driver portal auth (phone + hashed 4-digit PIN)
   driverPin String?
@@ -1327,6 +1332,16 @@ model Waybill {
   /// (GET /dispatch/live/:token). Unique so a token resolves to exactly one
   /// parcel — a duplicate would show one customer another customer's delivery.
   liveTrackingToken   String?   @unique
+  /// Capability that opens a return on this parcel (GET/POST /returns-portal/...).
+  /// Separate from liveTrackingToken, which is only a tracking notification: a
+  /// tracking SMS must not be able to act on the parcel. Unique for the same
+  /// reason as above.
+  returnToken         String?   @unique
+  /// When the delivery email carrying the return link was accepted by the provider. Set once; the
+  /// automatic send never includes the link again after this. Staff reissue still can.
+  returnLinkEmailedAt    DateTime?
+  /// Lease held while one automatic delivery email with the link is in flight. Expires on its own.
+  returnLinkClaimedUntil DateTime?
   ratingToken         String?   @unique
   ratingRequestedAt   DateTime?
 
@@ -1484,6 +1499,14 @@ model Shipment {
 
   driverId String?
   driver   Driver? @relation(fields: [driverId], references: [id])
+
+  // A failed-delivery reattempt is a NEW shipment linked to the one it retries.
+  // The failed shipment stays as history (cost, POD and the driver who failed
+  // it are still traceable). Null for every shipment that is not a reattempt.
+  reattemptOfId   String?
+  reattemptOf     Shipment?  @relation("ShipmentReattempt", fields: [reattemptOfId], references: [id], onDelete: Restrict)
+  reattempts      Shipment[] @relation("ShipmentReattempt")
+  reattemptReason String?
 
   userId String?
   user   User?   @relation(fields: [userId], references: [id])

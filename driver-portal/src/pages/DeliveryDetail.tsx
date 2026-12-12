@@ -147,6 +147,9 @@ export default function DeliveryDetail() {
     const mergedNotes = [codNote, notes.trim()].filter(Boolean).join(' · ') || undefined;
     const payload = {
       waybillId: job.waybillId,
+      // The trip this proof is for. For a delivery job the job id is the live shipment the
+      // backend listed for this driver. The server refuses a proof that does not name it.
+      shipmentId: job.type === 'delivery' ? job.id : undefined,
       recipientName: recipientName.trim(),
       notes: mergedNotes,
       signatureUrl,

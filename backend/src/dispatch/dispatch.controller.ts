@@ -1,8 +1,9 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, NotFoundException, Param, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AutoDispatchService, DispatchMode } from './auto-dispatch.service';
 import { LiveTrackingLinkService } from './live-tracking-link.service';
 import { FleetDutyService } from './fleet-duty.service';
+import { ReturnLinkDeliveryService } from './return-link-delivery.service';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { AuthenticatedUser } from '../common/types/authenticated-user';
 import { Public } from '../common/decorators/public.decorator';
@@ -17,6 +18,7 @@ export class DispatchController {
     private readonly autoDispatch: AutoDispatchService,
     private readonly liveTracking: LiveTrackingLinkService,
     private readonly fleetDuty: FleetDutyService,
+    private readonly returnLinkDelivery: ReturnLinkDeliveryService,
   ) {}
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -91,14 +93,58 @@ export class DispatchController {
     return this.liveTracking.getTrackingData(token);
   }
 
+  /**
+   * Staff-issued RETURN link (and the QR on a return label). Authenticated, tenant from
+   * the caller's session. Idempotent: a reprint returns the same link, so nothing already
+   * with a customer is rotated. Separate from the tracking link on purpose.
+   */
+  @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH)
+  @Post('return-link/:waybillId')
+  @ApiOperation({ summary: 'Issue the return link for a parcel (staff; idempotent; used for the return label QR)' })
+  async generateReturnLink(
+    @CurrentUser() u: AuthenticatedUser,
+    @Param('waybillId') waybillId: string,
+  ) {
+    const link = await this.returnLinkDelivery.reissue(u.companyId, waybillId);
+    if (!link) throw new NotFoundException('Waybill not found');
+    return link;
+  }
+
+  /**
+   * Revokes a parcel's return link and sends a replacement. Narrower than reissue: dispatch can
+   * reissue, but only ADMIN, COMPANY_ADMIN and MANAGER can kill a link that may have leaked.
+   */
+  @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER)
+  @Post('return-link/:waybillId/revoke')
+  @ApiOperation({ summary: "Revoke a parcel's return link and send a replacement (staff; audited; token is never returned in the audit trail)" })
+  async revokeReturnLink(
+    @CurrentUser() u: AuthenticatedUser,
+    @Param('waybillId') waybillId: string,
+  ) {
+    const link = await this.returnLinkDelivery.revokeAndReissue(
+      { id: u.id, email: u.email },
+      u.companyId,
+      waybillId,
+    );
+    if (!link) throw new NotFoundException('Waybill not found');
+    return link;
+  }
+
   @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH)
   @Post('live-link/:waybillId')
-  @ApiOperation({ summary: 'Generate a live tracking link for a customer (sends via SMS/WhatsApp)' })
+  @ApiOperation({ summary: 'Generate a live tracking link for a parcel. Returns the link to staff; it does not send a message.' })
   generateLiveLink(
     @CurrentUser() u: AuthenticatedUser,
     @Param('waybillId') waybillId: string,
     @Body() body: { sendSms?: boolean; sendWhatsApp?: boolean },
   ) {
-    return this.liveTracking.generateLink(u.companyId, waybillId, body);
+    // This route never sends. It used to accept these flags and ignore them, so a caller asking for
+    // a text got back sent: false with no error. Refused now, so the request cannot look fulfilled.
+    if (body?.sendSms === true || body?.sendWhatsApp === true) {
+      throw new BadRequestException(
+        'This route does not send messages. Copy the link and send it to the customer.',
+      );
+    }
+    return this.liveTracking.generateLink(u.companyId, waybillId);
   }
 }

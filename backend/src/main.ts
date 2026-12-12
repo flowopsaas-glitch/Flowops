@@ -20,6 +20,7 @@ import {
   productionSecretRejection,
   weakCredentialReason,
 } from './common/security/placeholder-secret.util';
+import { CORS_ALLOWED_HEADERS } from './common/cors-allowed-headers';
 
 async function bootstrap() {
   // Tracing FIRST, error tracking second. @sentry/node v10 is OpenTelemetry
@@ -238,7 +239,7 @@ async function bootstrap() {
     // `X-CSRF-Token` must be listed or the browser blocks the request at
     // preflight — the request never reaches the CSRF guard, so the symptom is a
     // CORS failure rather than a 403, and it only appears in a real browser.
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token'],
+    allowedHeaders: [...CORS_ALLOWED_HEADERS],
   });
 
   // ── Middleware ────────────────────────────────────────────────────────

@@ -36,6 +36,17 @@ export class DriversController {
 
   // ── Static named routes must come BEFORE /:id to avoid being shadowed ──────
 
+  /**
+   * The active drivers an exception action can name (a reattempt's driver). The roles
+   * match exception-action, so anyone who may act on an exception can also pick the driver.
+   * Only id and name are returned: no contact details, PIN, status or branch.
+   */
+  @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN, UserRole.MANAGER, UserRole.DISPATCH, UserRole.WAREHOUSE)
+  @Get('assignable')
+  listAssignable(@CurrentUser() u: any) {
+    return this.svc.listAssignable(u.companyId);
+  }
+
   @Get('field-ops')
   getFieldOps(@CurrentUser() u: any) {
     return this.svc.getFieldOps(u.companyId);

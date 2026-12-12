@@ -5,7 +5,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { uploadConcurrency } from '../common/interceptors/upload-concurrency.interceptor';
-import { Public } from '../common/decorators/public.decorator';
+import { OwnerOnly } from '../common/decorators/owner-only.decorator';
 import { OwnerAuthGuard } from '../common/guards/owner-auth.guard';
 import { RailTimetableService } from './rail-timetable.service';
 
@@ -13,7 +13,7 @@ import { RailTimetableService } from './rail-timetable.service';
 @ApiBearerAuth()
 @Controller('owner/rail')
 @UseGuards(OwnerAuthGuard)
-@Public()
+@OwnerOnly()
 export class RailTimetableOwnerController {
   constructor(private readonly timetable: RailTimetableService) {}
 

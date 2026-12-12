@@ -107,8 +107,9 @@ export class PaystackController {
   @Roles(UserRole.ADMIN, UserRole.COMPANY_ADMIN)
   @Get('verify-subscription/:reference')
   @ApiOperation({ summary: 'Verify subscription payment and activate plan' })
-  verifySubscription(@Param('reference') reference: string) {
-    return this.svc.verifyAndActivateSubscription(reference);
+  verifySubscription(@CurrentUser() u: any, @Param('reference') reference: string) {
+    // companyId is threaded so only this tenant's payment can be verified or activated.
+    return this.svc.verifyAndActivateSubscription(reference, u.companyId);
   }
 
   /**

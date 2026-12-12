@@ -38,8 +38,30 @@ type ManifestJob = {
   recipientAddress?: string;
   recipientName?: string;
   recipientPhone?: string;
-  shipments?: { driverId?: string | number; driver?: { id?: string | number } | null }[];
+  shipments?: { id?: string | number; status?: string; driverId?: string | number; driver?: { id?: string | number } | null }[];
+  /** The trip that holds the parcel, chosen by the server with the rule the proof write checks. */
+  currentShipmentId?: string | number | null;
 };
+
+/**
+ * One capture: the signature, the time it was taken, and the trip it was taken on.
+ * A retry sends this exact pair, so a repeat cannot pair an old signature with a new time.
+ */
+type PendingCapture = { signatureDataUrl: string; capturedAt: string; shipmentId: string };
+
+const SAVE_FAILED_MESSAGE =
+  "This proof could not be saved on this device, so it has not been sent. Free up device storage and try again. The signature is still here.";
+
+/**
+ * The HTTP status of an API error, if it has one. The app's `ApiError` carries it as
+ * `status`; an axios-style error carries it as `response.status`. Read both, or the
+ * custody-conflict reset (409) never runs for the real error type.
+ */
+function statusOf(err: unknown): number | undefined {
+  const e = err as { status?: unknown; response?: { status?: unknown } } | null;
+  if (typeof e?.status === "number") return e.status;
+  return typeof e?.response?.status === "number" ? e.response.status : undefined;
+}
 
 export default function DriverManifest() {
   const { id } = useParams();
@@ -49,6 +71,9 @@ export default function DriverManifest() {
   const [confirmed, setConfirmed] = useState<number[]>([]);
   const [showSig, setShowSig] = useState(false);
   const sigPad = useRef<SignatureCanvas | null>(null);
+  // The capture in progress. Null until the driver submits, and again once it is sent, queued
+  // or refused. Drawing again on the pad drops it, so a changed signature gets a new capture.
+  const captureRef = useRef<PendingCapture | null>(null);
   const { showToast } = useToast();
 
   // ── New POD capture state ────────────────────────────────────────────────
@@ -178,8 +203,26 @@ export default function DriverManifest() {
     }
 
     setSubmitting(true);
-    const canvas = trimSignatureCanvas(sigPad.current.getCanvas());
-    const signatureDataUrl: string = canvas.toDataURL("image/png");
+    if (!captureRef.current) {
+      // The trip the driver is capturing on. The server names it, using the same rule the proof
+      // write checks. Guessing from the shipment list could pick a trip the server does not.
+      const liveTripId = job.currentShipmentId;
+      if (liveTripId === undefined || liveTripId === null) {
+        setSubmitting(false);
+        const msg = "This parcel has no live trip to deliver on. Reload the page; if two trips are live, operations must resolve it first.";
+        setSubmitError(msg);
+        showToast(msg, "error");
+        return;
+      }
+      const canvas = trimSignatureCanvas(sigPad.current.getCanvas());
+      captureRef.current = {
+        signatureDataUrl: canvas.toDataURL("image/png"),
+        // Taken now, at the signature. A retry or a queued send keeps this time.
+        capturedAt: new Date().toISOString(),
+        shipmentId: String(liveTripId),
+      };
+    }
+    const capture = captureRef.current;
     const waybillNumber = job.trackingNumber ?? job.waybillNumber ?? String(id);
 
     // Offline-first: if there's no connectivity, queue the FULL POD locally
@@ -189,11 +232,21 @@ export default function DriverManifest() {
       const queued = queuePod({
         waybillId: String(id),
         waybillNumber,
-        signatureDataUrl,
+        signatureDataUrl: capture.signatureDataUrl,
         recipient: recipientName.trim(),
         photoDataUrl: photoDataUrl ?? undefined,
         scannedCodes: scannedCodes.length ? scannedCodes : undefined,
+        capturedAt: capture.capturedAt,
+        shipmentId: capture.shipmentId,
       });
+      if (!queued) {
+        // Not saved: the capture stays on screen, so nothing is lost and nothing is reported as saved.
+        setSubmitting(false);
+        setSubmitError(SAVE_FAILED_MESSAGE);
+        showToast(SAVE_FAILED_MESSAGE, "error");
+        return;
+      }
+      captureRef.current = null;
       setSubmitting(false);
       showToast(
         queued.photoDroppedForQuota
@@ -208,9 +261,11 @@ export default function DriverManifest() {
     // Online: signature travels as signatureBase64; the delivery photo (if the
     // driver took one) travels as the `photo` file. Both are stored distinctly.
     const formData = new FormData();
-    formData.append('signatureBase64', signatureDataUrl);
+    formData.append('signatureBase64', capture.signatureDataUrl);
     formData.append('recipient', recipientName.trim());
     if (scannedCodes.length) formData.append('scannedCodes', JSON.stringify(scannedCodes));
+    formData.append('capturedAt', capture.capturedAt);
+    formData.append('shipmentId', capture.shipmentId);
     if (photoDataUrl) {
       const [meta, b64] = photoDataUrl.split(',');
       const mime = meta.match(/:(.*?);/)?.[1] || 'image/jpeg';
@@ -222,19 +277,30 @@ export default function DriverManifest() {
 
     try {
       await api.post(`/waybills/${id}/deliver`, formData);
+      captureRef.current = null;
       showToast(t('delivery_confirmed'), "success");
       navigate('/driver/portal');
     } catch (err) {
       if (isTransientNetworkOrServerError(err)) {
-        // Network/5xx failure → queue offline instead of losing the POD.
+        // Network/5xx failure → queue offline instead of losing the POD. The queued item keeps
+        // this exact signature, time and trip; the server decides whether it still applies.
         const queued = queuePod({
           waybillId: String(id),
           waybillNumber,
-          signatureDataUrl,
+          signatureDataUrl: capture.signatureDataUrl,
           recipient: recipientName.trim(),
           photoDataUrl: photoDataUrl ?? undefined,
           scannedCodes: scannedCodes.length ? scannedCodes : undefined,
+          capturedAt: capture.capturedAt,
+          shipmentId: capture.shipmentId,
         });
+        if (!queued) {
+          // Not saved: the capture stays for a retry, and the driver is told why.
+          setSubmitError(SAVE_FAILED_MESSAGE);
+          showToast(SAVE_FAILED_MESSAGE, "error");
+          return;
+        }
+        captureRef.current = null;
         showToast(
           queued.photoDroppedForQuota
             ? `${t('saved_offline_sync')} (photo skipped to save device storage)`
@@ -243,8 +309,37 @@ export default function DriverManifest() {
         );
         navigate('/driver/portal');
       } else {
-        // 4xx validation / conflict / custody rejection → show inline immediately.
+        // 4xx validation / conflict / custody rejection → show inline immediately. The capture
+        // is kept for a retry, so the same signature keeps the same time and trip. Only a custody
+        // conflict ends it: the trip changed, so the driver signs again.
         const msg = errorMessageOf(err);
+        if (statusOf(err) === 409) {
+          // The server refused the proof: the trip or the parcel changed while it uploaded. The
+          // capture is the only record of what the driver signed, so it is kept on this device,
+          // marked as refused, and is not sent again. It is not reported as delivered.
+          const kept = queuePod({
+            waybillId: String(id),
+            waybillNumber,
+            signatureDataUrl: capture.signatureDataUrl,
+            recipient: recipientName.trim(),
+            photoDataUrl: photoDataUrl ?? undefined,
+            scannedCodes: scannedCodes.length ? scannedCodes : undefined,
+            capturedAt: capture.capturedAt,
+            shipmentId: capture.shipmentId,
+          }, { status: 409, error: msg, rejectedAt: new Date().toISOString() });
+          if (!kept) {
+            // Not kept: the capture stays on screen, the only copy, and the driver is told why.
+            setSubmitError(SAVE_FAILED_MESSAGE);
+            showToast(SAVE_FAILED_MESSAGE, "error");
+            return;
+          }
+          captureRef.current = null;
+          sigPad.current?.clear();
+          const notSent = `${msg} The proof was kept on this device and was not sent.`;
+          setSubmitError(notSent);
+          showToast(notSent, "error");
+          return;
+        }
         setSubmitError(msg);
         showToast(msg, "error");
       }
@@ -458,6 +553,7 @@ export default function DriverManifest() {
               ref={sigPad}
               penColor="black"
               clearOnResize={false}
+              onEnd={() => { captureRef.current = null; }}
               canvasProps={{ className: 'w-full h-full' }}
             />
           </div>

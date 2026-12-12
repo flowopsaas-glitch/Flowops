@@ -118,3 +118,36 @@ describe('EmailService — send() never throws at its caller', () => {
     expect(JSON.stringify(post.mock.calls[0][1])).toMatch(/plain-body/);
   });
 });
+
+describe('EmailService — sensitive bodies stay out of the logs', () => {
+  // With no provider configured, send() logs a preview of the body so that
+  // developers can read messages locally. A one-time code must never be in that preview.
+  it('withholds the body of a sensitive message when the provider is unconfigured', async () => {
+    const { svc } = makeHarness();
+    const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+
+    const sent = await svc.send({
+      to: 'buyer@example.com',
+      subject: 'Your code',
+      html: '<p>Your code is 482913</p>',
+      text: 'Your code is 482913',
+      sensitive: true,
+    });
+
+    expect(sent).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    const logged = String(warn.mock.calls[0][0]);
+    expect(logged).toContain('buyer@example.com');
+    expect(logged).toContain('[body withheld: sensitive]');
+    expect(logged).not.toContain('482913');
+  });
+
+  it('keeps the preview for ordinary messages when the provider is unconfigured', async () => {
+    const { svc } = makeHarness();
+    const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+
+    await svc.send({ to: 'buyer@example.com', subject: 'Hi', html: OK_HTML, text: 'Hello there' });
+
+    expect(String(warn.mock.calls[0][0])).toContain('Body preview: Hello there');
+  });
+});

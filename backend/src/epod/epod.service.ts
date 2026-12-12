@@ -16,7 +16,12 @@ import {
   illegalTransitionMessage,
   isLegalTransition,
 } from '../waybills/waybill-status.machine';
-import { findShipmentRows, pickCurrentShipment } from '../shipments/shipment-custody';
+import {
+  findShipmentRows,
+  LIVE_SHIPMENT_STATUSES,
+  assertSingleLiveTrip,
+  pickLiveShipment,
+} from '../shipments/shipment-custody';
 
 /**
  * Is this a URL a customer can safely be shown?
@@ -148,7 +153,20 @@ export class EpodService {
     }
 
     // ── Chain of custody: who is allowed to capture this POD ────────────────
-    const assignedDriverId = pickCurrentShipment((waybill as any).shipments ?? [])?.driverId ?? null;
+    // The shipment is compared by identity as well as by driver. A reattempt can
+    // hand the parcel back to the SAME driver on a new shipment. A driver-only
+    // check would then pass, and this proof would be written to the new trip.
+    // Custody is the LIVE holder only. A history-only shipment (delivered or failed)
+    // holds nothing: after a failed attempt the parcel has no holder until it is
+    // reattempted, so a capture against that trip is refused for drivers, and a
+    // capture by operations must not rewrite it.
+    const shipmentRows = ((waybill as any).shipments ?? []) as Array<{
+      id: string; driverId: string | null; status: string; createdAt: Date | string | null;
+    }>;
+    const liveHolder = pickLiveShipment(shipmentRows as any);
+    const liveHolderId = liveHolder?.id ?? null;
+    const liveHolderDriverId = liveHolder?.driverId ?? null;
+    const assignedDriverId = liveHolderDriverId;
     const isOps = actor.role ? OPS_CAPTURE_ROLES.has(String(actor.role).toUpperCase()) : false;
 
     let callerDriverId: string | null = null;
@@ -165,17 +183,41 @@ export class EpodService {
 
     if (!isOps) {
       // Non-ops caller must be the assigned driver of this waybill.
-      if (!callerDriverId || !assignedDriverId || callerDriverId !== assignedDriverId) {
+      if (!callerDriverId || !liveHolderDriverId || callerDriverId !== liveHolderDriverId) {
         throw new ForbiddenException(
           'Only the driver assigned to this delivery (or an operations manager) may capture its proof of delivery.',
         );
       }
+      // The proof must name the trip it was captured on. A reattempt can give the parcel
+      // back to the same driver on a new shipment, so a proof from the old trip is refused.
+      // Identity, not the device clock, is the check.
+      if (!dto.shipmentId) {
+        throw new BadRequestException('shipmentId is required: name the trip the proof was captured on');
+      }
+    }
+
+    // A named trip must be the LIVE holder for every caller. The operations role may omit the
+    // trip, but a named trip that is not the holder (a failed trip, or the old trip after a
+    // reattempt) must not take the proof. The locked recheck below cannot catch it: both reads
+    // see the same newer holder, so it would pass.
+    if (dto.shipmentId && dto.shipmentId !== liveHolderId) {
+      throw new ConflictException(
+        'This parcel moved to a new trip while this proof was being captured. Reload and capture again.',
+      );
     }
 
     // ── Lifecycle: a parcel can only be delivered from a valid prior state ──
     if (!CAPTURABLE_WAYBILL_STATUSES.includes(waybill.status)) {
       throw new BadRequestException(
         `Waybill ${waybill.trackingNumber} is ${waybill.status}; a POD can only be captured for ${CAPTURABLE_WAYBILL_STATUSES.join('/')}.`,
+      );
+    }
+    // A POD is proof of a trip. A parcel with no LIVE trip (a failed attempt not yet reattempted)
+    // has none to name, so an operations capture would either invent one or rewrite history. The
+    // capture is refused until a reattempt trip exists. Drivers were refused above.
+    if (!liveHolderId) {
+      throw new ConflictException(
+        'This parcel has no live trip. Create a reattempt trip for it, then capture the proof on that trip.',
       );
     }
     const transitionCtx = {
@@ -246,12 +288,17 @@ export class EpodService {
       // holder read earlier, outside this transaction, may be stale: a
       // reassignment in between would record this POD against a driver who
       // no longer holds the parcel. assignDriver takes the same lock first.
-      const holderNow = pickCurrentShipment(await findShipmentRows(tx, dto.waybillId, companyId))?.driverId ?? null;
-      if (holderNow !== assignedDriverId) {
+      const rowsNow = await findShipmentRows(tx, dto.waybillId, companyId);
+      const holderNowRow = pickLiveShipment(rowsNow);
+      if ((holderNowRow?.id ?? null) !== liveHolderId || (holderNowRow?.driverId ?? null) !== liveHolderDriverId) {
         throw new ConflictException(
           'The delivery was reassigned while this proof of delivery was being captured. Reload and capture again.',
         );
       }
+
+      // A second LIVE trip would be completed by the status write below, with no proof of its own.
+      // Refused, as recordDelivery refuses it. Nothing is closed.
+      await assertSingleLiveTrip(tx, dto.waybillId, companyId);
 
       // 1. POD evidence.
       const epod = await tx.electronicPod.create({
@@ -292,13 +339,13 @@ export class EpodService {
         },
       });
 
-      // 3. The CURRENT shipment is the one delivered; the dispatch board reads
-      //    it. Older shipments are history and are not rewritten. The waybill
-      //    UPDATE in step 2 holds this waybill's row lock here.
-      const current = pickCurrentShipment(await findShipmentRows(tx, dto.waybillId, companyId));
-      if (current) {
+      // 3. The LIVE holder is the one delivered; the dispatch board reads it.
+      //    Every other shipment is history and is never rewritten: a FAILED or
+      //    DELIVERED trip stays as it was. The re-check above has just confirmed
+      //    this is still the holder, under the lock the claim took.
+      if (liveHolderId) {
         await tx.shipment.updateMany({
-          where: { id: current.id, companyId },
+          where: { id: liveHolderId, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
           data: { status: 'DELIVERED', deliveredAt },
         });
       }
