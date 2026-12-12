@@ -105,6 +105,18 @@ describe("ReturnLinkControl", () => {
     expect(h.showToast).toHaveBeenLastCalledWith(expect.stringMatching(/copy it by hand/), "error");
   });
 
+  it("renders when delivered flips from false to true, without a hook-order error", () => {
+    // Hooks sit above the early return for an undelivered parcel, so the count does not change when it flips.
+    const { rerender } = renderControl({ delivered: false });
+    expect(screen.queryByRole("button", { name: "Return link" })).toBeNull();
+    expect(() =>
+      rerender(
+        <ReturnLinkControl waybillId="wb-1" trackingNumber="FO-1" delivered canRevoke />,
+      ),
+    ).not.toThrow();
+    expect(screen.getByRole("button", { name: "Return link" })).toBeInTheDocument();
+  });
+
   it("shows the selectable link when there is no clipboard at all", async () => {
     Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
     h.post.mockResolvedValueOnce({ url: LINK, sent: false, reason: "send-failed" });

@@ -27,6 +27,9 @@ export default function ReturnLinkControl({
   const { showToast } = useToast();
   const [busy, setBusy] = useState(false);
   const [last, setLast] = useState<ReturnLinkResult | null>(null);
+  // All hooks come before the early return below. A hook after it changes the hook count when `delivered`
+  // flips, and React throws.
+  const [copyFailed, setCopyFailed] = useState(false);
 
   if (!delivered) return <span className="text-white/20 text-xs">—</span>;
 
@@ -62,7 +65,6 @@ export default function ReturnLinkControl({
 
   // Copying can fail: the page is not a secure context, the browser blocks it, or the clipboard is
   // unavailable. The link is also shown as text below, so staff can select it by hand.
-  const [copyFailed, setCopyFailed] = useState(false);
   async function copy() {
     if (!last?.url) return;
     try {
