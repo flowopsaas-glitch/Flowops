@@ -214,6 +214,9 @@ export class NotificationsService {
           where: {
             id: waybillId,
             companyId: waybill.companyId,
+            // A revoke that rotated the token after the lookup must stop this claim: the link in hand is
+            // already dead, and the claim would send it.
+            returnToken: link.token,
             returnLinkEmailedAt: null,
             OR: [{ returnLinkClaimedUntil: null }, { returnLinkClaimedUntil: { lt: now } }],
           },

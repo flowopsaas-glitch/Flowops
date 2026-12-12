@@ -340,6 +340,22 @@ describe('NotificationsService — the return link in the delivery email', () =>
       expect(row.returnLinkEmailedAt).toBeNull();
     });
 
+    it('does not claim, and sends no link, when the token was rotated after the lookup and before the claim', async () => {
+      // The claim predicate must name the token the link was built from. The fake honours returnToken, so
+      // a claim without it would still succeed here and send the revoked link.
+      const { svc, email, row, returnLinks } = setup();
+      returnLinks.returnLinkFor.mockImplementationOnce(async () => {
+        row.returnToken = 'tok-new';
+        return { url: LINK, token: 'tok-abc' };
+      });
+      await svc.notifyWaybillStatus(delivered() as any);
+
+      expect(row.returnLinkClaimedUntil).toBeNull();
+      expect(row.returnLinkEmailedAt).toBeNull();
+      const sent = mailTo(email, 'thandi@example.co.za');
+      expect(sent?.html ?? '').not.toContain(LINK);
+    });
+
     it('takes over a claim whose lease has run out, so a crashed send cannot hold the waybill', async () => {
       const { svc, email, row } = setup({ claimedUntil: new Date(Date.now() - 1000) });
       await svc.notifyWaybillStatus(delivered() as any);

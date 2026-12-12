@@ -278,7 +278,10 @@ export class AuthService {
     // Every path runs one bcrypt compare, so the reply time does not reveal which case it was.
     // A driver with no PIN, or no driver at all, is checked against a dummy hash that never matches.
     const storedPin = driver ? ((driver as any).driverPin as string | null) : null;
-    const pinOk = await bcrypt.compare(pin, storedPin || DUMMY_PIN_HASH);
+    // A non-string PIN can only come from a service caller (the controller coerces it). It is compared
+    // as an empty string, so the bcrypt compare still runs, and it cannot match a stored hash.
+    const pinInput = typeof pin === 'string' ? pin : '';
+    const pinOk = await bcrypt.compare(pinInput, storedPin || DUMMY_PIN_HASH);
 
     // ── PIN brute-force lockout (per driver, IP-rotation-proof) ───────────
     // After MAX_PIN_ATTEMPTS consecutive wrong PINs the account is locked for LOCK_MINUTES.

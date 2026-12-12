@@ -22,7 +22,14 @@ function setup(over: { waybill?: Record<string, unknown> | null; returns?: boole
         }
       : over.waybill;
   // Records the emailed marker after an accepted reissue.
-  const markEmailed = jest.fn(async () => ({ count: 1 }));
+  // The stored return token. A revoke replaces it; the marker is written only while it still matches.
+  const tokenNow = { value: 'tok-1' };
+  const stored: { returnLinkEmailedAt?: Date } = {};
+  const markEmailed = jest.fn(async ({ where, data }: any) => {
+    if (where.returnToken !== undefined && where.returnToken !== tokenNow.value) return { count: 0 };
+    Object.assign(stored, data);
+    return { count: 1 };
+  });
   const tx = {
     waybill: {
       findFirst: jest.fn(async ({ where }: any) => {
@@ -45,13 +52,13 @@ function setup(over: { waybill?: Record<string, unknown> | null; returns?: boole
     }),
   };
   const links = {
-    returnLinkFor: jest.fn(async () => ({ url: LINK })),
+    returnLinkFor: jest.fn(async () => ({ url: LINK, token: tokenNow.value })),
     rotateReturnToken: jest.fn(async () => over.rotate ?? 'rotated'),
   };
   const audit = { record: jest.fn(async () => 'audit-1') };
   const billing = { hasFeature: jest.fn(async () => over.returns ?? true) };
   const service = new ReturnLinkDeliveryService(prisma, { get: () => undefined } as any, email as any, billing as any, links as any, audit as any);
-  return { service, email, links, billing, markEmailed, audit };
+  return { service, email, links, billing, markEmailed, audit, tokenNow, stored };
 }
 
 describe('ReturnLinkDeliveryService — staff reissue', () => {
@@ -158,9 +165,25 @@ describe('ReturnLinkDeliveryService — staff reissue', () => {
 
     expect(h.markEmailed).toHaveBeenCalledTimes(1);
     const call = (h.markEmailed.mock.calls[0] as any[])[0] as any;
-    expect(call.where).toEqual({ id: 'wb-1', companyId: CO });
+    // Marked only for the token that was emailed, so a revoke during the send is not overwritten.
+    expect(call.where).toEqual({ id: 'wb-1', companyId: CO, returnToken: 'tok-1' });
     expect(call.data.returnLinkEmailedAt).toBeInstanceOf(Date);
     expect(call.data.returnLinkClaimedUntil).toBeNull();
+  });
+
+  it('does not mark a link emailed when the token was revoked during the send', async () => {
+    const h = setup();
+    // The send carries the link the stored row held at the time; a revoke then replaces the token.
+    h.email.send.mockImplementationOnce(async () => {
+      h.tokenNow.value = 'tok-revoked-to';
+      return true;
+    });
+    await h.service.reissue(CO, 'wb-1');
+
+    expect(h.markEmailed).toHaveBeenCalledTimes(1);
+    const call = (h.markEmailed.mock.calls[0] as any[])[0] as any;
+    expect(call.where.returnToken).toBe('tok-1');
+    expect(h.stored.returnLinkEmailedAt).toBeUndefined();
   });
 
   it('does not record the link as emailed when the send is refused', async () => {

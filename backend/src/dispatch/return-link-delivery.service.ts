@@ -162,7 +162,7 @@ export class ReturnLinkDeliveryService {
         return { url, sent: false, reason: 'send-failed' };
       }
       if (attempt.value !== true) return { url, sent: false, reason: 'send-failed' };
-      await this.recordEmailed(companyId, waybillId);
+      await this.recordEmailed(companyId, waybillId, link.token);
       return { url, sent: true };
     } catch (err: any) {
       this.logger.warn(`Reissued return link not emailed: ${err?.message ?? err}`);
@@ -175,11 +175,12 @@ export class ReturnLinkDeliveryService {
    * is a deliberate resend and is not gated by this marker. A failed write after an accepted send is
    * logged and left at that: the email went, and the reissue result already says so.
    */
-  private async recordEmailed(companyId: string, waybillId: string): Promise<void> {
+  private async recordEmailed(companyId: string, waybillId: string, sentToken: string): Promise<void> {
     try {
       await this.prisma.withTenant(companyId, (tx) =>
         tx.waybill.updateMany({
-          where: { id: waybillId, companyId },
+          // Only the token that was emailed. A revoke during the send has replaced it, and that link is not marked sent.
+          where: { id: waybillId, companyId, returnToken: sentToken },
           data: { returnLinkEmailedAt: new Date(), returnLinkClaimedUntil: null },
         }),
       );

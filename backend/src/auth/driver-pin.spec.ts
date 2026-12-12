@@ -75,6 +75,18 @@ describe('driver PIN login', () => {
     await expect(login(service, '0000', '+27 11 000 0000')).rejects.toThrow(GENERIC);
   });
 
+  it('rejects a non-string PIN with the generic 401, and never hands it to bcrypt', async () => {
+    const { service } = makeHarness();
+    compare.mockResolvedValue(false);
+    const nonString: any[] = [12345, ['1234'], { pin: '1234' }, null, undefined];
+    for (const pin of nonString) {
+      await expect(login(service, pin as any)).rejects.toThrow(GENERIC);
+    }
+    for (const call of compare.mock.calls) {
+      expect(typeof call[0]).toBe('string');
+    }
+  });
+
   it('never reveals that a PIN has not been set', async () => {
     const { service } = makeHarness({ driverPin: null });
     compare.mockResolvedValue(false);
