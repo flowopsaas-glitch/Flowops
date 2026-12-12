@@ -1,0 +1,125 @@
+import 'reflect-metadata';
+import { ReturnLinkDeliveryService } from './return-link-delivery.service';
+import { tenantAware } from '../testing/tenant-double';
+
+const CO = 'co-1';
+const LINK = 'https://app.example/returns/tok-abc';
+const DAY = 24 * 60 * 60 * 1000;
+
+function setup(over: { waybill?: Record<string, unknown> | null; returns?: boolean; sendResult?: unknown; sendThrows?: boolean } = {}) {
+  const waybill =
+    over.waybill === undefined
+      ? {
+          id: 'wb-1',
+          companyId: CO,
+          trackingNumber: 'FO25000001',
+          status: 'DELIVERED',
+          recipientName: 'Thandi Mokoena',
+          recipientEmail: 'thandi@example.co.za',
+          podDeliveredAt: new Date(Date.now() - 2 * DAY),
+          company: { name: 'Acme Logistics', brandName: 'Acme' },
+        }
+      : over.waybill;
+  const tx = {
+    waybill: {
+      findFirst: jest.fn(async ({ where }: any) => {
+        if (!waybill) return null;
+        return where.companyId === waybill.companyId && where.id === waybill.id ? { ...waybill } : null;
+      }),
+    },
+  };
+  const prisma: any = tenantAware({}, tx);
+  const email = {
+    send: jest.fn(async () => {
+      if (over.sendThrows) throw new Error('provider down');
+      return over.sendResult === undefined ? true : over.sendResult;
+    }),
+  };
+  const links = { returnLinkFor: jest.fn(async () => ({ url: LINK })) };
+  const billing = { hasFeature: jest.fn(async () => over.returns ?? true) };
+  const service = new ReturnLinkDeliveryService(prisma, { get: () => undefined } as any, email as any, billing as any, links as any);
+  return { service, email, links, billing };
+}
+
+describe('ReturnLinkDeliveryService — staff reissue', () => {
+  it('emails the link to the recipient on file, and returns it to staff', async () => {
+    const h = setup();
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: true });
+    expect(h.email.send).toHaveBeenCalledTimes(1);
+    const mail = h.email.send.mock.calls[0][0] as any;
+    expect(mail.to).toBe('thandi@example.co.za');
+    expect(mail.text).toContain(LINK);
+    expect(mail.text).toContain('within 30 days of delivery');
+  });
+
+  it('marks the email sensitive, so the body with the link stays out of the logs', async () => {
+    const h = setup();
+    await h.service.reissue(CO, 'wb-1');
+    expect((h.email.send.mock.calls[0][0] as any).sensitive).toBe(true);
+  });
+
+  it('mints through the same path as before, and the company is the caller', async () => {
+    const h = setup();
+    await h.service.reissue(CO, 'wb-1');
+    expect(h.links.returnLinkFor).toHaveBeenCalledWith(CO, 'wb-1');
+  });
+
+  it('returns the URL but sends nothing when there is no recipient email', async () => {
+    const h = setup({ waybill: { id: 'wb-1', companyId: CO, trackingNumber: 'FO25000001', status: 'DELIVERED', recipientName: 'T', recipientEmail: null, podDeliveredAt: new Date(Date.now() - DAY), company: { name: 'A', brandName: null } } });
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: false, reason: 'no-recipient-email' });
+    expect(h.email.send).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing for a parcel that is not delivered', async () => {
+    const h = setup({ waybill: { id: 'wb-1', companyId: CO, trackingNumber: 'FO25000001', status: 'IN_TRANSIT', recipientName: 'T', recipientEmail: 'a@b.co', podDeliveredAt: null, company: { name: 'A', brandName: null } } });
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: false, reason: 'not-delivered' });
+    expect(h.email.send).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing once the 30-day window has closed', async () => {
+    const h = setup({ waybill: { id: 'wb-1', companyId: CO, trackingNumber: 'FO25000001', status: 'DELIVERED', recipientName: 'T', recipientEmail: 'a@b.co', podDeliveredAt: new Date(Date.now() - 31 * DAY), company: { name: 'A', brandName: null } } });
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: false, reason: 'outside-window' });
+    expect(h.email.send).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing for a tenant without the returns entitlement', async () => {
+    const h = setup({ returns: false });
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: false, reason: 'returns-not-enabled' });
+    expect(h.email.send).not.toHaveBeenCalled();
+  });
+
+  it('reports a refused send, and a thrown send, without losing the URL', async () => {
+    const refused = setup({ sendResult: false });
+    expect(await refused.service.reissue(CO, 'wb-1')).toEqual({ url: LINK, sent: false, reason: 'send-failed' });
+
+    const thrown = setup({ sendThrows: true });
+    expect(await thrown.service.reissue(CO, 'wb-1')).toEqual({ url: LINK, sent: false, reason: 'send-failed' });
+  });
+
+  it('returns nothing for a waybill in another tenant, and sends nothing', async () => {
+    const h = setup();
+    const out = await h.service.reissue('co-2', 'wb-1');
+
+    expect(out).toBeNull();
+    expect(h.email.send).not.toHaveBeenCalled();
+  });
+
+  it('escapes the recipient name and tracking number in the HTML body', async () => {
+    const h = setup({ waybill: { id: 'wb-1', companyId: CO, trackingNumber: 'FO<1>', status: 'DELIVERED', recipientName: '<img src=x>', recipientEmail: 'a@b.co', podDeliveredAt: new Date(Date.now() - DAY), company: { name: 'A', brandName: null } } });
+    await h.service.reissue(CO, 'wb-1');
+    const html = (h.email.send.mock.calls[0][0] as any).html as string;
+
+    expect(html).not.toContain('<img');
+    expect(html).toContain('FO&lt;1&gt;');
+  });
+});

@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AutoDispatchService, DispatchMode } from './auto-dispatch.service';
 import { LiveTrackingLinkService } from './live-tracking-link.service';
 import { FleetDutyService } from './fleet-duty.service';
+import { ReturnLinkDeliveryService } from './return-link-delivery.service';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { AuthenticatedUser } from '../common/types/authenticated-user';
 import { Public } from '../common/decorators/public.decorator';
@@ -17,6 +18,7 @@ export class DispatchController {
     private readonly autoDispatch: AutoDispatchService,
     private readonly liveTracking: LiveTrackingLinkService,
     private readonly fleetDuty: FleetDutyService,
+    private readonly returnLinkDelivery: ReturnLinkDeliveryService,
   ) {}
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -103,7 +105,7 @@ export class DispatchController {
     @CurrentUser() u: AuthenticatedUser,
     @Param('waybillId') waybillId: string,
   ) {
-    const link = await this.liveTracking.returnLinkFor(u.companyId, waybillId);
+    const link = await this.returnLinkDelivery.reissue(u.companyId, waybillId);
     if (!link) throw new NotFoundException('Waybill not found');
     return link;
   }

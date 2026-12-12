@@ -326,6 +326,8 @@ export class NotificationsService {
       await this.email
         .send({
           to: waybill.recipientEmail,
+          // A return link is a capability, so its body stays out of the logs.
+          ...(returnLink ? { sensitive: true } : {}),
           subject: `${copy.emoji} ${copy.title} — ${waybill.trackingNumber}`,
           text: `Hi ${recipientFirst}, your parcel ${waybill.trackingNumber} ${copy.line}. Track it live: ${trackUrl}` +
             (returnLink ? `\n\nNeed to send it back? Start a return within ${RETURN_WINDOW_DAYS} days of delivery: ${returnLink}` : ''),
