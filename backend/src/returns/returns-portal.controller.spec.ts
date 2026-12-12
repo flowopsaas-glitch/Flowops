@@ -895,6 +895,16 @@ describe('ReturnsPortalController — the return page agrees with the POST about
     expect(result.canReturn).toBe(true);
   });
 
+  it('a REJECTED return does not block a new request', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [{ id: 'ret-rej', waybillId: 'wb-1', status: 'REJECTED', companyId: COMPANY }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.existingReturn).toBeNull();
+    expect(result.canReturn).toBe(true);
+  });
+
   it('a CANCELLED return does not block a new request', async () => {
     const prisma = makeTwoView({
       waybills: [{ ...WAYBILL }],
