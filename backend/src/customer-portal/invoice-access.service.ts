@@ -77,14 +77,6 @@ if n >= tonumber(ARGV[2]) then redis.call('DEL', KEYS[1]) end
 return {0, n}
 `;
 
-// Deletes an undelivered code only if it is still the one this request stored. One
-// step, so a cleanup that is late cannot remove a code issued after it. KEYS: code.
-// ARGV: the stored value of that issuance.
-export const RELEASE_UNDELIVERED_SCRIPT = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
-return 0
-`;
-
 export type InvoiceAccessSession = { companyId: string; email: string };
 
 /**
@@ -173,19 +165,13 @@ export class InvoiceAccessService {
   }
 
   /**
-   * Frees a code that was never delivered, so the customer can ask again at once rather
-   * than wait out the ten-minute life of a code they never received. Deletes only the
-   * code this request wrote, so an earlier failure never removes a later code.
+   * Sends the code in the background. A failed send is logged and the code is kept. A customer
+   * who never received it waits out the ten-minute life of the code, and it is not replaced
+   * while it is live: a second code would make a late delivery of the first one fail, and it
+   * would tell a caller that the address is on file. Keeping the code on failure also gives an
+   * unknown address and a registered one the same state, so the reply cannot reveal which.
    */
-  private async releaseUndelivered(codeKey: string, issued: string): Promise<void> {
-    try {
-      await this.redis.eval(RELEASE_UNDELIVERED_SCRIPT, 1, codeKey, issued);
-    } catch (error: any) {
-      this.logger.error(`Invoice access could not release an undelivered code: ${error?.message ?? 'unknown error'}`);
-    }
-  }
-
-  private async deliver(to: string, code: string, codeKey: string, issued: string): Promise<void> {
+  private async deliver(to: string, code: string): Promise<void> {
     try {
       const sent = await this.email.send({
         to,
@@ -194,13 +180,9 @@ export class InvoiceAccessService {
         text: `Your verification code to view your invoices is: ${code}\n\nIt expires in 10 minutes and can be used once. If you did not ask for this, ignore this email.`,
         html: `<p>Your verification code to view your invoices is:</p><p style="font-size:28px;font-weight:700;letter-spacing:6px">${code}</p><p>It expires in 10 minutes and can be used once. If you did not ask for this, ignore this email.</p>`,
       });
-      if (!sent) {
-        this.logger.warn(`Invoice access code not delivered to ${this.maskEmail(to)}`);
-        await this.releaseUndelivered(codeKey, issued);
-      }
+      if (!sent) this.logger.warn(`Invoice access code not delivered to ${this.maskEmail(to)}`);
     } catch (error: any) {
       this.logger.error(`Invoice access code delivery failed: ${error?.message ?? 'unknown error'}`);
-      await this.releaseUndelivered(codeKey, issued);
     }
   }
 
@@ -240,8 +222,7 @@ export class InvoiceAccessService {
     // cannot both send. The answer is the same either way, so the customer cannot tell
     // that a code was already live.
     const code = this.generateCode();
-    // The issuance id binds a release to this issuance and no other, even if a later code
-    // happens to hash the same.
+    // The issuance id keeps two issuances apart even when a later code hashes the same.
     const issued = `${this.codeHash(companyId, email, code)}.${randomBytes(16).toString('hex')}`;
     let written: string | null;
     try {
@@ -253,7 +234,7 @@ export class InvoiceAccessService {
     if (written !== 'OK') return INVOICE_CODE_REQUEST_RESPONSE;
 
     // Not awaited: the send must not add latency that reveals whether the address is on file.
-    if (contact) void this.deliver(contact, code, codeKey, issued);
+    if (contact) void this.deliver(contact, code);
     return INVOICE_CODE_REQUEST_RESPONSE;
   }
 

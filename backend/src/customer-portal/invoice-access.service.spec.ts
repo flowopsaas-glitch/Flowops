@@ -107,27 +107,38 @@ describe('InvoiceAccessService — code to the registered contact', () => {
     expect(h.email.send).toHaveBeenCalledTimes(1);
   });
 
-  it('a code that was never delivered is released, so the customer can ask again at once', async () => {
+  it('a code whose send failed stays live until it expires, and a new request sends nothing while it is live', async () => {
     const h = makeHarness({ email: { send: jest.fn(async () => { throw new Error('provider down'); }), isConfigured: true } });
 
     await h.service.requestCode(CO_A, ON_FILE);
     await flush();
-    expect(h.keys().some((k) => k.includes(':code:'))).toBe(false);
+    expect(h.keys().some((k) => k.includes(':code:'))).toBe(true);
 
-    // With the failure cleared, the next request mails a fresh code.
+    // The code is not replaced, so no second mail goes out while the first is live.
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    expect(h.email.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('a send that reports it was not delivered keeps the code too', async () => {
+    const h = makeHarness({ email: { send: jest.fn(async () => false), isConfigured: true } });
+
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    expect(h.keys().some((k) => k.includes(':code:'))).toBe(true);
+  });
+
+  it('after the code expires, the next request sends a fresh one', async () => {
+    const h = makeHarness({ email: { send: jest.fn(async () => { throw new Error('provider down'); }), isConfigured: true } });
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+
+    h.advance(INVOICE_CODE_TTL_MS + 1);
     h.email.send.mockImplementation(async () => true);
     await h.service.requestCode(CO_A, ON_FILE);
     await flush();
     expect(h.email.send).toHaveBeenCalledTimes(2);
     expect(mailedCode(h.email)).toMatch(/^\d{6}$/);
-  });
-
-  it('a send that reports it was not delivered also releases the code', async () => {
-    const h = makeHarness({ email: { send: jest.fn(async () => false), isConfigured: true } });
-
-    await h.service.requestCode(CO_A, ON_FILE);
-    await flush();
-    expect(h.keys().some((k) => k.includes(':code:'))).toBe(false);
   });
 
   it('a registered address whose mail failed answers a guess exactly as an unknown address does', async () => {
@@ -145,29 +156,6 @@ describe('InvoiceAccessService — code to the registered contact', () => {
     const b: any = await unknown.service.verifyCode(CO_A, 'nobody@example.com', '123456').catch((e) => e);
     expect(a.getStatus()).toBe(b.getStatus());
     expect(a.message).toBe(b.message);
-  });
-
-  it('a late send failure cannot release a code that was issued after it', async () => {
-    const h = makeHarness();
-    let failFirst: (e: Error) => void = () => undefined;
-    let calls = 0;
-    h.email.send.mockImplementation(() => {
-      calls += 1;
-      if (calls === 1) return new Promise((_resolve, reject) => { failFirst = reject; });
-      return Promise.resolve(true);
-    });
-
-    await h.service.requestCode(CO_A, ON_FILE);
-    await flush();
-    h.advance(INVOICE_CODE_TTL_MS + 1);
-    await h.service.requestCode(CO_A, ON_FILE);
-    await flush();
-    const newer = mailedCode(h.email, 1);
-
-    failFirst(new Error('late provider failure'));
-    await flush();
-
-    await expect(h.service.verifyCode(CO_A, ON_FILE, newer)).resolves.toMatchObject({ verified: true });
   });
 
   it('a request while a code is live sends nothing and keeps that code working', async () => {

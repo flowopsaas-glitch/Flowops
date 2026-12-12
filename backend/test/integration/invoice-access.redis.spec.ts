@@ -164,7 +164,7 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
     await expect(service.verifyCode(companyId, email, first)).resolves.toMatchObject({ verified: true });
   });
 
-  it('a code that was never delivered is released, so the next request sends a fresh one', async () => {
+  it('a code that was never delivered stays live: the next request sends nothing, and the code still expires', async () => {
     const { companyId, email } = account();
     const { code: codeKey } = keysFor(companyId, email);
     const original = mailed.length;
@@ -175,32 +175,15 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
 
     try {
       await service.requestCode(companyId, email);
-      // The release is two Redis round trips after the failed send, so wait for its outcome.
-      await until(async () => (await redis.exists(codeKey)) === 0);
+      await until(async () => (await redis.exists(codeKey)) === 1);
     } finally {
       mailer.send = working;
     }
 
     await service.requestCode(companyId, email);
-    await until(() => mailed.length === original + 1);
-  });
-
-  it('a late release removes only the issuance it was given, in one atomic step', async () => {
-    const { companyId, email } = account();
-    const { code: codeKey } = keysFor(companyId, email);
-    await service.requestCode(companyId, email);
-    await until(async () => (await redis.get(codeKey)) !== null);
-    const older = (await redis.get(codeKey)) as string;
-
-    // A newer issuance takes the key before the older release runs.
-    const newer = `${'a'.repeat(64)}.${'b'.repeat(32)}`;
-    await redis.set(codeKey, newer, 'PX', INVOICE_CODE_TTL_MS);
-
-    await (service as any).releaseUndelivered(codeKey, older);
-    expect(await redis.get(codeKey)).toBe(newer);
-
-    await (service as any).releaseUndelivered(codeKey, newer);
-    expect(await redis.exists(codeKey)).toBe(0);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mailed.length).toBe(original);
+    expect(await redis.exists(codeKey)).toBe(1);
   });
 
   it('a guess with no live code is counted and answered as a wrong guess', async () => {

@@ -1,6 +1,5 @@
 // Test double for InvoiceAccessService. Lua scripts are matched by identity and
 // reproduced line for line; keep this in step with invoice-access.service.ts.
-import { RELEASE_UNDELIVERED_SCRIPT } from '../customer-portal/invoice-access.service';
 
 /**
  * In-memory stand-in for the Redis commands InvoiceAccessService uses. The Lua
@@ -52,13 +51,6 @@ export function makeInvoiceAccessRedis() {
       return 'OK';
     }),
     eval: jest.fn(async (script: string, _numKeys: number, ...args: any[]) => {
-      if (script === RELEASE_UNDELIVERED_SCRIPT) {
-        // Compare-and-delete: only the issuance that is still stored is removed.
-        const [key, issued] = args as [string, string];
-        if (get(key) !== issued) return 0;
-        del(key);
-        return 1;
-      }
       if (script.includes("redis.call('INCR', KEYS[1])") && !script.includes('KEYS[2]')) {
         // Windowed request counter.
         const key = args[0] as string;
