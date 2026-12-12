@@ -554,6 +554,9 @@ export default function Shipments() {
                     <td className="px-5 py-4">
                       {s.waybillId ? (
                         <ReturnLinkControl
+                          // Keyed by waybill: if the shipment moves to another waybill, the copied link
+                          // from the first must not stay on the row for the second.
+                          key={s.waybillId}
                           waybillId={s.waybillId}
                           trackingNumber={s.waybill?.trackingNumber ?? s.waybillId}
                           delivered={s.status === "DELIVERED"}

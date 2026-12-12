@@ -29,6 +29,18 @@ function shouldSend(key: string): boolean {
   return true;
 }
 
+/**
+ * Replaces each path segment that has the shape of a bearer token (long, URL-safe characters) with
+ * `:token`. Return links (`/returns/<token>`) and live-tracking links carry a capability in the path;
+ * it must not reach the error log. Short segments (route names, tracking numbers) are kept for diagnosis.
+ */
+export function redactPath(pathname: string): string {
+  return pathname
+    .split("/")
+    .map((segment) => (segment.length >= 20 && /^[A-Za-z0-9_\-.~%]+$/.test(segment) ? ":token" : segment))
+    .join("/");
+}
+
 export function reportClientError(
   message: string,
   stack?: string,
@@ -43,7 +55,7 @@ export function reportClientError(
     const body = JSON.stringify({
       message: msg,
       stack: stack ? String(stack).slice(0, 8000) : undefined,
-      path: typeof window !== "undefined" ? window.location.pathname : undefined,
+      path: typeof window !== "undefined" ? redactPath(window.location.pathname) : undefined,
       level,
     });
 
