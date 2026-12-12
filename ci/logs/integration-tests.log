@@ -1,0 +1,218 @@
+
+> flowops-backend@1.0.0 test:integration
+> jest --config ./test/jest-integration.json --runInBand --json --outputFile integration-report.json
+
+ts-jest[config] (WARN) 
+    The "ts-jest" config option "isolatedModules" is deprecated and will be removed in v30.0.0. Please use "isolatedModules: true" in /home/runner/work/Flowops/Flowops/backend/tsconfig.json instead, see https://www.typescriptlang.org/tsconfig/#isolatedModules
+  
+PASS test/integration/truck-window-change.integration.spec.ts (12.772 s)
+  ● Console
+
+    console.log
+      [integration] truck window changes engine: native
+
+      at Object.<anonymous> (test/integration/truck-window-change.integration.spec.ts:81:13)
+
+PASS test/integration/rls-tenant-negative.integration.spec.ts
+PASS test/integration/process-control.integration.spec.ts (11.213 s)
+  ● Console
+
+    console.log
+      [integration] process-control engine: native
+
+      at Object.<anonymous> (test/integration/process-control.integration.spec.ts:86:13)
+
+PASS test/integration/trip-leg.integration.spec.ts (10.806 s)
+[31m[Nest] 7963  - [39m12/12/2026, 12:54:32 PM [31m  ERROR[39m [38;5;3m[PlatformPrismaService] [39m[31mPLATFORM_DATABASE_URL role "flowops_app" has app.rls_strict="on" — expected "off" for flowops_platform. Run backend/scripts/rls-roles.sql so flowops_platform keeps app.rls_strict = off.[39m
+[32m[Nest] 7963  - [39m12/12/2026, 12:54:31 PM [32m    LOG[39m [38;5;3m[PlatformPrismaService] [39m[32mPlatform database connected (role="flowops_platform", rls_strict=off, no bypass)[39m
+PASS test/integration/rls-role-split.integration.spec.ts
+PASS test/integration/product-master.integration.spec.ts (6.27 s)
+  ● Console
+
+    console.log
+      [integration] product-master engine: native
+
+      at Object.<anonymous> (test/integration/product-master.integration.spec.ts:61:13)
+
+[33m[Nest] 7963  - [39m12/12/2026, 12:54:45 PM [33m   WARN[39m [38;5;3m[GoodsReceiptProcessBridge] [39m[33mBridge could not complete step PUT_AWAY on instance cmxkf303k025kl29nmv7m8cqy: A blocking incident is open on this instance — resolve it before continuing[39m
+[33m[Nest] 7963  - [39m12/12/2026, 12:54:45 PM [33m   WARN[39m [38;5;3m[GoodsReceiptProcessBridge] [39m[33mGoods-receipt bridge failed for GR-2026-00001: Cannot record outcome: a blocking incident must be resolved first[39m
+[33m[Nest] 7963  - [39m12/12/2026, 12:54:45 PM [33m   WARN[39m [38;5;3m[GoodsReceiptProcessBridge] [39m[33mBridge could not complete step PUT_AWAY on instance cmxkf30or0293l29nffl3sp29: A blocking incident is open on this instance — resolve it before continuing[39m
+[33m[Nest] 7963  - [39m12/12/2026, 12:54:45 PM [33m   WARN[39m [38;5;3m[GoodsReceiptProcessBridge] [39m[33mGoods-receipt bridge failed for GR-2026-00001: Cannot record outcome: a blocking incident must be resolved first[39m
+[33m[Nest] 7963  - [39m12/12/2026, 12:54:46 PM [33m   WARN[39m [38;5;3m[GoodsReceiptProcessBridge] [39m[33mBridge could not complete step PUT_AWAY on instance cmxkf319m02cjl29n6p0x36e1: A blocking incident is open on this instance — resolve it before continuing[39m
+[33m[Nest] 7963  - [39m12/12/2026, 12:54:46 PM [33m   WARN[39m [38;5;3m[GoodsReceiptProcessBridge] [39m[33mGoods-receipt bridge failed for GR-2026-00001: Cannot record outcome: a blocking incident must be resolved first[39m
+PASS test/integration/goods-receipt.integration.spec.ts (7.289 s)
+  ● Console
+
+    console.log
+      [integration] goods receipt engine: native
+
+      at Object.<anonymous> (test/integration/goods-receipt.integration.spec.ts:61:13)
+
+PASS test/integration/multimodal.integration.spec.ts
+FAIL test/integration/invoice-access.redis.spec.ts
+  ● InvoiceAccessService against a real Redis (Lua executed by Redis) › a correct code is accepted once, then refused
+
+    TypeError: db.$queryRaw is not a function
+
+    [0m [90m 103 |[39m   email[33m:[39m string[33m,[39m
+     [90m 104 |[39m )[33m:[39m [33mPromise[39m[33m<[39m[33mstring[39m[][33m>[39m {
+    [31m[1m>[22m[39m[90m 105 |[39m   [36mconst[39m rows [33m=[39m [36mawait[39m db[33m.[39m$queryRaw[33m<[39m{ id[33m:[39m string }[][33m>[39m[32m`[39m
+     [90m     |[39m                                                    [31m[1m^[22m[39m
+     [90m 106 |[39m [32m    SELECT "id" FROM "invoices"[39m
+     [90m 107 |[39m [32m    WHERE "companyId" = ${companyId}[39m
+     [90m 108 |[39m [32m      AND lower(trim("clientEmail")) = lower(trim(${email}))[39m[0m
+
+      at invoiceIdsForAddress (src/customer-portal/invoice-access.service.ts:105:52)
+      at src/customer-portal/invoice-access.service.ts:179:25
+      at Object.scoped (test/integration/invoice-access.redis.spec.ts:61:90)
+      at InvoiceAccessService.registeredContact (src/customer-portal/invoice-access.service.ts:178:36)
+      at InvoiceAccessService.requestCode (src/customer-portal/invoice-access.service.ts:240:32)
+      at Object.<anonymous> (test/integration/invoice-access.redis.spec.ts:103:5)
+
+  ● InvoiceAccessService against a real Redis (Lua executed by Redis) › five wrong guesses lock the account, and a fresh code does not reset the lock
+
+    TypeError: db.$queryRaw is not a function
+
+    [0m [90m 103 |[39m   email[33m:[39m string[33m,[39m
+     [90m 104 |[39m )[33m:[39m [33mPromise[39m[33m<[39m[33mstring[39m[][33m>[39m {
+    [31m[1m>[22m[39m[90m 105 |[39m   [36mconst[39m rows [33m=[39m [36mawait[39m db[33m.[39m$queryRaw[33m<[39m{ id[33m:[39m string }[][33m>[39m[32m`[39m
+     [90m     |[39m                                                    [31m[1m^[22m[39m
+     [90m 106 |[39m [32m    SELECT "id" FROM "invoices"[39m
+     [90m 107 |[39m [32m    WHERE "companyId" = ${companyId}[39m
+     [90m 108 |[39m [32m      AND lower(trim("clientEmail")) = lower(trim(${email}))[39m[0m
+
+      at invoiceIdsForAddress (src/customer-portal/invoice-access.service.ts:105:52)
+      at src/customer-portal/invoice-access.service.ts:179:25
+      at Object.scoped (test/integration/invoice-access.redis.spec.ts:61:90)
+      at InvoiceAccessService.registeredContact (src/customer-portal/invoice-access.service.ts:178:36)
+      at InvoiceAccessService.requestCode (src/customer-portal/invoice-access.service.ts:240:32)
+      at Object.<anonymous> (test/integration/invoice-access.redis.spec.ts:113:5)
+
+  ● InvoiceAccessService against a real Redis (Lua executed by Redis) › the code is stored as a hash with a ten-minute TTL, and the session is stored hashed with fifteen minutes
+
+    TypeError: db.$queryRaw is not a function
+
+    [0m [90m 103 |[39m   email[33m:[39m string[33m,[39m
+     [90m 104 |[39m )[33m:[39m [33mPromise[39m[33m<[39m[33mstring[39m[][33m>[39m {
+    [31m[1m>[22m[39m[90m 105 |[39m   [36mconst[39m rows [33m=[39m [36mawait[39m db[33m.[39m$queryRaw[33m<[39m{ id[33m:[39m string }[][33m>[39m[32m`[39m
+     [90m     |[39m                                                    [31m[1m^[22m[39m
+     [90m 106 |[39m [32m    SELECT "id" FROM "invoices"[39m
+     [90m 107 |[39m [32m    WHERE "companyId" = ${companyId}[39m
+     [90m 108 |[39m [32m      AND lower(trim("clientEmail")) = lower(trim(${email}))[39m[0m
+
+      at invoiceIdsForAddress (src/customer-portal/invoice-access.service.ts:105:52)
+      at src/customer-portal/invoice-access.service.ts:179:25
+      at Object.scoped (test/integration/invoice-access.redis.spec.ts:61:90)
+      at InvoiceAccessService.registeredContact (src/customer-portal/invoice-access.service.ts:178:36)
+      at InvoiceAccessService.requestCode (src/customer-portal/invoice-access.service.ts:240:32)
+      at Object.<anonymous> (test/integration/invoice-access.redis.spec.ts:130:5)
+
+  ● InvoiceAccessService against a real Redis (Lua executed by Redis) › a resend while a code is live keeps that code, sends nothing, and the code still works
+
+    TypeError: db.$queryRaw is not a function
+
+    [0m [90m 103 |[39m   email[33m:[39m string[33m,[39m
+     [90m 104 |[39m )[33m:[39m [33mPromise[39m[33m<[39m[33mstring[39m[][33m>[39m {
+    [31m[1m>[22m[39m[90m 105 |[39m   [36mconst[39m rows [33m=[39m [36mawait[39m db[33m.[39m$queryRaw[33m<[39m{ id[33m:[39m string }[][33m>[39m[32m`[39m
+     [90m     |[39m                                                    [31m[1m^[22m[39m
+     [90m 106 |[39m [32m    SELECT "id" FROM "invoices"[39m
+     [90m 107 |[39m [32m    WHERE "companyId" = ${companyId}[39m
+     [90m 108 |[39m [32m      AND lower(trim("clientEmail")) = lower(trim(${email}))[39m[0m
+
+      at invoiceIdsForAddress (src/customer-portal/invoice-access.service.ts:105:52)
+      at src/customer-portal/invoice-access.service.ts:179:25
+      at Object.scoped (test/integration/invoice-access.redis.spec.ts:61:90)
+      at InvoiceAccessService.registeredContact (src/customer-portal/invoice-access.service.ts:178:36)
+      at InvoiceAccessService.requestCode (src/customer-portal/invoice-access.service.ts:240:32)
+      at Object.<anonymous> (test/integration/invoice-access.redis.spec.ts:154:5)
+
+  ● InvoiceAccessService against a real Redis (Lua executed by Redis) › a code that was never delivered stays live: the next request sends nothing, and the code still expires
+
+    TypeError: db.$queryRaw is not a function
+
+    [0m [90m 103 |[39m   email[33m:[39m string[33m,[39m
+     [90m 104 |[39m )[33m:[39m [33mPromise[39m[33m<[39m[33mstring[39m[][33m>[39m {
+    [31m[1m>[22m[39m[90m 105 |[39m   [36mconst[39m rows [33m=[39m [36mawait[39m db[33m.[39m$queryRaw[33m<[39m{ id[33m:[39m string }[][33m>[39m[32m`[39m
+     [90m     |[39m                                                    [31m[1m^[22m[39m
+     [90m 106 |[39m [32m    SELECT "id" FROM "invoices"[39m
+     [90m 107 |[39m [32m    WHERE "companyId" = ${companyId}[39m
+     [90m 108 |[39m [32m      AND lower(trim("clientEmail")) = lower(trim(${email}))[39m[0m
+
+      at invoiceIdsForAddress (src/customer-portal/invoice-access.service.ts:105:52)
+      at src/customer-portal/invoice-access.service.ts:179:25
+      at Object.scoped (test/integration/invoice-access.redis.spec.ts:61:90)
+      at InvoiceAccessService.registeredContact (src/customer-portal/invoice-access.service.ts:178:36)
+      at InvoiceAccessService.requestCode (src/customer-portal/invoice-access.service.ts:240:32)
+      at Object.<anonymous> (test/integration/invoice-access.redis.spec.ts:177:7)
+
+  ● InvoiceAccessService against a real Redis (Lua executed by Redis) › a guess with no live code is counted and answered as a wrong guess
+
+    TypeError: db.$queryRaw is not a function
+
+    [0m [90m 103 |[39m   email[33m:[39m string[33m,[39m
+     [90m 104 |[39m )[33m:[39m [33mPromise[39m[33m<[39m[33mstring[39m[][33m>[39m {
+    [31m[1m>[22m[39m[90m 105 |[39m   [36mconst[39m rows [33m=[39m [36mawait[39m db[33m.[39m$queryRaw[33m<[39m{ id[33m:[39m string }[][33m>[39m[32m`[39m
+     [90m     |[39m                                                    [31m[1m^[22m[39m
+     [90m 106 |[39m [32m    SELECT "id" FROM "invoices"[39m
+     [90m 107 |[39m [32m    WHERE "companyId" = ${companyId}[39m
+     [90m 108 |[39m [32m      AND lower(trim("clientEmail")) = lower(trim(${email}))[39m[0m
+
+      at invoiceIdsForAddress (src/customer-portal/invoice-access.service.ts:105:52)
+      at src/customer-portal/invoice-access.service.ts:179:25
+      at Object.scoped (test/integration/invoice-access.redis.spec.ts:61:90)
+      at InvoiceAccessService.registeredContact (src/customer-portal/invoice-access.service.ts:178:36)
+      at InvoiceAccessService.requestCode (src/customer-portal/invoice-access.service.ts:240:32)
+      at Object.<anonymous> (test/integration/invoice-access.redis.spec.ts:192:5)
+
+  ● InvoiceAccessService against a real Redis (Lua executed by Redis) › counts every request in the window, and only sends when no code is live
+
+    TypeError: db.$queryRaw is not a function
+
+    [0m [90m 103 |[39m   email[33m:[39m string[33m,[39m
+     [90m 104 |[39m )[33m:[39m [33mPromise[39m[33m<[39m[33mstring[39m[][33m>[39m {
+    [31m[1m>[22m[39m[90m 105 |[39m   [36mconst[39m rows [33m=[39m [36mawait[39m db[33m.[39m$queryRaw[33m<[39m{ id[33m:[39m string }[][33m>[39m[32m`[39m
+     [90m     |[39m                                                    [31m[1m^[22m[39m
+     [90m 106 |[39m [32m    SELECT "id" FROM "invoices"[39m
+     [90m 107 |[39m [32m    WHERE "companyId" = ${companyId}[39m
+     [90m 108 |[39m [32m      AND lower(trim("clientEmail")) = lower(trim(${email}))[39m[0m
+
+      at invoiceIdsForAddress (src/customer-portal/invoice-access.service.ts:105:52)
+      at src/customer-portal/invoice-access.service.ts:179:25
+      at Object.scoped (test/integration/invoice-access.redis.spec.ts:61:90)
+      at InvoiceAccessService.registeredContact (src/customer-portal/invoice-access.service.ts:178:36)
+      at InvoiceAccessService.requestCode (src/customer-portal/invoice-access.service.ts:240:32)
+      at Object.<anonymous> (test/integration/invoice-access.redis.spec.ts:207:7)
+
+  ● InvoiceAccessService against a real Redis (Lua executed by Redis) › a code for one tenant does not open the same email at another tenant
+
+    TypeError: db.$queryRaw is not a function
+
+    [0m [90m 103 |[39m   email[33m:[39m string[33m,[39m
+     [90m 104 |[39m )[33m:[39m [33mPromise[39m[33m<[39m[33mstring[39m[][33m>[39m {
+    [31m[1m>[22m[39m[90m 105 |[39m   [36mconst[39m rows [33m=[39m [36mawait[39m db[33m.[39m$queryRaw[33m<[39m{ id[33m:[39m string }[][33m>[39m[32m`[39m
+     [90m     |[39m                                                    [31m[1m^[22m[39m
+     [90m 106 |[39m [32m    SELECT "id" FROM "invoices"[39m
+     [90m 107 |[39m [32m    WHERE "companyId" = ${companyId}[39m
+     [90m 108 |[39m [32m      AND lower(trim("clientEmail")) = lower(trim(${email}))[39m[0m
+
+      at invoiceIdsForAddress (src/customer-portal/invoice-access.service.ts:105:52)
+      at src/customer-portal/invoice-access.service.ts:179:25
+      at Object.scoped (test/integration/invoice-access.redis.spec.ts:61:90)
+      at InvoiceAccessService.registeredContact (src/customer-portal/invoice-access.service.ts:178:36)
+      at InvoiceAccessService.requestCode (src/customer-portal/invoice-access.service.ts:240:32)
+      at Object.<anonymous> (test/integration/invoice-access.redis.spec.ts:223:5)
+
+PASS test/integration/driver-portal-chat.integration.spec.ts
+PASS test/integration/afcfta-compliance.integration.spec.ts
+PASS test/integration/invoice-email-match.integration.spec.ts
+PASS test/integration/support/env.spec.ts
+PASS test/integration/support/with-tenant-context.spec.ts
+PASS test/integration/support/cluster-guard.spec.ts
+
+Test Suites: 1 failed, 14 passed, 15 total
+Tests:       8 failed, 247 passed, 255 total
+Snapshots:   0 total
+Time:        62.487 s
+Ran all test suites.
+Test results written to: integration-report.json
+Force exiting Jest: Have you considered using `--detectOpenHandles` to detect async operations that kept running after all tests finished?
