@@ -50,6 +50,7 @@ export default function ReturnLinkControl({
         : await api.post(path, {});
       const result = ((body as { data?: ReturnLinkResult } | null)?.data ?? body) as ReturnLinkResult;
       setLast(result);
+      setCopyFailed(false);
       showToast(describeReturnLinkResult(action, result), result.sent ? "success" : "error");
     } catch (e) {
       const message = e instanceof Error && e.message ? e.message : "Return link request failed.";
@@ -59,10 +60,20 @@ export default function ReturnLinkControl({
     }
   }
 
+  // Copying can fail: the page is not a secure context, the browser blocks it, or the clipboard is
+  // unavailable. The link is also shown as text below, so staff can select it by hand.
+  const [copyFailed, setCopyFailed] = useState(false);
   async function copy() {
-    if (!last?.url || !navigator.clipboard) return;
-    await navigator.clipboard.writeText(last.url);
-    showToast("Return link copied.", "success");
+    if (!last?.url) return;
+    try {
+      if (!navigator.clipboard) throw new Error("clipboard unavailable");
+      await navigator.clipboard.writeText(last.url);
+      setCopyFailed(false);
+      showToast("Return link copied.", "success");
+    } catch {
+      setCopyFailed(true);
+      showToast("Could not copy. Select the link below and copy it by hand.", "error");
+    }
   }
 
   return (
@@ -96,6 +107,11 @@ export default function ReturnLinkControl({
           </button>
         )}
       </div>
+      {last?.url && copyFailed && (
+        <p className="mt-1 break-all rounded-md bg-white/5 px-2 py-1 font-mono text-[11px] text-white/80 select-all" role="status">
+          {last.url}
+        </p>
+      )}
     </div>
   );
 }

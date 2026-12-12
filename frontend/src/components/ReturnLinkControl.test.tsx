@@ -93,6 +93,40 @@ describe("ReturnLinkControl", () => {
     expect(await screen.findByRole("button", { name: "Copy link" })).toBeInTheDocument();
   });
 
+  it("shows the link as selectable text when the clipboard refuses, so staff can copy it by hand", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    h.post.mockResolvedValueOnce({ url: LINK, sent: false, reason: "send-failed" });
+    renderControl();
+    fireEvent.click(screen.getByRole("button", { name: "Return link" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy link" }));
+
+    expect(await screen.findByText(LINK)).toBeInTheDocument();
+    expect(h.showToast).toHaveBeenLastCalledWith(expect.stringMatching(/copy it by hand/), "error");
+  });
+
+  it("shows the selectable link when there is no clipboard at all", async () => {
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    h.post.mockResolvedValueOnce({ url: LINK, sent: false, reason: "send-failed" });
+    renderControl();
+    fireEvent.click(screen.getByRole("button", { name: "Return link" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy link" }));
+
+    expect(await screen.findByText(LINK)).toBeInTheDocument();
+  });
+
+  it("shows no fallback text after a successful copy", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    h.post.mockResolvedValueOnce({ url: LINK, sent: false, reason: "send-failed" });
+    renderControl();
+    fireEvent.click(screen.getByRole("button", { name: "Return link" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy link" }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(LINK));
+    expect(screen.queryByText(LINK)).toBeNull();
+  });
+
   it("drops the copyable link when a revoke fails, because the old link may already be dead", async () => {
     vi.spyOn(window, "confirm").mockReturnValue(true);
     h.post.mockResolvedValueOnce({ url: LINK, sent: true });

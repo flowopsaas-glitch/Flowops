@@ -90,7 +90,6 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
   const [description, setDescription] = useState("");
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
-  const [method, setMethod] = useState<"PICKUP" | "DROPOFF">("PICKUP");
   const [fieldError, setFieldError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
@@ -152,7 +151,6 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
       returnToken,
       reason,
       customerPhone: phone.trim(),
-      preferredMethod: method,
     };
     if (description.trim()) body.description = description.trim();
     if (email.trim()) body.customerEmail = email.trim();
@@ -161,8 +159,12 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
     try {
       const res = (await api.post("/returns-portal/initiate", body)) as InitiateResult & { data?: InitiateResult };
       const payload: InitiateResult | undefined = res.data ?? res;
-      if (payload?.error) {
+      if (payload?.error && !payload.returnId) {
         setSubmitError(payload.message || "This return could not be submitted.");
+      } else if (payload?.error && payload.returnId) {
+        // A return for this parcel is already open (a repeat submit or a second tab). Show that return and its
+        // reference as received, instead of an error with no way to find it.
+        setResult({ ...payload, error: false, message: "A return for this parcel is already in progress." });
       } else {
         setResult(payload);
       }
@@ -384,20 +386,6 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
             className="w-full rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-sm"
           />
         </div>
-
-        <fieldset>
-          <legend className="mb-2 text-sm font-bold">How should we collect it?</legend>
-          <div className="flex gap-3 text-sm">
-            <label className="flex items-center gap-2">
-              <input type="radio" name="method" checked={method === "PICKUP"} onChange={() => setMethod("PICKUP")} />
-              Collect from me
-            </label>
-            <label className="flex items-center gap-2">
-              <input type="radio" name="method" checked={method === "DROPOFF"} onChange={() => setMethod("DROPOFF")} />
-              I will drop it off
-            </label>
-          </div>
-        </fieldset>
 
         {fieldError ? (
           <p role="alert" className="text-sm text-red-300">

@@ -156,9 +156,37 @@ describe("ReturnRequestPage", () => {
       returnToken: TOKEN,
       reason: "DAMAGED",
       customerPhone: "082 000 0000",
-      preferredMethod: "PICKUP",
       description: "Lid cracked",
     });
+  });
+
+  it("offers no drop-off option, since the server does not record one", async () => {
+    api.get.mockResolvedValueOnce({ data: deliveredContext });
+    renderPage();
+    await screen.findByRole("form", { name: "Return request" });
+
+    expect(screen.queryByText(/drop it off/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: /drop/i })).not.toBeInTheDocument();
+  });
+
+  it("shows a replayed submit as the return already in progress, with its reference", async () => {
+    api.get.mockResolvedValueOnce({ data: deliveredContext });
+    // The server answers a repeat submit for a parcel with an open return: an error flag, plus the existing id.
+    api.post.mockResolvedValueOnce({
+      error: true,
+      message: "A return is already in progress for this order.",
+      returnId: "ret-existing",
+    });
+    renderPage();
+    await screen.findByRole("form", { name: "Return request" });
+
+    fillValid();
+    fireEvent.click(screen.getByRole("button", { name: /Submit return request/ }));
+
+    expect(await screen.findByText("Return request received")).toBeInTheDocument();
+    expect(screen.getByText("A return for this parcel is already in progress.")).toBeInTheDocument();
+    expect(screen.getByText(/Reference: ret-existing/)).toBeInTheDocument();
+    expect(screen.queryByText(/could not be submitted/)).not.toBeInTheDocument();
   });
 
   it("shows the server's rejection and keeps the form so the customer can correct it", async () => {
