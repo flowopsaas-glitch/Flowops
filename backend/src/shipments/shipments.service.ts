@@ -281,6 +281,27 @@ export class ShipmentsService {
         throw new ConflictException('A failed or closed trip stays on its waybill and cannot be moved.');
       }
 
+      // A live trip that moves off its waybill takes its supersession with it. An older FAILED trip on
+      // that waybill was superseded BY this trip, so once this trip leaves, the failed trip would look
+      // current, and a later revive could put it back in custody. Refuse the move that would erase that.
+      if (targetWaybillId !== owned.waybillId && isLiveShipment(owned.status)) {
+        const others = await tx.shipment.findMany({
+          where: { waybillId: owned.waybillId, companyId, id: { not: id } },
+          select: { id: true, createdAt: true, status: true },
+        });
+        const ownTime = owned.createdAt ? new Date(owned.createdAt).getTime() : 0;
+        const erasesFailure = others.some((t) => {
+          if (t.status !== 'FAILED') return false;
+          const time = t.createdAt ? new Date(t.createdAt).getTime() : 0;
+          return time < ownTime || (time === ownTime && t.id < id);
+        });
+        if (erasesFailure) {
+          throw new ConflictException(
+            'This trip supersedes a failed trip on its waybill. Moving it would erase that history, so it cannot move.',
+          );
+        }
+      }
+
       // A reattempt chain stays on one waybill. Moving a linked shipment, or a
       // parent that has a reattempt, would split its history from its new trip.
       // Unlinked shipments move as before.

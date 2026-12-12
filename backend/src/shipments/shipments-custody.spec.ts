@@ -150,6 +150,39 @@ describe('PATCH /shipments/:id — custody changes are checked against the targe
     expect(out.waybillId).toBe('wb-2');
   });
 
+  it('REGRESSION: moving a live trip off a waybill that holds older failed history is refused, so the failed trip cannot be revived', async () => {
+    const h = harness();
+    // S1 failed on wb-1. S2 was assigned afterwards as an unlinked trip, so S1 is superseded.
+    h.shipments.push(
+      live('sh-1', 'wb-1', { status: 'FAILED', createdAt: new Date('2026-01-01T08:00:00Z') }),
+      live('sh-2', 'wb-1', { createdAt: new Date('2026-01-02T08:00:00Z') }),
+    );
+    // Moving S2 to an empty waybill would leave wb-1 with only S1, which would look unsuperseded.
+    await expect(h.svc.update('sh-2', CO, { waybillId: 'wb-empty' })).rejects.toBeInstanceOf(ConflictException);
+    expect(h.shipments.find((s) => s.id === 'sh-2')!.waybillId).toBe('wb-1');
+
+    // And the failed trip stays superseded: reviving it is refused while S2 holds wb-1.
+    await expect(h.svc.update('sh-1', CO, { status: 'IN_TRANSIT' })).rejects.toBeInstanceOf(ConflictException);
+    expect(h.shipments.find((s) => s.id === 'sh-1')!.status).toBe('FAILED');
+  });
+
+  it('refuses moving a failed trip to another waybill, so failure history cannot be detached from its waybill', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1', { status: 'FAILED' }), live('sh-2', 'wb-1', { createdAt: new Date('2026-01-02T08:00:00Z') }));
+    await expect(h.svc.update('sh-1', CO, { waybillId: 'wb-empty' })).rejects.toBeInstanceOf(ConflictException);
+    expect(h.shipments.find((s) => s.id === 'sh-1')!.waybillId).toBe('wb-1');
+  });
+
+  it('allows moving a live trip whose waybill holds no older failed history (ordinary unlinked move)', async () => {
+    const h = harness();
+    h.shipments.push(
+      live('sh-1', 'wb-1', { status: 'DELIVERED', createdAt: new Date('2025-12-01T08:00:00Z') }),
+      live('sh-2', 'wb-1', { createdAt: new Date('2026-01-02T08:00:00Z') }),
+    );
+    const out: any = await h.svc.update('sh-2', CO, { waybillId: 'wb-empty' });
+    expect(out.waybillId).toBe('wb-empty');
+  });
+
   it('refuses reviving a delivered shipment to live while another live one exists on its waybill', async () => {
     const h = harness();
     h.shipments.push(live('sh-1', 'wb-1', { status: 'DELIVERED' }), live('sh-2', 'wb-1'));
