@@ -59,7 +59,16 @@ describe('PaystackService webhook idempotency', () => {
       scoped: jest.fn(async (companyId: string, txArg: any, fn: any) =>
         txArg ? fn(txArg) : prisma.withTenant(companyId, fn),
       ),
-      $transaction: jest.fn(async (fn: any) => fn(prisma)),
+      $transaction: jest.fn(async (fn: any) => {
+        // A failed transaction leaves nothing behind, as the database does.
+        const before = { ...db.payment };
+        try {
+          return await fn(prisma);
+        } catch (err) {
+          db.payment = before as any;
+          throw err;
+        }
+      }),
     };
 
     return { prisma: prisma as any, db };
@@ -164,6 +173,63 @@ describe('PaystackService webhook idempotency', () => {
     await svc.handleWebhookEvent('charge.success', charge(), { raw: true });
     expect(db.payment.status).toBe('SUCCESS');
     expect(db.invoiceUpdates).toHaveLength(1);
+  });
+
+  it('a charge for a platform plan activates the company on that plan, in the same transaction as the payment', async () => {
+    const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1' });
+    const svc = await service(prisma);
+
+    await svc.handleWebhookEvent('charge.success', charge({ plan: { plan_code: 'PLN_l3kobthzahnkpf3' } }), { raw: true });
+
+    expect(db.payment.status).toBe('SUCCESS');
+    expect(prisma.company.update).toHaveBeenCalledWith({
+      where: { id: 'co-1' },
+      data: { plan: 'professional', trialEndsAt: null, isActive: true },
+    });
+  });
+
+  it('a charge that is not a platform plan leaves the company alone, so an invoice payment cannot reactivate it', async () => {
+    const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1' });
+    const svc = await service(prisma);
+
+    await svc.handleWebhookEvent('charge.success', charge(), { raw: true });
+
+    expect(db.payment.status).toBe('SUCCESS');
+    expect(prisma.company.update).not.toHaveBeenCalled();
+  });
+
+  it('a failed activation rolls the payment back, so the next delivery can still activate', async () => {
+    const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1' });
+    const svc = await service(prisma);
+    prisma.company.update.mockRejectedValueOnce(new Error('db down'));
+
+    await expect(
+      svc.handleWebhookEvent('charge.success', charge({ plan: { plan_code: 'PLN_l3kobthzahnkpf3' } }), { raw: true }),
+    ).rejects.toThrow('db down');
+    expect(db.payment.status).toBe('PENDING');
+
+    await svc.handleWebhookEvent('charge.success', charge({ plan: { plan_code: 'PLN_l3kobthzahnkpf3' } }), { raw: true });
+    expect(db.payment.status).toBe('SUCCESS');
+    expect(prisma.company.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({ data: { plan: 'professional', trialEndsAt: null, isActive: true } }),
+    );
+  });
+
+  it('subscription.create moves the company to its plan and reactivates it', async () => {
+    const { prisma } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1' });
+    prisma.payment.findFirst = jest.fn(async () => ({ companyId: 'co-1' }));
+    const svc = await service(prisma);
+
+    await svc.handleWebhookEvent(
+      'subscription.create',
+      { plan: { plan_code: 'PLN_9at9kn2ra8jtae0' }, customer: { email: 'ops@example.co.za' } },
+      { raw: true },
+    );
+
+    expect(prisma.company.update).toHaveBeenCalledWith({
+      where: { id: 'co-1' },
+      data: { plan: 'enterprise', trialEndsAt: null, isActive: true },
+    });
   });
 
   describe('the amount and currency Paystack charged', () => {
@@ -558,6 +624,15 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
         }),
       },
       company: { update: jest.fn(async () => ({})) },
+      $transaction: jest.fn(async (fn: any) => {
+        const before = { ...payment };
+        try {
+          return await fn(prisma);
+        } catch (err) {
+          Object.assign(payment, before);
+          throw err;
+        }
+      }),
     };
     return { prisma, payment, writes };
   }
@@ -602,9 +677,10 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
 
     expect(out.success).toBe(true);
     expect(h.payment.status).toBe('SUCCESS');
-    expect(h.prisma.company.update).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: CO }, data: { isActive: true } }),
-    );
+    expect(h.prisma.company.update).toHaveBeenCalledWith({
+      where: { id: CO },
+      data: { plan: 'professional', trialEndsAt: null, isActive: true },
+    });
   });
 
   it('refuses another company\'s payment as not found, and writes nothing', async () => {
@@ -623,6 +699,24 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
 
     await expect(svc.verifyAndActivateSubscription(REF, '')).rejects.toBeInstanceOf(ForbiddenException);
     expect(h.prisma.payment.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('a failure while activating rolls the payment transition back, so a retry still activates', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+    h.prisma.company.update.mockRejectedValueOnce(new Error('db down'));
+    paystackTx();
+
+    await expect(svc.verifyAndActivateSubscription(REF, CO)).rejects.toThrow('db down');
+    expect(h.payment.status).toBe('PENDING');
+
+    paystackTx();
+    const out: any = await svc.verifyAndActivateSubscription(REF, CO);
+    expect(out.success).toBe(true);
+    expect(h.payment.status).toBe('SUCCESS');
+    expect(h.prisma.company.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({ data: { plan: 'professional', trialEndsAt: null, isActive: true } }),
+    );
   });
 
   it('refuses a charge for a different amount before any write, and activates nothing', async () => {

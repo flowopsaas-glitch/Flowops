@@ -324,24 +324,37 @@ export class PaystackService {
     // Making the status change conditional turns the whole handler into
     // exactly-once: whichever writer flips PENDING -> SUCCESS wins, and the
     // loser gets count 0 and stops before touching paidAt.
-    const claimed = await this.platform.payment.updateMany({
-      where: { reference, status: { not: 'SUCCESS' } },
-      data: {
-        status: 'SUCCESS',
-        paystackReference: reference,
-        paystackChannel: tx.channel,
-        customerEmail: tx.customer?.email,
-        paidAt: new Date(),
-      },
+    // The claim and the plan activation commit together. A crash between them cannot leave a
+    // SUCCESS payment whose company was never activated, because later deliveries would skip it.
+    const planCode = tx.plan?.plan_code as string | undefined;
+    const { claimed, payment } = await this.platform.$transaction(async (db) => {
+      const claim = await db.payment.updateMany({
+        where: { reference, status: { not: 'SUCCESS' } },
+        data: {
+          status: 'SUCCESS',
+          paystackReference: reference,
+          paystackChannel: tx.channel,
+          customerEmail: tx.customer?.email,
+          paidAt: new Date(),
+        },
+      });
+      if (claim.count === 0) return { claimed: false, payment: null };
+
+      const row = await db.payment.findFirst({ where: { reference } });
+      // Only a charge for a known platform plan activates a company. A customer's invoice payment
+      // must not reactivate the company that issued the invoice.
+      if (row?.companyId && this.planFieldsFor(planCode)) {
+        await this.activateCompany(db, row.companyId, planCode, true);
+      }
+      return { claimed: true, payment: row };
     });
-    if (claimed.count === 0) {
+    if (!claimed) {
       this.logger.log(
         `charge.success for ${reference} won by a concurrent delivery — skipping (idempotent).`,
       );
       return;
     }
 
-    const payment = await this.platform.payment.findFirst({ where: { reference } });
     if (payment?.invoiceId) {
       await this.prisma.withTenant(payment.companyId, (txDb) =>
         txDb.invoice.update({
@@ -350,12 +363,6 @@ export class PaystackService {
         }),
       );
       this.logger.log(`Invoice ${payment.invoiceId} marked PAID via webhook`);
-    }
-
-    // If this charge is tied to a Paystack subscription plan, promote company.plan
-    const planCode = tx.plan?.plan_code as string | undefined;
-    if (planCode && payment?.companyId) {
-      await this.promotePlanByCode(planCode, payment.companyId);
     }
   }
 
@@ -386,8 +393,12 @@ export class PaystackService {
       orderBy: { createdAt: 'desc' },
       select: { companyId: true },
     });
+    if (!this.planFieldsFor(planCode)) {
+      this.logger.warn(`subscription.create for ${emailLower} carries an unknown plan code — no change made.`);
+      return;
+    }
     if (payment?.companyId) {
-      await this.promotePlanByCode(planCode, payment.companyId);
+      await this.activateCompany(this.platform, payment.companyId, planCode, true);
       return;
     }
 
@@ -400,7 +411,7 @@ export class PaystackService {
       take: 2,
     });
     if (matches.length === 1) {
-      await this.promotePlanByCode(planCode, matches[0].id);
+      await this.activateCompany(this.platform, matches[0].id, planCode, true);
     } else {
       this.logger.warn(
         `subscription.create for ${emailLower}: ${matches.length} company matches and no prior payment — skipping plan promotion to avoid cross-tenant upgrade.`,
@@ -408,19 +419,33 @@ export class PaystackService {
     }
   }
 
-  /** Map a Paystack plan code → internal plan name and persist it. */
-  private async promotePlanByCode(planCode: string, companyId: string) {
+  /** The company fields a Paystack plan code sets. Undefined for a code we do not map. */
+  private planFieldsFor(planCode: string | undefined): { plan: string; trialEndsAt: null } | undefined {
     const planMap: Record<string, string> = {
       'PLN_l3kobthzahnkpf3': 'professional',
       'PLN_9at9kn2ra8jtae0': 'enterprise',
     };
-    const plan = planMap[planCode];
-    if (!plan) return;
-    await this.platform.company.update({
-      where: { id: companyId },
-      data: { plan, trialEndsAt: null }, // clear trial — they're now on a paid plan
-    });
-    this.logger.log(`Company ${companyId} promoted to plan '${plan}' via webhook`);
+    const plan = planCode ? planMap[planCode] : undefined;
+    // Clearing the trial: the company is now on a paid plan.
+    return plan ? { plan, trialEndsAt: null } : undefined;
+  }
+
+  /**
+   * Makes a paid subscription effective: the plan, and the active flag when a lapsed trial
+   * suspended the company. One write, so the two are applied together or not at all.
+   * `db` is the caller's client; pass the transaction client when the payment claim is in one.
+   */
+  private async activateCompany(
+    db: Pick<PrismaClient, 'company'>,
+    companyId: string,
+    planCode: string | undefined,
+    reactivate: boolean,
+  ): Promise<void> {
+    const planFields = this.planFieldsFor(planCode);
+    const data = { ...(planFields ?? {}), ...(reactivate ? { isActive: true } : {}) };
+    if (Object.keys(data).length === 0) return;
+    await db.company.update({ where: { id: companyId }, data });
+    this.logger.log(`Company ${companyId} activated${planFields ? ` on plan '${planFields.plan}'` : ''} via paid subscription`);
   }
 
   // ── Subscription checkout (first payment → creates recurring subscription) ──
@@ -433,7 +458,7 @@ export class PaystackService {
    *   2. Paystack shows the customer a checkout page
    *   3. On successful first charge → Paystack auto-creates a subscription
    *   4. We get a `charge.success` webhook + `subscription.create` webhook
-   *   5. Both promote the company's plan via promotePlanByCode()
+   *   5. Both activate the company on its plan via activateCompany()
    *
    * This is the correct flow for NEW subscribers who don't yet have an
    * authorization code (card on file). For existing subscribers who want
@@ -587,32 +612,29 @@ export class PaystackService {
 
     // Claim the transition. Only the claim that moves the row promotes and reactivates, so a repeated
     // callback does not run activation again. Same rule as the webhook.
-    const claimed = await this.platform.payment.updateMany({
-      where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
-      data: {
-        status: 'SUCCESS',
-        paystackReference: tx.reference,
-        paystackChannel: tx.channel,
-        customerEmail: tx.customer?.email,
-        customerName: tx.customer?.first_name
-          ? `${tx.customer.first_name} ${tx.customer.last_name || ''}`.trim()
-          : undefined,
-        paidAt: new Date(),
-        webhookPayload: tx,
-      },
-    });
-
-    if (claimed.count === 1) {
-      const planCode = tx.plan?.plan_code || (tx.metadata?.planCode as string);
-      if (planCode) {
-        await this.promotePlanByCode(planCode, companyId);
-      }
-      // Re-activate the company if it was suspended (trial expired)
-      await this.platform.company.update({
-        where: { id: companyId },
-        data: { isActive: true },
+    // The claim and the activation commit together (see handleChargeSuccess). Only the claim
+    // that moves the row activates, so a repeated callback does not run activation again.
+    const planCode = tx.plan?.plan_code || (tx.metadata?.planCode as string) || undefined;
+    await this.platform.$transaction(async (db) => {
+      const claim = await db.payment.updateMany({
+        where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
+        data: {
+          status: 'SUCCESS',
+          paystackReference: tx.reference,
+          paystackChannel: tx.channel,
+          customerEmail: tx.customer?.email,
+          customerName: tx.customer?.first_name
+            ? `${tx.customer.first_name} ${tx.customer.last_name || ''}`.trim()
+            : undefined,
+          paidAt: new Date(),
+          webhookPayload: tx,
+        },
       });
-    }
+      if (claim.count === 1) {
+        // Re-activates the company too, in case a trial lapse suspended it.
+        await this.activateCompany(db, companyId, planCode, true);
+      }
+    });
 
     return {
       success: true,
