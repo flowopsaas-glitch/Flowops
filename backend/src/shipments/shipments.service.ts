@@ -244,16 +244,13 @@ export class ShipmentsService {
       const before = await tx.shipment.findFirst({ where: { id, companyId }, select });
       if (!before) throw new NotFoundException('Shipment not found');
 
-      // A driver change on this endpoint IS a dispatch: same references check
-      // and same compliance policy as auto-dispatch. Re-setting the same
-      // driver is a no-op, not a new dispatch.
-      const assigning = Boolean(data.driverId) && data.driverId !== before.driverId;
-      await this.assertReferences(companyId, data, assigning, tx);
-
       // Only a change to the waybill, the status or the driver affects custody.
       // A position update (GPS) does not, so it skips the lock.
       const touchesCustody = data.waybillId !== undefined || data.status !== undefined || data.driverId !== undefined;
-      if (!touchesCustody) return tx.shipment.update({ where: { id }, data });
+      if (!touchesCustody) {
+        await this.assertReferences(companyId, data, false, tx);
+        return tx.shipment.update({ where: { id }, data });
+      }
 
       // Lock every waybill this write touches, then read the shipment again
       // under the lock. Otherwise a concurrent move could change waybillId
@@ -269,6 +266,13 @@ export class ShipmentsService {
       if (owned.waybillId !== before.waybillId) {
         throw new ConflictException('This shipment was moved by someone else first — refresh and try again.');
       }
+
+      // A driver change on this endpoint IS a dispatch: same references check and same compliance
+      // policy as auto-dispatch. It is judged against the locked row, not the read above, which
+      // can be stale: a concurrent write may have changed the driver since. Re-setting the driver
+      // the shipment already has is a no-op, not a new dispatch.
+      const assigning = Boolean(data.driverId) && data.driverId !== owned.driverId;
+      await this.assertReferences(companyId, data, assigning, tx);
 
       // A trip that is not LIVE is history, and history stays on its waybill. Moved, a failed trip
       // could be revived on the new waybill after a newer trip on the old one had superseded it,

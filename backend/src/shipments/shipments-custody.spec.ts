@@ -29,7 +29,10 @@ function harness() {
     { id: 'wb-foreign', companyId: 'co-2' },
   ];
   const shipments: Row[] = [];
-  const drivers: Row[] = [{ id: 'drv-1', companyId: CO, currentKm: 1000, nextServiceKm: 5000, nextServiceDate: null }];
+  const drivers: Row[] = [
+    { id: 'drv-1', companyId: CO, currentKm: 1000, nextServiceKm: 5000, nextServiceDate: null },
+    { id: 'drv-2', companyId: CO, currentKm: 1000, nextServiceKm: 5000, nextServiceDate: null },
+  ];
   let seq = 0;
 
   const tx = {
@@ -81,7 +84,7 @@ function harness() {
   const gateway: any = { emitShipmentUpdate: jest.fn(), emitRiskScoreUpdated: jest.fn() };
   const compliance: any = { assertDispatchable: jest.fn(async () => undefined) };
   const svc = new ShipmentsService(prisma, gateway, compliance);
-  return { svc, sink, shipments, tx };
+  return { svc, sink, shipments, tx, compliance };
 }
 
 function pick(row: Row, select: Record<string, boolean>): Row {
@@ -159,6 +162,29 @@ describe('PATCH /shipments/:id — custody changes are checked against the targe
     h.shipments.push(live('sh-1', 'wb-1'));
     const out: any = await h.svc.update('sh-1', CO, { status: 'DELIVERED' });
     expect(out.status).toBe('DELIVERED');
+  });
+
+  it('re-setting the driver a shipment already has is a no-op, and skips the dispatch check', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1', { driverId: 'drv-1' }));
+    await h.svc.update('sh-1', CO, { driverId: 'drv-1' });
+    expect(h.compliance.assertDispatchable).not.toHaveBeenCalled();
+  });
+
+  it('REGRESSION: a driver change that lands between the read and the lock is dispatch-checked against the locked row', async () => {
+    const h = harness();
+    h.shipments.push(live('sh-1', 'wb-1', { driverId: 'drv-1' }));
+    const realLock = h.tx.$queryRaw;
+    h.tx.$queryRaw = jest.fn(async (strings: any, ...values: any[]) => {
+      // Another write hands the shipment to drv-2 after this PATCH read it as drv-1.
+      h.shipments[0].driverId = 'drv-2';
+      return realLock(strings, ...values);
+    });
+
+    // This PATCH sets drv-1, which differs from the locked row (drv-2), so it is a real dispatch.
+    await h.svc.update('sh-1', CO, { driverId: 'drv-1' });
+
+    expect(h.compliance.assertDispatchable).toHaveBeenCalledWith('drv-1', CO, {}, expect.anything());
   });
 
   it('a GPS position update skips the lock and the custody check, so legacy duplicates do not block tracking', async () => {
