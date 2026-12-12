@@ -57,6 +57,7 @@ function makeHarness(waybill: any = {}) {
     recipientPhone: '0820000001',
     status: 'PENDING',
     liveTrackingToken: null as string | null,
+    returnToken: null as string | null,
     shipments: [] as any[],
     createdAt: new Date('2026-11-01T09:00:00Z'),
     updatedAt: new Date('2026-11-01T10:00:00Z'),
@@ -146,6 +147,77 @@ function makeHarness(waybill: any = {}) {
 }
 
 describe('LiveTrackingLinkService', () => {
+  it('mints a RETURN token that is separate from the tracking token', async () => {
+    const { service, row } = makeHarness({ liveTrackingToken: 'flw-trackingaaaaaaaa' });
+    const rt = await service.ensureReturnToken('cmp-a', 'wb-1');
+
+    // 256 bits, base64url: 43 characters after the prefix.
+    expect(rt).toMatch(/^flw_[A-Za-z0-9_-]{43}$/);
+    expect(row.returnToken).toBe(rt);
+    // Issuing a return link must not touch the tracking token a customer already holds.
+    expect(row.liveTrackingToken).toBe('flw-trackingaaaaaaaa');
+    expect(rt).not.toBe('flw-trackingaaaaaaaa');
+  });
+
+  it('rotates the return token: the old one stops resolving, the tracking token is untouched', async () => {
+    const { service, row } = makeHarness({ liveTrackingToken: 'flw-trackingaaaaaaaa', returnToken: 'flw_OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD' });
+    await expect(service.resolveReturnToken('flw_OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD')).resolves.toMatchObject({ id: 'wb-1' });
+
+    await expect(service.rotateReturnToken('cmp-a', 'wb-1')).resolves.toBe('rotated');
+
+    expect(row.returnToken).not.toBe('flw_OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD');
+    expect(row.returnToken).toMatch(/^flw_[A-Za-z0-9_-]{43}$/);
+    await expect(service.resolveReturnToken('flw_OLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLDOLD')).resolves.toBeNull();
+    expect(row.liveTrackingToken).toBe('flw-trackingaaaaaaaa');
+  });
+
+  it('loses cleanly to a concurrent rotation: the swap matches nothing and the result is raced', async () => {
+    const { service, row, prisma } = makeHarness({ returnToken: 'flw_RACERACERACERACERACERACERACERACERACERACERAC' });
+    // Another request rotated the token between this read and this write.
+    prisma.waybill.updateMany.mockImplementationOnce(async () => ({ count: 0 }));
+
+    await expect(service.rotateReturnToken('cmp-a', 'wb-1')).resolves.toBe('raced');
+    expect(row.returnToken).toBe('flw_RACERACERACERACERACERACERACERACERACERACERAC');
+  });
+
+  it('reports none-issued, not-found and another tenant without changing anything', async () => {
+    const none = makeHarness({ returnToken: null });
+    await expect(none.service.rotateReturnToken('cmp-a', 'wb-1')).resolves.toBe('none-issued');
+    expect(none.row.returnToken).toBeNull();
+
+    const other = makeHarness({ returnToken: 'flw_KEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEE' });
+    await expect(other.service.rotateReturnToken('cmp-other', 'wb-1')).resolves.toBe('not-found');
+    expect(other.row.returnToken).toBe('flw_KEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEEPKEE');
+  });
+
+  it('never resolves a tracking token as a return token', async () => {
+    const { service } = makeHarness({ liveTrackingToken: 'flw-trackingaaaaaaaa', returnToken: null });
+    await expect(service.resolveReturnToken('flw-trackingaaaaaaaa')).resolves.toBeNull();
+  });
+
+  it('resolves a return token to its own waybill', async () => {
+    const { service } = makeHarness({ returnToken: 'flw_0123456789abcdef' });
+    await expect(service.resolveReturnToken('flw_0123456789abcdef')).resolves.toMatchObject({
+      id: 'wb-1', companyId: 'cmp-a',
+    });
+  });
+
+  it('keeps one return token across repeated staff issues (idempotent reprint)', async () => {
+    const { service, row } = makeHarness();
+    const a = await service.returnLinkFor('cmp-a', 'wb-1');
+    const b = await service.returnLinkFor('cmp-a', 'wb-1');
+
+    expect(a?.url).toMatch(/\/returns\/flw_[A-Za-z0-9_-]{43}$/);
+    expect(b?.url).toBe(a?.url);
+    expect(row.returnToken).toBe(a?.url?.split('/').pop());
+  });
+
+  it('issues no return link for a waybill in another tenant', async () => {
+    const { service, row } = makeHarness();
+    await expect(service.returnLinkFor('cmp-other', 'wb-1')).resolves.toBeNull();
+    expect(row.returnToken).toBeNull();
+  });
+
   it('reads the Waybill model out of schema.prisma', () => {
     // Guard the guard: if the token column ever disappears again, this fails
     // loudly instead of the two tests below quietly proving nothing.

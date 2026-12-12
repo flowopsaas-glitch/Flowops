@@ -417,7 +417,7 @@ Object keys are namespaced by tenant:
 
 | prefix | contents |
 |---|---|
-| `pod/signatures/{companyId}/{waybillId}.png` | proof-of-delivery signature |
+| `pod/signatures/{companyId}/{waybillId}-{uuid}.png` | proof-of-delivery signature (unique per capture; never overwritten) |
 | `pod/photos/{companyId}/{waybillId}-{uuid}.{ext}` | delivery photo |
 | `waybills/inbox/{companyId}/{uuid}.{ext}` | scanned waybill |
 | `logos/{companyId}/{uuid}.{ext}` | company logo |

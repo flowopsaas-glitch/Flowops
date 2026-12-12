@@ -285,6 +285,9 @@ test.describe("Core logistics frontend workflows (E2E)", () => {
             recipientName: "Zanele Dlamini",
             recipientAddress: "100 Main Rd, Johannesburg",
             codAmount: 0,
+            // The trip the driver is delivering on. A proof must name it.
+            shipments: [{ id: "shp-drv-1", status: "IN_TRANSIT", driverId: "drv-1" }],
+            currentShipmentId: "shp-drv-1",
           }),
         });
         return;
@@ -340,6 +343,6 @@ test.describe("Core logistics frontend workflows (E2E)", () => {
     await expect(page).toHaveURL(/\/driver\/portal/, { timeout: 15000 });
     const queued = await page.evaluate(() => JSON.parse(localStorage.getItem("flowops_pod_queue") || "[]"));
     expect(queued).toHaveLength(1);
-    expect(queued[0]).toMatchObject({ waybillId: "wb-drv-1", recipient: "Zanele Dlamini" });
+    expect(queued[0]).toMatchObject({ waybillId: "wb-drv-1", recipient: "Zanele Dlamini", shipmentId: "shp-drv-1" });
   });
 });

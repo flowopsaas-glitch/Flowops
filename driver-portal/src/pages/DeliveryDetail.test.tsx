@@ -174,6 +174,7 @@ describe('DeliveryDetail after a refresh', () => {
         '/driver-portal/pod',
         expect.objectContaining({
           waybillId: 'wb-1',
+          shipmentId: 'cod-1',
           notes: expect.stringContaining('COD collected (CASH: R450.00)'),
         }),
       ),
@@ -196,6 +197,7 @@ describe('DeliveryDetail after a refresh', () => {
         '/driver-portal/pod',
         expect.objectContaining({
           waybillId: 'wb-1',
+          shipmentId: 'cod-usd',
           notes: expect.stringContaining('COD collected (CASH: $125.50)'),
         }),
       ),
@@ -235,7 +237,7 @@ describe('syncEngine safety invariants', () => {
       .mockRejectedValueOnce(Object.assign(new Error('Payload too large'), { status: 413 }))
       .mockResolvedValueOnce({ ok: true });
 
-    await queueMutation('pod', '/driver-portal/pod', { waybillId: 'wb-big' });
+    await queueMutation('pod', '/driver-portal/pod', { waybillId: 'wb-big', shipmentId: 'shp-big' });
     await queueMutation('collect', '/driver-portal/collect/c1', { parcelCount: 1 });
     await flushOutbox();
 

@@ -9,10 +9,11 @@ export class StartTrackingDto {
 }
 
 export class UpdateLocationDto {
-  @ApiProperty() @IsNumber() lat: number;
-  @ApiProperty() @IsNumber() lng: number;
-  @ApiPropertyOptional() @IsOptional() @IsNumber() speed?: number;
-  @ApiPropertyOptional() @IsOptional() @IsNumber() heading?: number;
+  @ApiProperty() @IsNumber() @Min(-90) @Max(90) lat: number;
+  @ApiProperty() @IsNumber() @Min(-180) @Max(180) lng: number;
+  /** km/h, as the session stores it. */
+  @ApiPropertyOptional() @IsOptional() @IsNumber() @Min(0) @Max(400) speed?: number;
+  @ApiPropertyOptional() @IsOptional() @IsNumber() @Min(0) @Max(360) heading?: number;
 }
 
 export class StopCompletedDto {

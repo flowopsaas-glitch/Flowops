@@ -29,7 +29,7 @@ import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service'
  * 3. WHAT AUTHORISES THE WRITE. A tracking number is a label, not a
  *    permission — it is printed on the parcel and readable by everyone who
  *    handles it. `initiate` therefore takes the waybill's
- *    `liveTrackingToken`: random, never printed, and self-describing as to
+ *    `returnToken`: random, never printed, and self-describing as to
  *    tenant. The tests pin that down from the direction that matters — a
  *    guessed or enumerated number must not be enough to open a return, and a
  *    token must never be re-minted out from under a customer already holding
@@ -52,7 +52,7 @@ const WAYBILL = {
   companyId: COMPANY,
   trackingNumber: 'FO25000001',
   status: 'DELIVERED',
-  liveTrackingToken: TOKEN,
+  returnToken: TOKEN,
   recipientName: 'Thandi Mokoena',
   recipientPhone: '0820000000',
   recipientAddress: '14 Oxford Road, Johannesburg',
@@ -60,7 +60,8 @@ const WAYBILL = {
   senderAddress: '1 Warehouse Way, Kempton Park',
   description: 'Ceramic lamp',
   weight: 2.5,
-  podDeliveredAt: new Date('2026-11-01T10:00:00Z'),
+  // Relative to now: a literal date would pass the 30-day window once, and then start failing.
+  podDeliveredAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
   company: {
     id: COMPANY,
     name: 'Acme Logistics',
@@ -81,8 +82,18 @@ const WAYBILL = {
  * the `unscoped` case would log nothing at all for a service with no scoping
  * whatsoever and the suite would stay green.
  */
-function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[] } = {}) {
+/** Status filter as Prisma reads it: a plain value, or { notIn } / { in }. */
+function statusMatches(status: string, filter: any): boolean {
+  if (filter === undefined) return true;
+  if (typeof filter === 'string') return status === filter;
+  if (Array.isArray(filter?.notIn)) return !filter.notIn.includes(status);
+  if (Array.isArray(filter?.in)) return filter.in.includes(status);
+  throw new Error('statusMatches: unsupported status filter in the fake');
+}
+
+function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]; scans?: any[] } = {}) {
   const waybills: any[] = over.waybills ?? [];
+  const scans: any[] = over.scans ?? [];
   const returns: any[] = over.returns ?? [];
   const branches: any[] = over.branches ?? [];
   const finished: string[][] = [];
@@ -103,19 +114,19 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
         waybills.find((w) =>
           (where?.id === undefined || w.id === where.id) &&
           (where?.companyId === undefined || w.companyId === where.companyId) &&
-          (where?.liveTrackingToken === undefined || w.liveTrackingToken === where.liveTrackingToken),
+          (where?.returnToken === undefined || w.returnToken === where.returnToken),
         ) ?? null,
       updateMany: async ({ where, data }: any = {}) => {
         const hits = waybills.filter((w) =>
           (where?.id === undefined || w.id === where.id) &&
           (where?.companyId === undefined || w.companyId === where.companyId) &&
-          // `liveTrackingToken: null` is a real predicate here — the
+          // `returnToken: null` is a real predicate here — the
           // compare-and-swap that makes concurrent minting safe — not the
           // "no filter" that an undefined field would mean.
-          (!('liveTrackingToken' in (where ?? {})) ||
-            (where.liveTrackingToken === null
-              ? w.liveTrackingToken == null
-              : w.liveTrackingToken === where.liveTrackingToken)),
+          (!('returnToken' in (where ?? {})) ||
+            (where.returnToken === null
+              ? w.returnToken == null
+              : w.returnToken === where.returnToken)),
         );
         for (const w of hits) Object.assign(w, data);
         return { count: hits.length };
@@ -125,8 +136,16 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
       findFirst: async ({ where }: any = {}) =>
         returns.find((r) =>
           (where?.id === undefined || r.id === where.id) &&
-          (where?.waybillId === undefined || r.waybillId === where.waybillId),
+          (where?.companyId === undefined || r.companyId === where.companyId) &&
+          (where?.waybillId === undefined || r.waybillId === where.waybillId) &&
+          statusMatches(r.status, where?.status),
         ) ?? null,
+      // The RMA allocator reads every number issued for the company and month prefix.
+      findMany: async ({ where }: any = {}) =>
+        returns.filter((r) =>
+          (where?.companyId === undefined || r.companyId === where.companyId) &&
+          (where?.rmaNumber === undefined || String(r.rmaNumber ?? '').startsWith(where.rmaNumber.startsWith)),
+        ),
       create: async ({ data }: any) => {
         const row = { id: `ret-${returns.length + 1}`, status: 'REQUESTED', ...data };
         returns.push(row);
@@ -136,6 +155,17 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
     branch: {
       findMany: async ({ where }: any = {}) =>
         branches.filter((b) => (where?.companyId ? b.companyId === where.companyId : true)),
+    },
+    // The DELIVERED scans a waybill can fall back on. The earliest one wins, as in the real query.
+    trackingEvent: {
+      findFirst: async ({ where }: any = {}) =>
+        scans
+          .filter((e) =>
+            (where?.waybillId === undefined || e.waybillId === where.waybillId) &&
+            (where?.companyId === undefined || e.companyId === where.companyId) &&
+            (where?.event === undefined || e.event === where.event),
+          )
+          .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())[0] ?? null,
     },
   };
 
@@ -156,7 +186,9 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
     return out;
   };
 
-  const tx = view('tx');
+  const tx: any = view('tx');
+  // The RMA allocator takes an advisory lock with a tagged-template raw query.
+  tx.$executeRaw = jest.fn(async () => 0);
   const prisma: any = {
     ...view('client'),
     withTenant: jest.fn(async (companyId: string, fn: any) => {
@@ -195,8 +227,11 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
  * rules are the whole point of routing the write through a token, so they are
  * exercised for real here.
  */
-const build = (prisma: any) =>
-  new ReturnsPortalController(prisma, new LiveTrackingLinkService(prisma, {} as any));
+/** Entitled by default. The entitlement tests below switch it off. */
+const billingFor = (returns = true) => ({ hasFeature: jest.fn(async () => returns) }) as any;
+
+const build = (prisma: any, billing: any = billingFor()) =>
+  new ReturnsPortalController(prisma, new LiveTrackingLinkService(prisma, {} as any), billing);
 
 describe('ReturnsPortalController — resolving a tracking number to a tenant', () => {
   it('refuses when the tracking number belongs to more than one company', async () => {
@@ -238,6 +273,20 @@ describe('ReturnsPortalController — resolving a tracking number to a tenant', 
     expect(JSON.stringify(resolved ?? {})).not.toContain('Other Tenant Customer');
   });
 
+  it('a tracking-number view carries no phone, no address and no token; the token view keeps them', async () => {
+    // Contact details are released by the token, the capability, and not by a number anyone can read.
+    const byNumber: any = await build(makeTwoView({ waybills: [{ ...WAYBILL }] })).getOrderForReturn('FO25000001');
+    expect(byNumber.recipient).toEqual({ name: 'Thandi Mokoena' });
+    expect(byNumber.sender).toEqual({ name: 'Acme Retail' });
+    expect(JSON.stringify(byNumber)).not.toContain('0820000000');
+    expect(JSON.stringify(byNumber)).not.toContain('Oxford Road');
+    expect(byNumber.returnToken).toBeUndefined();
+
+    const byToken: any = await build(makeTwoView({ waybills: [{ ...WAYBILL }] })).getOrderForReturnByToken(TOKEN);
+    expect(byToken.recipient).toEqual({ name: 'Thandi Mokoena', phone: '0820000000', address: '14 Oxford Road, Johannesburg' });
+    expect(byToken.returnToken).toBe(TOKEN);
+  });
+
   it('serves the order when the number resolves to exactly one company', async () => {
     const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
     const result: any = await build(prisma).getOrderForReturn('FO25000001');
@@ -276,11 +325,11 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
 
     expect(prisma.__leaked).toEqual([]);
     expect(prisma.__unscoped).toEqual(['waybill.findMany']);
-    // One context, opened once, holding the waybill reload, the duplicate
-    // check and the token read. Not three transactions — see the note on
-    // `ensureToken` about nested `withTenant` exhausting the pool.
+    // One context, opened once, holding the waybill reload and the duplicate
+    // check. The tracking path no longer reads or mints a token (that read was the
+    // capability leak), so no third statement. Not three transactions.
     expect(prisma.__finished).toEqual([
-      ['waybill.findFirst', 'return.findFirst', 'waybill.findFirst'],
+      ['waybill.findFirst', 'return.findFirst'],
     ]);
     expect(prisma.withTenant).toHaveBeenCalledTimes(1);
   });
@@ -334,7 +383,8 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
     expect(result.success).toBe(true);
     expect(prisma.__leaked).toEqual([]);
     expect(prisma.__unscoped).toEqual(['waybill.findFirst']);
-    expect(prisma.__finished).toEqual([['return.findFirst', 'return.create']]);
+    // The RMA number is read inside the same transaction, between the check and the insert.
+    expect(prisma.__finished).toEqual([['return.findFirst', 'return.findMany', 'return.create']]);
   });
 
   it('scopes the insert to the waybill’s company, not a caller-supplied one', async () => {
@@ -426,6 +476,118 @@ describe('ReturnsPortalController — what is scoped and what cannot be', () => 
   });
 });
 
+describe('ReturnsPortalController — the returns entitlement and the 30-day window', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const body = { returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any;
+
+  it('refuses to open a return for a tenant without the returns entitlement, and writes nothing', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const billing = billingFor(false);
+    const result: any = await build(prisma, billing).initiateReturn(body);
+
+    expect(result.error).toBe(true);
+    expect(billing.hasFeature).toHaveBeenCalledWith(COMPANY, 'returns');
+    expect(prisma.__finished).toEqual([]);
+  });
+
+  it('shows no return view and no token to a tenant without the entitlement', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const result: any = await build(prisma, billingFor(false)).getOrderForReturnByToken(TOKEN);
+
+    expect(result.error).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(JSON.stringify(result)).not.toContain('Thandi');
+  });
+
+  it('refuses a return 31 days after delivery, and writes nothing', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: new Date(Date.now() - 31 * DAY) }],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBe(true);
+    expect(result.message).toMatch(/30-day return window/);
+    expect(prisma.__finished).toEqual([]);
+  });
+
+  it('still accepts a return on day 29', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: new Date(Date.now() - 29 * DAY) }],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBeUndefined();
+  });
+
+  it('refuses the token view after the window closes, without a token or contact details', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: new Date(Date.now() - 31 * DAY) }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+
+    expect(result.error).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(JSON.stringify(result)).not.toContain('Thandi');
+  });
+
+  it('refuses, with a named reason and no write, when neither the proof of delivery nor a DELIVERED scan is recorded', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, podDeliveredAt: null }], scans: [] });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBe(true);
+    expect(result.message).toMatch(/could not find the delivery time/);
+    expect(prisma.__finished.flat()).not.toContain('return.create');
+  });
+
+  it('accepts a return on day 29 when only the first DELIVERED scan is recorded', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: null }],
+      scans: [{ waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 29 * DAY) }],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBeUndefined();
+  });
+
+  it('refuses a return 31 days after the first DELIVERED scan, and writes nothing', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: null }],
+      scans: [{ waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 31 * DAY) }],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBe(true);
+    expect(result.message).toMatch(/30-day return window/);
+    expect(prisma.__finished.flat()).not.toContain('return.create');
+  });
+
+  it('takes the earliest DELIVERED scan, so a later re-scan cannot reopen a closed window', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: null }],
+      scans: [
+        { waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 31 * DAY) },
+        { waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 1 * DAY) },
+      ],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBe(true);
+    expect(result.message).toMatch(/30-day return window/);
+  });
+
+  it('shows the token view a closed window when the anchor is a DELIVERED scan, with no token or contact details', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: null }],
+      scans: [{ waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 31 * DAY) }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+
+    expect(result.error).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(JSON.stringify(result)).not.toContain('Thandi');
+  });
+});
+
 describe('ReturnsPortalController — what authorises the write', () => {
   it('refuses a body that names a waybill instead of presenting a token', async () => {
     // THE REGRESSION. `initiate` used to take `waybillId` straight from the
@@ -474,15 +636,15 @@ describe('ReturnsPortalController — what authorises the write', () => {
     // token it is, not the first row in the table.
     const prisma = makeTwoView({
       waybills: [
-        { ...WAYBILL, id: 'wb-1', companyId: COMPANY, liveTrackingToken: 'flw-co1token000000a' },
-        { ...WAYBILL, id: 'wb-2', companyId: OTHER, liveTrackingToken: 'flw-co2token000000b' },
+        { ...WAYBILL, id: 'wb-1', companyId: COMPANY, returnToken: 'flw-co1token000000a' },
+        { ...WAYBILL, id: 'wb-2', companyId: OTHER, returnToken: 'flw-co2token000000b' },
       ],
     });
     const result: any = await build(prisma).getOrderForReturnByToken('flw-co2token000000b');
 
     expect(result.trackingNumber).toBe('FO25000001');
     expect(prisma.withTenant).toHaveBeenCalledWith(OTHER, expect.any(Function));
-    expect(prisma.__waybills.find((w: any) => w.id === 'wb-2').liveTrackingToken)
+    expect(prisma.__waybills.find((w: any) => w.id === 'wb-2').returnToken)
       .toBe('flw-co2token000000b');
   });
 
@@ -505,7 +667,7 @@ describe('ReturnsPortalController — what authorises the write', () => {
     // derived, not supplied. If a future change reintroduces a body field
     // that can steer the insert, this assertion is what catches it.
     const prisma = makeTwoView({
-      waybills: [{ ...WAYBILL, companyId: OTHER, liveTrackingToken: 'flw-othercotoken1234' }],
+      waybills: [{ ...WAYBILL, companyId: OTHER, returnToken: 'flw-othercotoken1234' }],
     });
 
     await build(prisma).initiateReturn({
@@ -534,7 +696,7 @@ describe('ReturnsPortalController — what authorises the write', () => {
 });
 
 describe('ReturnsPortalController — the token itself', () => {
-  it('relies on liveTrackingToken being globally unique — and it is', async () => {
+  it('relies on returnToken being globally unique — and it is', async () => {
     // THE ASSUMPTION THE WHOLE DESIGN RESTS ON.
     //
     // `resolveToken` is deliberately unscoped: the token is the only way in,
@@ -552,39 +714,50 @@ describe('ReturnsPortalController — the token itself', () => {
       SCHEMA.search(/^model\s+Waybill\s+\{/m),
       SCHEMA.indexOf('\n}', SCHEMA.search(/^model\s+Waybill\s+\{/m)),
     );
-    expect(body).toMatch(/^\s{2}liveTrackingToken\s+String\?\s+@unique\s*$/m);
+    expect(body).toMatch(/^\s{2}returnToken\s+String\?\s+@unique\s*$/m);
   });
 
-  it('mints a token for a waybill that has none, and keeps it', async () => {
-    // Rotation is the trap. `liveTrackingToken` is one column shared by the
-    // live-tracking link and the return label, so re-minting on every read
-    // would silently break whichever link the customer is already holding.
-    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
+  it('a tracking-number lookup mints nothing and returns no token', async () => {
+    // A tracking number is a label, printed on the parcel. Minting on that lookup handed the
+    // return capability to anyone who could read one. The lookup must write nothing, and the
+    // token must not appear in its response.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, returnToken: undefined }] });
     const controller = build(prisma);
 
     const first: any = await controller.getOrderForReturn('FO25000001');
     const second: any = await controller.getOrderForReturn('FO25000001');
 
-    expect(first.returnToken).toMatch(/^flw_[0-9a-f]{16}$/);
-    expect(second.returnToken).toBe(first.returnToken);
+    expect(first.returnToken).toBeUndefined();
+    expect(second.returnToken).toBeUndefined();
+    expect(first.returnTokenRequired).toBe(true);
+    expect(prisma.__waybills.filter((w) => w.returnToken).length).toBe(0);
   });
 
-  it('converges on one token when two labels are minted at once', async () => {
-    // Both callers read "no token" and both try to write. The loser's
-    // `updateMany` matches no row — it is a compare-and-swap on
-    // `liveTrackingToken IS NULL` — so it re-reads and returns the winner's
-    // token instead of its own. Without that, the first QR code printed
-    // would resolve to nothing forever.
-    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, liveTrackingToken: undefined }] });
+  it('a burst of tracking-number lookups writes no token at all', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, returnToken: undefined }] });
     const controller = build(prisma);
 
-    const [a, b] = await Promise.all([
+    const results = await Promise.all([
+      controller.getOrderForReturn('FO25000001'),
       controller.getOrderForReturn('FO25000001'),
       controller.getOrderForReturn('FO25000001'),
     ]);
 
-    expect((a as any).returnToken).toBe((b as any).returnToken);
-    expect(prisma.__waybills.filter((w) => w.liveTrackingToken).length).toBe(1);
+    for (const r of results) expect((r as any).returnToken).toBeUndefined();
+    expect(prisma.__waybills.filter((w) => w.returnToken).length).toBe(0);
+  });
+
+  it('a tracking token does not open the return view or a return', async () => {
+    // The tracking SMS carries liveTrackingToken. It is a notification, so it must not
+    // act on the parcel. Only returnToken opens a return.
+    const trackingOnly = { ...WAYBILL, returnToken: undefined, liveTrackingToken: 'flw-trackingonly0001' };
+    const prisma = makeTwoView({ waybills: [trackingOnly] });
+
+    await expect(build(prisma).getOrderForReturnByToken('flw-trackingonly0001')).rejects.toThrow(NotFoundException);
+    await expect(
+      build(prisma).initiateReturn({ returnToken: 'flw-trackingonly0001', reason: 'DAMAGED', customerPhone: '0820000000' } as any),
+    ).rejects.toThrow(NotFoundException);
+    expect(prisma.__returns).toEqual([]);
   });
 
   it('opens the same view from a token as from a tracking number', async () => {
@@ -605,17 +778,18 @@ describe('ReturnsPortalController — the token itself', () => {
     expect(prisma.withTenant).not.toHaveBeenCalled();
   });
 
-  it('puts the token in the QR, not the tracking number', async () => {
-    // Printed on a box the token buys nothing over the number printed beside
-    // it. The reason to key the URL on it is the copy that is not printed —
-    // the same string goes into an SMS and an email, where a guessable
-    // tracking number is the only other thing a customer could be sent.
-    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+  it('the QR endpoint keyed by tracking number carries no token and no return URL', async () => {
+    // It used to mint the token and build the return URL from it. Anyone who could read a
+    // label could then open a return. The QR on a printed label is issued by an authenticated
+    // route instead, so this endpoint returns no capability at all.
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, returnToken: undefined }] });
     const result: any = await build(prisma).getQrData('FO25000001');
 
-    expect(result.returnUrl).toBe(`https://app.flowop.work/returns/${TOKEN}`);
-    expect(result.qrContent).toBe(result.returnUrl);
-    expect(result.returnUrl).not.toContain('FO25000001');
+    expect(result.returnUrl).toBeUndefined();
+    expect(result.qrContent).toBeUndefined();
+    expect(result.returnToken).toBeUndefined();
+    expect(JSON.stringify(result)).not.toContain('flw');
+    expect(prisma.__waybills.filter((w) => w.returnToken).length).toBe(0);
   });
 });
 
@@ -674,5 +848,184 @@ describe('ReturnsPortalController — rate limits', () => {
     const cls = Reflect.getMetadata('THROTTLER:LIMITdefault', ReturnsPortalController);
     expect(typeof cls).toBe('number');
     expect(cls).toBeLessThan(600);
+  });
+});
+
+describe('ReturnsPortalController — the initiate body is validated before any write', () => {
+  it('rejects an unknown reason without opening a tenant transaction', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    await expect(
+      build(prisma).initiateReturn({
+        returnToken: TOKEN,
+        reason: 'DROP TABLE',
+        customerPhone: '0820000000',
+      } as any),
+    ).rejects.toThrow(/Choose a reason/);
+    expect(prisma.withTenant).not.toHaveBeenCalled();
+  });
+
+  it('stores the validated description as reasonNote and the trimmed contact details', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    await build(prisma).initiateReturn({
+      returnToken: TOKEN,
+      reason: 'DAMAGED',
+      customerPhone: ' 0820000000 ',
+      customerEmail: ' buyer@example.com ',
+      description: '  Cracked lid  ',
+    } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created).toEqual(expect.objectContaining({
+      reason: 'DAMAGED',
+      reasonNote: 'Cracked lid',
+      customerPhone: '0820000000',
+      customerEmail: 'buyer@example.com',
+    }));
+  });
+});
+
+describe('ReturnsPortalController — a token rotated during the lookup', () => {
+  it('does not disclose the replacement token to the holder of the revoked one', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    // The revoke commits after the lookup resolved the presented token and before the tenant read.
+    const billing = {
+      hasFeature: jest.fn(async () => {
+        prisma.__waybills[0].returnToken = 'flw-rotated00000001';
+        return true;
+      }),
+    } as any;
+    await expect(build(prisma, billing).getOrderForReturnByToken(TOKEN)).rejects.toThrow(NotFoundException);
+  });
+
+  it('returns the presented token when it is still the stored one', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.returnToken).toBe(TOKEN);
+  });
+});
+
+describe('ReturnsPortalController — the return page agrees with the POST about what is open', () => {
+  it('a COMPLETED return does not block a new request', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [{ id: 'ret-done', waybillId: 'wb-1', status: 'COMPLETED', companyId: COMPANY }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.existingReturn).toBeNull();
+    expect(result.canReturn).toBe(true);
+  });
+
+  it('a REJECTED return does not block a new request', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [{ id: 'ret-rej', waybillId: 'wb-1', status: 'REJECTED', companyId: COMPANY }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.existingReturn).toBeNull();
+    expect(result.canReturn).toBe(true);
+  });
+
+  it('a CANCELLED return does not block a new request', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [{ id: 'ret-cx', waybillId: 'wb-1', status: 'CANCELLED', companyId: COMPANY }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.existingReturn).toBeNull();
+    expect(result.canReturn).toBe(true);
+  });
+
+  it('an open return is shown and blocks a new request, as the POST refuses it', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [{ id: 'ret-open', waybillId: 'wb-1', status: 'COLLECTION_SCHEDULED', companyId: COMPANY, createdAt: new Date('2026-11-03T08:00:00Z') }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+    expect(result.canReturn).toBe(false);
+    expect(result.existingReturn).toEqual(expect.objectContaining({ status: 'COLLECTION_SCHEDULED' }));
+  });
+});
+
+describe('ReturnsPortalController — the public insert always carries an RMA number', () => {
+  it('allocates an RMA reference and the tracking number in the same write', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    const result: any = await build(prisma).initiateReturn({
+      returnToken: TOKEN,
+      reason: 'DAMAGED',
+      customerPhone: '0820000000',
+    } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created.rmaNumber).toMatch(/^RMA-\d{4}-0001$/);
+    expect(created.trackingNumber).toBe(WAYBILL.trackingNumber);
+    expect(result.success).toBe(true);
+  });
+
+  it('numbers the next return after the highest one issued for the company and month', async () => {
+    const now = new Date();
+    const yy = String(now.getFullYear()).slice(-2);
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [
+        { id: 'ret-a', waybillId: 'wb-x', status: 'COMPLETED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-0002` },
+        { id: 'ret-b', waybillId: 'wb-y', status: 'CANCELLED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-0007` },
+      ],
+    });
+    await build(prisma).initiateReturn({ returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created.rmaNumber).toBe(`RMA-${yy}${mm}-0008`);
+  });
+
+  it('keeps counting numerically past four digits: after 9999 and 10000 exist, 10001 is next', async () => {
+    const now = new Date();
+    const yy = String(now.getFullYear()).slice(-2);
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    // A text sort would rank 9999 above 10000 and name 10000 again.
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [
+        { id: 'ret-a', waybillId: 'wb-x', status: 'COMPLETED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-9999` },
+        { id: 'ret-b', waybillId: 'wb-y', status: 'COMPLETED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-10000` },
+      ],
+    });
+    await build(prisma).initiateReturn({ returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created.rmaNumber).toBe(`RMA-${yy}${mm}-10001`);
+  });
+
+  it('does not reuse a number after the newest return is deleted: the next one is above the survivors', async () => {
+    const now = new Date();
+    const yy = String(now.getFullYear()).slice(-2);
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    // 0002 and 0003 exist; 0003 is the newest. A count (2) would have named 0003 again.
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL }],
+      returns: [
+        { id: 'ret-a', waybillId: 'wb-x', status: 'COMPLETED', companyId: COMPANY, rmaNumber: `RMA-${yy}${mm}-0002` },
+      ],
+    });
+    await build(prisma).initiateReturn({ returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any);
+
+    const created = prisma.__tx.return.create.mock.calls[0][0].data;
+    expect(created.rmaNumber).toBe(`RMA-${yy}${mm}-0003`);
+  });
+});
+
+describe('ReturnsPortalController — two submissions for one parcel', () => {
+  it('takes the per-parcel lock before it checks for an open return', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL }] });
+    await build(prisma).initiateReturn({ returnToken: TOKEN, reason: 'DAMAGED', customerPhone: '0820000000' } as any);
+
+    const lock = prisma.__tx.$executeRaw as jest.Mock;
+    expect(lock).toHaveBeenCalled();
+    const lockOrder = lock.mock.invocationCallOrder[0];
+    const checkOrder = prisma.__tx.return.findFirst.mock.invocationCallOrder[0];
+    expect(lockOrder).toBeLessThan(checkOrder);
+    // The key names the parcel, so two different parcels never wait on each other.
+    const keyParts = lock.mock.calls[0].slice(1).join('');
+    expect(keyParts).toContain(`return-open:${WAYBILL.id}`);
   });
 });

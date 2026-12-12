@@ -606,6 +606,15 @@ export function parseFunctionStatement(text) {
  * `ctx.guarded` is set while a statement runs inside a guard that makes it apply
  * only when the database lacks the object (`IF NOT EXISTS ... THEN`).
  */
+/**
+ * Records that existing rows of `table.column` may hold a value. The record is keyed by name,
+ * not by column object: a later CREATE TABLE IF NOT EXISTS on an external table replaces the
+ * column objects, and an object-keyed record would be lost. Sticky by name is conservative.
+ */
+function markMayHoldValues(state, table, column) {
+  state.mayHoldValues.add(JSON.stringify([pgIdentifier(table), pgIdentifier(column)]));
+}
+
 function applyStatement(state, ctx, rawText) {
   const text = rawText.trim();
   const unsupported = (message) => state.unsupported.push(message);
@@ -774,10 +783,28 @@ function applyStatement(state, ctx, rawText) {
     if (column.default !== null && !isSupportedDefault(column.default)) {
       unsupported(`Unsupported default for "${match[1]}"."${column.name}": ${column.default}`);
     }
+    if (column.default !== null) markMayHoldValues(state, match[1], column.name);
+    // A generated column is computed for every existing row (GENERATED ALWAYS AS (...) STORED),
+    // so it holds a value even though its default is null. Its NULLs cannot be assumed.
+    if (/\bGENERATED\b/i.test(match[3])) markMayHoldValues(state, match[1], column.name);
+    // SERIAL, BIGSERIAL and SMALLSERIAL carry an implicit nextval() default, so the column has values.
+    if (/^(SMALL|BIG)?SERIAL$/i.test(column.type ?? '')) markMayHoldValues(state, match[1], column.name);
+    // Positive record: the history itself adds this column NULL-only. The check needs this record
+    // as well as the absence of a mark, so a column the history never adds cannot be certified.
+    if (!state.mayHoldValues.has(JSON.stringify([pgIdentifier(match[1]), pgIdentifier(column.name)]))) {
+      state.nullOnlyAdds.add(JSON.stringify([pgIdentifier(match[1]), pgIdentifier(column.name)]));
+    }
     const table = ensureTable(match[1]);
     const existing = table.columns.findIndex((candidate) => candidate.name === column.name);
-    if (existing === -1) table.columns.push(column);
-    else table.columns[existing] = column;
+    if (existing !== -1) {
+      // The column already exists in the modelled history. PostgreSQL keeps the existing column and
+      // its values, so a repeated IF NOT EXISTS is a no-op and the existing object (with any
+      // provenance it holds, such as a USING transform) stays. A plain ADD would fail on apply.
+      if (/^ALTER\s+TABLE\s+"[^"]+"\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\b/i.test(text)) return;
+      unsupported(`ADD COLUMN on existing column "${match[1]}"."${column.name}" (PostgreSQL rejects it on apply)`);
+      return;
+    }
+    table.columns.push(column);
     return;
   }
 
@@ -800,8 +827,10 @@ function applyStatement(state, ctx, rawText) {
       if (!isSupportedDefault(column.default)) {
         unsupported(`Unsupported default for "${table.name}"."${column.name}": ${column.default}`);
       }
-    } else if ((match = /^TYPE ([\s\S]+?)(?: USING [\s\S]*)?$/i.exec(clause))) {
+    } else if ((match = /^TYPE ([\s\S]+?)(?: USING ([\s\S]*))?$/i.exec(clause))) {
       column.type = normalizeType(match[1]);
+      // A USING expression is evaluated on every existing row, so it can turn a NULL into a value.
+      if (match[2] !== undefined) markMayHoldValues(state, table.name, column.name);
     } else {
       unsupported(`Unsupported ALTER COLUMN clause on "${table.name}"."${column.name}": ${clause.slice(0, 80)}`);
     }
@@ -817,8 +846,24 @@ function applyStatement(state, ctx, rawText) {
       refColumns: splitColumns(match[5]),
     };
     const actions = match[6].trim();
-    if (actions) foreignKey.actions = actions;
+    // NOT VALID is not a referential action. It only defers checking existing rows,
+    // which VALIDATE CONSTRAINT does below. Stripping it keeps the key comparable.
+    const notValid = /\bNOT\s+VALID\b/i.test(actions);
+    const referentialActions = actions.replace(/\bNOT\s+VALID\b/gi, '').trim();
+    if (referentialActions) foreignKey.actions = referentialActions;
     addForeignKey(foreignKey);
+    if (notValid) state.notValid.set(`${match[1]}.${match[2]}`, true);
+    return;
+  }
+
+  // Validates a foreign key added NOT VALID. This is the step that checks existing
+  // rows, under SHARE UPDATE EXCLUSIVE, so the rehearsal's existing-row check applies
+  // to the key it names.
+  if ((match = /^ALTER\s+TABLE\s+"([^"]+)"\s+VALIDATE\s+CONSTRAINT\s+"([^"]+)"$/i.exec(text))) {
+    const key = `${match[1]}.${match[2]}`;
+    if (!state.notValid.has(key)) {
+      unsupported(`VALIDATE CONSTRAINT "${match[2]}" on "${match[1]}" does not follow a NOT VALID foreign key in the history`);
+    } else state.notValid.delete(key);
     return;
   }
 
@@ -1017,6 +1062,12 @@ export function parseHistory(entries, options = {}) {
     policies: [],
     functions: new Map(),
     unsupported: [],
+    // `table.constraint` for each foreign key added NOT VALID and not yet validated.
+    notValid: new Map(),
+    // Keys of columns whose existing rows may hold a value (see markMayHoldValues).
+    mayHoldValues: new Set(),
+    // Keys of columns this history adds with no DEFAULT, no generated expression and no SERIAL.
+    nullOnlyAdds: new Set(),
   };
   for (const entry of entries) {
     // Only a released, pinned migration may have its data statements recorded. The
@@ -1037,7 +1088,15 @@ export function parseHistory(entries, options = {}) {
     policies: state.policies,
     functions: [...state.functions.values()],
     recordedData: state.recordedData,
-    unsupported: state.unsupported,
+    unsupported: [
+      ...state.unsupported,
+      // A NOT VALID key that is never validated is not known to hold for existing rows.
+      ...[...state.notValid.keys()].map(
+        (key) => `Foreign key ${key} is added NOT VALID and the history never validates it`,
+      ),
+    ],
+    mayHoldValues: [...state.mayHoldValues],
+    nullOnlyAdds: [...state.nullOnlyAdds],
   });
 }
 
@@ -1174,7 +1233,7 @@ export const QUERIES = {
             WHERE i.schemaname = 'public' AND con.oid IS NULL
             ORDER BY i.indexname`,
   constraints: `SELECT c.conname AS name, c.contype AS type, rel.relname AS table_name,
-                       pg_get_constraintdef(c.oid) AS definition
+                       c.convalidated AS validated, pg_get_constraintdef(c.oid) AS definition
                 FROM pg_constraint c
                 JOIN pg_class rel ON rel.oid = c.conrelid
                 JOIN pg_namespace n ON n.oid = rel.relnamespace
@@ -1400,7 +1459,13 @@ export async function readInventory(client) {
     functions,
     foreignKeys: constraints
       .filter((row) => row.type === 'f')
-      .map((row) => ({ name: row.name, table: row.table_name, ...parseConstraintDef(row.definition) }))
+      // `validated` is false while a key is NOT VALID: its existing rows are not known to satisfy it.
+      .map((row) => ({
+        name: row.name,
+        table: row.table_name,
+        validated: row.validated !== false,
+        ...parseConstraintDef(row.definition),
+      }))
       .filter((fk) => fk.columns),
     primaryKeys: constraints
       .filter((row) => row.type === 'p')
@@ -1945,6 +2010,49 @@ function failureDetail(error) {
  * `checks`, if supplied, receives one entry per check started, so a caller can
  * prove that every check ran.
  */
+/**
+ * Columns whose EXISTING rows may hold a value, so they cannot be assumed NULL:
+ *  - added to an existing table WITH a DEFAULT. PostgreSQL writes that default into
+ *    every existing row. A later DROP DEFAULT changes nothing already written.
+ *  - retyped with `ALTER COLUMN ... TYPE ... USING <expr>`. The expression runs on
+ *    every existing row, so a NULL can become a value (`USING 'missing'`).
+ * Keyed on the column object, which truncateIdentifiers keeps (it renames in place).
+ */
+
+/**
+ * True when the foreign key cannot be violated by existing rows because they hold NULL in
+ * its key, so the existing-row check can be recorded as performed without a clone query.
+ *
+ * - MATCH SIMPLE (the default, and what Prisma writes): a row with ANY NULL key column is
+ *   not checked, so one key column that this migration adds with no DEFAULT is enough.
+ * - MATCH FULL: a row with SOME NULL key columns is a violation, so every key column must
+ *   be a new column with no DEFAULT. Otherwise the query runs and decides.
+ */
+function newColumnHoldsOnlyNulls(table, column, migration, comparison) {
+  const added = comparison.columnsOnlyInMigration.some(
+    (candidate) => candidate.table === table && candidate.column === column,
+  );
+  if (!added) return false;
+  const declared = migration.tables
+    .find((candidate) => candidate.name === table)
+    ?.columns.find((candidate) => candidate.name === column);
+  // The history must positively record a NULL-preserving ADD COLUMN, and no later statement may
+  // have given the column values. A history without either record cannot prove it, so the query runs.
+  if (!Array.isArray(migration.nullOnlyAdds) || !Array.isArray(migration.mayHoldValues)) return false;
+  const key = JSON.stringify([pgIdentifier(table), pgIdentifier(column)]);
+  return (
+    declared !== undefined &&
+    migration.nullOnlyAdds.includes(key) &&
+    !migration.mayHoldValues.includes(key)
+  );
+}
+
+function newColumnLeavesKeyNull(fk, migration, comparison) {
+  const leavesNull = (column) => newColumnHoldsOnlyNulls(fk.table, column, migration, comparison);
+  const matchFull = /\bMATCH\s+FULL\b/i.test(fk.actions ?? '');
+  return matchFull ? fk.columns.every(leavesNull) : fk.columns.some(leavesNull);
+}
+
 export async function safetyChecks(client, migration, rawComparison, inventory, checks = []) {
   // A caller may supply a partial comparison; an absent list means "nothing of that kind".
   const comparison = {
@@ -1979,6 +2087,19 @@ export async function safetyChecks(client, migration, rawComparison, inventory, 
   for (const index of comparison.indexesOnlyInMigration) {
     if (!index.unique || !dbTables.has(index.table)) continue;
     const target = `${index.table}(${index.columns.join(', ')})`;
+    // A key with one column this migration adds (no DEFAULT) holds NULL in every existing
+    // row. A UNIQUE index with the default NULLS DISTINCT admits any number of NULLs, so it
+    // cannot fail on existing rows. The query would also throw: the column is not in the
+    // clone until the migration applies. So the check is recorded as performed, as for the
+    // MATCH SIMPLE foreign key above. NULLS NOT DISTINCT is excluded, since NULLs collide
+    // there. A column with a DEFAULT is excluded, because existing rows hold that value.
+    if (
+      !index.nullsNotDistinct &&
+      index.columns.some((column) => newColumnHoldsOnlyNulls(index.table, column, migration, comparison))
+    ) {
+      await run('unique-index', target, async () => {});
+      continue;
+    }
     await run('unique-index', target, async () => {
       // PostgreSQL's UNIQUE allows many NULLs, and a partial unique index only
       // constrains rows matching its predicate. Count exactly the rows it indexes.
@@ -2011,13 +2132,60 @@ export async function safetyChecks(client, migration, rawComparison, inventory, 
 
   // 2. Foreign keys the history expects. MATCH SIMPLE (the default) skips any key
   //    with a NULL column, so only tuples with every child column present count.
-  for (const fk of comparison.foreignKeysOnlyInMigration) {
+  //    A key the clone already holds NOT VALID is not known to hold for existing rows, and
+  //    the history's VALIDATE CONSTRAINT will check them. So it is checked here too, rather
+  //    than skipped because it is not "only in the migration".
+  const keyId = (fk) =>
+    `${fk.name}|${fk.table}(${fk.columns.join(',')})->${fk.refTable}(${fk.refColumns.join(',')})` +
+    `|${normalizeForeignKeyActions(fk.actions)}`;
+  const notValidInClone = new Set(
+    (inventory.foreignKeys ?? []).filter((fk) => fk.validated === false).map(keyId),
+  );
+  const foreignKeysToCheck = [
+    ...comparison.foreignKeysOnlyInMigration,
+    ...(migration.foreignKeys ?? []).filter(
+      (fk) => notValidInClone.has(keyId(fk)) && !comparison.foreignKeysOnlyInMigration.some((other) => keyId(other) === keyId(fk)),
+    ),
+  ];
+  for (const fk of foreignKeysToCheck) {
     if (!dbTables.has(fk.table)) continue;
     const target = `${fk.table}(${fk.columns.join(', ')}) → ${fk.refTable}`;
+    // A key on a column this migration adds cannot be queried in the clone: the column
+    // is not there yet, so the query fails and would be reported as unverifiable. But
+    // ADD COLUMN with no DEFAULT leaves NULL in every existing row, and MATCH SIMPLE
+    // (the default; Prisma never writes MATCH FULL) does not check a row with a NULL
+    // key column. So existing rows satisfy the key by construction. A DEFAULT would be
+    // written into every existing row, so that case still runs the query. Any data
+    // statement in the migration is already an unsupported item, so this cannot hide
+    // a backfill.
+    if (newColumnLeavesKeyNull(fk, migration, comparison)) {
+      await run('foreign-key', target, async () => {});
+      continue;
+    }
     await run('foreign-key', target, async () => {
       const child = `${qualified(fk.table)} child`;
       const matchable = fk.columns.map((column) => `child.${quoteIdent(column)} IS NOT NULL`).join(' AND ');
       const complete = `SELECT COUNT(*)::text AS count FROM ${child} WHERE ${matchable}`;
+
+      // MATCH FULL rejects a row where SOME key columns are NULL and others are not. MATCH SIMPLE
+      // skips such a row, so the NULL exclusion below is correct only for SIMPLE. Under FULL the
+      // partial row is a violation that makes the constraint fail, so it is blocking. A row with
+      // every key column NULL is fine under FULL, and a complete tuple is checked below.
+      if (/\bMATCH\s+FULL\b/i.test(fk.actions ?? '')) {
+        const anyNull = fk.columns.map((column) => `child.${quoteIdent(column)} IS NULL`).join(' OR ');
+        const anyValue = fk.columns.map((column) => `child.${quoteIdent(column)} IS NOT NULL`).join(' OR ');
+        const partialSql = `SELECT COUNT(*)::text AS count FROM ${child} WHERE (${anyNull}) AND (${anyValue})`;
+        const partial = await count(partialSql);
+        if (partial > 0n) {
+          findings.push({
+            severity: 'blocking',
+            kind: 'foreign-key',
+            target,
+            detail: `${partial} row(s) have some but not all of the key columns NULL. MATCH FULL rejects such a row, so adding \"${fk.name}\" would fail.`,
+            sql: partialSql,
+          });
+        }
+      }
 
       if (!dbTables.has(fk.refTable)) {
         // The parent is created empty by the history, so every complete key is an orphan.

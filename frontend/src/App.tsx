@@ -163,6 +163,7 @@ const VerifyEmailPage = lazy(() => import('./pages/VerifyEmail'));
 const ResetPasswordPage = lazy(() => import('./pages/ResetPassword'));
 const ForgotPasswordPage = lazy(() => import('./pages/ForgotPassword'));
 const RatingPage   = lazy(() => import("./pages/RatingPage"));
+const ReturnRequestPage = lazy(() => import("./pages/ReturnRequestPage"));
 // Marketing pages
 const LandingPage   = lazy(() => import("./pages/marketing/LandingPage"));
 const FeaturesPage  = lazy(() => import("./pages/marketing/FeaturesPage"));
@@ -243,6 +244,7 @@ export default function App() {
           <Route path="/gate/:token" element={<GateAppointmentPage />} />
           <Route path="/portal/:companyId" element={<CustomerPortal />} />
           <Route path="/rate/:token" element={<RatingPage />} />
+          <Route path="/returns/:returnToken" element={<ReturnRequestPage />} />
           <Route path="/sso/finish" element={<SsoFinish />} />
           <Route path="/setup" element={<CompanySetupPage />} />
           {/* Marketing pages — public, no auth required */}

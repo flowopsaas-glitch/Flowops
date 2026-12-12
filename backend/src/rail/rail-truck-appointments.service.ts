@@ -12,8 +12,9 @@ import {
   TruckAppointmentTransitionDto,
 } from './dto/rail-truck-appointment.dto';
 import {
-  assessShareToken, findGateConflicts, formatWindow, readGateCutoffHours, SHARE_TOKEN_TTL_DAYS,
-  shareLinkState, shareTokenExpiryFrom, validateGateWindow, withoutShareToken,
+  assessShareToken, findGateConflicts, formatWindow, hashShareToken, readGateCutoffHours,
+  SHARE_TOKEN_TTL_DAYS, shareLinkState, shareTokenCandidates, shareTokenExpiryFrom,
+  validateGateWindow, withoutShareToken,
 } from './rail-truck-gate.shared';
 
 /**
@@ -329,7 +330,8 @@ export class RailTruckAppointmentsService {
         const expiresAt = shareTokenExpiryFrom(issuedAt);
         await tx.terminalTruckAppointment.update({
           where: { id },
-          data: { shareToken: token, shareTokenIssuedAt: issuedAt, shareTokenExpiresAt: expiresAt },
+          // The haulier gets `token`. The database gets only its hash.
+          data: { shareToken: hashShareToken(token), shareTokenIssuedAt: issuedAt, shareTokenExpiresAt: expiresAt },
         });
         return { appt: { ...appt, rotated }, token, issuedAt, expiresAt };
       });
@@ -411,8 +413,10 @@ export class RailTruckAppointmentsService {
    */
   async getShared(token: string, now: Date = new Date()) {
     if (!token || token.length < 16) throw new NotFoundException('Shared appointment not found');
+    const candidates = shareTokenCandidates(token);
+    if (candidates.length === 0) throw new NotFoundException('Shared appointment not found or the link was revoked');
     const appt = await this.platform.terminalTruckAppointment.findFirst({
-      where: { shareToken: token },
+      where: { shareToken: { in: candidates } },
     });
     if (!appt) throw new NotFoundException('Shared appointment not found or the link was revoked');
 

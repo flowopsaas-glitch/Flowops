@@ -29,6 +29,9 @@ import { CollectionStatus, PrismaClient, TripCostType, type DriverMode } from '@
 import { randomBytes } from 'crypto';
 import { chatMessageKey, verifyChatRetry } from './chat-idempotency';
 
+/** A device clock may run a little ahead of the server. Anything further is refused. */
+const MAX_FIX_AHEAD_MS = 2 * 60 * 1000;
+
 const CONFIRMABLE_COLLECTION_STATUSES: CollectionStatus[] = [
   CollectionStatus.PENDING,
   CollectionStatus.ASSIGNED,
@@ -403,27 +406,65 @@ export class DriverPortalService {
     };
   }
 
-  async updateGps(driverId: string, lat: number, lng: number, speed?: number) {
+  /**
+   * A GPS ping. The position moves only to a fix that is newer than the one the
+   * driver already has. A phone that was out of coverage sends its buffered fixes
+   * late, and an old fix must not appear as the driver's current position or
+   * replace a newer one. `lastSeen` is when the server heard from the driver, so it
+   * still moves on every ping.
+   *
+   * The compare and the write are one conditional UPDATE, so two pings that race
+   * cannot leave the older fix in place.
+   */
+  async updateGps(
+    driverId: string,
+    ping: { lat: number; lng: number; speed?: number; recordedAt?: string },
+  ): Promise<{ applied: boolean; fixedAt: string }> {
     const companyId = await this.tenantFor(driverId);
-    const driver = await this.prisma.withTenant(companyId, (tx) =>
-      tx.driver.update({
-        where: { id: driverId },
-        data: { lastLat: lat, lastLng: lng, lastSeen: new Date() },
-      }),
-    );
+    const now = new Date();
+    let fixedAt = now;
+    if (ping.recordedAt !== undefined) {
+      const parsed = new Date(ping.recordedAt);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new BadRequestException('recordedAt is not a valid time');
+      }
+      // A device clock that runs ahead would otherwise pin the live position
+      // against every honest fix that follows it.
+      if (parsed.getTime() > now.getTime() + MAX_FIX_AHEAD_MS) {
+        throw new BadRequestException('recordedAt is in the future');
+      }
+      fixedAt = parsed;
+    }
 
-    // ── AI SAFETY SUPERVISOR: Check crime hotspots on every GPS update ────
-    // Non-blocking — safety alerts fire asynchronously without slowing GPS response.
-    // Identity here already comes from the portal token (`driverId` is the
-    // authenticated driver, `driver.companyId` their own tenant), and
-    // checkPosition resolves the name it writes from that same record.
-    void this.safety.checkPosition(
-      driverId, driver.companyId, lat, lng, speed,
-    ).catch((err) => {
-      this.logger.warn(`Safety check failed (non-blocking): ${err?.message}`);
+    const applied = await this.prisma.withTenant(companyId, async (tx) => {
+      const moved = await tx.driver.updateMany({
+        where: {
+          id: driverId,
+          OR: [{ positionFixedAt: null }, { positionFixedAt: { lt: fixedAt } }],
+        },
+        data: { lastLat: ping.lat, lastLng: ping.lng, positionFixedAt: fixedAt, lastSeen: now },
+      });
+      if (moved.count === 0) {
+        await tx.driver.updateMany({ where: { id: driverId }, data: { lastSeen: now } });
+      }
+      return moved.count > 0;
     });
 
-    return driver;
+    // The crime-hotspot check reads the live position, so it runs only when this
+    // ping became the live position. A late fix would raise an alert for a place
+    // the driver left some time ago.
+    if (applied) {
+      // The browser sends speed in m/s (DriverGpsPingDto). The safety check stores and emails km/h, so the
+      // unit is converted here. An absent speed stays absent.
+      const speedKph = ping.speed == null ? undefined : ping.speed * 3.6;
+      void this.safety.checkPosition(
+        driverId, companyId, ping.lat, ping.lng, speedKph,
+      ).catch((err) => {
+        this.logger.warn(`Safety check failed (non-blocking): ${err?.message}`);
+      });
+    }
+
+    return { applied, fixedAt: fixedAt.toISOString() };
   }
 
   /**
@@ -600,6 +641,7 @@ export class DriverPortalService {
    */
   async recordPod(body: {
     waybillId: string;
+    shipmentId?: string;
     driverId: string;
     companyId: string;
     signatureUrl?: string;
@@ -623,6 +665,7 @@ export class DriverPortalService {
       {
         waybillId: body.waybillId,
         driverId: body.driverId,
+        shipmentId: body.shipmentId,
         signatureUrl: body.signatureUrl,
         photoUrls: body.imageUrl ? [body.imageUrl] : [],
         recipientName: body.recipientName,

@@ -1,11 +1,13 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma, ReturnStatus } from '@prisma/client';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { ReturnStatus } from '@prisma/client';
 import { claimTransition } from '../common/state-transition';
 import { Money } from '../common/money.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CreateReturnDto } from './dto/create-return.dto';
 import { UpdateReturnDto, ReturnTransitionDto } from './dto/update-return.dto';
+import { allocateRmaNumber } from './rma-number';
+import { CLOSED_RETURN_STATUSES, openReturnLockKey } from './open-return';
 
 const INCLUDE = {
   items: true,
@@ -297,7 +299,21 @@ export class ReturnsService {
         if (suggestedRefund == null) suggestedRefund = nonNegMoney(wb.codAmount ?? wb.totalAmount);
       }
 
-      const rmaNumber = await this.allocateRmaNumber(tx, companyId, new Date());
+      // One open return per parcel, whichever path opened it. The public path takes the same lock
+      // before its own check, so the two serialise on this parcel. The lock comes first, so the
+      // check runs after the other path has committed.
+      if (waybillId) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${openReturnLockKey(waybillId)}))`;
+        const open = await tx.return.findFirst({
+          where: { waybillId, companyId, status: { notIn: [...CLOSED_RETURN_STATUSES] } },
+          select: { rmaNumber: true },
+        });
+        if (open) {
+          throw new ConflictException(`A return is already open for this parcel (${open.rmaNumber}).`);
+        }
+      }
+
+      const rmaNumber = await allocateRmaNumber(tx, companyId, new Date());
 
       return tx.return.create({
         data: {
@@ -523,32 +539,5 @@ export class ReturnsService {
         `Cannot ${action} a return in status ${current}. Allowed from: ${allowed.join(', ')}`,
       );
     }
-  }
-
-  /**
-   * RMA-YYMM-#### sequential per company per calendar month.
-   *
-   * Counting rows and adding one is not allocation: two returns created together
-   * read the same count and are handed the same number. The count and the insert
-   * now share one transaction holding a transaction-scoped advisory lock keyed
-   * on company and month, so concurrent callers queue instead of colliding.
-   *
-   * Taking the lock in its own transaction would release it before the row that
-   * consumed the number is written, which fixes nothing. See courier-management,
-   * where that exact mistake was made first.
-   */
-  private async allocateRmaNumber(
-    tx: Prisma.TransactionClient,
-    companyId: string,
-    now: Date,
-  ): Promise<string> {
-    const yy = String(now.getFullYear()).slice(-2);
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`rma:${companyId}:${yy}${mm}`}))`;
-    const seq = await tx.return.count({
-      where: { companyId, createdAt: { gte: monthStart } },
-    });
-    return `RMA-${yy}${mm}-${String(seq + 1).padStart(4, '0')}`;
   }
 }

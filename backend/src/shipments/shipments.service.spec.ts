@@ -1,4 +1,4 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { ShipmentsService } from './shipments.service';
 import { fakeWaybillLock, matchesWhere } from '../testing/where-matcher';
 
@@ -33,7 +33,11 @@ function makeHarness() {
       return { ...row };
     }),
     findMany: jest.fn(async ({ where }: any) => shipments.filter((s) => matches(s, where))),
-    findFirst: jest.fn(async ({ where }: any) => shipments.find((s) => matches(s, where)) ?? null),
+    // A copy, as a database returns: a read made before a concurrent write must not change.
+    findFirst: jest.fn(async ({ where }: any) => {
+      const row = shipments.find((s) => matches(s, where));
+      return row ? { ...row } : null;
+    }),
     groupBy: jest.fn(async ({ by, where }: any) => {
       // Minimum viable groupBy: the health view only ever groups by status and
       // reads _count._all, so counting per distinct value is enough — and an
@@ -273,6 +277,149 @@ describe('ShipmentsService — what an update is allowed to write', () => {
     await h.svc.update('sh-1', COMPANY, { driverId: 'dr-1' });
 
     expect(h.compliance.assertDispatchable).not.toHaveBeenCalled();
+  });
+});
+
+describe('ShipmentsService — a reattempt chain stays on one waybill', () => {
+  const seedTwoWaybills = (h: any) => {
+    seedWaybill(h, 'wb-1', COMPANY);
+    seedWaybill(h, 'wb-2', COMPANY);
+  };
+
+  it('refuses to move a reattempt (a shipment with reattemptOfId) to another waybill', async () => {
+    const h = makeHarness();
+    seedTwoWaybills(h);
+    h.prisma.__shipments.push({
+      id: 'sh-child', companyId: COMPANY, waybillId: 'wb-1', status: 'IN_TRANSIT', driverId: null, reattemptOfId: 'sh-parent',
+    });
+
+    await expect(h.svc.update('sh-child', COMPANY, { waybillId: 'wb-2' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-child').waybillId).toBe('wb-1');
+  });
+
+  it('refuses to move a parent that a reattempt still points at', async () => {
+    const h = makeHarness();
+    seedTwoWaybills(h);
+    h.prisma.__shipments.push(
+      { id: 'sh-parent', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null },
+      { id: 'sh-child', companyId: COMPANY, waybillId: 'wb-1', status: 'IN_TRANSIT', driverId: null, reattemptOfId: 'sh-parent' },
+    );
+
+    await expect(h.svc.update('sh-parent', COMPANY, { waybillId: 'wb-2' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-parent').waybillId).toBe('wb-1');
+  });
+
+  it('still moves an unlinked shipment to another waybill, as before', async () => {
+    const h = makeHarness();
+    seedTwoWaybills(h);
+    h.prisma.__shipments.push({
+      id: 'sh-plain', companyId: COMPANY, waybillId: 'wb-1', status: 'PENDING', driverId: null, reattemptOfId: null,
+    });
+
+    await h.svc.update('sh-plain', COMPANY, { waybillId: 'wb-2' });
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-plain').waybillId).toBe('wb-2');
+  });
+});
+
+describe('ShipmentsService — a failed attempt cannot be revived once a later attempt exists', () => {
+  it('refuses to make a predecessor live again when a later attempt points at it', async () => {
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-parent', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null },
+      { id: 'sh-child', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: 'sh-parent' },
+    );
+
+    await expect(h.svc.update('sh-parent', COMPANY, { status: 'IN_TRANSIT' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-parent').status).toBe('FAILED');
+  });
+
+  it('still revives a failed shipment that no later attempt points at', async () => {
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-plain', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null },
+    );
+
+    await h.svc.update('sh-plain', COMPANY, { status: 'IN_TRANSIT' });
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-plain').status).toBe('IN_TRANSIT');
+  });
+
+  it('REGRESSION: refuses to revive a failed trip that an UNLINKED newer trip has superseded', async () => {
+    // S1 failed. Assignment opened S2 with no reattemptOfId, and S2 failed too. Nothing points at S1,
+    // so the link check alone would revive it. The newer trip makes S1 history.
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-old', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(1000) },
+      { id: 'sh-new', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(2000) },
+    );
+
+    await expect(h.svc.update('sh-old', COMPANY, { status: 'IN_TRANSIT' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-old').status).toBe('FAILED');
+  });
+
+  it('still revives the newest failed trip on a waybill, when no trip is newer than it', async () => {
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-old', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(1000) },
+      { id: 'sh-new', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(2000) },
+    );
+
+    await h.svc.update('sh-new', COMPANY, { status: 'IN_TRANSIT' });
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-new').status).toBe('IN_TRANSIT');
+  });
+
+  it('refuses to move a superseded failed trip out and back, so it cannot be revived past a newer trip', async () => {
+    // S1 failed on wb-1 and S2 (unlinked, newer) is on wb-1. Moving S1 to an empty waybill and back
+    // would check the revival only against that empty waybill, so the move itself is refused.
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    seedWaybill(h, 'wb-2', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-old', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(1000) },
+      { id: 'sh-new', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(2000) },
+    );
+
+    await expect(h.svc.update('sh-old', COMPANY, { waybillId: 'wb-2' })).rejects.toThrow(ConflictException);
+    await expect(h.svc.update('sh-old', COMPANY, { status: 'IN_TRANSIT' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-old')).toMatchObject({ waybillId: 'wb-1', status: 'FAILED' });
+  });
+
+  it('refuses to revive S1 when S2 is an unlinked newer trip and S3 is a reattempt of S2', async () => {
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-1', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(1000) },
+      { id: 'sh-2', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: null, createdAt: new Date(2000) },
+      { id: 'sh-3', companyId: COMPANY, waybillId: 'wb-1', status: 'FAILED', driverId: null, reattemptOfId: 'sh-2', createdAt: new Date(3000) },
+    );
+
+    await expect(h.svc.update('sh-1', COMPANY, { status: 'IN_TRANSIT' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments.find((s: any) => s.id === 'sh-1').status).toBe('FAILED');
+  });
+
+  it('refuses when another request moved the shipment after the first read and before the lock', async () => {
+    // The first read sees wb-1. A concurrent move commits wb-2 as the lock is taken, so the
+    // locked reread sees wb-2. The reread must refuse rather than check the chain against a
+    // waybill it did not lock.
+    const h = makeHarness();
+    seedWaybill(h, 'wb-1', COMPANY);
+    seedWaybill(h, 'wb-2', COMPANY);
+    h.prisma.__shipments.push(
+      { id: 'sh-plain', companyId: COMPANY, waybillId: 'wb-1', status: 'PENDING', driverId: null, reattemptOfId: null },
+    );
+    const realLock = h.txClient.$queryRaw;
+    let locked = 0;
+    h.txClient.$queryRaw = async (...args: any[]) => {
+      locked += 1;
+      if (locked === 1) h.prisma.__shipments[0].waybillId = 'wb-2';
+      return realLock(...args);
+    };
+
+    await expect(h.svc.update('sh-plain', COMPANY, { waybillId: 'wb-2' })).rejects.toThrow(ConflictException);
+    expect(h.prisma.__shipments[0].waybillId).toBe('wb-2');
   });
 });
 

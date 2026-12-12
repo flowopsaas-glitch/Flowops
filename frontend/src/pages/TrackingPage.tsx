@@ -26,9 +26,10 @@ type TrackData = {
   etaSource?: "osrm" | "haversine" | null;
   estimatedDelivery: string | null;
   deliveredAt: string | null;
+  /** Availability only: when the return window closes, or null. The link itself is never sent here. */
+  returns?: { availableUntil: string | null } | null;
   branding: { brandName: string; logoUrl: string | null; primaryColor: string };
   updatedAt: string;
-  ratingToken?: string | null;
 };
 
 const STATUS_STEPS = [
@@ -355,6 +356,26 @@ export default function TrackingPage() {
               </div>
             )}
 
+            {/* Return availability. A date only: the link is in the delivery email, and never on this page. */}
+            {data.delivered && data.returns?.availableUntil && (
+              <div className="rounded-[28px] border border-sky-400/20 bg-sky-500/10 p-6">
+                <p className="font-black text-white mb-1">Need to send it back?</p>
+                <p className="text-sm text-white/60 mb-2">
+                  You can start a return until{" "}
+                  <strong className="text-white">
+                    {new Date(data.returns.availableUntil).toLocaleDateString("en-ZA", {
+                      timeZone: "Africa/Johannesburg",
+                      dateStyle: "medium",
+                    })}
+                  </strong>
+                  .
+                </p>
+                <p className="text-xs text-white/40">
+                  Use the return link in the delivery email we sent you. If you did not receive one, contact the sender.
+                </p>
+              </div>
+            )}
+
             {/* Rating prompt */}
             {data.delivered && (
               <div className="rounded-[28px] border border-amber-400/20 bg-amber-500/10 p-6 text-center">
@@ -365,16 +386,9 @@ export default function TrackingPage() {
                 </div>
                 <p className="font-black text-white mb-1">How was your delivery?</p>
                 <p className="text-sm text-white/50 mb-4">Your feedback helps us improve</p>
-                {data.ratingToken ? (
-                  <Link
-                    to={`/rate/${data.ratingToken}`}
-                    className="inline-flex items-center gap-2 rounded-2xl bg-amber-500 px-6 py-2.5 text-sm font-black text-white hover:bg-amber-400 transition-colors"
-                  >
-                    <Star className="h-4 w-4" /> Rate your delivery
-                  </Link>
-                ) : (
-                  <p className="text-xs text-white/30">Rating link sent to your email</p>
-                )}
+                {/* The rating link is sent to the customer on delivery. It is not shown here, because
+                    anyone with the tracking number could open it and reach the POD detail. */}
+                <p className="text-xs text-white/30">Use the rating link we sent you when your parcel was delivered.</p>
               </div>
             )}
 

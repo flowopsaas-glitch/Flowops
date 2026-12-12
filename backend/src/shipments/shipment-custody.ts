@@ -1,4 +1,4 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import type { Prisma, ShipmentStatus } from '@prisma/client';
 
 /**
@@ -23,6 +23,9 @@ import type { Prisma, ShipmentStatus } from '@prisma/client';
  *  - A transaction that writes a waybill's shipments, or decides who holds the
  *    waybill, first takes the waybill row lock (SELECT ... FOR UPDATE). The
  *    decision and the write it authorises are then serialised per waybill.
+ *
+ * A failed-delivery reattempt creates a NEW shipment linked to the one it retries
+ * (createReattemptShipment). The failed shipment stays as history.
  *
  * Still open (see docs/SHIPMENT_CUSTODY.md): a database partial unique index
  * enforcing "one LIVE shipment per waybill". It is not added here because
@@ -111,6 +114,24 @@ export async function findShipmentRows(
   })) as ShipmentCustodyRow[];
 }
 
+/**
+ * Refuses a delivery when the waybill has more than one LIVE shipment. The delivery write
+ * completes every LIVE shipment of the waybill, so with a legacy duplicate it would complete a
+ * sibling trip that no proof verified. Refuse, and close nothing. Caller holds the waybill lock.
+ */
+export async function assertSingleLiveTrip(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<void> {
+  const live = (await findShipmentRows(tx, waybillId, companyId)).filter((row) => isLiveShipment(row.status));
+  if (live.length > 1) {
+    throw new ConflictException(
+      'This parcel has more than one live trip. Operations must resolve the duplicate before it can be delivered. No trip was closed.',
+    );
+  }
+}
+
 /** The newest LIVE shipment of a waybill in this tenant, or null. */
 export async function findLiveShipment(
   tx: Prisma.TransactionClient,
@@ -122,6 +143,24 @@ export async function findLiveShipment(
     select: SHIPMENT_CUSTODY_SELECT,
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
   })) as ShipmentCustodyRow | null;
+}
+
+/**
+ * A fingerprint of which trips are LIVE on a waybill: their ids, sorted and joined. Two reads
+ * return the same value only when the same trips hold the parcel. A caller that observed a
+ * fingerprint before taking the lock compares it under the lock, so a trip that closed and was
+ * replaced in between (same status, same count) is still seen as a change.
+ */
+export async function observeLiveTrips(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<string> {
+  const live = await tx.shipment.findMany({
+    where: { waybillId, companyId, status: { in: [...LIVE_SHIPMENT_STATUSES] } },
+    select: { id: true },
+  });
+  return live.map((row) => row.id).sort().join(',');
 }
 
 /**
@@ -151,6 +190,132 @@ export async function assertNoOtherLiveShipment(
   }
 }
 
+/**
+ * The LIVE shipment that a waybill is taken off when its delivery fails, or null
+ * when there is none. Refuses (409) when there are two LIVE shipments, because
+ * then there is no single holder to close. Caller holds the waybill lock.
+ */
+export async function liveHolderToClose(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<ShipmentCustodyRow | null> {
+  const holder = await findLiveShipment(tx, waybillId, companyId);
+  if (!holder) return null;
+  await assertNoOtherLiveShipment(tx, waybillId, companyId, holder.id);
+  return holder;
+}
+
+/**
+ * Closes a shipment as FAILED history, compare-and-set on the status it was read
+ * with. Caller holds the waybill lock. Throws 409 if the row changed since it was read.
+ */
+export async function closeShipmentAsFailed(
+  tx: Prisma.TransactionClient,
+  holder: ShipmentCustodyRow,
+  companyId: string,
+): Promise<void> {
+  const closed = await tx.shipment.updateMany({
+    where: { id: holder.id, companyId, status: holder.status },
+    data: { status: 'FAILED' },
+  });
+  if (closed.count === 0) {
+    throw new ConflictException('The delivery changed while this failed attempt was recorded. Refresh and try again.');
+  }
+}
+
 export function assertWaybillLocked(found: boolean): void {
   if (!found) throw new NotFoundException('Waybill not found');
+}
+
+/**
+ * A failed waybill goes back out for delivery only when a driver holds it.
+ * Reattempt and office status changes from FAILED_DELIVERY to OUT_FOR_DELIVERY
+ * must have a LIVE shipment with a driver. Without this check the waybill
+ * could be out for delivery with no holder, and the dispatch board, cost
+ * ownership and POD would disagree. The waybill lock must be held by the
+ * caller, so the check and the status write are serialised.
+ *
+ * Not used by auto-dispatch: it creates the live shipment in the same
+ * transaction as its claim, so it satisfies the rule by construction.
+ */
+export async function assertReattemptCustody(
+  tx: Prisma.TransactionClient,
+  waybillId: string,
+  companyId: string,
+): Promise<void> {
+  // Two LIVE trips is a duplicate, not a holder. Naming the newer one would return a parcel
+  // that another live trip still claims. Refused with its own reason, so the operator knows
+  // to resolve the duplicate rather than assign a driver again.
+  const liveRows = (await findShipmentRows(tx, waybillId, companyId)).filter((row) => isLiveShipment(row.status));
+  if (liveRows.length > 1) {
+    throw new ConflictException(
+      'This parcel has more than one live trip. Operations must resolve the duplicate before it goes back out. Nothing was changed.',
+    );
+  }
+  const live = liveRows[0] ?? null;
+  if (!live || !live.driverId) {
+    throw new ConflictException(
+      'Assign a driver to this waybill before it goes back out for delivery.',
+    );
+  }
+}
+
+/**
+ * A reattempt has to say what changed. Delhivery's NDR guidance is that asking
+ * for "another attempt" adds nothing, so the next attempt starts from the same
+ * position as the first. A reason shorter than this is refused.
+ */
+export const REATTEMPT_REASON_MIN_LENGTH = 10;
+
+/**
+ * Creates the NEW shipment that a failed-delivery reattempt puts back on the
+ * road, linked to the shipment it retries. The failed shipment is not touched.
+ *
+ * It is created IN_TRANSIT with the driver who confirmed it, so the waybill can
+ * move to OUT_FOR_DELIVERY in the same transaction and still have a holder.
+ *
+ * Caller contract: the waybill lock is held, the waybill is FAILED_DELIVERY (read
+ * under that lock), the driver belongs to this tenant, and the driver has passed
+ * the dispatch compliance gate. This function enforces the custody rules: any LIVE
+ * shipment refuses the reattempt (409) and is left as it is, and a reason is required.
+ */
+export async function createReattemptShipment(
+  tx: Prisma.TransactionClient,
+  input: { waybillId: string; companyId: string; driverId: string; reason: string },
+): Promise<{ id: string; reattemptOfId: string | null }> {
+  const reason = String(input.reason ?? '').trim();
+  if (reason.length < REATTEMPT_REASON_MIN_LENGTH) {
+    throw new BadRequestException(
+      `Say what has changed for the next attempt (at least ${REATTEMPT_REASON_MIN_LENGTH} characters).`,
+    );
+  }
+
+  // A LIVE shipment on the waybill is a trip someone holds: ops assigned it, or it
+  // is a failed attempt that was not recorded as failed. This path never closes it,
+  // because it may be a live trip that never failed. The reattempt is refused, and
+  // ops reassign that shipment. Repairing legacy rows is a separate, explicit step.
+  if (await findLiveShipment(tx, input.waybillId, input.companyId)) {
+    throw new ConflictException(
+      'This waybill already has a live shipment. Reassign that shipment instead of creating another.',
+    );
+  }
+
+  // The failed attempt being retried is the CURRENT shipment, which with no live
+  // shipment is the newest of any status. Null if the waybill never had one.
+  const previous = pickCurrentShipment(await findShipmentRows(tx, input.waybillId, input.companyId));
+  const reattemptOfId = previous?.id ?? null;
+
+  const created = await tx.shipment.create({
+    data: {
+      waybillId: input.waybillId,
+      companyId: input.companyId,
+      driverId: input.driverId,
+      status: 'IN_TRANSIT',
+      reattemptOfId,
+      reattemptReason: reason,
+    },
+    select: { id: true },
+  });
+  return { id: created.id, reattemptOfId };
 }

@@ -1,4 +1,4 @@
-import { NotFoundException } from '@nestjs/common';
+import { NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { LiveTrackingService } from './live-tracking.service';
 
 /**
@@ -188,5 +188,82 @@ describe('LiveTrackingService — session is tenant-scoped', () => {
     seed(prisma);
     await build(prisma).endSession('sess-1', COMPANY);
     await expect(build(prisma).endSession('sess-1', COMPANY)).rejects.toThrow(NotFoundException);
+  });
+});
+
+describe('LiveTrackingService — a ping must be possible for the vehicle', () => {
+  const T0 = Date.parse('2026-11-08T09:00:00Z');
+  const seedAt = (prisma: any, over: any) => {
+    prisma.__rows.push({
+      id: 'sess-1', companyId: COMPANY, driverId: 'drv-1', isActive: true,
+      distanceCovered: 0, stopsCompleted: 0, currentLat: null, currentLng: null, lastPingAt: null,
+      ...over,
+    });
+  };
+  const row = (prisma: any) => prisma.__rows[0];
+  // The fake stores Prisma's `{ increment }` as written; the value the database would hold is the increment.
+  const km = (prisma: any) => {
+    const v = row(prisma).distanceCovered;
+    return typeof v === 'object' && v !== null ? v.increment : v;
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    jest.setSystemTime(T0);
+  });
+  afterEach(() => jest.useRealTimers());
+
+  it('counts the distance of a ping a vehicle could have made', async () => {
+    const prisma = makePrisma();
+    seedAt(prisma, { currentLat: -26.2, currentLng: 28.0, lastPingAt: new Date(T0) });
+    jest.setSystemTime(T0 + 60_000);
+    // ~1.1 km in 60 s: about 66 km/h.
+    await build(prisma).updateLocation('sess-1', COMPANY, { lat: -26.2, lng: 28.01 });
+    expect(km(prisma)).toBeGreaterThan(0.9);
+    expect(km(prisma)).toBeLessThan(1.3);
+    expect(row(prisma).currentLng).toBe(28.01);
+  });
+
+  it('refuses a jump the vehicle could not have made, and keeps the last good position', async () => {
+    const prisma = makePrisma();
+    seedAt(prisma, { currentLat: -26.2, currentLng: 28.0, lastPingAt: new Date(T0), distanceCovered: 5 });
+    jest.setSystemTime(T0 + 30_000);
+    // ~100 km in 30 s.
+    await expect(
+      build(prisma).updateLocation('sess-1', COMPANY, { lat: -25.3, lng: 28.0 }),
+    ).rejects.toThrow(UnprocessableEntityException);
+    expect(row(prisma).currentLat).toBe(-26.2);
+    expect(row(prisma).distanceCovered).toBe(5);
+    expect(row(prisma).lastPingAt).toEqual(new Date(T0));
+  });
+
+  it('does not read a burst of jitter in one second as speed', async () => {
+    const prisma = makePrisma();
+    seedAt(prisma, { currentLat: -26.2, currentLng: 28.0, lastPingAt: new Date(T0) });
+    jest.setSystemTime(T0 + 1_000);
+    // ~200 m in 1 s would be 720 km/h; timed as 10 s it is 72 km/h, which is accepted.
+    await build(prisma).updateLocation('sess-1', COMPANY, { lat: -26.2018, lng: 28.0 });
+    expect(row(prisma).currentLat).toBe(-26.2018);
+  });
+
+  it('accepts a first ping with no previous position, and a position on the equator', async () => {
+    const prisma = makePrisma();
+    seedAt(prisma, { currentLat: null, currentLng: null, lastPingAt: null });
+    await build(prisma).updateLocation('sess-1', COMPANY, { lat: 0, lng: 0 });
+    expect(row(prisma).currentLat).toBe(0);
+
+    // A stored position at 0,0 still counts distance from it (a truthiness check used to skip it).
+    jest.setSystemTime(T0 + 3_600_000);
+    await build(prisma).updateLocation('sess-1', COMPANY, { lat: 0, lng: 0.1 });
+    expect(km(prisma)).toBeGreaterThan(10);
+  });
+
+  it('accepts a legitimate position after a long gap, however far it is', async () => {
+    const prisma = makePrisma();
+    seedAt(prisma, { currentLat: -26.2, currentLng: 28.0, lastPingAt: new Date(T0) });
+    jest.setSystemTime(T0 + 6 * 3_600_000);
+    // ~100 km in six hours: about 17 km/h.
+    await build(prisma).updateLocation('sess-1', COMPANY, { lat: -25.3, lng: 28.0 });
+    expect(row(prisma).currentLat).toBe(-25.3);
   });
 });

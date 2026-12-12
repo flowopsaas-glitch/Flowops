@@ -143,7 +143,7 @@ export class WarehouseManagementService {
         where: { zone: { warehouse: { id: zone.warehouseId } } },
       });
       await tx.warehouse.update({
-        where: { id: zone.warehouseId },
+        where: { id: zone.warehouseId, companyId },
         data: { totalBinLocations: totalBins },
       });
 
@@ -219,7 +219,7 @@ export class WarehouseManagementService {
       if (newQty < 0) throw new BadRequestException('Cannot reduce below zero');
 
       await tx.inventoryItem.update({
-        where: { id: item.id },
+        where: { id: item.id, companyId },
         data: {
           quantityOnHand: newQty,
           quantityAvailable: newQty - item.quantityAllocated,
@@ -398,7 +398,7 @@ export class WarehouseManagementService {
       }
 
       await tx.goodsReceipt.update({
-        where: { id },
+        where: { id, companyId },
         data: {
           status: 'COMPLETED', arrivedAt: gr.arrivedAt || new Date(),
           completedAt: new Date(), receivedLines: dto.lines.length,
@@ -439,7 +439,7 @@ export class WarehouseManagementService {
 
       if (item) {
         await db.inventoryItem.update({
-          where: { id: item.id },
+          where: { id: item.id, companyId },
           data: {
             quantityOnHand: { increment: dto.quantity },
             quantityAvailable: { increment: dto.quantity },
@@ -566,7 +566,7 @@ export class WarehouseManagementService {
         if (item) {
           const newQty = Math.max(0, item.quantityOnHand - pick.pickedQty);
           await tx.inventoryItem.update({
-            where: { id: item.id },
+            where: { id: item.id, companyId },
             data: {
               quantityOnHand: newQty,
               quantityAllocated: Math.max(0, item.quantityAllocated - pick.pickedQty),
@@ -596,7 +596,7 @@ export class WarehouseManagementService {
       });
 
       await tx.pickOrder.update({
-        where: { id: pickOrderId },
+        where: { id: pickOrderId, companyId },
         data: {
           pickedLines: dto.lines.filter(l => l.pickedQty > 0).length,
           pickedQty: totalPicked,
@@ -701,7 +701,7 @@ export class WarehouseManagementService {
         : 100;
 
       await tx.cycleCount.update({
-        where: { id },
+        where: { id, companyId },
         data: {
           status: 'COMPLETED', completedAt: new Date(),
           countedBins: countedBins.size, totalVariances,
@@ -787,7 +787,7 @@ export class WarehouseManagementService {
           if (item) {
             // DELTA, not an absolute. See note (2) above.
             await tx.inventoryItem.update({
-              where: { id: item.id },
+              where: { id: item.id, companyId },
               data: {
                 quantityOnHand: { increment: line.variance },
                 quantityAvailable: { increment: line.variance },
@@ -1064,7 +1064,7 @@ Return ONLY valid JSON:
 
       // Deduct from source
       await tx.inventoryItem.update({
-        where: { id: source.id },
+        where: { id: source.id, companyId },
         data: {
           quantityOnHand: { decrement: dto.quantity },
           quantityAvailable: { decrement: dto.quantity },
@@ -1078,7 +1078,7 @@ Return ONLY valid JSON:
       });
       if (dest) {
         await tx.inventoryItem.update({
-          where: { id: dest.id },
+          where: { id: dest.id, companyId },
           data: {
             quantityOnHand: { increment: dto.quantity },
             quantityAvailable: { increment: dto.quantity },

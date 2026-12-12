@@ -529,18 +529,48 @@ describe('Logistics full-stack HTTP E2E (AppModule + PostgreSQL 16 + RLS split)'
     });
     expect(assignedUserRead.status).toBe(200);
 
+    // The trip the proof is captured on: the live shipment the driver can see.
+    const liveTrip = (assignedUserRead.data.shipments ?? []).find(
+      (sh: any) => sh.status === 'PENDING' || sh.status === 'IN_TRANSIT',
+    );
+    expect(liveTrip?.id).toBeDefined();
+
+    // A driver's delivery must say when the proof was captured. Without it the server
+    // refuses, and nothing is written, so the parcel is still out for delivery.
+    const deliverWithoutCapture = await apiReq(baseUrl, 'POST', `/api/v1/waybills/${wb2.id}/deliver`, {
+      token: driverUserA1Token,
+      body: { recipient: 'Kagiso Receiver', scannedCodes: [wb2.trackingNumber], shipmentId: liveTrip.id },
+    });
+    expect(deliverWithoutCapture.status).toBe(400);
+    const stillOut = await apiReq(baseUrl, 'GET', `/api/v1/waybills/${wb2.id}`, { token: dispatchAToken });
+    expect(stillOut.data.status).not.toBe('DELIVERED');
+
     const assignedUserDeliver = await apiReq(baseUrl, 'POST', `/api/v1/waybills/${wb2.id}/deliver`, {
       token: driverUserA1Token,
-      body: { recipient: 'Kagiso Receiver', scannedCodes: [wb2.trackingNumber] },
+      body: {
+        recipient: 'Kagiso Receiver',
+        scannedCodes: [wb2.trackingNumber],
+        capturedAt: new Date().toISOString(),
+        shipmentId: liveTrip.id,
+      },
     });
     expect([200, 201]).toContain(assignedUserDeliver.status);
     expect(assignedUserDeliver.data.status).toBe('DELIVERED');
+
+    // The trip the wb1 proof is captured on: the live shipment the driver can see for wb1.
+    const wb1Read = await apiReq(baseUrl, 'GET', `/api/v1/waybills/${wb1.id}`, { token: driverUserA1Token });
+    expect(wb1Read.status).toBe(200);
+    const wb1Trip = (wb1Read.data.shipments ?? []).find(
+      (sh: any) => sh.status === 'PENDING' || sh.status === 'IN_TRANSIT',
+    );
+    expect(wb1Trip?.id).toBeDefined();
 
     // Assigned driver completes wb1 ePOD via driver-portal + CAS idempotency guard rejects duplicate (409)
     const portalPod1 = await apiReq(baseUrl, 'POST', '/api/v1/driver-portal/pod', {
       token: portalA1Token,
       body: {
         waybillId: wb1.id,
+        shipmentId: wb1Trip.id,
         recipientName: 'Thandi Mokoena',
         notes: 'COD collected (CASH: R1500.00)',
       },

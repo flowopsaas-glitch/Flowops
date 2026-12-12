@@ -72,4 +72,17 @@ describe('queueCoalesced', () => {
     await queueCoalesced('journey-update', '/driver-portal/journeys/j2/updates', { message: 'b' });
     expect(await getPendingMutations()).toHaveLength(2);
   });
+
+  it('keeps the fix time of the latest queued fix, so a replayed ping is not stamped with arrival time', async () => {
+    const fixes = [
+      { lat: -26.1, lng: 28.0, speed: 0, recordedAt: '2026-11-08T08:00:00.000Z' },
+      { lat: -26.2, lng: 28.0, speed: 0, recordedAt: '2026-11-08T08:05:00.000Z' },
+    ];
+    for (const f of fixes) {
+      await queueCoalesced('gps', URL, f);
+      await tick();
+    }
+    const [row] = await getPendingMutations();
+    expect(row.body).toEqual(fixes[1]);
+  });
 });

@@ -4,6 +4,8 @@ import {
   BadRequestException,
   NotFoundException,
   Optional,
+  ConflictException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'crypto';
@@ -14,6 +16,22 @@ import { PrismaService } from '../prisma/prisma.service';
 import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 
 const PAYSTACK_BASE = 'https://api.paystack.co';
+
+/**
+ * Paystack's published webhook source addresses. The same three serve test and live. They are the
+ * allowlist when PAYSTACK_WEBHOOK_IPS is not set, so an unset variable no longer means "accept any
+ * address". Set the variable to override them (for example, if Paystack publishes new addresses).
+ */
+export const PAYSTACK_WEBHOOK_SOURCE_IPS: readonly string[] = ['52.31.139.75', '52.49.173.169', '52.214.14.220'];
+
+/**
+ * Price in ZAR of each subscription plan, as initializeSubscriptionCheckout charges it. A plan activates
+ * only for a payment recorded at this price. Keep it in step with that method's planMap.
+ */
+export const SUBSCRIPTION_PLAN_PRICE_ZAR: Record<string, number> = {
+  'PLN_l3kobthzahnkpf3': 19999,
+  'PLN_9at9kn2ra8jtae0': 250000,
+};
 
 @Injectable()
 export class PaystackService {
@@ -27,8 +45,12 @@ export class PaystackService {
     @Optional() private readonly platformPrisma?: PlatformPrismaService,
   ) {
     this.secretKey = config.get<string>('PAYSTACK_SECRET_KEY', '');
-    this.webhookIps = config.get<string>('PAYSTACK_WEBHOOK_IPS', '').split(',').map(s => s.trim()).filter(Boolean);
-    this.warnIfWebhookIpsUnset();
+    const configured = config
+      .get<string>('PAYSTACK_WEBHOOK_IPS', '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    this.webhookIps = configured.length ? configured : [...PAYSTACK_WEBHOOK_SOURCE_IPS];
   }
 
   private get platform(): PrismaClient {
@@ -140,6 +162,25 @@ export class PaystackService {
    *      CANCELLED invoice could be resurrected by a late verification, and an
    *      already-PAID one had its `paidAt` rewritten.
    */
+  /**
+   * The plan a charge is for, from Paystack's record of the plan the transaction was initialized with.
+   * Only initializeSubscriptionCheckout sets a plan, so this is server-side state. tx.metadata is not
+   * read here: the generic initializer passes caller metadata through, so a planCode in it is an
+   * assertion by the caller, not a plan.
+   */
+  private subscriptionPlanOf(tx: any): string | undefined {
+    const code = tx?.plan?.plan_code;
+    return typeof code === 'string' && code.length > 0 ? code : undefined;
+  }
+
+  /**
+   * A plan activates only for a payment recorded at that plan's price. A mismatch means the payment is
+   * not the checkout that set the plan, so nothing is written for it.
+   */
+  private planPriceMatches(planCode: string, payment: { amount: number }): boolean {
+    return SUBSCRIPTION_PLAN_PRICE_ZAR[planCode] === Number(payment.amount);
+  }
+
   async verifyPayment(reference: string, companyId: string) {
     const { data } = await axios.get(
       `${PAYSTACK_BASE}/transaction/verify/${reference}`,
@@ -151,11 +192,19 @@ export class PaystackService {
     const tx = data.data;
     const success = tx.status === 'success';
 
+    // A plan charge is settled only by settleSubscriptionCharge, which marks it SUCCESS and
+    // activates the company in one transaction. Marking it here would leave a SUCCESS row that
+    // no later callback can activate.
+    if (success && this.planFieldsFor(this.subscriptionPlanOf(tx))) {
+      const settled: any = await this.settleSubscriptionCharge(reference, companyId, tx);
+      return { reference, status: tx.status, amount: tx.amount / 100, paid: settled.success === true };
+    }
+
     if (success) {
       await this.prisma.withTenant(companyId, async (txDb) => {
         const payment = await txDb.payment.findFirst({
           where: { reference, companyId },
-          select: { id: true, status: true, invoiceId: true, companyId: true },
+          select: { id: true, status: true, invoiceId: true, companyId: true, amount: true, currency: true },
         });
         if (!payment) {
           // Fail closed. A reference that does not belong to this company is
@@ -164,6 +213,18 @@ export class PaystackService {
           throw new NotFoundException(
             `No payment with reference ${reference} for this company.`,
           );
+        }
+
+        // The amount and currency Paystack charged must be the ones this payment was created with.
+        // Paystack's status alone says the charge succeeded, not that it was for this invoice.
+        // A mismatch is refused before any write, so the payment keeps its current status (for example
+        // SUCCESS, FAILED or PENDING) and the error is logged for review.
+        if (!this.chargeMatchesPayment(tx, payment)) {
+          this.logger.error(
+            `verify for ${reference} returned ${tx.amount} ${tx.currency ?? '?'} against ` +
+              `${payment.amount} ${payment.currency}. Not marked paid; needs review.`,
+          );
+          throw new ConflictException('The amount paid does not match this payment. Its status has not been changed.');
         }
 
         // Cheap early-out: an already-SUCCESS payment needs no write at all.
@@ -206,17 +267,6 @@ export class PaystackService {
 
   // ── Webhook ───────────────────────────────────────────────────────────
 
-  /** Called once at boot: surface an unset IP allowlist instead of skipping it silently. */
-  warnIfWebhookIpsUnset(): void {
-    if (!this.webhookIps.length) {
-      this.logger.warn(
-        'PAYSTACK_WEBHOOK_IPS is not set — webhook IP allowlisting is DISABLED ' +
-          '(HMAC signature verification still applies). Set it to restrict ' +
-          'webhooks to Paystack source IPs.',
-      );
-    }
-  }
-
   verifyWebhookSignature(rawBody: Buffer, signature: string): boolean {
     if (!this.secretKey) return false;
     const hash = createHmac('sha512', this.secretKey).update(rawBody).digest('hex');
@@ -227,14 +277,13 @@ export class PaystackService {
     }
   }
 
+  /**
+   * Fail closed. The list is never empty (it defaults to Paystack's published addresses), so a
+   * caller outside it is refused before the signature is even looked at. The signature is still
+   * required, so a source address alone does not authenticate an event.
+   */
   verifyWebhookIp(ip: string): boolean {
-    if (!this.webhookIps.length) {
-      // Deliberately permissive: the HMAC signature is the real gate, and
-      // failing closed here would drop webhooks for anyone who has not set
-      // PAYSTACK_WEBHOOK_IPS. Warn at boot so it is a conscious choice.
-      return true;
-    }
-    return this.webhookIps.includes(ip);
+    return !!ip && this.webhookIps.includes(ip);
   }
 
   async handleWebhookEvent(event: string, data: any, rawPayload: any) {
@@ -281,10 +330,21 @@ export class PaystackService {
     // re-marking the invoice and (below) re-promoting the plan.
     const existing = await this.platform.payment.findFirst({
       where: { reference },
-      select: { id: true, status: true, invoiceId: true, companyId: true },
+      select: { id: true, status: true, invoiceId: true, companyId: true, amount: true, currency: true },
     });
     if (existing?.status === 'SUCCESS') {
       this.logger.log(`charge.success for ${reference} already processed — skipping (idempotent).`);
+      return;
+    }
+
+    // The amount and currency Paystack charged must be the ones we asked for. A signed event proves
+    // Paystack sent it, not that the money matches the invoice or plan. Payment.amount is in ZAR;
+    // Paystack sends the smallest unit. A mismatch is left PENDING for review, not marked paid.
+    if (existing && !this.chargeMatchesPayment(tx, existing)) {
+      this.logger.error(
+        `charge.success for ${reference} does not match the payment (amount ${tx.amount} ${tx.currency ?? '?'} ` +
+          `against ${existing.amount} ${existing.currency}). Not marked paid; needs review.`,
+      );
       return;
     }
 
@@ -300,24 +360,43 @@ export class PaystackService {
     // Making the status change conditional turns the whole handler into
     // exactly-once: whichever writer flips PENDING -> SUCCESS wins, and the
     // loser gets count 0 and stops before touching paidAt.
-    const claimed = await this.platform.payment.updateMany({
-      where: { reference, status: { not: 'SUCCESS' } },
-      data: {
-        status: 'SUCCESS',
-        paystackReference: reference,
-        paystackChannel: tx.channel,
-        customerEmail: tx.customer?.email,
-        paidAt: new Date(),
-      },
+    // The claim and the plan activation commit together. A crash between them cannot leave a
+    // SUCCESS payment whose company was never activated, because later deliveries would skip it.
+    const planCode = this.subscriptionPlanOf(tx);
+    // A plan activates only at the price it was recorded at. A mismatch is left PENDING for review.
+    if (planCode && this.planFieldsFor(planCode) && existing && !this.planPriceMatches(planCode, existing)) {
+      this.logger.error(`charge.success for ${reference}: plan ${planCode} does not match the recorded price. Not marked paid; needs review.`);
+      return;
+    }
+    const { claimed, payment } = await this.platform.$transaction(async (db) => {
+      const claim = await db.payment.updateMany({
+        where: { reference, status: { not: 'SUCCESS' } },
+        data: {
+          status: 'SUCCESS',
+          paystackReference: reference,
+          paystackChannel: tx.channel,
+          customerEmail: tx.customer?.email,
+          paidAt: new Date(),
+          ...(this.planFieldsFor(planCode) ? { activatedAt: new Date() } : {}),
+        },
+      });
+      if (claim.count === 0) return { claimed: false, payment: null };
+
+      const row = await db.payment.findFirst({ where: { reference } });
+      // Only a charge for a known platform plan activates a company. A customer's invoice payment
+      // must not reactivate the company that issued the invoice.
+      if (row?.companyId && this.planFieldsFor(planCode)) {
+        await this.activateCompany(db, row.companyId, planCode, true);
+      }
+      return { claimed: true, payment: row };
     });
-    if (claimed.count === 0) {
+    if (!claimed) {
       this.logger.log(
         `charge.success for ${reference} won by a concurrent delivery — skipping (idempotent).`,
       );
       return;
     }
 
-    const payment = await this.platform.payment.findFirst({ where: { reference } });
     if (payment?.invoiceId) {
       await this.prisma.withTenant(payment.companyId, (txDb) =>
         txDb.invoice.update({
@@ -327,12 +406,17 @@ export class PaystackService {
       );
       this.logger.log(`Invoice ${payment.invoiceId} marked PAID via webhook`);
     }
+  }
 
-    // If this charge is tied to a Paystack subscription plan, promote company.plan
-    const planCode = tx.plan?.plan_code as string | undefined;
-    if (planCode && payment?.companyId) {
-      await this.promotePlanByCode(planCode, payment.companyId);
-    }
+  /** True when the charge is for the amount and currency the payment was created with. */
+  private chargeMatchesPayment(
+    tx: { amount?: unknown; currency?: unknown },
+    payment: { amount: number; currency: string | null },
+  ): boolean {
+    const paidUnits = Number(tx.amount);
+    const expectedUnits = Math.round(Number(payment.amount) * 100);
+    const currencyOk = String(tx.currency ?? 'ZAR').toUpperCase() === String(payment.currency ?? 'ZAR').toUpperCase();
+    return Number.isInteger(paidUnits) && paidUnits === expectedUnits && currencyOk;
   }
 
   private async handleSubscriptionCreated(data: any) {
@@ -346,13 +430,29 @@ export class PaystackService {
     // A raw company.findFirst({ email }) was a cross-tenant hazard: a shared or
     // spoofed company email could promote the wrong tenant's plan.
     const emailLower = email.toLowerCase();
-    const payment = await this.platform.payment.findFirst({
+    // The newest payment for an address is not proof of whose subscription this is: any company can
+    // open a checkout with another company's address. So the lookup asks which companies paid with
+    // this address. Two or more is ambiguous, and nothing changes; the case is reconciled by hand.
+    // A persisted subscription-to-company binding would remove the ambiguity entirely (follow-up).
+    const claimants = await this.platform.payment.findMany({
       where: { customerEmail: emailLower },
+      distinct: ['companyId'],
       orderBy: { createdAt: 'desc' },
       select: { companyId: true },
+      take: 2,
     });
-    if (payment?.companyId) {
-      await this.promotePlanByCode(planCode, payment.companyId);
+    if (!this.planFieldsFor(planCode)) {
+      this.logger.warn(`subscription.create for ${emailLower} carries an unknown plan code — no change made.`);
+      return;
+    }
+    if (claimants.length > 1) {
+      this.logger.warn(
+        `subscription.create for ${emailLower}: more than one company paid with this address. No change made; reconcile by hand.`,
+      );
+      return;
+    }
+    if (claimants[0]?.companyId) {
+      await this.activateCompany(this.platform, claimants[0].companyId, planCode, true);
       return;
     }
 
@@ -365,7 +465,7 @@ export class PaystackService {
       take: 2,
     });
     if (matches.length === 1) {
-      await this.promotePlanByCode(planCode, matches[0].id);
+      await this.activateCompany(this.platform, matches[0].id, planCode, true);
     } else {
       this.logger.warn(
         `subscription.create for ${emailLower}: ${matches.length} company matches and no prior payment — skipping plan promotion to avoid cross-tenant upgrade.`,
@@ -373,19 +473,33 @@ export class PaystackService {
     }
   }
 
-  /** Map a Paystack plan code → internal plan name and persist it. */
-  private async promotePlanByCode(planCode: string, companyId: string) {
+  /** The company fields a Paystack plan code sets. Undefined for a code we do not map. */
+  private planFieldsFor(planCode: string | undefined): { plan: string; trialEndsAt: null } | undefined {
     const planMap: Record<string, string> = {
       'PLN_l3kobthzahnkpf3': 'professional',
       'PLN_9at9kn2ra8jtae0': 'enterprise',
     };
-    const plan = planMap[planCode];
-    if (!plan) return;
-    await this.platform.company.update({
-      where: { id: companyId },
-      data: { plan, trialEndsAt: null }, // clear trial — they're now on a paid plan
-    });
-    this.logger.log(`Company ${companyId} promoted to plan '${plan}' via webhook`);
+    const plan = planCode ? planMap[planCode] : undefined;
+    // Clearing the trial: the company is now on a paid plan.
+    return plan ? { plan, trialEndsAt: null } : undefined;
+  }
+
+  /**
+   * Makes a paid subscription effective: the plan, and the active flag when a lapsed trial
+   * suspended the company. One write, so the two are applied together or not at all.
+   * `db` is the caller's client; pass the transaction client when the payment claim is in one.
+   */
+  private async activateCompany(
+    db: Pick<PrismaClient, 'company'>,
+    companyId: string,
+    planCode: string | undefined,
+    reactivate: boolean,
+  ): Promise<void> {
+    const planFields = this.planFieldsFor(planCode);
+    const data = { ...(planFields ?? {}), ...(reactivate ? { isActive: true } : {}) };
+    if (Object.keys(data).length === 0) return;
+    await db.company.update({ where: { id: companyId }, data });
+    this.logger.log(`Company ${companyId} activated${planFields ? ` on plan '${planFields.plan}'` : ''} via paid subscription`);
   }
 
   // ── Subscription checkout (first payment → creates recurring subscription) ──
@@ -398,7 +512,7 @@ export class PaystackService {
    *   2. Paystack shows the customer a checkout page
    *   3. On successful first charge → Paystack auto-creates a subscription
    *   4. We get a `charge.success` webhook + `subscription.create` webhook
-   *   5. Both promote the company's plan via promotePlanByCode()
+   *   5. Both activate the company on its plan via activateCompany()
    *
    * This is the correct flow for NEW subscribers who don't yet have an
    * authorization code (card on file). For existing subscribers who want
@@ -490,10 +604,13 @@ export class PaystackService {
    *
    * Returns a rich result object suitable for the frontend callback page.
    */
-  async verifyAndActivateSubscription(reference: string) {
+  async verifyAndActivateSubscription(reference: string, companyId: string) {
     if (!this.secretKey) {
       throw new BadRequestException('Paystack is not configured');
     }
+    // Fail closed without a company. An undefined companyId would drop the filter below and match
+    // any tenant's payment, which is the cross-tenant write this method must not allow.
+    if (!companyId) throw new ForbiddenException('No company context for this payment.');
 
     const { data } = await axios.get(
       `${PAYSTACK_BASE}/transaction/verify/${reference}`,
@@ -501,59 +618,130 @@ export class PaystackService {
     );
 
     if (!data.status) throw new BadRequestException(data.message);
+    return this.settleSubscriptionCharge(reference, companyId, data.data);
+  }
 
-    const tx = data.data;
+  /**
+   * Settles a verified plan charge. This is the ONLY place a plan charge becomes SUCCESS and the
+   * company is activated, so the two happen together or not at all. verifyPayment (the invoice route)
+   * hands plan charges here too. Before that, it marked them SUCCESS without activation, and the
+   * later callbacks saw SUCCESS and skipped activation: the plan was never applied.
+   *
+   * Idempotent: the claim is conditional, so a repeat call moves no row and activates nothing.
+   */
+  private async settleSubscriptionCharge(reference: string, companyId: string, tx: any) {
     const success = tx.status === 'success';
 
-    // Update payment record
-    await this.platform.payment.updateMany({
-      where: { reference },
-      data: {
-        status: success ? 'SUCCESS' : 'FAILED',
-        paystackReference: tx.reference,
-        paystackChannel: tx.channel,
-        customerEmail: tx.customer?.email,
-        customerName: tx.customer?.first_name
-          ? `${tx.customer.first_name} ${tx.customer.last_name || ''}`.trim()
-          : undefined,
-        paidAt: success ? new Date() : undefined,
-        webhookPayload: tx,
-      },
+    // The payment must belong to the caller's company. The reference is globally unique, so
+    // without this a company admin could verify, and activate, another company's payment.
+    // A payment that is not theirs is answered as not found, the same as one that does not exist.
+    const payment = await this.platform.payment.findFirst({
+      where: { reference, companyId },
+      select: { id: true, companyId: true, status: true, amount: true, currency: true },
     });
+    if (!payment) {
+      throw new NotFoundException(`No payment with reference ${reference} for this company.`);
+    }
 
-    if (success) {
-      // Promote the company plan
-      const payment = await this.platform.payment.findFirst({ where: { reference } });
-      if (payment?.companyId) {
-        const planCode = tx.plan?.plan_code || (tx.metadata?.planCode as string);
-        if (planCode) {
-          await this.promotePlanByCode(planCode, payment.companyId);
-        }
-
-        // Re-activate the company if it was suspended (trial expired)
-        await this.platform.company.update({
-          where: { id: payment.companyId },
-          data: { isActive: true },
-        });
-      }
-
+    if (!success) {
+      // Never downgrade a payment that already succeeded. A failed read only records the outcome
+      // of a payment that has not succeeded.
+      await this.platform.payment.updateMany({
+        where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
+        data: {
+          status: 'FAILED',
+          paystackReference: tx.reference,
+          paystackChannel: tx.channel,
+          webhookPayload: tx,
+        },
+      });
       return {
-        success: true,
+        success: false,
         reference,
-        amount: tx.amount / 100,
-        currency: tx.currency || 'ZAR',
-        planName: tx.plan?.name || tx.metadata?.planName || 'Professional',
-        customerEmail: tx.customer?.email,
-        paidAt: new Date().toISOString(),
-        message: 'Payment successful! Your plan has been upgraded.',
+        message: tx.gateway_response || 'Payment was not successful. Please try again.',
+        status: tx.status,
       };
     }
 
+    // Check the amount and currency Paystack charged BEFORE any write, as the webhook and
+    // verifyPayment do. Paystack's status says the charge succeeded, not that it was this payment.
+    // A mismatch changes nothing: no status, no plan, no reactivation.
+    if (!this.chargeMatchesPayment(tx, payment)) {
+      this.logger.error(
+        `verify-subscription for ${reference} returned ${tx.amount} ${tx.currency ?? '?'} against ` +
+          `${payment.amount} ${payment.currency}. Not marked paid; needs review.`,
+      );
+      throw new ConflictException('The amount paid does not match this payment. Its status has not been changed.');
+    }
+
+    // The plan comes from the plan record only, and must match the price this payment was recorded at.
+    // Checked before any write, so a mismatch changes no status and no plan.
+    const planCode = this.subscriptionPlanOf(tx);
+    if (planCode && this.planFieldsFor(planCode) && !this.planPriceMatches(planCode, payment)) {
+      this.logger.error(`verify-subscription for ${reference}: plan ${planCode} does not match the recorded price. Not marked paid.`);
+      throw new ConflictException('This payment is not for the plan Paystack recorded. Its status has not been changed.');
+    }
+
+    // Claim the transition. Only the claim that moves the row promotes and reactivates, so a repeated
+    // callback does not run activation again. Same rule as the webhook.
+    // The claim and the activation commit together (see handleChargeSuccess). Only the claim
+    // that moves the row activates, so a repeated callback does not run activation again.
+    const plan = this.planFieldsFor(planCode);
+    let activatedNow = false;
+    await this.platform.$transaction(async (db) => {
+      const claim = await db.payment.updateMany({
+        where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
+        data: {
+          status: 'SUCCESS',
+          paystackReference: tx.reference,
+          paystackChannel: tx.channel,
+          customerEmail: tx.customer?.email,
+          customerName: tx.customer?.first_name
+            ? `${tx.customer.first_name} ${tx.customer.last_name || ''}`.trim()
+            : undefined,
+          paidAt: new Date(),
+          // Recorded with the claim: a plan charge is marked applied only in the transaction that applies it.
+          ...(plan ? { activatedAt: new Date() } : {}),
+          webhookPayload: tx,
+        },
+      });
+      if (claim.count === 1) {
+        // Re-activates the company too, in case a trial lapse suspended it.
+        await this.activateCompany(db, companyId, planCode, true);
+        // Only a mapped plan is an activation. A charge with no plan re-activates the company but
+        // changes no plan, so it must not be reported as an upgrade.
+        activatedNow = plan !== undefined;
+      }
+    });
+
+    // A payment can already be SUCCESS without its plan being applied: the general verify route
+    // marks a row SUCCESS and does not activate. So the reply says "upgraded" only when the company
+    // is on that plan. Otherwise it says the payment was received and the change is still pending.
+    // It does not claim an upgrade that has not happened.
+    let upgraded = activatedNow;
+    if (!upgraded) {
+      const wanted = this.planFieldsFor(planCode)?.plan;
+      if (wanted) {
+        const company = await this.platform.company.findUnique({
+          where: { id: companyId },
+          select: { plan: true },
+        });
+        upgraded = company?.plan === wanted;
+      }
+    }
+
     return {
-      success: false,
+      success: true,
       reference,
-      message: tx.gateway_response || 'Payment was not successful. Please try again.',
-      status: tx.status,
+      amount: tx.amount / 100,
+      currency: tx.currency || 'ZAR',
+      planName: tx.plan?.name || tx.metadata?.planName || 'Professional',
+      customerEmail: tx.customer?.email,
+      paidAt: new Date().toISOString(),
+      upgraded,
+      message: upgraded
+        ? 'Payment successful! Your plan has been upgraded.'
+        : 'Payment received. Your plan change is still being applied. It can take a few minutes; contact support if it does not appear.',
     };
   }
 

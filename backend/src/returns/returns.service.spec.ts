@@ -26,6 +26,7 @@ function makePrisma() {
         // it is an object, but not the member's type. The fake only ever sees
         // numbers here, so state that rather than leaving it `unknown`.
         if ('gte' in v) return (row as any)[k] >= (v as { gte: number }).gte;
+        if ('startsWith' in v) return String((row as any)[k] ?? '').startsWith((v as { startsWith: string }).startsWith);
       }
       return (row as any)[k] === v;
     });
@@ -79,6 +80,7 @@ function makePrisma() {
           create: model.create,
           updateMany: model.updateMany,
           findFirst: model.findFirst,
+          findMany: model.findMany,
           update: model.update,
           delete: model.delete,
         },
@@ -374,7 +376,11 @@ function makeTwoView(over: { rows?: any[]; waybill?: any } = {}) {
   // The advisory lock that makes RMA allocation safe. The lock's own semantics
   // are covered above by the other double; what matters here is that it is
   // taken on the transaction and not on the plain client.
-  tx.$executeRaw = jest.fn(async () => []);
+  tx.$executeRaw = jest.fn(async () => {
+    // Recorded as 'lock' so a test can prove the lock comes before the read it protects.
+    (current ?? unscoped).push('lock');
+    return [];
+  });
 
   const prisma: any = {
     ...view('client'),
@@ -491,8 +497,9 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
   });
 
   it('create allocates the RMA number inside the caller’s transaction', async () => {
-    // The count is advisory-locked and must share the transaction with the
-    // insert, or the lock is released before the number it protects is used.
+    // The highest existing number is read under an advisory lock, and it must share
+    // the transaction with the insert, or the lock is released before the number it
+    // protects is used.
     const prisma = makeTwoView();
     await build(prisma).create(COMPANY, {
       reason: 'DAMAGED',
@@ -501,7 +508,7 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
 
     expectFullyScoped(prisma);
     expect(prisma.__finished).toHaveLength(1);
-    expect(prisma.__finished[0]).toContain('return.count');
+    expect(prisma.__finished[0]).toContain('return.findMany');
     expect(prisma.__finished[0]).toContain('return.create');
   });
 
@@ -521,8 +528,52 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
     expectFullyScoped(prisma);
     expect(prisma.__finished).toHaveLength(1);
     expect(prisma.__finished[0].sort()).toEqual(
-      ['waybill.findFirst', 'return.count', 'return.create'].sort(),
+      ['waybill.findFirst', 'lock', 'lock', 'return.findFirst', 'return.findMany', 'return.create'].sort(),
     );
+  });
+
+  it('refuses a staff create when the parcel already has an open return', async () => {
+    // One open return per parcel, whichever path opened it. The public path is
+    // guarded too, so a staff create must not stack a second RMA on top of it.
+    const prisma = makeTwoView({
+      rows: [
+        { id: 'ret-0', companyId: COMPANY, waybillId: 'wb-1', status: 'APPROVED', rmaNumber: 'RMA-2611-0003' },
+      ],
+      waybill: { id: 'wb-1', trackingNumber: 'FO25000001', codAmount: 120 },
+    });
+    await expect(
+      build(prisma).create(COMPANY, { waybillId: 'wb-1', reason: 'DAMAGED', customerName: 'Test Customer' } as any),
+    ).rejects.toThrow(ConflictException);
+
+    expectFullyScoped(prisma);
+    expect(prisma.__finished[0]).not.toContain('return.create');
+  });
+
+  it('allows a staff create when the parcel’s earlier returns are all closed', async () => {
+    // Cancelled and completed returns do not block a new one.
+    const prisma = makeTwoView({
+      rows: [
+        { id: 'ret-0', companyId: COMPANY, waybillId: 'wb-1', status: 'CANCELLED', rmaNumber: 'RMA-2611-0001' },
+        { id: 'ret-1', companyId: COMPANY, waybillId: 'wb-1', status: 'COMPLETED', rmaNumber: 'RMA-2611-0002' },
+      ],
+      waybill: { id: 'wb-1', trackingNumber: 'FO25000001', codAmount: 120 },
+    });
+    await build(prisma).create(COMPANY, { waybillId: 'wb-1', reason: 'DAMAGED', customerName: 'Test Customer' } as any);
+
+    expect(prisma.__finished[0]).toContain('return.create');
+  });
+
+  it('takes the parcel lock before it checks for an open return', async () => {
+    // The check reads a row another transaction may be about to insert. The lock
+    // must be held first, or two paths can both see "no open return".
+    const prisma = makeTwoView({
+      waybill: { id: 'wb-1', trackingNumber: 'FO25000001', codAmount: 120 },
+    });
+    await build(prisma).create(COMPANY, { waybillId: 'wb-1', reason: 'DAMAGED', customerName: 'Test Customer' } as any);
+
+    const ops = prisma.__finished[0];
+    expect(ops.indexOf('lock')).toBeGreaterThanOrEqual(0);
+    expect(ops.indexOf('lock')).toBeLessThan(ops.indexOf('return.findFirst'));
   });
 
   it('create resolves a linked waybill by tracking number inside the transaction', async () => {
@@ -541,7 +592,7 @@ describe('ReturnsService — every tenant query runs inside a tenant context', (
     expectFullyScoped(prisma);
     expect(prisma.__finished).toHaveLength(1);
     expect(prisma.__finished[0].sort()).toEqual(
-      ['waybill.findFirst', 'return.count', 'return.create'].sort(),
+      ['waybill.findFirst', 'lock', 'lock', 'return.findFirst', 'return.findMany', 'return.create'].sort(),
     );
   });
 

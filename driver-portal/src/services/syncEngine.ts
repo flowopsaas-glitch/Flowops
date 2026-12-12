@@ -20,8 +20,10 @@
 import api from './api';
 import { getStoredDriver } from './auth';
 import {
-  getPendingMutations, markMutationTried, markRejected, pendingCount, removeMutation,
+  getPendingMutations, markMutationTried, markNeedsTrip, markRejected, pendingCount, removeMutation,
 } from './offlineDB';
+
+const POD_URL = '/driver-portal/pod';
 
 let flushing = false;
 type Listener = (pending: number) => void;
@@ -54,6 +56,15 @@ export async function flushOutbox(): Promise<void> {
       // Never replay Driver A's offline work under Driver B's token on a shared device.
       if (m.driverId && activeDriverId && m.driverId !== activeDriverId) {
         await markMutationTried(m.id, 'Queued by another driver account');
+        continue;
+      }
+      // A proof queued before proofs named their trip has no shipmentId. The server refuses
+      // it with a permanent 400 on every replay, and the queue cannot say which trip it was
+      // for. Sending it to the current holder would attach the evidence to the wrong trip, so
+      // it is held as it is, with its evidence, and never replayed as if the server had refused it.
+      if (m.url === POD_URL && !m.body?.shipmentId) {
+        await markNeedsTrip(m.id, 'Held: this proof was queued before proofs recorded their trip. Not sent.');
+        await notify();
         continue;
       }
       try {

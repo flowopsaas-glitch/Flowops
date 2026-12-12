@@ -3,6 +3,8 @@ import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { GeocodingService } from '../geocoding/geocoding.service';
+import { BillingService } from '../billing/billing.service';
+import { deliveryAnchor, isWithinReturnWindow, returnWindowEndsAt } from '../returns/return-window';
 
 const STATUS_LABELS: Record<string, string> = {
   PENDING: 'Order received',
@@ -20,7 +22,34 @@ export class TrackingService {
   constructor(
     private prisma: PrismaService,
     @Optional() private readonly platformPrisma?: PlatformPrismaService,
+    private readonly billing?: BillingService,
   ) {}
+
+  /**
+   * When a delivered parcel's return window closes, for a tenant that offers returns. Null in every
+   * other case. It is a date only: the return link itself is emailed to the recipient, never shown
+   * on a public page, because anyone with the tracking number can read this response.
+   */
+  private async returnsAvailableUntil(
+    companyId: string,
+    waybillId: string,
+    podDeliveredAt: Date | null,
+  ): Promise<string | null> {
+    if (!this.billing) return null;
+    if (!(await this.billing.hasFeature(companyId, 'returns'))) return null;
+    const scan = podDeliveredAt
+      ? null
+      : await this.prisma.withTenant(companyId, (tx) =>
+          tx.trackingEvent.findFirst({
+            where: { waybillId, companyId, event: 'DELIVERED' },
+            orderBy: { createdAt: 'asc' },
+            select: { createdAt: true },
+          }),
+        );
+    const anchor = deliveryAnchor(podDeliveredAt, scan?.createdAt);
+    if (!isWithinReturnWindow(anchor)) return null;
+    return returnWindowEndsAt(anchor)?.toISOString() ?? null;
+  }
 
   private get platform(): PrismaClient {
     return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
@@ -179,9 +208,17 @@ export class TrackingService {
       etaSource,
       estimatedDelivery: shipment?.estimatedDelivery ?? null,
       deliveredAt: waybill.podDeliveredAt ?? null,
-      // Only expose the rating token once the parcel is delivered — prevents
-      // customers from accessing the rating page before they've received it.
-      ratingToken: delivered ? (waybill.ratingToken ?? null) : null,
+      // Availability only: the date the return window closes, or null. No link and no token.
+      // Only a parcel whose status is DELIVERED. The return portal refuses any other status, and a
+      // status-only change (warn mode) can leave podDeliveredAt set on a parcel that is no longer delivered.
+      returns: {
+        availableUntil: status === 'DELIVERED'
+          ? await this.returnsAvailableUntil(resolved.companyId, waybill.id, waybill.podDeliveredAt)
+          : null,
+      },
+      // The rating token is NOT returned here. Tracking is open to anyone who knows a
+      // tracking number, and the token also opens the POD detail (recipient address, signature,
+      // images). The rating link is sent to the customer on delivery instead.
       timeline,
       branding: {
         brandName: brand?.brandName || brand?.name || 'FlowOps',

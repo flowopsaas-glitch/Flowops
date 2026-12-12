@@ -36,7 +36,7 @@ function inboundEnvelope(wabaId: string, from = '27820000000', text = 'Please co
   };
 }
 
-function makeHarness(opts: { secret?: string; tenantHasCreds?: boolean } = {}) {
+function makeHarness(opts: { secret?: string; tenantHasCreds?: boolean; activeCompanies?: number; resolvesCompany?: boolean } = {}) {
   const appSecret = opts.secret ?? SECRET;
   const tenantHasCreds = opts.tenantHasCreds ?? true;
 
@@ -121,7 +121,10 @@ function makeHarness(opts: { secret?: string; tenantHasCreds?: boolean } = {}) {
     whatsAppMessage,
     whatsAppThread,
     notification: { create: jest.fn(async ({ data }: any) => { notifications.push(data); return { ...data }; }) },
-    company: { findFirst: jest.fn(async () => ({ id: COMPANY })) },
+    company: {
+      findFirst: jest.fn(async () => ({ id: COMPANY })),
+      count: jest.fn(async () => opts.activeCompanies ?? 1),
+    },
     withTenant: jest.fn(async (companyId: string, fn: any) => {
       tenants.push(companyId);
       return fn(prisma);
@@ -135,7 +138,7 @@ function makeHarness(opts: { secret?: string; tenantHasCreds?: boolean } = {}) {
   const config: any = { get: jest.fn((k: string, d?: any) => (k === 'WHATSAPP_APP_SECRET' ? appSecret : d)) };
 
   const creds: any = {
-    resolveCompanyByRef: jest.fn(async () => COMPANY),
+    resolveCompanyByRef: jest.fn(async () => (opts.resolvesCompany === false ? null : COMPANY)),
     getDecrypted: jest.fn(async () => ({ secrets: { appSecret } })),
     anyConfigured: jest.fn(async () => tenantHasCreds),
   };
@@ -390,5 +393,40 @@ describe('WhatsAppService — tenant context on threads', () => {
     await h.svc.compose(COMPANY, '+27 11 555 0000', '');
     expect(h.prisma.__tenants).toEqual([COMPANY]);
     expect(h.prisma.__messages).toHaveLength(0);
+  });
+});
+
+describe('WhatsAppService — the single-tenant fallback never guesses a tenant', () => {
+  it('a message to a number no tenant owns is dropped in a multi-tenant install', async () => {
+    // Several active companies, no tenant connected, and the phone_number_id matches nobody.
+    // The old code filed this under "the first active company". It must now store nothing.
+    const h = makeHarness({ tenantHasCreds: false, resolvesCompany: false, activeCompanies: 3 });
+    const body = JSON.stringify(inboundEnvelope('waba-unowned'));
+    const out = await h.svc.handleWebhookEvent(JSON.parse(body), Buffer.from(body), sign(body, SECRET));
+
+    expect(out).toEqual({ received: true });
+    expect(h.prisma.__messages).toHaveLength(0);
+    expect(h.prisma.__threads).toHaveLength(0);
+    expect(h.collectionsCreated).toHaveLength(0);
+    expect(h.prisma.company.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('a true single-tenant install (one active company, no tenant credentials) still receives messages', async () => {
+    const h = makeHarness({ tenantHasCreds: false, resolvesCompany: false, activeCompanies: 1 });
+    const body = JSON.stringify(inboundEnvelope('waba-legacy'));
+    await h.svc.handleWebhookEvent(JSON.parse(body), Buffer.from(body), sign(body, SECRET));
+
+    expect(h.prisma.__messages).toHaveLength(1);
+    expect(h.prisma.__tenants.length).toBeGreaterThan(0);
+    expect(h.prisma.__tenants.every((t: string) => t === COMPANY)).toBe(true);
+  });
+
+  it('a connected tenant\'s own number is never sent to the fallback', async () => {
+    const h = makeHarness({ tenantHasCreds: true, resolvesCompany: false, activeCompanies: 1 });
+    const body = JSON.stringify(inboundEnvelope('waba-other'));
+    await h.svc.handleWebhookEvent(JSON.parse(body), Buffer.from(body), sign(body, SECRET));
+
+    expect(h.prisma.__messages).toHaveLength(0);
+    expect(h.prisma.company.findFirst).not.toHaveBeenCalled();
   });
 });

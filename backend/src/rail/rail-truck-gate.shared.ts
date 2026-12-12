@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
+import { createHash } from 'crypto';
 
 /**
  * Shared plumbing for the terminal gate layer (truck appointments + window
@@ -203,6 +204,28 @@ export function shareTokenExpiryFrom(issuedAt: Date, ttlDays = SHARE_TOKEN_TTL_D
  * The issued/expiry timestamps stay: they are facts about the link, not the
  * credential, and `shareLinkState()` already surfaces them to the terminal.
  */
+/**
+ * A share token is stored as its SHA-256, never as the value the haulier holds. The token is
+ * 192 random bits, so a fast hash is enough: there is nothing to brute-force.
+ */
+export function hashShareToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+/** What a stored `shareToken` looks like once hashed: 64 lower-case hex characters. */
+const HASHED_SHARE_TOKEN = /^[0-9a-f]{64}$/;
+
+/**
+ * The stored values a presented token may match. A hashed row matches only by its hash. A legacy
+ * row (plaintext, written before hashing) matches by the token itself, but only when the token is
+ * not hash-shaped. Without that refusal a reader of the database could present a stored hash as
+ * the credential. Returns no candidates for a hash-shaped token, so the caller reports not-found.
+ */
+export function shareTokenCandidates(token: string): string[] {
+  if (HASHED_SHARE_TOKEN.test(token)) return [];
+  return [hashShareToken(token), token];
+}
+
 export function withoutShareToken<T extends { shareToken?: unknown }>(appt: T): Omit<T, 'shareToken'> {
   const { shareToken: _shareToken, ...rest } = appt;
   return rest;

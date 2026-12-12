@@ -26,6 +26,7 @@ import {
   XAxis,
 } from "recharts";
 import { api } from "../../api/client";
+import { recordExceptionAction } from "./exceptionAction";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -184,17 +185,19 @@ export default function OperationsDashboard() {
     return load();
   }, [load]);
 
-  const acknowledgeException = useCallback(async (waybillId: string, action: string) => {
+  const acknowledgeException = useCallback(async (
+    waybillId: string,
+    action: string,
+    reattempt?: { driverId: string; reason: string; expectedAttemptCount: number },
+  ): Promise<boolean> => {
     setAcknowledging(waybillId);
     try {
-      await api.post(`/waybills/${waybillId}/exception-action`, {
-        action,
-        note: `Action selected from operations exception queue: ${action}`,
+      return await recordExceptionAction<ExceptionSla>(waybillId, action, reattempt, {
+        post: (url, body) => api.post(url, body),
+        get: (url) => api.get(url),
+        setSla,
+        setError,
       });
-      const raw = await api.get("/operations/exception-sla");
-      setSla(raw?.data ?? raw);
-    } catch (e) {
-      setError(e?.message || "Could not record exception action");
     } finally {
       setAcknowledging(null);
     }
@@ -716,7 +719,97 @@ function exceptionActionLabel(action: ExceptionSla["watch"][number]["action"]): 
         : "Review";
 }
 
-function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }: { sla: ExceptionSla; onView: () => void; onAcknowledge: (id: string, action: string) => Promise<void>; acknowledging: string | null }) {
+// Active drivers only, as the server returns them from /drivers/assignable (id and name).
+type ReattemptDriver = { id: string; name: string };
+
+/**
+ * Reattempt needs the driver who takes the parcel back out and a reason. The
+ * server refuses it without both, so this panel asks for them first instead of
+ * posting a one-click action that could only fail.
+ */
+export function ReattemptForm({ waybillId, busy, onConfirm, onCancel }: {
+  waybillId: string;
+  busy: boolean;
+  onConfirm: (driverId: string, reason: string) => Promise<boolean>;
+  onCancel: () => void;
+}) {
+  const [drivers, setDrivers] = useState<ReattemptDriver[] | null>(null);
+  const [driverId, setDriverId] = useState("");
+  const [reason, setReason] = useState("");
+  const [loadError, setLoadError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    // A narrow route: GET /drivers is not open to every role that can act on an exception.
+    api.get("/drivers/assignable")
+      .then((raw) => {
+        if (cancelled) return;
+        const list: ReattemptDriver[] = Array.isArray(raw) ? raw : (raw?.data ?? []);
+        setDrivers(list);
+      })
+      .catch(() => { if (!cancelled) setLoadError("Could not load drivers"); });
+    return () => { cancelled = true; };
+  }, []);
+
+  const trimmed = reason.trim();
+  const canConfirm = !busy && driverId !== "" && trimmed.length >= 10;
+
+  return (
+    <div className="mt-1.5 rounded-xl border border-sky-500/25 bg-sky-500/[0.06] p-3 space-y-2" data-waybill={waybillId}>
+      <p className="text-[10px] font-black uppercase tracking-[0.16em] text-sky-300">Reattempt: choose the driver and say what has changed</p>
+      <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+        <select
+          aria-label="Driver for the reattempt"
+          value={driverId}
+          onChange={(e) => setDriverId(e.target.value)}
+          disabled={busy || drivers === null}
+          className="rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-[11px] text-white/80"
+        >
+          <option value="">{drivers === null && !loadError ? "Loading drivers…" : "Choose a driver"}</option>
+          {(drivers ?? []).map((d) => (
+            <option key={d.id} value={d.id}>{d.name}</option>
+          ))}
+        </select>
+        <input
+          aria-label="Reason for the reattempt"
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          disabled={busy}
+          placeholder="What has changed? e.g. gate code, Saturday window (10+ characters)"
+          className="rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-[11px] text-white/80 placeholder:text-white/30"
+        />
+      </div>
+      {loadError && <p className="text-[10px] text-rose-300">{loadError}</p>}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={!canConfirm}
+          onClick={() => { void onConfirm(driverId, trimmed); }}
+          className="rounded-lg border border-sky-500/30 bg-sky-500/15 px-3 py-1 text-[11px] font-bold text-sky-200 hover:bg-sky-500/25 transition disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Confirm reattempt
+        </button>
+        <button type="button" onClick={onCancel} disabled={busy} className="rounded-lg px-3 py-1 text-[11px] font-bold text-white/50 hover:text-white/80 transition disabled:opacity-40">
+          Cancel
+        </button>
+        {trimmed.length > 0 && trimmed.length < 10 && (
+          <span className="text-[10px] text-white/40">{10 - trimmed.length} more characters needed</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }: { sla: ExceptionSla; onView: () => void; onAcknowledge: (id: string, action: string, reattempt?: { driverId: string; reason: string; expectedAttemptCount: number }) => Promise<boolean>; acknowledging: string | null }) {
+  // The failure the operator opened the reattempt form on, captured at open. Confirmation sends
+  // this count. The form is discarded when that failure changes on a refresh, so the draft cannot
+  // be confirmed against a later failure the operator never looked at.
+  const [reattempt, setReattempt] = useState<{ waybillId: string; expectedAttemptCount: number } | null>(null);
+  // A refresh that records a later failure on the same parcel makes the draft stale. It is then
+  // not shown or sent, and the operator is told why. Derived on each render, not copied into state.
+  const draftRow = reattempt ? sla.watch.find((w) => w.id === reattempt.waybillId) : undefined;
+  const draftStale = !!reattempt && !!draftRow && draftRow.attemptCount !== reattempt.expectedAttemptCount;
+  const liveDraft = draftStale ? null : reattempt;
   const segs = [
     { v: sla.buckets.lt4, cls: "bg-emerald-400", label: "<4h" },
     { v: sla.buckets.h4_12, cls: "bg-sky-400", label: "4–12h" },
@@ -779,46 +872,70 @@ function ExceptionSlaPanel({ sla, onView, onAcknowledge, acknowledging }: { sla:
       </div>
 
       {/* Oldest-first watch list */}
+      {draftStale && <p role="status" className="mt-3 text-[11px] text-amber-300">The failed delivery changed while you were entering the reattempt, so the draft was discarded. Choose Reattempt again to review it.</p>}
       <div className="mt-5">
         <p className="text-[10px] font-black uppercase tracking-[0.18em] text-white/40 mb-2">Oldest unactioned — work these first</p>
         <div className="space-y-1.5 max-h-[260px] overflow-y-auto pr-1">
           {sla.watch.map((w) => (
-            <div key={w.id} className="flex items-center gap-3 rounded-xl border border-white/8 bg-black/25 px-3 py-2">
-              <span className="font-mono text-xs font-black text-rose-300 shrink-0">{w.trackingNumber}</span>
-              <span className={`text-[9px] font-bold rounded-full px-2 py-0.5 border shrink-0 ${w.status === "FAILED_DELIVERY" ? "border-rose-500/30 bg-rose-500/10 text-rose-300" : "border-amber-500/30 bg-amber-500/10 text-amber-300"}`}>
-                {w.status === "FAILED_DELIVERY" ? "Failed" : "Returned"}
-              </span>
-              <span className="min-w-0 flex-1 truncate text-[11px] text-white/55">{w.recipientName ?? w.recipientAddress ?? "—"}</span>
-              <span className="hidden md:inline text-[10px] text-white/35 shrink-0">
-                {w.lastAttemptReasonCode?.replaceAll("_", " ") ?? "Unspecified"}
-              </span>
-              <span className={`rounded-full border px-2 py-0.5 text-[9px] font-bold shrink-0 ${
-                w.action === "ESCALATE_NOW" ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
-                  : w.action === "REATTEMPT_DUE" ? "border-sky-500/30 bg-sky-500/10 text-sky-300"
-                    : w.action === "RETURN_TO_SENDER" ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
-                      : "border-white/10 bg-white/5 text-white/50"
-              }`}>
-                {exceptionActionLabel(w.action)}
-              </span>
-              <select
-                defaultValue="REVIEWED"
-                aria-label={`Action for ${w.trackingNumber}`}
-                onChange={(event) => {
-                  const action = event.target.value;
-                  if (action) void onAcknowledge(w.id, action);
+            <React.Fragment key={w.id}>
+              <div className="flex items-center gap-3 rounded-xl border border-white/8 bg-black/25 px-3 py-2">
+                <span className="font-mono text-xs font-black text-rose-300 shrink-0">{w.trackingNumber}</span>
+                <span className={`text-[9px] font-bold rounded-full px-2 py-0.5 border shrink-0 ${w.status === "FAILED_DELIVERY" ? "border-rose-500/30 bg-rose-500/10 text-rose-300" : "border-amber-500/30 bg-amber-500/10 text-amber-300"}`}>
+                  {w.status === "FAILED_DELIVERY" ? "Failed" : "Returned"}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[11px] text-white/55">{w.recipientName ?? w.recipientAddress ?? "—"}</span>
+                <span className="hidden md:inline text-[10px] text-white/35 shrink-0">
+                  {w.lastAttemptReasonCode?.replaceAll("_", " ") ?? "Unspecified"}
+                </span>
+                <span className={`rounded-full border px-2 py-0.5 text-[9px] font-bold shrink-0 ${
+                  w.action === "ESCALATE_NOW" ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                    : w.action === "REATTEMPT_DUE" ? "border-sky-500/30 bg-sky-500/10 text-sky-300"
+                      : w.action === "RETURN_TO_SENDER" ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                        : "border-white/10 bg-white/5 text-white/50"
+                }`}>
+                  {exceptionActionLabel(w.action)}
+                </span>
+                <select
+                  value={liveDraft?.waybillId === w.id ? "REATTEMPT_CONFIRMED" : ""}
+                  aria-label={`Action for ${w.trackingNumber}`}
+                  onChange={(event) => {
+                    const action = event.target.value;
+                    if (action === "REATTEMPT_CONFIRMED") {
+                      setReattempt({ waybillId: w.id, expectedAttemptCount: w.attemptCount });
+                      return;
+                    }
+                    setReattempt(null);
+                    if (action) void onAcknowledge(w.id, action);
+                  }}
+                  disabled={acknowledging === w.id}
+                  className="hidden lg:inline-flex rounded-lg border border-white/10 bg-black/30 px-2 py-1 text-[9px] font-bold text-white/60 hover:bg-white/10 transition disabled:cursor-wait disabled:opacity-50"
+                >
+                  <option value="" disabled>Choose action…</option>
+                  <option value="REVIEWED">Review</option>
+                  <option value="ESCALATION_STARTED">Escalate</option>
+                  <option value="REATTEMPT_CONFIRMED">Reattempt</option>
+                  <option value="RETURN_CONFIRMED">Return</option>
+                </select>
+                {w.breached
+                  ? <span className="rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[9px] font-bold text-rose-300 shrink-0">breached · {fmtAge(w.ageHours)}</span>
+                  : <span className="text-[10px] text-white/40 shrink-0">{fmtAge(w.ageHours)}</span>}
+              </div>
+            {liveDraft?.waybillId === w.id && (
+              <ReattemptForm
+                waybillId={w.id}
+                busy={acknowledging === w.id}
+                onCancel={() => setReattempt(null)}
+                onConfirm={async (driverId, reason) => {
+                  // The count captured when the form opened, not the row's current count. The
+                  // server refuses the reattempt if a later failure has been recorded since.
+                  const ok = await onAcknowledge(w.id, "REATTEMPT_CONFIRMED", { driverId, reason, expectedAttemptCount: liveDraft.expectedAttemptCount });
+                  // Close only the form that submitted. The operator may have opened another while this was in flight.
+                  if (ok) setReattempt((current) => (current?.waybillId === w.id ? null : current));
+                  return ok;
                 }}
-                disabled={acknowledging === w.id}
-                className="hidden lg:inline-flex rounded-lg border border-white/10 bg-black/30 px-2 py-1 text-[9px] font-bold text-white/60 hover:bg-white/10 transition disabled:cursor-wait disabled:opacity-50"
-              >
-                <option value="REVIEWED">Review</option>
-                <option value="ESCALATION_STARTED">Escalate</option>
-                <option value="REATTEMPT_CONFIRMED">Reattempt</option>
-                <option value="RETURN_CONFIRMED">Return</option>
-              </select>
-              {w.breached
-                ? <span className="rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[9px] font-bold text-rose-300 shrink-0">breached · {fmtAge(w.ageHours)}</span>
-                : <span className="text-[10px] text-white/40 shrink-0">{fmtAge(w.ageHours)}</span>}
-            </div>
+              />
+            )}
+            </React.Fragment>
           ))}
         </div>
       </div>

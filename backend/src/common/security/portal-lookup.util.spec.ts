@@ -21,6 +21,15 @@ describe("buildWaybillTrackWhere", () => {
     expect(buildWaybillTrackWhere("acme", { phone: "12" })).toBeNull();
   });
 
+  it("refuses a 4-to-8 digit fragment: a substring that matches many customers", () => {
+    // Before this, four digits ran a search. An attacker could enumerate a tenant
+    // one fragment at a time. Nine is the floor.
+    expect(buildWaybillTrackWhere("acme", { phone: "0825" })).toBeNull();
+    expect(buildWaybillTrackWhere("acme", { phone: "082555" })).toBeNull();
+    expect(buildWaybillTrackWhere("acme", { phone: "08255512" })).toBeNull();
+    expect(buildWaybillTrackWhere("acme", { phone: "082555123" })).not.toBeNull();
+  });
+
   it("always scopes to the company", () => {
     const where = buildWaybillTrackWhere("acme", {
       phone: "0825551234",
@@ -59,5 +68,11 @@ describe("buildWaybillTrackWhere", () => {
 
   it("requires a company id", () => {
     expect(buildWaybillTrackWhere("", { phone: "0825551234" })).toBeNull();
+  });
+
+  it("counts digits only, so a '+' prefix does not make a short number pass the minimum", () => {
+    // "+27825551" is 8 digits. With the "+" counted it is 9, and the search would run.
+    expect(buildWaybillTrackWhere("acme", { phone: "+27825551" })).toBeNull();
+    expect(buildWaybillTrackWhere("acme", { phone: "+2782555123" })).not.toBeNull();
   });
 });

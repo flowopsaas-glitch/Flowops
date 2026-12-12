@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { CollectionStatus, Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
+import { withRedactedDriver } from '../common/security/driver-redaction.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { GeocodingService } from '../geocoding/geocoding.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -46,7 +47,7 @@ export class CollectionsService {
       tx.collection.findMany({
         where, include: { driver: true, agent: { select: { id: true, name: true } } },
         orderBy: { updatedAt: 'desc' }, take: 200,
-      }));
+      })).then((rows) => rows.map(withRedactedDriver));
   }
 
   async findByCompany(companyId: string) {
@@ -170,7 +171,7 @@ export class CollectionsService {
       });
     const c = tx ? await read(tx) : await this.prisma.withTenant(companyId, read);
     if (!c) throw new NotFoundException('Collection not found');
-    return c;
+    return withRedactedDriver(c);
   }
 
   async create(companyId: string, dto: any) {

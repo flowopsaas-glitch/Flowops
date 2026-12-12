@@ -21,9 +21,12 @@ function sign(bytes: string | Buffer): string {
   return createHmac('sha512', SECRET).update(bytes).digest('hex');
 }
 
-async function boot(options: Record<string, unknown>) {
+async function boot(options: Record<string, unknown>, allowedIps = '127.0.0.1') {
+  // The test client connects from loopback, so loopback is the allowlist here. Production uses
+  // Paystack's published addresses (see PAYSTACK_WEBHOOK_SOURCE_IPS).
   const config = {
-    get: (key: string, fallback?: unknown) => (key === 'PAYSTACK_SECRET_KEY' ? SECRET : fallback),
+    get: (key: string, fallback?: unknown) =>
+      key === 'PAYSTACK_SECRET_KEY' ? SECRET : key === 'PAYSTACK_WEBHOOK_IPS' ? allowedIps : fallback,
   };
   const realService = new PaystackService({} as any, config as any);
   const handleWebhookEvent = jest
@@ -96,6 +99,18 @@ describe('Paystack webhook signature over the raw body', () => {
     // No rawBody option: the controller must refuse rather than verify a re-serialised body.
     const { app, post, handleWebhookEvent } = await boot({});
     try {
+      const res = await post(EVENT_BODY, sign(EVENT_BODY));
+      expect(res.status).toBe(401);
+      expect(handleWebhookEvent).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('refuses a correctly signed event from a source address that is not on the allowlist', async () => {
+    const { app, post, handleWebhookEvent } = await boot({ ...HTTP_BOOTSTRAP_OPTIONS }, '52.31.139.75');
+    try {
+      // A valid signature proves a secret, not a sender. The address is checked first.
       const res = await post(EVENT_BODY, sign(EVENT_BODY));
       expect(res.status).toBe(401);
       expect(handleWebhookEvent).not.toHaveBeenCalled();

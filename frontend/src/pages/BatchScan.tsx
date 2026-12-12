@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from "react";
+import React, { useState, useCallback, useRef } from "react";
 import {
   CheckCircle2, AlertTriangle, Loader2, ScanLine, Trash2,
   Play, ChevronDown, RotateCcw,
@@ -18,12 +18,18 @@ const STATUS_OPTIONS = [
 
 type ScanResult = {
   trackingNumber: string;
-  result: "updated" | "notFound" | "unchanged";
+  result: "updated" | "notFound" | "unchanged" | "conflict" | "refused";
   id?: string;
+  reason?: string;
 };
 
+// A queued scan is identified by its entry, not its tracking number. The same parcel can be
+// removed while a batch is in flight and scanned again; the response must not remove that new scan.
+type QueueEntry = { id: number; code: string };
+
 export default function BatchScan() {
-  const [queue, setQueue]         = useState<string[]>([]);
+  const [queue, setQueue]         = useState<QueueEntry[]>([]);
+  const entryIds                  = useRef(0);
   const [targetStatus, setStatus] = useState("COLLECTED");
   const [results, setResults]     = useState<ScanResult[]>([]);
   const [history, setHistory]     = useState<Array<{ts: string; status: string; updated: number; notFound: number}>>(() => {
@@ -36,7 +42,7 @@ export default function BatchScan() {
   const addToQueue = useCallback((code: string) => {
     const cleaned = code.trim();
     if (!cleaned) return;
-    setQueue((prev) => (prev.includes(cleaned) ? prev : [...prev, cleaned]));
+    setQueue((prev) => (prev.some((e) => e.code === cleaned) ? prev : [...prev, { id: ++entryIds.current, code: cleaned }]));
   }, []);
 
   const onDetected = useCallback((code: string) => {
@@ -48,16 +54,17 @@ export default function BatchScan() {
     setManualInput("");
   };
 
-  const removeFromQueue = (code: string) =>
-    setQueue((prev) => prev.filter((c) => c !== code));
+  const removeFromQueue = (id: number) =>
+    setQueue((prev) => prev.filter((e) => e.id !== id));
 
   const processAll = async () => {
     if (!queue.length) return;
     setProcessing(true);
     setResults([]);
     try {
+      const sent = new Set(queue.map((e) => e.id));
       const raw = await api.post("/waybills/batch-scan", {
-        trackingNumbers: queue,
+        trackingNumbers: queue.map((e) => e.code),
         targetStatus,
       });
       const data = raw?.data ?? raw;
@@ -73,7 +80,19 @@ export default function BatchScan() {
       const next = [entry, ...history].slice(0, 5);
       setHistory(next);
       localStorage.setItem("batchScanHistory", JSON.stringify(next));
-      setQueue([]);
+      // Parcels that were not sent, or changed under us, stay queued so the operator can
+      // fix the cause (for example, assign a driver) and scan them again. Everything else
+      // is done and leaves the queue.
+      const retry = new Set(r.filter((x) => x.result === "refused" || x.result === "conflict").map((x) => x.trackingNumber));
+      // Keep anything scanned or left in the queue while this request was in flight. A parcel
+      // the operator removed meanwhile is not put back, even if the server refused it.
+      setQueue((prev) => {
+        // Entries that were not part of this request stay, including a parcel scanned again
+        // while it was in flight. A sent entry stays only when it is refused or changed, and
+        // only if no newer entry for the same parcel is already queued.
+        const waiting = prev.filter((e) => !sent.has(e.id));
+        return prev.filter((e) => !sent.has(e.id) || (retry.has(e.code) && !waiting.some((w) => w.code === e.code)));
+      });
     } catch (err) {
       console.error("Batch scan failed:", err?.message);
     } finally {
@@ -185,10 +204,10 @@ export default function BatchScan() {
               </div>
             </div>
             <div className="flex flex-wrap gap-2">
-              {queue.map((code) => (
-                <span key={code} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/20 px-3 py-1 text-xs font-mono text-white/70">
-                  {code}
-                  <button onClick={() => removeFromQueue(code)} className="text-white/30 hover:text-rose-400">
+              {queue.map((entry) => (
+                <span key={entry.id} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/20 px-3 py-1 text-xs font-mono text-white/70">
+                  {entry.code}
+                  <button onClick={() => removeFromQueue(entry.id)} className="text-white/30 hover:text-rose-400">
                     <Trash2 className="h-3 w-3" />
                   </button>
                 </span>
@@ -222,18 +241,23 @@ export default function BatchScan() {
                 <div key={r.trackingNumber} className={`flex items-center gap-3 rounded-2xl border px-4 py-3 ${
                   r.result === "updated"   ? "border-emerald-400/20 bg-emerald-500/5" :
                   r.result === "notFound"  ? "border-rose-400/20 bg-rose-500/5" :
+                  r.result === "refused" || r.result === "conflict" ? "border-amber-400/25 bg-amber-500/5" :
                                              "border-white/8 bg-white/3"
                 }`}>
                   {r.result === "updated"   && <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />}
                   {r.result === "notFound"  && <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />}
+                  {(r.result === "refused" || r.result === "conflict") && <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />}
                   {r.result === "unchanged" && <CheckCircle2 className="h-4 w-4 shrink-0 text-white/30" />}
                   <span className="font-mono font-bold text-sm text-white">{r.trackingNumber}</span>
-                  <span className={`ml-auto text-[11px] font-bold capitalize ${
+                  <span className={`ml-auto text-[11px] font-bold ${
                     r.result === "updated"   ? "text-emerald-300" :
-                    r.result === "notFound"  ? "text-rose-300" : "text-white/30"
+                    r.result === "notFound"  ? "text-rose-300" :
+                    r.result === "refused" || r.result === "conflict" ? "text-amber-300" : "text-white/30"
                   }`}>
                     {r.result === "updated"   ? "Status updated" :
-                     r.result === "notFound"  ? "Not found" : "Already in status"}
+                     r.result === "notFound"  ? "Not found" :
+                     r.result === "refused"   ? (r.reason ? `Not sent: ${r.reason}` : "Not sent: no driver holds this parcel") :
+                     r.result === "conflict"  ? "Changed by someone else — scan again" : "Already in status"}
                   </span>
                 </div>
               ))}

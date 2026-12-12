@@ -92,6 +92,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Secret material (P0-01). Fails on a tracked private key, a key-file name, or a
+      # live-format token. Scans tracked files only. Runs before any other step.
+      # Node is pinned like the other jobs, not left to whatever the runner image ships.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Secret-material guard (tracked files)
+        run: |
+          node --test scripts/secret-material-guard.test.mjs
+          node scripts/secret-material-guard.mjs
+
       - name: GHCR publish preflight logic (mock registry)
         run: |
           chmod +x scripts/ghcr-publish-preflight.sh scripts/ghcr-publish-preflight.test.sh

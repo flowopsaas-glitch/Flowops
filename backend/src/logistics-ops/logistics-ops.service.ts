@@ -4,10 +4,19 @@ import { PlatformPrismaService } from '../prisma/platform-prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { DriverComplianceService } from '../common/compliance/driver-compliance.service';
 import { guardTransition, isLegalTransition } from '../waybills/waybill-status.machine';
-import { WaybillStatus, FailedDeliveryReason, PrismaClient } from '@prisma/client';
+import { WaybillStatus, FailedDeliveryReason, PrismaClient, Prisma } from '@prisma/client';
+import { assertFleetDispatchAllowed } from '../fleet-maintenance/fleet-compliance';
 import { withCompanyId } from '../common/security/tenant.util';
-import { withoutRatingToken } from '../common/security/waybill-redaction.util';
-import { findLiveShipment } from '../shipments/shipment-custody';
+import { withoutCapabilityTokens } from '../common/security/waybill-redaction.util';
+import {
+  REATTEMPT_REASON_MIN_LENGTH,
+  assertWaybillLocked,
+  closeShipmentAsFailed,
+  createReattemptShipment,
+  findLiveShipment,
+  liveHolderToClose,
+  lockWaybillForUpdate,
+} from '../shipments/shipment-custody';
 
 /** Valid failed-delivery reason codes, mirrored from the Prisma enum for
  *  runtime validation of client-supplied codes. */
@@ -18,6 +27,8 @@ export const FAILED_DELIVERY_REASONS: readonly string[] = [
 ];
 
 const EXCEPTION_ACTIONS = ['REVIEWED', 'ESCALATION_STARTED', 'REATTEMPT_CONFIRMED', 'RETURN_CONFIRMED'] as const;
+/** Roles that may choose the driver of a reattempt: dispatch and the tenant owner. */
+const DRIVER_ASSIGNING_ROLES: readonly string[] = ['ADMIN', 'COMPANY_ADMIN', 'DISPATCH'];
 type ExceptionAction = typeof EXCEPTION_ACTIONS[number];
 
 /** Hub intake/arrival are the only transitions this service may perform. */
@@ -120,7 +131,7 @@ export class LogisticsOpsService {
     });
 
     this.logger.log(`POC captured for ${wb.trackingNumber}: sender=${dto.senderName ?? 'n/a'}`);
-    return withoutRatingToken(updated);
+    return withoutCapabilityTokens(updated);
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -130,7 +141,13 @@ export class LogisticsOpsService {
   async recordFailedAttempt(
     waybillId: string,
     companyId: string,
-    dto: { reason: string; reasonCode?: string; rescheduleHours?: number },
+    dto: {
+      reason: string;
+      reasonCode?: string;
+      rescheduleHours?: number;
+      expectedAttemptCount?: number;
+      expectedDriverId?: string | null;
+    },
   ) {
     const wb = await this.prisma.withTenant(companyId, (tx) =>
       tx.waybill.findFirst({ where: { id: waybillId, companyId } }));
@@ -149,6 +166,20 @@ export class LogisticsOpsService {
     const reasonCode = this.normaliseFailReason(dto.reasonCode);
 
     const attemptCount = wb.attemptCount ?? 0;
+    // The reporter may name the attempt count it saw. A report that names an older count is a retry of
+    // a failure already recorded, or a report about a trip that has since been replaced. Refusing it
+    // stops a lost response from consuming another attempt or closing the successor trip. Callers that
+    // omit the count keep the previous behaviour.
+    if (dto.expectedAttemptCount !== undefined && dto.expectedAttemptCount !== null) {
+      if (!Number.isInteger(dto.expectedAttemptCount) || dto.expectedAttemptCount < 0) {
+        throw new BadRequestException('expectedAttemptCount must be a non-negative whole number');
+      }
+      if (dto.expectedAttemptCount !== attemptCount) {
+        throw new ConflictException(
+          `This parcel already has ${attemptCount} recorded attempt(s). If this failure was already reported, do not report it again. Otherwise refresh and report it on the current trip.`,
+        );
+      }
+    }
     const newAttemptCount = attemptCount + 1;
     const maxAttempts = wb.maxAttempts ?? 3;
     const exhausted = newAttemptCount >= maxAttempts;
@@ -175,7 +206,48 @@ export class LogisticsOpsService {
       ? `Delivery attempt ${newAttemptCount}/${maxAttempts} failed: ${dto.reason}. Max attempts reached — returning to sender.`
       : `Delivery attempt ${newAttemptCount}/${maxAttempts} failed: ${dto.reason}. Next attempt scheduled.`;
 
+    // The trip that was out when the failure was reported. Read outside the transaction, and
+    // compared under the lock. Status and count alone are not enough: a status can go out and
+    // back in at the same count (the trip closes, a reattempt opens another), and this write
+    // would then close the later trip for a failure that was about the earlier one.
+    const holderAtRead = await this.prisma.withTenant(companyId, (tx) =>
+      findLiveShipment(tx, waybillId, companyId));
+    // The reporter may name the driver whose failure it reports. A trip keeps its id when its driver
+    // is reassigned, so the attempt count alone cannot tell two drivers' reports apart.
+    // null names "no LIVE trip", so it must match a parcel with none. Omitted (service callers only) skips the check.
+    if (dto.expectedDriverId !== undefined) {
+      // null asserts that no LIVE trip exists at all, so a trip with no driver still refuses it.
+      const matches =
+        dto.expectedDriverId === null ? holderAtRead == null : holderAtRead?.driverId === dto.expectedDriverId;
+      if (!matches) {
+        throw new ConflictException(
+          'The driver of this parcel is not the driver this failure was reported for. Refresh and report it on the current trip.',
+        );
+      }
+    }
+
     const updated = await this.prisma.withTenant(companyId, async (tx) => {
+      // Lock first, then re-read the state the checks above were made on. Those
+      // reads happened outside this transaction. An office PATCH or a reattempt
+      // can change custody in between without changing attemptCount, and this
+      // write would then close the new trip. Refuse rather than act on stale state.
+      assertWaybillLocked(await lockWaybillForUpdate(tx, waybillId, companyId));
+      const fresh = await tx.waybill.findFirst({
+        where: { id: waybillId, companyId },
+        select: { status: true, attemptCount: true },
+      });
+      if (!fresh || fresh.status !== wb.status || (fresh.attemptCount ?? 0) !== attemptCount) {
+        throw new ConflictException('This delivery changed while the failed attempt was recorded. Refresh and try again.');
+      }
+      // The same trip must still hold the parcel. The lock covers the waybill row, so this
+      // read is stable until commit.
+      const holderNow = await liveHolderToClose(tx, waybillId, companyId);
+      if (
+        (holderNow?.id ?? null) !== (holderAtRead?.id ?? null) ||
+        (holderNow?.driverId ?? null) !== (holderAtRead?.driverId ?? null)
+      ) {
+        throw new ConflictException('This delivery changed while the failed attempt was recorded. Refresh and try again.');
+      }
       // Optimistic concurrency on attemptCount: two drivers tapping "failed"
       // at once must not both increment from the same base. The loser retries
       // against fresh state instead of double-counting an attempt.
@@ -217,6 +289,13 @@ export class LogisticsOpsService {
         });
       }
 
+      // The shipment that was out on this attempt is now history. Without this
+      // step it stays IN_TRANSIT and LIVE, so the reattempt that follows is
+      // refused as "already has a live shipment". The claim above holds the
+      // waybill row lock, so no other writer can change custody between this
+      // read and the update. A second LIVE shipment is refused, not closed.
+      if (holderNow) await closeShipmentAsFailed(tx, holderNow, companyId);
+
       return tx.waybill.findFirstOrThrow({ where: { id: waybillId, companyId } });
     });
 
@@ -226,7 +305,29 @@ export class LogisticsOpsService {
     this.logger.log(
       `Failed attempt ${newAttemptCount}/${maxAttempts} for ${wb.trackingNumber}: [${reasonCode}] ${dto.reason}`,
     );
-    return { ...updated, exhausted, nextAttemptAt, reasonCode };
+    // The row goes out without its capability tokens. A WAREHOUSE caller can read this response,
+    // and a returnToken in it would let them start a customer return. The raw row above is what
+    // the notification received.
+    return { ...withoutCapabilityTokens(updated), exhausted, nextAttemptAt, reasonCode };
+  }
+
+  /**
+   * The driver who takes a reattempt out must be one this tenant owns, must be
+   * fleet-dispatchable, and must pass the same compliance gate as assignment.
+   * Runs in the caller's transaction.
+   */
+  private async assertReattemptDriver(
+    tx: Prisma.TransactionClient,
+    driverId: string,
+    companyId: string,
+  ): Promise<void> {
+    const driver = await tx.driver.findFirst({
+      where: { id: driverId, companyId },
+      select: { id: true, companyId: true, currentKm: true, nextServiceKm: true, nextServiceDate: true },
+    });
+    if (!driver) throw new NotFoundException('Driver not found in your company');
+    assertFleetDispatchAllowed(driver);
+    await this.compliance.assertDispatchable(driverId, companyId, {}, tx);
   }
 
   async acknowledgeException(
@@ -236,6 +337,7 @@ export class LogisticsOpsService {
     note?: string,
     nextAttemptAt?: string,
     actor?: { id?: string; role?: string },
+    reattempt?: { driverId?: string; reason?: string; expectedAttemptCount?: number },
   ) {
     const waybill = await this.prisma.withTenant(companyId, (tx) =>
       tx.waybill.findFirst({
@@ -253,6 +355,12 @@ export class LogisticsOpsService {
     if (privilegedActions.includes(normalised) && !['ADMIN', 'COMPANY_ADMIN', 'MANAGER', 'DISPATCH'].includes(role)) {
       throw new ForbiddenException('Only operations staff may confirm this exception action');
     }
+    // Sending a parcel out again names a driver, which is a dispatch decision. It is the tenant owner's
+    // and dispatch's to make. Warehouse can acknowledge an exception but cannot choose a driver for it,
+    // and neither can a manager. The canonical assignment routes stay as they are.
+    if (normalised === 'REATTEMPT_CONFIRMED' && !DRIVER_ASSIGNING_ROLES.includes(role)) {
+      throw new ForbiddenException('Only dispatch or the tenant owner may send a parcel out again with a driver');
+    }
 
     const parsedNextAttempt = nextAttemptAt ? new Date(nextAttemptAt) : new Date();
     if (normalised === 'REATTEMPT_CONFIRMED' && Number.isNaN(parsedNextAttempt.getTime())) {
@@ -261,10 +369,61 @@ export class LogisticsOpsService {
     if (normalised === 'REATTEMPT_CONFIRMED' && waybill.status !== 'FAILED_DELIVERY') {
       throw new BadRequestException('Only failed deliveries can be confirmed for reattempt');
     }
+    // A reattempt is a new shipment, so it needs the driver who takes it out and
+    // a reason that says what changed. Both are checked before any write.
+    const reattemptDriverId = String(reattempt?.driverId ?? '').trim();
+    const reattemptReason = String(reattempt?.reason ?? '').trim();
+    if (normalised === 'REATTEMPT_CONFIRMED') {
+      if (!reattemptDriverId) {
+        throw new BadRequestException('Choose the driver who will take the parcel back out');
+      }
+      if (reattemptReason.length < REATTEMPT_REASON_MIN_LENGTH) {
+        throw new BadRequestException(
+          `Say what has changed for the next attempt (at least ${REATTEMPT_REASON_MIN_LENGTH} characters)`,
+        );
+      }
+      // The failure is identified by its attempt count, which each failed attempt increments.
+      // A confirmation about an earlier failure must not commission a trip for a later one.
+      const expectedAttemptCount = reattempt?.expectedAttemptCount;
+      if (!Number.isInteger(expectedAttemptCount) || (expectedAttemptCount as number) < 0) {
+        throw new BadRequestException(
+          'Reload the exception before reattempting: the failed delivery it is for is not identified.',
+        );
+      }
+    }
+    let reattemptShipment: { id: string; reattemptOfId: string | null } | null = null;
 
     const result = await this.prisma.withTenant(companyId, async (tx) => {
       let status = waybill.status;
       if (normalised === 'REATTEMPT_CONFIRMED') {
+        // The new shipment is created BEFORE the waybill is reopened, in the same
+        // transaction, under the waybill lock. The driver belongs to this tenant
+        // and passes the dispatch compliance gate. If anything after this refuses,
+        // the shipment is rolled back with it, so the parcel is never out without a
+        // holder.
+        assertWaybillLocked(await lockWaybillForUpdate(tx, waybillId, companyId));
+        // The status and count checked above were read outside this transaction. Under the
+        // lock, the reattempt may only proceed on the failure the operator saw: still failed,
+        // and still at the attempt count they confirmed. Otherwise someone else has actioned it.
+        const stillFailed = await tx.waybill.findFirst({
+          where: { id: waybillId, companyId, status: 'FAILED_DELIVERY' },
+          select: { id: true, attemptCount: true },
+        });
+        if (!stillFailed) {
+          throw new BadRequestException('This delivery was already actioned by someone else — reload the exception.');
+        }
+        if ((stillFailed.attemptCount ?? 0) !== reattempt?.expectedAttemptCount) {
+          throw new ConflictException(
+            'This failed delivery changed after you opened it. Reload the exception and choose again.',
+          );
+        }
+        await this.assertReattemptDriver(tx, reattemptDriverId, companyId);
+        reattemptShipment = await createReattemptShipment(tx, {
+          waybillId,
+          companyId,
+          driverId: reattemptDriverId,
+          reason: reattemptReason,
+        });
         guardTransition(waybill.status, 'OUT_FOR_DELIVERY', {
           waybillId,
           trackingNumber: waybill.trackingNumber,
@@ -307,6 +466,12 @@ export class LogisticsOpsService {
           metadata: {
             action: normalised as ExceptionAction,
             nextAttemptAt: normalised === 'REATTEMPT_CONFIRMED' ? parsedNextAttempt : null,
+            ...(reattemptShipment
+              ? {
+                  reattemptShipmentId: reattemptShipment.id,
+                  reattemptOfShipmentId: reattemptShipment.reattemptOfId,
+                }
+              : {}),
             attemptCount: waybill.attemptCount,
             maxAttempts: waybill.maxAttempts,
           },
@@ -418,7 +583,11 @@ export class LogisticsOpsService {
     // be found by its tracking number first. That makes this lookup the one
     // unavoidable unscoped read, the same shape as a Paystack callback
     // arriving with a reference.
-    const wb = await this.platform.waybill.findFirst({
+    // A tracking number is unique per company, not across them: every company's first
+    // waybill is FO25000001. An unguarded findFirst served whichever tenant's row came first,
+    // so the public timeline could show another company's parcel. Read two rows and refuse
+    // a collision, the same rule as /track and the returns portal.
+    const matches = await this.platform.waybill.findMany({
       where: { trackingNumber },
       select: {
         // Carried through so everything AFTER this lookup can be scoped: the
@@ -428,8 +597,15 @@ export class LogisticsOpsService {
         attemptCount: true, maxAttempts: true, returnToSender: true,
         createdAt: true, updatedAt: true,
       },
+      take: 2,
     });
-    if (!wb) throw new NotFoundException('Waybill not found');
+    if (matches.length === 0) throw new NotFoundException('Waybill not found');
+    if (matches.length > 1) {
+      throw new NotFoundException(
+        'That tracking number is used by more than one company. Please use the direct tracking link sent with your order.',
+      );
+    }
+    const wb = matches[0];
 
     // Everything below runs in the tenant of the waybill just resolved.
     const events = await this.prisma.withTenant(wb.companyId, (tx) =>

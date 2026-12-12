@@ -56,7 +56,9 @@ Decision meanings:
 | common/health/public-health.controller.ts | check | GET | Public health probe (no data) | UNPROVEN |
 | customer-portal/customer-portal.controller.ts | getBranding | GET | Token in URL or no authentication: must be confirmed | UNPROVEN |
 | customer-portal/customer-portal.controller.ts | trackShipments | GET | Token in URL or no authentication: must be confirmed | UNPROVEN |
-| customer-portal/customer-portal.controller.ts | getInvoices | GET | Token in URL or no authentication: must be confirmed | UNPROVEN |
+| customer-portal/customer-portal.controller.ts | getInvoices | GET | Session header `x-invoice-session`, issued only after a one-time code mailed to the address on file (invoice-access.service.ts) | IMPLEMENTED: unit spec and Redis integration spec; CI not yet run |
+| customer-portal/customer-portal.controller.ts | requestInvoiceCode | POST | Generic response whether or not the address is on file; rate-limited per IP and per email | IMPLEMENTED: unit spec and Redis integration spec; CI not yet run |
+| customer-portal/customer-portal.controller.ts | verifyInvoiceCode | POST | Single-use code, 5 wrong guesses lock it for 15 min, bound to one tenant and email | IMPLEMENTED: unit spec and Redis integration spec; CI not yet run |
 | customer-portal/customer-portal.controller.ts | bookPickup | POST | Token in URL or no authentication: must be confirmed | UNPROVEN |
 | dispatch/dispatch.controller.ts | liveTrack | GET | Token in URL or no authentication: must be confirmed | UNPROVEN |
 | driver-portal/driver-portal.controller.ts | login | POST | DriverAuthGuard (driver token); login and refresh are credential routes | UNPROVEN |
@@ -97,7 +99,7 @@ Decision meanings:
 | otp/otp.controller.ts | verifyOtp | POST | OTP code | UNPROVEN |
 | otp/otp.controller.ts | sendEmailOtp | POST | OTP code | UNPROVEN |
 | otp/otp.controller.ts | verifyEmailOtp | POST | OTP code | UNPROVEN |
-| paystack/paystack.controller.ts | handleWebhook | POST | HMAC-SHA512 signature; IP allowlist fails open when PAYSTACK_WEBHOOK_IPS is unset | UNPROVEN |
+| paystack/paystack.controller.ts | handleWebhook | POST | HMAC-SHA512 signature; IP allowlist defaults to Paystack's published addresses and fails closed (PAYSTACK_WEBHOOK_IPS overrides) | IP check PROVEN by unit and HTTP tests; live IPs to confirm |
 | public-tools/public-tools.controller.ts | rates | GET | Token in URL or no authentication: must be confirmed | UNPROVEN |
 | public-tools/public-tools.controller.ts | searchHsCodes | GET | Token in URL or no authentication: must be confirmed | UNPROVEN |
 | public-tools/public-tools.controller.ts | estimate | POST | Token in URL or no authentication: must be confirmed | UNPROVEN |
@@ -379,7 +381,9 @@ Decision meanings:
 | courier-management/courier-management.controller.ts | applyPlan | POST | ROLES | yes | UNPROVEN |
 | customer-portal/customer-portal.controller.ts | getBranding | GET | PUBLIC | no | UNPROVEN |
 | customer-portal/customer-portal.controller.ts | trackShipments | GET | PUBLIC | no | UNPROVEN |
-| customer-portal/customer-portal.controller.ts | getInvoices | GET | PUBLIC | no | UNPROVEN |
+| customer-portal/customer-portal.controller.ts | getInvoices | GET | PUBLIC, session header required | yes | IMPLEMENTED: unit spec and Redis integration spec; CI not yet run |
+| customer-portal/customer-portal.controller.ts | requestInvoiceCode | POST | PUBLIC, generic response | yes | IMPLEMENTED: unit spec and Redis integration spec; CI not yet run |
+| customer-portal/customer-portal.controller.ts | verifyInvoiceCode | POST | PUBLIC, one-time code | yes | IMPLEMENTED: unit spec and Redis integration spec; CI not yet run |
 | customer-portal/customer-portal.controller.ts | bookPickup | POST | PUBLIC | no | UNPROVEN |
 | dashboard/dashboard.controller.ts | getMetrics | GET | ANY_AUTHENTICATED | no | UNPROVEN |
 | dashboard/dashboard.controller.ts | getKpis | GET | ANY_AUTHENTICATED | no | UNPROVEN |

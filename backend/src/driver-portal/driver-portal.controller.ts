@@ -1,6 +1,7 @@
 import {
   Body, Controller, Get, Headers, Param, Post, Query, Req, UseGuards, UnauthorizedException,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { Public } from '../common/decorators/public.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { DriverAuthGuard } from '../common/guards/driver-auth.guard';
@@ -19,6 +20,7 @@ import {
 } from './dto/driver-portal.dto';
 import { JourneyService } from '../journeys/journey.service';
 import { SendJourneyUpdateDto } from '../journeys/dto/journey.dto';
+import { DriverGpsPingDto } from './dto/driver-gps.dto';
 
 /** Real client IP behind Cloudflare -> nginx -> Docker (see auth.controller). */
 function clientIp(req: any): string | undefined {
@@ -42,6 +44,8 @@ export class DriverPortalController {
 
   /** POST /driver-portal/login — phone + 4-digit PIN. Returns { access_token, refresh_token, driver }. */
   @Public()
+  // PIN guessing: the same 10-per-minute limit as the other driver login routes.
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('login')
   async login(@Body() body: { phone: string; pin: string }, @Req() req: any) {
     if (!body.phone || !body.pin) throw new UnauthorizedException('Phone and PIN are required');
@@ -148,9 +152,9 @@ export class DriverPortalController {
   @Public()
   @UseGuards(DriverAuthGuard)
   @Post('gps')
-  async updateGps(@Req() req: any, @Body() body: { lat: number; lng: number; speed?: number }) {
-    await this.svc.updateGps(req.driver.id, body.lat, body.lng);
-    return { ok: true };
+  async updateGps(@Req() req: any, @Body() body: DriverGpsPingDto) {
+    const result = await this.svc.updateGps(req.driver.id, body);
+    return { ok: true, ...result };
   }
 
   /** POST /driver-portal/pod — capture proof of delivery. */
@@ -159,7 +163,7 @@ export class DriverPortalController {
   @Post('pod')
   uploadPod(
     @Req() req: any,
-    @Body() body: { waybillId: string; signatureUrl?: string; imageUrl?: string; recipientName?: string; notes?: string },
+    @Body() body: { waybillId: string; shipmentId?: string; signatureUrl?: string; imageUrl?: string; recipientName?: string; notes?: string },
   ) {
     return this.svc.recordPod({ ...body, driverId: req.driver.id, companyId: req.driver.companyId } as any);
   }

@@ -160,6 +160,15 @@ export const IDENTITY_FIELDS = [
    * the other, which is worse than either answer alone.
    */
   'liveTrackingToken',
+  /**
+   * The return capability (`Waybill.returnToken`), separate from the tracking token.
+   * Looked up globally before a tenant is known, for the same reason as
+   * liveTrackingToken: possession is the entitlement, and the returned row's companyId
+   * scopes every read and write that follows (see returns-portal buildReturnContext,
+   * which runs inside withTenant). Listed so the isolation audit and the coverage
+   * ratchet agree on the classification.
+   */
+  'returnToken',
 ];
 
 /**
