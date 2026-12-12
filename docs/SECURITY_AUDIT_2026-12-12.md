@@ -63,14 +63,14 @@ No P0 is closed by this pass. Findings 1 to 6 are fixed; 5 and 6 are lockfile ch
 ## Decisions needed
 
 1. **CORS (finding 9):** same-origin only, implemented as above. Operator check: production calls the API host (`api.flowops.example`) through the backend allowlist, and `CORS_ORIGINS` there lists the app origin.
-2. **Share-token hashing (finding 11):** approved and implemented as expand-and-contract (no schema change, no migration). Operator step: run the backfill after the code is live, then remove the plain-text match in a later release.
+2. **Share-token hashing (finding 11):** approved on 2026-12-12 and implemented as expand-and-contract (no schema change, no migration). Operator step: run the backfill only after the code is live, then remove the plain-text match in a later release.
 3. **bcrypt 6 and the OpenTelemetry upgrade (findings 7 and 8):** go-ahead for the major bumps, verified in CI.
 4. **Public tracking fields (finding 14):** keep coordinates public, or reduce them.
 
 ## Decisions recorded (2026-12-12)
 
-- **Placement of the driver PIN fix (finding 1 to 4):** pushed on #683, as its own commit (`8dceac2d`). A separate PR is not possible on this branch. Research on fixes shipped inside feature branches (2026) supports separating them. Here the branch is the only vehicle the session allows, so the fix is kept as a single, separately revertable commit.
-- **Open-return rule:** kept as built. CANCELLED and COMPLETED close a return; REJECTED stays open, so a refused parcel cannot be re-requested. This follows Loop's documented rule (a rejected return cannot be resubmitted for the same items). Shopify frees declined items instead; we did not adopt that.
+- **Placement of the driver PIN fix (finding 1 to 4):** kept on #683 as its own commit (`8dceac2d`), chosen 2026-12-12. This session can push only to this branch, so a separate PR is not possible here. The commit can be reverted on its own.
+- **Open-return rule:** one open return per parcel, on both the public and staff paths. CANCELLED, COMPLETED and REJECTED close a return, so a rejected parcel can be returned again while the return window is open (chosen 2026-12-12; see the commit that changed `open-return.ts`). This follows Loop's documented behaviour, where a rejection is final but the customer can resubmit while the order is still in the window.
 - **FAILED_DELIVERY:** left off the customer return form and kept on the staff form. The server accepts it. The customer path requires a DELIVERED waybill, so a customer could never choose it validly.
 
 ## Open design question (driver PIN lockout)
