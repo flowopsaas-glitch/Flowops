@@ -6,7 +6,7 @@ const CO = 'co-1';
 const LINK = 'https://app.example/returns/tok-abc';
 const DAY = 24 * 60 * 60 * 1000;
 
-function setup(over: { waybill?: Record<string, unknown> | null; returns?: boolean; sendResult?: unknown; sendThrows?: boolean } = {}) {
+function setup(over: { waybill?: Record<string, unknown> | null; returns?: boolean; sendResult?: unknown; sendThrows?: boolean; scan?: Date | null } = {}) {
   const waybill =
     over.waybill === undefined
       ? {
@@ -26,6 +26,10 @@ function setup(over: { waybill?: Record<string, unknown> | null; returns?: boole
         if (!waybill) return null;
         return where.companyId === waybill.companyId && where.id === waybill.id ? { ...waybill } : null;
       }),
+    },
+    // The first DELIVERED scan, read only when the proof-of-delivery time is missing.
+    trackingEvent: {
+      findFirst: jest.fn(async () => (over.scan ? { createdAt: over.scan } : null)),
     },
   };
   const prisma: any = tenantAware({}, tx);
@@ -72,6 +76,39 @@ describe('ReturnLinkDeliveryService — staff reissue', () => {
     const out: any = await h.service.reissue(CO, 'wb-1');
 
     expect(out).toEqual({ url: LINK, sent: false, reason: 'no-recipient-email' });
+    expect(h.email.send).not.toHaveBeenCalled();
+  });
+
+  it('uses the first DELIVERED scan as the window start when the proof-of-delivery time is missing', async () => {
+    const h = setup({
+      scan: new Date(Date.now() - 2 * DAY),
+      waybill: { id: 'wb-1', companyId: CO, trackingNumber: 'FO25000001', status: 'DELIVERED', recipientName: 'T', recipientEmail: 'a@b.co', podDeliveredAt: null, company: { name: 'A', brandName: null } },
+    });
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: true });
+    expect(h.email.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('names the refusal when neither the proof of delivery nor a DELIVERED scan is recorded', async () => {
+    const h = setup({
+      scan: null,
+      waybill: { id: 'wb-1', companyId: CO, trackingNumber: 'FO25000001', status: 'DELIVERED', recipientName: 'T', recipientEmail: 'a@b.co', podDeliveredAt: null, company: { name: 'A', brandName: null } },
+    });
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: false, reason: 'no-delivery-time' });
+    expect(h.email.send).not.toHaveBeenCalled();
+  });
+
+  it('closes the window from a scan that is itself outside it', async () => {
+    const h = setup({
+      scan: new Date(Date.now() - 31 * DAY),
+      waybill: { id: 'wb-1', companyId: CO, trackingNumber: 'FO25000001', status: 'DELIVERED', recipientName: 'T', recipientEmail: 'a@b.co', podDeliveredAt: null, company: { name: 'A', brandName: null } },
+    });
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: false, reason: 'outside-window' });
     expect(h.email.send).not.toHaveBeenCalled();
   });
 

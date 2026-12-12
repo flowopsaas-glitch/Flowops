@@ -4,7 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { EmailService } from '../email/email.service';
 import { BillingService } from '../billing/billing.service';
 import { LiveTrackingLinkService } from './live-tracking-link.service';
-import { isWithinReturnWindow, RETURN_WINDOW_DAYS } from '../returns/return-window';
+import { deliveryAnchor, isWithinReturnWindow, RETURN_WINDOW_DAYS } from '../returns/return-window';
 
 /**
  * Why a reissued link was not emailed. The URL is still returned to staff in every case,
@@ -12,6 +12,7 @@ import { isWithinReturnWindow, RETURN_WINDOW_DAYS } from '../returns/return-wind
  */
 export type ReturnLinkNotSentReason =
   | 'not-delivered'
+  | 'no-delivery-time'
   | 'outside-window'
   | 'returns-not-enabled'
   | 'no-recipient-email'
@@ -61,7 +62,20 @@ export class ReturnLinkDeliveryService {
     if (!waybill) return null;
 
     if (waybill.status !== 'DELIVERED') return { url, sent: false, reason: 'not-delivered' };
-    if (!isWithinReturnWindow(waybill.podDeliveredAt)) return { url, sent: false, reason: 'outside-window' };
+    // The window starts at the proof-of-delivery time, or at the first DELIVERED scan when the
+    // proof of delivery is missing. Neither present means the window cannot be measured.
+    const deliveredScan = waybill.podDeliveredAt
+      ? null
+      : await this.prisma.withTenant(companyId, (tx) =>
+          tx.trackingEvent.findFirst({
+            where: { waybillId, companyId, event: 'DELIVERED' },
+            orderBy: { createdAt: 'asc' },
+            select: { createdAt: true },
+          }),
+        );
+    const anchor = deliveryAnchor(waybill.podDeliveredAt, deliveredScan?.createdAt);
+    if (!anchor) return { url, sent: false, reason: 'no-delivery-time' };
+    if (!isWithinReturnWindow(anchor)) return { url, sent: false, reason: 'outside-window' };
     if (!(await this.billing.hasFeature(companyId, 'returns'))) {
       return { url, sent: false, reason: 'returns-not-enabled' };
     }

@@ -7,7 +7,7 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { Public } from '../common/decorators/public.decorator';
 import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
 import { BillingService } from '../billing/billing.service';
-import { isWithinReturnWindow, RETURN_WINDOW_DAYS } from './return-window';
+import { deliveryAnchor, isWithinReturnWindow, RETURN_WINDOW_DAYS } from './return-window';
 import { validateReturnRequest } from './return-request.validation';
 import { allocateRmaNumber } from './rma-number';
 
@@ -71,6 +71,10 @@ export class ReturnsPortalController {
 
   private static readonly WINDOW_CLOSED_MESSAGE =
     `The ${RETURN_WINDOW_DAYS}-day return window for this order has closed. Please contact the company that sent it.`;
+
+  /** The delivery time is missing from both the proof of delivery and the delivery scans. */
+  private static readonly NO_DELIVERY_TIME_MESSAGE =
+    'We could not find the delivery time for this order, so the return window cannot be checked. Please contact the company that sent it.';
 
   private get platform(): PrismaClient {
     return (this.platformPrisma ?? this.prisma) as unknown as PrismaClient;
@@ -244,9 +248,27 @@ export class ReturnsPortalController {
           trackingNumber: waybill.trackingNumber,
         };
       }
-      // The window runs from delivery. Past it, the link still resolves but refuses, so an old
-      // link stops working without anyone revoking it.
-      if (!isWithinReturnWindow(waybill.podDeliveredAt)) {
+      // The window runs from delivery. The proof-of-delivery time is preferred; when it is missing,
+      // the first DELIVERED scan stands in for it. Read inside the tenant, so it is scoped too.
+      const deliveredScan = waybill.podDeliveredAt
+        ? null
+        : await tx.trackingEvent.findFirst({
+            where: { waybillId: waybill.id, companyId, event: 'DELIVERED' },
+            orderBy: { createdAt: 'asc' },
+            select: { createdAt: true },
+          });
+      const anchor = deliveryAnchor(waybill.podDeliveredAt, deliveredScan?.createdAt);
+      if (!anchor) {
+        return {
+          error: true,
+          message: ReturnsPortalController.NO_DELIVERY_TIME_MESSAGE,
+          status: waybill.status,
+          trackingNumber: waybill.trackingNumber,
+        };
+      }
+      // Past the window the link still resolves but refuses, so an old link stops working without
+      // anyone revoking it.
+      if (!isWithinReturnWindow(anchor)) {
         return {
           error: true,
           message: ReturnsPortalController.WINDOW_CLOSED_MESSAGE,
@@ -343,7 +365,21 @@ export class ReturnsPortalController {
     if (!(await this.billing.hasFeature(waybill.companyId, 'returns'))) {
       return { error: true, message: ReturnsPortalController.RETURNS_UNAVAILABLE_MESSAGE };
     }
-    if (!isWithinReturnWindow(waybill.podDeliveredAt)) {
+    // The anchor is read before any write. A missing delivery time refuses, and so does a closed window.
+    const deliveredScan = waybill.podDeliveredAt
+      ? null
+      : await this.prisma.withTenant(waybill.companyId, (tx) =>
+          tx.trackingEvent.findFirst({
+            where: { waybillId: waybill.id, companyId: waybill.companyId, event: 'DELIVERED' },
+            orderBy: { createdAt: 'asc' },
+            select: { createdAt: true },
+          }),
+        );
+    const anchor = deliveryAnchor(waybill.podDeliveredAt, deliveredScan?.createdAt);
+    if (!anchor) {
+      return { error: true, message: ReturnsPortalController.NO_DELIVERY_TIME_MESSAGE };
+    }
+    if (!isWithinReturnWindow(anchor)) {
       return { error: true, message: ReturnsPortalController.WINDOW_CLOSED_MESSAGE };
     }
 

@@ -6,7 +6,7 @@ import { OutboxService } from '../webhooks/outbox.service';
 import { WhatsAppService } from '../whatsapp/whatsapp.service';
 import { BillingService } from '../billing/billing.service';
 import { LiveTrackingLinkService } from '../dispatch/live-tracking-link.service';
-import { isWithinReturnWindow, RETURN_WINDOW_DAYS } from '../returns/return-window';
+import { deliveryAnchor, isWithinReturnWindow, RETURN_WINDOW_DAYS } from '../returns/return-window';
 
 @Injectable()
 export class NotificationsService {
@@ -188,10 +188,22 @@ export class NotificationsService {
     podDeliveredAt?: Date | string | null;
   }): Promise<string | null> {
     if (waybill.status !== 'DELIVERED' || !waybill.recipientEmail || !waybill.id) return null;
-    if (!isWithinReturnWindow(waybill.podDeliveredAt)) return null;
+    const waybillId: string = waybill.id;
     try {
+      // The window starts at the proof of delivery, or at the first DELIVERED scan when that is missing.
+      const deliveredScan = waybill.podDeliveredAt
+        ? null
+        : await this.prisma.withTenant(waybill.companyId, (tx) =>
+            tx.trackingEvent.findFirst({
+              where: { waybillId, companyId: waybill.companyId, event: 'DELIVERED' },
+              orderBy: { createdAt: 'asc' },
+              select: { createdAt: true },
+            }),
+          );
+      const anchor = deliveryAnchor(waybill.podDeliveredAt, deliveredScan?.createdAt);
+      if (!isWithinReturnWindow(anchor)) return null;
       if (!(await this.billing.hasFeature(waybill.companyId, 'returns'))) return null;
-      const link = await this.returnLinks.returnLinkFor(waybill.companyId, waybill.id);
+      const link = await this.returnLinks.returnLinkFor(waybill.companyId, waybillId);
       return link?.url ?? null;
     } catch (err: any) {
       this.logger.warn(`Return link left out of the delivery email: ${err?.message ?? err}`);

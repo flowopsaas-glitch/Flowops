@@ -91,8 +91,9 @@ function statusMatches(status: string, filter: any): boolean {
   throw new Error('statusMatches: unsupported status filter in the fake');
 }
 
-function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[] } = {}) {
+function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]; scans?: any[] } = {}) {
   const waybills: any[] = over.waybills ?? [];
+  const scans: any[] = over.scans ?? [];
   const returns: any[] = over.returns ?? [];
   const branches: any[] = over.branches ?? [];
   const finished: string[][] = [];
@@ -154,6 +155,17 @@ function makeTwoView(over: { waybills?: any[]; returns?: any[]; branches?: any[]
     branch: {
       findMany: async ({ where }: any = {}) =>
         branches.filter((b) => (where?.companyId ? b.companyId === where.companyId : true)),
+    },
+    // The DELIVERED scans a waybill can fall back on. The earliest one wins, as in the real query.
+    trackingEvent: {
+      findFirst: async ({ where }: any = {}) =>
+        scans
+          .filter((e) =>
+            (where?.waybillId === undefined || e.waybillId === where.waybillId) &&
+            (where?.companyId === undefined || e.companyId === where.companyId) &&
+            (where?.event === undefined || e.event === where.event),
+          )
+          .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())[0] ?? null,
     },
   };
 
@@ -518,12 +530,61 @@ describe('ReturnsPortalController — the returns entitlement and the 30-day win
     expect(JSON.stringify(result)).not.toContain('Thandi');
   });
 
-  it('refuses a delivery with no recorded time, because the window cannot be measured', async () => {
-    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, podDeliveredAt: null }] });
+  it('refuses, with a named reason and no write, when neither the proof of delivery nor a DELIVERED scan is recorded', async () => {
+    const prisma = makeTwoView({ waybills: [{ ...WAYBILL, podDeliveredAt: null }], scans: [] });
     const result: any = await build(prisma).initiateReturn(body);
 
     expect(result.error).toBe(true);
-    expect(prisma.__finished).toEqual([]);
+    expect(result.message).toMatch(/could not find the delivery time/);
+    expect(prisma.__finished.flat()).not.toContain('return.create');
+  });
+
+  it('accepts a return on day 29 when only the first DELIVERED scan is recorded', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: null }],
+      scans: [{ waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 29 * DAY) }],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBeUndefined();
+  });
+
+  it('refuses a return 31 days after the first DELIVERED scan, and writes nothing', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: null }],
+      scans: [{ waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 31 * DAY) }],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBe(true);
+    expect(result.message).toMatch(/30-day return window/);
+    expect(prisma.__finished.flat()).not.toContain('return.create');
+  });
+
+  it('takes the earliest DELIVERED scan, so a later re-scan cannot reopen a closed window', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: null }],
+      scans: [
+        { waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 31 * DAY) },
+        { waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 1 * DAY) },
+      ],
+    });
+    const result: any = await build(prisma).initiateReturn(body);
+
+    expect(result.error).toBe(true);
+    expect(result.message).toMatch(/30-day return window/);
+  });
+
+  it('shows the token view a closed window when the anchor is a DELIVERED scan, with no token or contact details', async () => {
+    const prisma = makeTwoView({
+      waybills: [{ ...WAYBILL, podDeliveredAt: null }],
+      scans: [{ waybillId: WAYBILL.id, companyId: WAYBILL.companyId, event: 'DELIVERED', createdAt: new Date(Date.now() - 31 * DAY) }],
+    });
+    const result: any = await build(prisma).getOrderForReturnByToken(TOKEN);
+
+    expect(result.error).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(JSON.stringify(result)).not.toContain('Thandi');
   });
 });
 
