@@ -692,6 +692,31 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
 
   beforeEach(() => jest.clearAllMocks());
 
+  it('the invoice verify route settles a plan charge through activation, so no SUCCESS row is left unactivated', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+    paystackTx();
+
+    const out: any = await svc.verifyPayment(REF, CO);
+
+    expect(out.paid).toBe(true);
+    expect(h.payment.status).toBe('SUCCESS');
+    expect(h.prisma.company.update).toHaveBeenCalledWith({
+      where: { id: CO },
+      data: { plan: 'professional', trialEndsAt: null, isActive: true },
+    });
+  });
+
+  it('the invoice verify route refuses a plan charge for a different amount before any write', async () => {
+    const h = harness();
+    const svc = await service(h.prisma);
+    paystackTx({ amount: 1_000 });
+
+    await expect(svc.verifyPayment(REF, CO)).rejects.toThrow(ConflictException);
+    expect(h.payment.status).toBe('PENDING');
+    expect(h.prisma.company.update).not.toHaveBeenCalled();
+  });
+
   it('activates the plan on a matching first verification', async () => {
     const h = harness();
     const svc = await service(h.prisma);

@@ -164,6 +164,14 @@ export class PaystackService {
     const tx = data.data;
     const success = tx.status === 'success';
 
+    // A plan charge is settled only by settleSubscriptionCharge, which marks it SUCCESS and
+    // activates the company in one transaction. Marking it here would leave a SUCCESS row that
+    // no later callback can activate.
+    if (success && this.planFieldsFor((tx.plan?.plan_code || tx.metadata?.planCode) as string | undefined)) {
+      const settled: any = await this.settleSubscriptionCharge(reference, companyId, tx);
+      return { reference, status: tx.status, amount: tx.amount / 100, paid: settled.success === true };
+    }
+
     if (success) {
       await this.prisma.withTenant(companyId, async (txDb) => {
         const payment = await txDb.payment.findFirst({
@@ -576,8 +584,18 @@ export class PaystackService {
     );
 
     if (!data.status) throw new BadRequestException(data.message);
+    return this.settleSubscriptionCharge(reference, companyId, data.data);
+  }
 
-    const tx = data.data;
+  /**
+   * Settles a verified plan charge. This is the ONLY place a plan charge becomes SUCCESS and the
+   * company is activated, so the two happen together or not at all. verifyPayment (the invoice route)
+   * hands plan charges here too. Before that, it marked them SUCCESS without activation, and the
+   * later callbacks saw SUCCESS and skipped activation: the plan was never applied.
+   *
+   * Idempotent: the claim is conditional, so a repeat call moves no row and activates nothing.
+   */
+  private async settleSubscriptionCharge(reference: string, companyId: string, tx: any) {
     const success = tx.status === 'success';
 
     // The payment must belong to the caller's company. The reference is globally unique, so
