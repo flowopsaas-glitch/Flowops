@@ -70,7 +70,7 @@ Migration `20261207093000` (WMS child-table RLS) must be tested on staging first
 
 **Caveat (research):** NIST SP 800-63B-4 says email must not be used for out-of-band authentication. Its exemption covers address validation, not gating financial data. A code emailed to gate invoice access is therefore weaker than the standard requires for authentication. Stronger options, in order: (a) a per-invoice secret link issued by the tenant and sent to the registered contact; (b) a real customer login with a password or passkey. I recommend the code now (it closes the open hole), and (a) or (b) as the next step.
 
-**Build (status, 2026-11-08):** built, with one deliberate change from the plan above.
+**Build (status, 2026-12-12):** built, with one deliberate change from the plan above.
 - **State is in Redis, not a new table.** `OtpService` already keeps hashed codes in Redis with TTL and atomic verification, so the invoice codes follow that pattern. Codes and sessions are short-lived, so they need no migration, and no unreleased migration is added. The "one new table" in the plan is therefore not done. Revisit it only if codes must survive a Redis flush.
 - Endpoints: `POST /portal/:companyId/invoice-access/request-code` and `POST /portal/:companyId/invoice-access/verify`. `GET /portal/:companyId/invoices` now requires the `x-invoice-session` header. The `?email=` query no longer opens the list. Nothing in the frontend still sends it.
 - Code: HMAC-hashed, CSPRNG, 10 minutes, single use. Sends go to the address on file, through `EmailService`, and never through a staff mailbox.
