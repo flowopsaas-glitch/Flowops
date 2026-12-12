@@ -75,6 +75,7 @@ Migration `20261207093000` (WMS child-table RLS) must be tested on staging first
 - Endpoints: `POST /portal/:companyId/invoice-access/request-code` and `POST /portal/:companyId/invoice-access/verify`. `GET /portal/:companyId/invoices` now requires the `x-invoice-session` header. The `?email=` query no longer opens the list. Nothing in the frontend still sends it.
 - Code: HMAC-hashed, CSPRNG, 10 minutes, single use. Sends go to the address on file, through `EmailService`, and never through a staff mailbox.
 - Attempts: 5 wrong guesses lock the code for the 15-minute window. The counter is keyed to tenant and email, and a resend does not reset it.
+- Resends: a live code is kept. While it is valid, a new request sends nothing and the code still works, so a third party cannot cut off a customer who is about to type it. Each request still counts toward the window limit. A code whose mail fails to send is released at once, so the customer can ask again.
 - Requests: 5 per tenant and email per 15 minutes, and 20 per IP per hour. Over the limit, the response is the same and nothing is sent.
 - Enumeration: the response, the database read and the Redis writes are identical whether or not the address is on file. The mail is sent in the background, so latency does not leak the answer.
 - Session: 15 minutes, random 256-bit, stored as a SHA-256 hash, bound to one tenant and one email, sent in a header.

@@ -107,23 +107,62 @@ describe('InvoiceAccessService — code to the registered contact', () => {
     expect(h.email.send).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses to send more than five codes per email per window, with the same response', async () => {
+  it('a code that was never delivered is released, so the customer can ask again at once', async () => {
+    const h = makeHarness({ email: { send: jest.fn(async () => { throw new Error('provider down'); }), isConfigured: true } });
+
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    expect(h.keys().some((k) => k.includes(':code:'))).toBe(false);
+
+    // With the failure cleared, the next request mails a fresh code.
+    h.email.send.mockImplementation(async () => true);
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    expect(h.email.send).toHaveBeenCalledTimes(2);
+    expect(mailedCode(h.email)).toMatch(/^\d{6}$/);
+  });
+
+  it('a send that reports it was not delivered also releases the code', async () => {
+    const h = makeHarness({ email: { send: jest.fn(async () => false), isConfigured: true } });
+
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    expect(h.keys().some((k) => k.includes(':code:'))).toBe(false);
+  });
+
+  it('a request while a code is live sends nothing and keeps that code working', async () => {
+    const h = makeHarness();
+    await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+    const first = mailedCode(h.email);
+
+    const again = await h.service.requestCode(CO_A, ON_FILE);
+    await flush();
+
+    expect(again).toEqual(INVOICE_CODE_REQUEST_RESPONSE);
+    expect(h.email.send).toHaveBeenCalledTimes(1);
+    await expect(h.service.verifyCode(CO_A, ON_FILE, first)).resolves.toMatchObject({ verified: true });
+  });
+
+  it('counts every request toward the window limit, and refuses the sixth with the same response', async () => {
     const h = makeHarness();
     for (let i = 0; i < INVOICE_MAX_CODE_REQUESTS; i += 1) {
       await h.service.requestCode(CO_A, ON_FILE);
     }
     await flush();
-    expect(h.email.send).toHaveBeenCalledTimes(INVOICE_MAX_CODE_REQUESTS);
+    // Only the first request sends. The rest find a live code and leave it in place.
+    expect(h.email.send).toHaveBeenCalledTimes(1);
 
     const over = await h.service.requestCode(CO_A, ON_FILE);
     await flush();
     expect(over).toEqual(INVOICE_CODE_REQUEST_RESPONSE);
-    expect(h.email.send).toHaveBeenCalledTimes(INVOICE_MAX_CODE_REQUESTS);
+    expect(h.email.send).toHaveBeenCalledTimes(1);
 
+    // Once the window and the code have both lapsed, a new code is sent.
     h.advance(INVOICE_WINDOW_MS + 1);
     await h.service.requestCode(CO_A, ON_FILE);
     await flush();
-    expect(h.email.send).toHaveBeenCalledTimes(INVOICE_MAX_CODE_REQUESTS + 1);
+    expect(h.email.send).toHaveBeenCalledTimes(2);
   });
 
   it('the response never contains the email, the company or the code', async () => {

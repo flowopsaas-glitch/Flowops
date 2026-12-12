@@ -24,6 +24,7 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
   let service: InvoiceAccessService;
   let mailed: Array<{ to: string; text: string }>;
   let invoices: Array<{ companyId: string; clientEmail: string }>;
+  let mailer: { send: jest.Mock; isConfigured: boolean };
 
   beforeAll(() => {
     redis = new Redis({
@@ -39,9 +40,9 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
         mailed.push(params);
         return true;
       }),
-
       isConfigured: true,
     };
+    mailer = email;
     const db: any = {
       invoice: {
         findMany: async ({ where, take }: any) =>
@@ -136,7 +137,43 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
     expect(await redis.get(sessionKey)).not.toContain(sessionToken);
   });
 
-  it('only five code requests per email per window are counted and sent', async () => {
+  it('a resend while a code is live keeps that code, sends nothing, and the code still works', async () => {
+    const { companyId, email } = account();
+    const { code: codeKey } = keysFor(companyId, email);
+
+    await service.requestCode(companyId, email);
+    const first = await lastCode();
+    const storedBefore = await redis.get(codeKey);
+    const sentBefore = mailed.length;
+
+    await service.requestCode(companyId, email);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(mailed.length).toBe(sentBefore);
+    expect(await redis.get(codeKey)).toBe(storedBefore);
+    await expect(service.verifyCode(companyId, email, first)).resolves.toMatchObject({ verified: true });
+  });
+
+  it('a code that was never delivered is released, so the next request sends a fresh one', async () => {
+    const { companyId, email } = account();
+    const { code: codeKey } = keysFor(companyId, email);
+    const original = mailed.length;
+    const failing = mailer.send;
+    mailer.send = jest.fn(async () => {
+      throw new Error('provider down');
+    });
+
+    await service.requestCode(companyId, email);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await redis.exists(codeKey)).toBe(0);
+
+    mailer.send = failing;
+    await service.requestCode(companyId, email);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mailed.length).toBe(original + 1);
+  });
+
+  it('counts every request in the window, and only sends when no code is live', async () => {
     const { companyId, email } = account();
     const before = mailed.length;
 
@@ -144,7 +181,7 @@ describeWithRedis('InvoiceAccessService against a real Redis (Lua executed by Re
       await service.requestCode(companyId, email);
     }
     await new Promise((resolve) => setImmediate(resolve));
-    expect(mailed.length - before).toBe(INVOICE_MAX_CODE_REQUESTS);
+    expect(mailed.length - before).toBe(1);
 
     const sends = keysFor(companyId, email).sends;
     expect(await redis.get(sends)).toBe(String(INVOICE_MAX_CODE_REQUESTS + 2));

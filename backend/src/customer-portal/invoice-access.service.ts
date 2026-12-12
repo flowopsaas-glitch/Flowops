@@ -164,7 +164,20 @@ export class InvoiceAccessService {
     return typeof match === 'string' ? match.trim() : null;
   }
 
-  private async deliver(to: string, code: string): Promise<void> {
+  /**
+   * Frees a code that was never delivered, so the customer can ask again at once rather
+   * than wait out the ten-minute life of a code they never received. Deletes only the
+   * code this request wrote, so an earlier failure never removes a later code.
+   */
+  private async releaseUndelivered(codeKey: string, hash: string): Promise<void> {
+    try {
+      if ((await this.redis.get(codeKey)) === hash) await this.redis.del(codeKey);
+    } catch (error: any) {
+      this.logger.error(`Invoice access could not release an undelivered code: ${error?.message ?? 'unknown error'}`);
+    }
+  }
+
+  private async deliver(to: string, code: string, codeKey: string, hash: string): Promise<void> {
     try {
       const sent = await this.email.send({
         to,
@@ -173,9 +186,13 @@ export class InvoiceAccessService {
         text: `Your verification code to view your invoices is: ${code}\n\nIt expires in 10 minutes and can be used once. If you did not ask for this, ignore this email.`,
         html: `<p>Your verification code to view your invoices is:</p><p style="font-size:28px;font-weight:700;letter-spacing:6px">${code}</p><p>It expires in 10 minutes and can be used once. If you did not ask for this, ignore this email.</p>`,
       });
-      if (!sent) this.logger.warn(`Invoice access code not delivered to ${this.maskEmail(to)}`);
+      if (!sent) {
+        this.logger.warn(`Invoice access code not delivered to ${this.maskEmail(to)}`);
+        await this.releaseUndelivered(codeKey, hash);
+      }
     } catch (error: any) {
       this.logger.error(`Invoice access code delivery failed: ${error?.message ?? 'unknown error'}`);
+      await this.releaseUndelivered(codeKey, hash);
     }
   }
 
@@ -207,16 +224,26 @@ export class InvoiceAccessService {
     if (count > INVOICE_MAX_CODE_REQUESTS) return INVOICE_CODE_REQUEST_RESPONSE;
 
     const contact = await this.registeredContact(companyId, email);
+
+    // A live code is kept. While one is valid, a new request neither replaces it nor
+    // sends another, so a third party who knows the address cannot cut off a customer
+    // who is about to type the code they were sent. The request is still counted above.
+    // SET NX makes the check and the write one atomic step, so two concurrent requests
+    // cannot both send. The answer is the same either way, so the customer cannot tell
+    // that a code was already live.
     const code = this.generateCode();
+    const hash = this.codeHash(companyId, email, code);
+    let written: string | null;
     try {
-      await this.redis.set(codeKey, this.codeHash(companyId, email, code), 'PX', INVOICE_CODE_TTL_MS);
+      written = await this.redis.set(codeKey, hash, 'PX', INVOICE_CODE_TTL_MS, 'NX');
     } catch (error: any) {
       this.logger.error(`Invoice access store unavailable: ${error?.message ?? 'unknown error'}`);
       throw new ServiceUnavailableException('Verification is temporarily unavailable. Please try again.');
     }
+    if (written !== 'OK') return INVOICE_CODE_REQUEST_RESPONSE;
 
     // Not awaited: the send must not add latency that reveals whether the address is on file.
-    if (contact) void this.deliver(contact, code);
+    if (contact) void this.deliver(contact, code, codeKey, hash);
     return INVOICE_CODE_REQUEST_RESPONSE;
   }
 

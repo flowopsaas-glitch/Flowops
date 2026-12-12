@@ -31,7 +31,19 @@ export function makeInvoiceAccessRedis() {
   const redis: any = {
     values,
     get: jest.fn(async (key: string) => get(key) ?? null),
+    del: jest.fn(async (...keys: string[]) => {
+      let removed = 0;
+      for (const key of keys) {
+        if (live(key)) {
+          del(key);
+          removed += 1;
+        }
+      }
+      return removed;
+    }),
     set: jest.fn(async (key: string, value: string, ...options: any[]) => {
+      // NX: write only when the key is not already live. Real Redis returns null otherwise.
+      if (options.includes('NX') && live(key)) return null;
       values.set(key, value);
       expiresAt.delete(key);
       const px = options.indexOf('PX');

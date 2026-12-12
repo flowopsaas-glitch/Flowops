@@ -527,6 +527,9 @@ function InvoicesTab({ companyId, accent }: { companyId: string; accent: string 
             {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
             View my invoices
           </button>
+          <p className="text-xs text-white/50">
+            A code stays valid for 10 minutes. While it is valid, asking again sends nothing new, so check your spam folder first.
+          </p>
           <div className="flex justify-between text-xs text-white/50">
             <button type="button" onClick={() => requestCode()} disabled={loading} className="underline disabled:opacity-50">
               Send a new code
