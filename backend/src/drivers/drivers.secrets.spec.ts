@@ -266,7 +266,9 @@ describe('DriversService credential redaction', () => {
       // Pre-tenant phone lookup runs on `this.platform` (PlatformPrismaService,
       // `flowops_platform`) rather than `DriversService` or `this.prisma`.
       expect(authSource).toMatch(/const candidates = await this\.platform\.driver\.findMany\(/);
-      expect(authSource).toMatch(/if \(!\(driver as any\)\.driverPin\)/);
+      // The stored PIN hash comes from the row read above. A missing PIN is handled by the same
+      // generic failure as a wrong one, so the check is on the read itself.
+      expect(authSource).toMatch(/const storedPin = driver \? \(\(driver as any\)\.driverPin/);
     });
   });
 });

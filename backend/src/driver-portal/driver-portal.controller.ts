@@ -1,6 +1,7 @@
 import {
   Body, Controller, Get, Headers, Param, Post, Query, Req, UseGuards, UnauthorizedException,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { Public } from '../common/decorators/public.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { DriverAuthGuard } from '../common/guards/driver-auth.guard';
@@ -43,6 +44,8 @@ export class DriverPortalController {
 
   /** POST /driver-portal/login — phone + 4-digit PIN. Returns { access_token, refresh_token, driver }. */
   @Public()
+  // PIN guessing: the same 10-per-minute limit as the other driver login routes.
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('login')
   async login(@Body() body: { phone: string; pin: string }, @Req() req: any) {
     if (!body.phone || !body.pin) throw new UnauthorizedException('Phone and PIN are required');

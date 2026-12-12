@@ -53,6 +53,9 @@ const BCRYPT_ROUNDS = 14;
 /** Request context captured for login audit + session binding. */
 type LoginCtx = { ip?: string; userAgent?: string };
 
+// Cost 12 matches the driver PIN hashes (drivers.service.ts), so the timing is the same.
+const DUMMY_PIN_HASH = '$2b$12$' + 'a'.repeat(53);
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -265,43 +268,51 @@ export class AuthService {
       (d) => inputSig.length >= 7 && significant(digitsOnly(d.phone || '')) === inputSig,
     );
 
-    if (!driver) throw new UnauthorizedException('Invalid phone number or PIN');
-    if (!(driver as any).driverPin) throw new UnauthorizedException('PIN not set — contact dispatch to set your PIN');
+    // One answer for every failure: unknown phone, no PIN set, locked, wrong PIN. A different
+    // message for any of them would tell a caller which phone numbers belong to drivers.
+    const invalid = () =>
+      new UnauthorizedException(
+        'Invalid phone number or PIN. If you are locked out or have no PIN, contact dispatch.',
+      );
+
+    // Every path runs one bcrypt compare, so the reply time does not reveal which case it was.
+    // A driver with no PIN, or no driver at all, is checked against a dummy hash that never matches.
+    const storedPin = driver ? ((driver as any).driverPin as string | null) : null;
+    const pinOk = await bcrypt.compare(pin, storedPin || DUMMY_PIN_HASH);
 
     // ── PIN brute-force lockout (per driver, IP-rotation-proof) ───────────
-    // After 5 consecutive wrong PINs the account is locked for 15 minutes.
+    // After MAX_PIN_ATTEMPTS consecutive wrong PINs the account is locked for LOCK_MINUTES.
+    // The counter is NOT reset when the lock is set. The first wrong guess after the lock
+    // expires therefore locks again at once, so guessing costs one lock period per attempt.
+    // Only a successful login clears it.
     const MAX_PIN_ATTEMPTS = 5;
     const LOCK_MINUTES = 15;
-    const lockedUntil = (driver as any).pinLockedUntil as Date | null;
-    if (lockedUntil && lockedUntil > new Date()) {
-      const mins = Math.ceil((lockedUntil.getTime() - Date.now()) / 60000);
-      throw new UnauthorizedException(
-        `Too many incorrect PIN attempts. Try again in ${mins} minute${mins === 1 ? '' : 's'} or contact dispatch.`,
-      );
-    }
+    const now = new Date();
+    const lockedUntil = driver ? ((driver as any).pinLockedUntil as Date | null) : null;
+    const locked = Boolean(lockedUntil && lockedUntil > now);
 
-    const pinOk = await bcrypt.compare(pin, (driver as any).driverPin);
+    if (!driver || !storedPin || locked) throw invalid();
+
     if (!pinOk) {
-      const attempts = ((driver as any).failedPinAttempts ?? 0) + 1;
-      const shouldLock = attempts >= MAX_PIN_ATTEMPTS;
-      await this.prisma.withTenant(driver.companyId, (tx) =>
+      // One atomic increment. Parallel wrong guesses each add one, so none is lost to a stale read.
+      const after = await this.prisma.withTenant(driver.companyId, (tx) =>
         tx.driver.update({
           where: { id: driver.id },
-          data: {
-            failedPinAttempts: shouldLock ? 0 : attempts,
-            pinLockedUntil: shouldLock ? new Date(Date.now() + LOCK_MINUTES * 60000) : null,
-          } as any,
+          data: { failedPinAttempts: { increment: 1 } } as any,
+          select: { failedPinAttempts: true } as any,
         }),
       );
-      if (shouldLock) {
-        throw new UnauthorizedException(
-          `Too many incorrect PIN attempts. Account locked for ${LOCK_MINUTES} minutes.`,
+      const attempts = Number((after as any)?.failedPinAttempts ?? MAX_PIN_ATTEMPTS);
+      if (attempts >= MAX_PIN_ATTEMPTS) {
+        const until = new Date(now.getTime() + LOCK_MINUTES * 60000);
+        await this.prisma.withTenant(driver.companyId, (tx) =>
+          tx.driver.update({
+            where: { id: driver.id },
+            data: { pinLockedUntil: until } as any,
+          }),
         );
       }
-      const left = MAX_PIN_ATTEMPTS - attempts;
-      throw new UnauthorizedException(
-        `Invalid phone number or PIN. ${left} attempt${left === 1 ? '' : 's'} left before a temporary lock.`,
-      );
+      throw invalid();
     }
 
     // Single active session: a new login supersedes any other device. The sid
