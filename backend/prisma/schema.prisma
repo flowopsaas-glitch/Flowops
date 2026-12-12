@@ -1841,9 +1841,9 @@ model Payment {
 
   paidAt DateTime?
 
-  // When the plan this charge paid for was applied to the company. Set in the same transaction as
-  // the company change, and only for a charge with a known platform plan. A plan charge with this
-  // null was never applied, which is how a payment stuck before the settlement fix is found.
+  // Set in the same transaction that applies a platform plan to the company. Only rows written after
+  // this column existed carry it. A null value on an older payment means unknown, not unapplied: the
+  // plan may have been applied before the column existed. Do not read null as a stuck payment.
   activatedAt DateTime?
 
   // Full webhook payload kept for audit trail

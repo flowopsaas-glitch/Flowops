@@ -24,6 +24,15 @@ const PAYSTACK_BASE = 'https://api.paystack.co';
  */
 export const PAYSTACK_WEBHOOK_SOURCE_IPS: readonly string[] = ['52.31.139.75', '52.49.173.169', '52.214.14.220'];
 
+/**
+ * Price in ZAR of each subscription plan, as initializeSubscriptionCheckout charges it. A plan activates
+ * only for a payment recorded at this price. Keep it in step with that method's planMap.
+ */
+export const SUBSCRIPTION_PLAN_PRICE_ZAR: Record<string, number> = {
+  'PLN_l3kobthzahnkpf3': 19999,
+  'PLN_9at9kn2ra8jtae0': 250000,
+};
+
 @Injectable()
 export class PaystackService {
   private readonly logger = new Logger(PaystackService.name);
@@ -153,6 +162,25 @@ export class PaystackService {
    *      CANCELLED invoice could be resurrected by a late verification, and an
    *      already-PAID one had its `paidAt` rewritten.
    */
+  /**
+   * The plan a charge is for, from Paystack's record of the plan the transaction was initialized with.
+   * Only initializeSubscriptionCheckout sets a plan, so this is server-side state. tx.metadata is not
+   * read here: the generic initializer passes caller metadata through, so a planCode in it is an
+   * assertion by the caller, not a plan.
+   */
+  private subscriptionPlanOf(tx: any): string | undefined {
+    const code = tx?.plan?.plan_code;
+    return typeof code === 'string' && code.length > 0 ? code : undefined;
+  }
+
+  /**
+   * A plan activates only for a payment recorded at that plan's price. A mismatch means the payment is
+   * not the checkout that set the plan, so nothing is written for it.
+   */
+  private planPriceMatches(planCode: string, payment: { amount: number }): boolean {
+    return SUBSCRIPTION_PLAN_PRICE_ZAR[planCode] === Number(payment.amount);
+  }
+
   async verifyPayment(reference: string, companyId: string) {
     const { data } = await axios.get(
       `${PAYSTACK_BASE}/transaction/verify/${reference}`,
@@ -167,7 +195,7 @@ export class PaystackService {
     // A plan charge is settled only by settleSubscriptionCharge, which marks it SUCCESS and
     // activates the company in one transaction. Marking it here would leave a SUCCESS row that
     // no later callback can activate.
-    if (success && this.planFieldsFor((tx.plan?.plan_code || tx.metadata?.planCode) as string | undefined)) {
+    if (success && this.planFieldsFor(this.subscriptionPlanOf(tx))) {
       const settled: any = await this.settleSubscriptionCharge(reference, companyId, tx);
       return { reference, status: tx.status, amount: tx.amount / 100, paid: settled.success === true };
     }
@@ -334,7 +362,12 @@ export class PaystackService {
     // loser gets count 0 and stops before touching paidAt.
     // The claim and the plan activation commit together. A crash between them cannot leave a
     // SUCCESS payment whose company was never activated, because later deliveries would skip it.
-    const planCode = tx.plan?.plan_code as string | undefined;
+    const planCode = this.subscriptionPlanOf(tx);
+    // A plan activates only at the price it was recorded at. A mismatch is left PENDING for review.
+    if (planCode && this.planFieldsFor(planCode) && existing && !this.planPriceMatches(planCode, existing)) {
+      this.logger.error(`charge.success for ${reference}: plan ${planCode} does not match the recorded price. Not marked paid; needs review.`);
+      return;
+    }
     const { claimed, payment } = await this.platform.$transaction(async (db) => {
       const claim = await db.payment.updateMany({
         where: { reference, status: { not: 'SUCCESS' } },
@@ -641,11 +674,18 @@ export class PaystackService {
       throw new ConflictException('The amount paid does not match this payment. Its status has not been changed.');
     }
 
+    // The plan comes from the plan record only, and must match the price this payment was recorded at.
+    // Checked before any write, so a mismatch changes no status and no plan.
+    const planCode = this.subscriptionPlanOf(tx);
+    if (planCode && this.planFieldsFor(planCode) && !this.planPriceMatches(planCode, payment)) {
+      this.logger.error(`verify-subscription for ${reference}: plan ${planCode} does not match the recorded price. Not marked paid.`);
+      throw new ConflictException('This payment is not for the plan Paystack recorded. Its status has not been changed.');
+    }
+
     // Claim the transition. Only the claim that moves the row promotes and reactivates, so a repeated
     // callback does not run activation again. Same rule as the webhook.
     // The claim and the activation commit together (see handleChargeSuccess). Only the claim
     // that moves the row activates, so a repeated callback does not run activation again.
-    const planCode = tx.plan?.plan_code || (tx.metadata?.planCode as string) || undefined;
     const plan = this.planFieldsFor(planCode);
     let activatedNow = false;
     await this.platform.$transaction(async (db) => {

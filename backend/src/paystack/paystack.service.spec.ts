@@ -27,6 +27,7 @@ describe('PaystackService webhook idempotency', () => {
     invoiceId?: string | null;
     companyId: string;
     paidAt?: Date | null;
+    amount?: number;
   }) {
     // Defaults match the charge() fixture below: R500.00 in ZAR, as Paystack would send 50000 kobo.
     const db = { payment: { amount: 500, currency: 'ZAR', ...payment } as any, invoiceUpdates: [] as any[] };
@@ -176,10 +177,11 @@ describe('PaystackService webhook idempotency', () => {
   });
 
   it('a charge for a platform plan activates the company on that plan, in the same transaction as the payment', async () => {
-    const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1' });
+    // A plan activates only at its price: the professional checkout is recorded at R19,999.
+    const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1', amount: 19999 });
     const svc = await service(prisma);
 
-    await svc.handleWebhookEvent('charge.success', charge({ plan: { plan_code: 'PLN_l3kobthzahnkpf3' } }), { raw: true });
+    await svc.handleWebhookEvent('charge.success', charge({ amount: 1999900, plan: { plan_code: 'PLN_l3kobthzahnkpf3' } }), { raw: true });
 
     expect(db.payment.status).toBe('SUCCESS');
     expect(prisma.company.update).toHaveBeenCalledWith({
@@ -199,16 +201,16 @@ describe('PaystackService webhook idempotency', () => {
   });
 
   it('a failed activation rolls the payment back, so the next delivery can still activate', async () => {
-    const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1' });
+    const { prisma, db } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1', amount: 19999 });
     const svc = await service(prisma);
     prisma.company.update.mockRejectedValueOnce(new Error('db down'));
 
     await expect(
-      svc.handleWebhookEvent('charge.success', charge({ plan: { plan_code: 'PLN_l3kobthzahnkpf3' } }), { raw: true }),
+      svc.handleWebhookEvent('charge.success', charge({ amount: 1999900, plan: { plan_code: 'PLN_l3kobthzahnkpf3' } }), { raw: true }),
     ).rejects.toThrow('db down');
     expect(db.payment.status).toBe('PENDING');
 
-    await svc.handleWebhookEvent('charge.success', charge({ plan: { plan_code: 'PLN_l3kobthzahnkpf3' } }), { raw: true });
+    await svc.handleWebhookEvent('charge.success', charge({ amount: 1999900, plan: { plan_code: 'PLN_l3kobthzahnkpf3' } }), { raw: true });
     expect(db.payment.status).toBe('SUCCESS');
     expect(prisma.company.update).toHaveBeenLastCalledWith(
       expect.objectContaining({ data: { plan: 'professional', trialEndsAt: null, isActive: true } }),
@@ -691,6 +693,32 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
   }
 
   beforeEach(() => jest.clearAllMocks());
+
+  it('does not activate a plan named only in caller-supplied metadata', async () => {
+    // The generic initializer passes caller metadata through. A planCode there is not a plan.
+    const h = harness();
+    const svc: any = await service(h.prisma);
+    const settle = jest.spyOn(svc, 'settleSubscriptionCharge');
+    paystackTx({ plan: undefined, metadata: { planCode: 'PLN_9at9kn2ra8jtae0' } });
+
+    // The generic verify path needs the tenant client, which this harness does not provide. The routing
+    // is what is under test, so the rejection from that path is not the subject here.
+    await svc.verifyPayment(REF, CO).catch(() => undefined);
+
+    expect(settle).not.toHaveBeenCalled();
+    expect(h.prisma.company.update).not.toHaveBeenCalled();
+  });
+
+  it('refuses a plan Paystack recorded at a different price, with no write and no activation', async () => {
+    // The payment row is the professional price; Paystack recorded the enterprise plan on the same charge.
+    const h = harness();
+    const svc = await service(h.prisma);
+    paystackTx({ plan: { plan_code: 'PLN_9at9kn2ra8jtae0', name: 'enterprise' } });
+
+    await expect(svc.verifyAndActivateSubscription(REF, CO)).rejects.toThrow(/not for the plan/);
+    expect(h.writes).toEqual([]);
+    expect(h.prisma.company.update).not.toHaveBeenCalled();
+  });
 
   it('records activatedAt on a plan charge in the same transaction that applies the plan', async () => {
     const h = harness();
