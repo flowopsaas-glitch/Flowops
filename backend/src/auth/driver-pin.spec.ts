@@ -46,8 +46,18 @@ function makeHarness(driverOver: Record<string, unknown> = {}) {
     return { ...driver };
   });
 
+  // Honours the counter predicate on the lock write, as the database does.
+  const updateMany = jest.fn(async ({ where, data }: any) => {
+    await new Promise((r) => setImmediate(r));
+    if (where.id !== driver.id) return { count: 0 };
+    const gte = where.failedPinAttempts?.gte;
+    if (gte !== undefined && (driver.failedPinAttempts ?? 0) < gte) return { count: 0 };
+    Object.assign(driver, data);
+    return { count: 1 };
+  });
+
   const prisma: any = {
-    driver: { findMany: jest.fn(async () => [driver]), update },
+    driver: { findMany: jest.fn(async () => [driver]), update, updateMany },
     refreshToken: { create: jest.fn(async () => ({})) },
     driverRefreshToken: { create: jest.fn(async () => ({})) },
     withTenant: jest.fn(async (_c: string, fn: (tx: any) => unknown) => fn(prisma)),
@@ -149,6 +159,24 @@ describe('driver PIN login', () => {
     await Promise.allSettled(Array.from({ length: 8 }, () => login(service, '0000')));
     expect(driver.failedPinAttempts).toBe(8);
     expect(driver.pinLockedUntil).toBeInstanceOf(Date);
+  });
+
+  it('a correct PIN that lands between the fifth wrong guess and its lock does not leave the driver locked out', async () => {
+    const h = makeHarness({ failedPinAttempts: 4 });
+    const realUpdate = h.update.getMockImplementation() as any;
+    // The fifth wrong guess's increment lands, then a correct PIN resets the counter and lock before the lock write.
+    h.update.mockImplementationOnce(async (args: any) => {
+      const out = await realUpdate(args);
+      h.driver.failedPinAttempts = 0;
+      h.driver.pinLockedUntil = null;
+      return out;
+    });
+    compare.mockResolvedValue(false);
+    await expect(login(h.service, '0000')).rejects.toThrow(GENERIC);
+
+    expect(h.driver.pinLockedUntil).toBeNull();
+    compare.mockResolvedValue(true);
+    await expect(login(h.service, '1234')).resolves.toBeDefined();
   });
 
   it('a correct PIN clears the counter and the lock, and issues a session', async () => {

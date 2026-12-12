@@ -308,9 +308,11 @@ export class AuthService {
       const attempts = Number((after as any)?.failedPinAttempts ?? MAX_PIN_ATTEMPTS);
       if (attempts >= MAX_PIN_ATTEMPTS) {
         const until = new Date(now.getTime() + LOCK_MINUTES * 60000);
+        // Conditional on the counter still being at the threshold. A correct PIN that lands between the
+        // increment and this write has reset the counter to 0; the lock must not then lock that driver out.
         await this.prisma.withTenant(driver.companyId, (tx) =>
-          tx.driver.update({
-            where: { id: driver.id },
+          tx.driver.updateMany({
+            where: { id: driver.id, failedPinAttempts: { gte: MAX_PIN_ATTEMPTS } } as any,
             data: { pinLockedUntil: until } as any,
           }),
         );
