@@ -370,7 +370,9 @@ export default function TrackingPage() {
                   </strong>
                   .
                 </p>
-                <p className="text-xs text-white/40">Use the return link in the delivery email we sent you.</p>
+                <p className="text-xs text-white/40">
+                  Use the return link in the delivery email we sent you. If you did not receive one, contact the sender.
+                </p>
               </div>
             )}
 
