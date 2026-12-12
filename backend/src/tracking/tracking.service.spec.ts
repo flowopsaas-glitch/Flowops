@@ -245,6 +245,18 @@ describe('TrackingService ETA provenance & Phase 2 isolation', () => {
       expect(endsAtSastEndOfDay(result.returns.availableUntil)).toBe(true);
     });
 
+    it('shows nothing once the parcel has moved on from DELIVERED, even though podDeliveredAt is still set', async () => {
+      // Warn-mode transitions can leave podDeliveredAt on a parcel that is now RETURNED. The return portal refuses
+      // that status, so the page must not promise a return.
+      const h = makeHarness([delivered({ status: 'RETURNED' })]);
+      h.enableRlsStrict();
+      global.fetch = jest.fn().mockRejectedValue(new Error('network down')) as any;
+
+      const result: any = await h.svc.track('FO-1');
+
+      expect(result.returns.availableUntil).toBeNull();
+    });
+
     it('shows nothing for a tenant without the returns entitlement', async () => {
       const h = makeHarness([delivered()], { returns: false });
       h.enableRlsStrict();

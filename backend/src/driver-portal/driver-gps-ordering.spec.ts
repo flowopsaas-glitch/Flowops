@@ -59,6 +59,14 @@ describe('driver GPS: the live position moves only to a newer fix', () => {
     expect(safety.checkPosition).toHaveBeenCalledWith('drv-1', 'co-1', -26.2, 28.1, undefined);
   });
 
+  it('passes the speed to the safety check in km/h, since the ping sends m/s', async () => {
+    const { svc, safety } = makeStore({ lastLat: -26.1, lastLng: 28.0, positionFixedAt: new Date(T0) });
+    await svc.updateGps('drv-1', { lat: -26.2, lng: 28.1, speed: 10, recordedAt: at(T0 + 60_000) });
+
+    // 10 m/s is 36 km/h. The alert row and the admin email show km/h.
+    expect(safety.checkPosition).toHaveBeenCalledWith('drv-1', 'co-1', -26.2, 28.1, 36);
+  });
+
   it('a late, buffered fix does not move the live marker, but still counts as the driver being heard from', async () => {
     const { svc, row, safety } = makeStore({ lastLat: -26.2, lastLng: 28.1, positionFixedAt: new Date(T0 + 600_000), lastSeen: null });
     const before = Date.now();

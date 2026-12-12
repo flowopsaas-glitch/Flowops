@@ -454,8 +454,11 @@ export class DriverPortalService {
     // ping became the live position. A late fix would raise an alert for a place
     // the driver left some time ago.
     if (applied) {
+      // The browser sends speed in m/s (DriverGpsPingDto). The safety check stores and emails km/h, so the
+      // unit is converted here. An absent speed stays absent.
+      const speedKph = ping.speed == null ? undefined : ping.speed * 3.6;
       void this.safety.checkPosition(
-        driverId, companyId, ping.lat, ping.lng, ping.speed,
+        driverId, companyId, ping.lat, ping.lng, speedKph,
       ).catch((err) => {
         this.logger.warn(`Safety check failed (non-blocking): ${err?.message}`);
       });

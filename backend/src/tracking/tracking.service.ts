@@ -209,8 +209,10 @@ export class TrackingService {
       estimatedDelivery: shipment?.estimatedDelivery ?? null,
       deliveredAt: waybill.podDeliveredAt ?? null,
       // Availability only: the date the return window closes, or null. No link and no token.
+      // Only a parcel whose status is DELIVERED. The return portal refuses any other status, and a
+      // status-only change (warn mode) can leave podDeliveredAt set on a parcel that is no longer delivered.
       returns: {
-        availableUntil: delivered
+        availableUntil: status === 'DELIVERED'
           ? await this.returnsAvailableUntil(resolved.companyId, waybill.id, waybill.podDeliveredAt)
           : null,
       },
