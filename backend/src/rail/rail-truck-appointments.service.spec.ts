@@ -1,6 +1,7 @@
 import { UserRole } from '@prisma/client';
 import { RailTruckAppointmentsService } from './rail-truck-appointments.service';
 import { RailActor } from './rail-audit';
+import { hashShareToken } from './rail-truck-gate.shared';
 
 /**
  * Terminal truck appointments: booking, the status flow, the counterparty share
@@ -26,7 +27,7 @@ function makeService(rows: any[] = [], drivers: any[] = []) {
     terminalTruckAppointment: {
       findFirst: jest.fn(async ({ where }: any) =>
         where.shareToken
-          ? store.find((r) => r.shareToken === where.shareToken) ?? null
+          ? store.find((r) => where.shareToken.in.includes(r.shareToken)) ?? null
           : store.find((r) => r.id === where.id && r.companyId === where.companyId) ?? null),
       findMany: jest.fn(async () => store),
       create: jest.fn(async ({ data }: any) => {
@@ -384,7 +385,9 @@ describe('the share token is a capability, so it never leaves in a row', () => {
     expect(issued.token.length).toBeGreaterThanOrEqual(24);
     expect(issued.path).toBe(`/gate/${issued.token}`);
     expect(new Date(issued.expiresAt).getTime()).toBeGreaterThan(Date.now());
-    expect(store[0].shareToken).toBe(issued.token);
+    // The database holds the hash. The haulier holds the token, and only the token works.
+    expect(store[0].shareToken).toBe(hashShareToken(issued.token));
+    expect(store[0].shareToken).not.toBe(issued.token);
 
     await svc.revokeShareLink('c1', 'a1', ACTOR);
     expect(store[0].shareToken).toBeNull();
@@ -587,5 +590,35 @@ describe('tenant context on every operation (RLS phase-2 ready)', () => {
     // context was ESTABLISHED and no query reached the tables.
     for (const tenant of contexts(prisma)) expect(tenant).not.toBe('c1');
     expect(prisma.terminalTruckAppointment.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('share tokens are stored as hashes, and a stored hash is never a credential', () => {
+  const NOW = new Date('2026-10-29T00:00:00Z');
+  const live = (token: string) => ({
+    id: 'a1', companyId: 'c1', shareToken: token,
+    shareTokenIssuedAt: new Date('2026-10-28T06:00:00Z'),
+    shareTokenExpiresAt: new Date('2026-11-04T06:00:00Z'),
+  });
+
+  it('a hashed row resolves from the raw token the haulier holds', async () => {
+    const token = 'tok_hashed_0123456789abcdef';
+    const { svc } = makeService([{ ...row({}), ...live(hashShareToken(token)) }]);
+    const view: any = await svc.getShared(token, NOW);
+    expect(view).toBeDefined();
+  });
+
+  it('a stored hash presented as the credential is refused, and the lookup never runs', async () => {
+    const token = 'tok_hashed_0123456789abcdef';
+    const stored = hashShareToken(token);
+    const { svc, prisma } = makeService([{ ...row({}), ...live(stored) }]);
+    await expect(svc.getShared(stored, NOW)).rejects.toThrow('not found');
+    expect(prisma.terminalTruckAppointment.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('a legacy plaintext row still resolves until the backfill has run', async () => {
+    const { svc } = makeService([{ ...row({}), ...live('tok_legacy_0123456789') }]);
+    const view: any = await svc.getShared('tok_legacy_0123456789', NOW);
+    expect(view).toBeDefined();
   });
 });

@@ -22,7 +22,7 @@ import {
 } from './rail-truck-window-changes.rules';
 import { assertWindowChangeAuthority } from './rail-roles';
 import {
-  assessShareToken, findGateConflicts, formatWindow, readGateCutoffHours,
+  assessShareToken, findGateConflicts, formatWindow, readGateCutoffHours, shareTokenCandidates,
 } from './rail-truck-gate.shared';
 
 /**
@@ -1315,7 +1315,9 @@ export class RailTruckWindowChangesService {
     // this read returns one. Every read after it is scoped to `appt.companyId`.
     // The isolation scanner classifies this as an identity lookup, which is
     // what keeps it from being a finding.
-    const appt = await this.platform.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
+    const candidates = shareTokenCandidates(token);
+    if (candidates.length === 0) throw new NotFoundException('Shared appointment not found or the link was revoked');
+    const appt = await this.platform.terminalTruckAppointment.findFirst({ where: { shareToken: { in: candidates } } });
     if (!appt) throw new NotFoundException('Shared appointment not found or the link was revoked');
 
     const validity = assessShareToken(appt, now);
@@ -1758,7 +1760,9 @@ export class RailTruckWindowChangesService {
     // this read returns one. Every read after it is scoped to `appt.companyId`.
     // The isolation scanner classifies this as an identity lookup, which is
     // what keeps it from being a finding.
-    const appt = await this.platform.terminalTruckAppointment.findFirst({ where: { shareToken: token } });
+    const candidates = shareTokenCandidates(token);
+    if (candidates.length === 0) throw new NotFoundException('Shared appointment not found or the link was revoked');
+    const appt = await this.platform.terminalTruckAppointment.findFirst({ where: { shareToken: { in: candidates } } });
     if (!appt) throw new NotFoundException('Shared appointment not found or the link was revoked');
 
     const validity = assessShareToken(appt, now);
