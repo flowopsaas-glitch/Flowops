@@ -24,7 +24,7 @@ Status: source-level audit of branch `arena/21ba8359-flowops`. Nothing here is v
 | 6 | Backend, dependencies | High | Advisories on `ws` (8.21.3), `socket.io-adapter` (2.5.8), `follow-redirects` (1.16.1), and transitive `engine.io`. These sit on the real-time channel. | **Fixed in the lockfile** by patch and minor bumps (`ws` 8.23.2). `npm audit --omit=dev` now reports 15 issues, all in findings 7 and 8. CI green (`e66ddc5b`). |
 | 7 | Backend, dependencies | High | `bcrypt` 5.1.1 pulls `@mapbox/node-pre-gyp`, which pulls `tar` <=8.0.1. The fix is a major bump of `bcrypt`. `tar` runs at install time, not in the request path. | **Open**: needs a decision on bcrypt 6 and a CI run. |
 | 8 | Backend, dependencies | Moderate | OpenTelemetry exporter and SDK packages <=0.218 / <=2.7.1. | **Open**: needs a planned upgrade of the exporter line. |
-| 9 | Website, CORS | High (to confirm) | `frontend/nginx.conf` `/api/` reflects **any** `Origin` with `Access-Control-Allow-Credentials: true`. The backend already has a correct allowlist (`CORS_ORIGINS`), but nginx overrides it. The access cookie is `SameSite=Lax`, so a cross-site page cannot send it. A **same-site** origin (any attacker-controlled sibling subdomain, or a branded portal subdomain) can read authenticated responses. | **Open, needs your decision**: the list of origins to allow. Proposed fix: an nginx `map` built from `CORS_ORIGINS`, or no CORS headers from nginx for same-origin traffic. |
+| 9 | Website, CORS | Medium | `frontend/nginx.conf` `/api/` echoed any request `Origin` with `Access-Control-Allow-Credentials: true`. Exploitable only where a page on a sibling origin can reach that block with the user's cookie. The documented production path is different: the API host (`deploy/nginx-flowops-example.conf`) has no reflection, and the backend answers from the `CORS_ORIGINS` allowlist. Severity was first rated High; corrected after reading the deploy docs. | **Fixed in source** (uncommitted): the reflected `Allow-Origin` and `Allow-Credentials` lines are removed. Same-origin needs no CORS; cross-origin calls go to the API host. Side effect: `/api` responses inherit the server-level security headers again. `cors-allowed-headers.spec.ts` 3/3. nginx not run here (no binary). |
 | 10 | Website, CSP | Medium | The CSP has `script-src 'unsafe-inline'` and `style-src 'unsafe-inline'`, which weakens protection against injected scripts. | **Open**: removing it needs nonces or a build change. Scoped as a separate task. |
 | 11 | Rail, truck appointments | Medium | Share tokens are stored **in plain text** (`terminalTruckAppointment.shareToken`). Device tokens are hashed. A database read exposes every live haulier link. Tokens are 192 bits, so guessing is not a practical risk. | **Open**: hash at rest, with a migration that hashes existing values. Schema change, so this needs your go-ahead. |
 | 12 | Rail, truck appointments | Low | `GET/POST /rail/truck-appointments/public/:token` and `…/ack` have no per-route limit (the global 600/min applies). The ack route writes data. | **Open**: add a per-route limit (suggest 20/min). |
@@ -58,11 +58,11 @@ Status: source-level audit of branch `arena/21ba8359-flowops`. Nothing here is v
 | P0-08 | FIXED-local | FIXED-local | Staging deploy and the read-only production check (operator). |
 | P0-09 | CLOSED-src | CLOSED-src | DB-backed RLS test. Not done in this pass. |
 
-No P0 is closed by this pass. Findings 1 to 6 are fixed in source (5 and 6 are lockfile changes not yet verified in CI). Findings 9, 11 and 14 need a decision first.
+No P0 is closed by this pass. Findings 1 to 6 are fixed in source (5 and 6 are lockfile changes not yet verified in CI). Finding 11 and 14 need a decision first. Finding 9 is fixed in source and needs an operator check.
 
 ## Decisions needed
 
-1. **CORS origins (finding 9):** the list of origins that may call `/api` with credentials.
+1. **CORS (finding 9):** same-origin only, implemented as above. Operator check: production calls the API host (`api.flowops.example`) through the backend allowlist, and `CORS_ORIGINS` there lists the app origin.
 2. **Share-token hashing (finding 11):** go-ahead for a schema change and a migration.
 3. **bcrypt 6 and the OpenTelemetry upgrade (findings 7 and 8):** go-ahead for the major bumps, verified in CI.
 4. **Public tracking fields (finding 14):** keep coordinates public, or reduce them.
