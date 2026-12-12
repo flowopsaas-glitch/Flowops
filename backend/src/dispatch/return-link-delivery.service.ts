@@ -8,6 +8,30 @@ import { AuditService } from '../audit/audit.service';
 import { deliveryAnchor, isWithinReturnWindow, RETURN_WINDOW_DAYS } from '../returns/return-window';
 
 /**
+ * How long a staff reissue waits for the mail provider. The provider calls have no timeout of
+ * their own, so an unbounded wait would hold the staff response, and the URL with it, hostage to
+ * a stalled send. After this, staff get the link with send-failed, and can copy it.
+ */
+export const REISSUE_EMAIL_DEADLINE_MS = 10_000;
+
+/**
+ * Waits for work up to `ms`. The rejection handler is attached before the race, so a send that
+ * fails after the deadline is handled here rather than surfacing as an unhandled rejection.
+ */
+async function settleWithin<T>(work: Promise<T>, ms: number): Promise<{ done: true; value: T } | { done: false }> {
+  const settled = work.then((value) => ({ done: true as const, value }));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<{ done: false }>((resolve) => {
+    timer = setTimeout(() => resolve({ done: false }), ms);
+  });
+  try {
+    return await Promise.race([settled, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Why a reissued link was not emailed. The URL is still returned to staff in every case,
  * so a parcel can be handed over by hand when the email cannot go.
  */
@@ -117,7 +141,7 @@ export class ReturnLinkDeliveryService {
     const first = (waybill.recipientName || 'there').split(/\s+/)[0];
     try {
       // sensitive: the link is a capability, so the body stays out of the logs.
-      const sent = await this.email.send({
+      const attempt = await settleWithin(this.email.send({
         to: waybill.recipientEmail,
         sensitive: true,
         subject: `Start a return for parcel ${waybill.trackingNumber}`,
@@ -130,8 +154,14 @@ export class ReturnLinkDeliveryService {
           `within ${RETURN_WINDOW_DAYS} days of delivery.</p>` +
           `<p><a href="${url}">Start a return</a></p>` +
           `<p style="color:#64748b;font-size:12px">The link works only during that time.</p>`,
-      });
-      if (sent !== true) return { url, sent: false, reason: 'send-failed' };
+      }), REISSUE_EMAIL_DEADLINE_MS);
+      if (!attempt.done) {
+        // The provider may still deliver it. That is harmless: same token, nothing new granted. The
+        // emailed marker is not written, so the automatic send can repeat it later.
+        this.logger.warn('Reissued return link email passed its deadline; staff were given the link');
+        return { url, sent: false, reason: 'send-failed' };
+      }
+      if (attempt.value !== true) return { url, sent: false, reason: 'send-failed' };
       await this.recordEmailed(companyId, waybillId);
       return { url, sent: true };
     } catch (err: any) {

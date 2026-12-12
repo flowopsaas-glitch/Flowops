@@ -388,17 +388,29 @@ export class PaystackService {
     // A raw company.findFirst({ email }) was a cross-tenant hazard: a shared or
     // spoofed company email could promote the wrong tenant's plan.
     const emailLower = email.toLowerCase();
-    const payment = await this.platform.payment.findFirst({
+    // The newest payment for an address is not proof of whose subscription this is: any company can
+    // open a checkout with another company's address. So the lookup asks which companies paid with
+    // this address. Two or more is ambiguous, and nothing changes; the case is reconciled by hand.
+    // A persisted subscription-to-company binding would remove the ambiguity entirely (follow-up).
+    const claimants = await this.platform.payment.findMany({
       where: { customerEmail: emailLower },
+      distinct: ['companyId'],
       orderBy: { createdAt: 'desc' },
       select: { companyId: true },
+      take: 2,
     });
     if (!this.planFieldsFor(planCode)) {
       this.logger.warn(`subscription.create for ${emailLower} carries an unknown plan code — no change made.`);
       return;
     }
-    if (payment?.companyId) {
-      await this.activateCompany(this.platform, payment.companyId, planCode, true);
+    if (claimants.length > 1) {
+      this.logger.warn(
+        `subscription.create for ${emailLower}: more than one company paid with this address. No change made; reconcile by hand.`,
+      );
+      return;
+    }
+    if (claimants[0]?.companyId) {
+      await this.activateCompany(this.platform, claimants[0].companyId, planCode, true);
       return;
     }
 
@@ -615,6 +627,7 @@ export class PaystackService {
     // The claim and the activation commit together (see handleChargeSuccess). Only the claim
     // that moves the row activates, so a repeated callback does not run activation again.
     const planCode = tx.plan?.plan_code || (tx.metadata?.planCode as string) || undefined;
+    let activatedNow = false;
     await this.platform.$transaction(async (db) => {
       const claim = await db.payment.updateMany({
         where: { id: payment.id, companyId, status: { not: 'SUCCESS' } },
@@ -633,8 +646,25 @@ export class PaystackService {
       if (claim.count === 1) {
         // Re-activates the company too, in case a trial lapse suspended it.
         await this.activateCompany(db, companyId, planCode, true);
+        activatedNow = true;
       }
     });
+
+    // A payment can already be SUCCESS without its plan being applied: the general verify route
+    // marks a row SUCCESS and does not activate. So the reply says "upgraded" only when the company
+    // is on that plan. Otherwise it says the payment was received and the change is still pending.
+    // It does not claim an upgrade that has not happened.
+    let upgraded = activatedNow;
+    if (!upgraded) {
+      const wanted = this.planFieldsFor(planCode)?.plan;
+      if (wanted) {
+        const company = await this.platform.company.findUnique({
+          where: { id: companyId },
+          select: { plan: true },
+        });
+        upgraded = company?.plan === wanted;
+      }
+    }
 
     return {
       success: true,
@@ -644,7 +674,10 @@ export class PaystackService {
       planName: tx.plan?.name || tx.metadata?.planName || 'Professional',
       customerEmail: tx.customer?.email,
       paidAt: new Date().toISOString(),
-      message: 'Payment successful! Your plan has been upgraded.',
+      upgraded,
+      message: upgraded
+        ? 'Payment successful! Your plan has been upgraded.'
+        : 'Payment received. Your plan change is still being applied. It can take a few minutes; contact support if it does not appear.',
     };
   }
 

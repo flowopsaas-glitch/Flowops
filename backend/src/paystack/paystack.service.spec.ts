@@ -217,7 +217,7 @@ describe('PaystackService webhook idempotency', () => {
 
   it('subscription.create moves the company to its plan and reactivates it', async () => {
     const { prisma } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1' });
-    prisma.payment.findFirst = jest.fn(async () => ({ companyId: 'co-1' }));
+    prisma.payment.findMany = jest.fn(async () => [{ companyId: 'co-1' }]);
     const svc = await service(prisma);
 
     await svc.handleWebhookEvent(
@@ -230,6 +230,27 @@ describe('PaystackService webhook idempotency', () => {
       where: { id: 'co-1' },
       data: { plan: 'enterprise', trialEndsAt: null, isActive: true },
     });
+  });
+
+  it('subscription.create changes nothing when two companies have paid with the same address', async () => {
+    // Company B opened a checkout with company A's address. The event cannot say whose subscription
+    // it is, so neither company is moved. The payment query asks for at most two distinct companies.
+    const { prisma } = makeHarness({ id: 'pay-1', reference: REF, status: 'PENDING', invoiceId: null, companyId: 'co-1' });
+    prisma.payment.findMany = jest.fn(async () => [{ companyId: 'co-b' }, { companyId: 'co-a' }]);
+    prisma.company.update = jest.fn(async () => ({}));
+    const svc = await service(prisma);
+    const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+
+    await svc.handleWebhookEvent(
+      'subscription.create',
+      { plan: { plan_code: 'PLN_9at9kn2ra8jtae0' }, customer: { email: 'ops@example.co.za' } },
+      { raw: true },
+    );
+
+    expect(prisma.company.update).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('reconcile by hand'));
+    const q = (prisma.payment.findMany as jest.Mock).mock.calls[0][0];
+    expect(q).toMatchObject({ distinct: ['companyId'], take: 2 });
   });
 
   describe('the amount and currency Paystack charged', () => {
@@ -601,7 +622,7 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
   const CO = 'co-1';
   const OTHER = 'co-2';
 
-  function harness(status = 'PENDING') {
+  function harness(status = 'PENDING', companyPlan: string | null = null) {
     const payment = {
       id: 'pay-1', reference: REF, status, companyId: CO,
       amount: 19999, currency: 'ZAR', paidAt: null as Date | null,
@@ -623,7 +644,10 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
           return { count: 1 };
         }),
       },
-      company: { update: jest.fn(async () => ({})) },
+      company: {
+        update: jest.fn(async () => ({})),
+        findUnique: jest.fn(async () => ({ plan: companyPlan })),
+      },
       $transaction: jest.fn(async (fn: any) => {
         const before = { ...payment };
         try {
@@ -755,6 +779,44 @@ describe('PaystackService.verifyAndActivateSubscription (plan callback)', () => 
     expect(h.prisma.company.update.mock.calls.length).toBe(afterFirst);
     expect(h.writes).toHaveLength(1);
     expect(h.payment.paidAt).toBe(paidAt);
+  });
+
+  it('says upgraded only when this call applied the plan', async () => {
+    const h = harness('PENDING');
+    const svc = await service(h.prisma);
+    paystackTx();
+
+    const out: any = await svc.verifyAndActivateSubscription(REF, CO);
+
+    expect(out.upgraded).toBe(true);
+    expect(out.message).toMatch(/upgraded/);
+  });
+
+  it('does not claim an upgrade for a payment already marked SUCCESS whose plan was never applied', async () => {
+    // The general verify route marks a subscription payment SUCCESS without activating it. This
+    // callback then claims nothing, so it must not say the plan was upgraded.
+    const h = harness('SUCCESS', null);
+    const svc = await service(h.prisma);
+    paystackTx();
+
+    const out: any = await svc.verifyAndActivateSubscription(REF, CO);
+
+    expect(out.success).toBe(true);
+    expect(out.upgraded).toBe(false);
+    expect(out.message).not.toMatch(/upgraded/);
+    expect(out.message).toMatch(/still being applied/);
+    expect(h.prisma.company.update).not.toHaveBeenCalled();
+  });
+
+  it('a repeat callback reports upgraded when the company is already on that plan', async () => {
+    const h = harness('SUCCESS', 'professional');
+    const svc = await service(h.prisma);
+    paystackTx();
+
+    const out: any = await svc.verifyAndActivateSubscription(REF, CO);
+
+    expect(out.upgraded).toBe(true);
+    expect(h.prisma.company.update).not.toHaveBeenCalled();
   });
 
   it('a failed read never downgrades a payment that already succeeded', async () => {

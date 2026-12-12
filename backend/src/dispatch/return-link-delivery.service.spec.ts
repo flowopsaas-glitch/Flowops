@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { ConflictException } from '@nestjs/common';
-import { ReturnLinkDeliveryService } from './return-link-delivery.service';
+import { REISSUE_EMAIL_DEADLINE_MS, ReturnLinkDeliveryService } from './return-link-delivery.service';
 import { tenantAware } from '../testing/tenant-double';
 
 const CO = 'co-1';
@@ -258,5 +258,50 @@ describe('ReturnLinkDeliveryService — revoke and reissue', () => {
     expect(h.links.rotateReturnToken).toHaveBeenCalledWith(CO, 'wb-1');
     expect(out).toEqual({ url: LINK, sent: false, reason: 'returns-not-enabled', revoked: true });
     expect(h.email.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('ReturnLinkDeliveryService — the staff reissue does not wait on a stalled mail provider', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('returns the stable link with send-failed at the deadline, and writes no emailed marker', async () => {
+    jest.useFakeTimers();
+    const h = setup();
+    h.email.send.mockImplementationOnce(() => new Promise<boolean>(() => {}));
+
+    const pending = h.service.reissue(CO, 'wb-1');
+    await jest.advanceTimersByTimeAsync(REISSUE_EMAIL_DEADLINE_MS);
+    const out: any = await pending;
+
+    expect(out).toEqual({ url: LINK, sent: false, reason: 'send-failed' });
+    expect(h.markEmailed).not.toHaveBeenCalled();
+  });
+
+  it('does not wait for the deadline when the provider answers in time', async () => {
+    jest.useFakeTimers();
+    const h = setup();
+
+    const out: any = await h.service.reissue(CO, 'wb-1');
+
+    expect(out).toEqual({ url: LINK, sent: true });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('handles a send that fails after the deadline without an unhandled rejection', async () => {
+    jest.useFakeTimers();
+    const h = setup();
+    let rejectLate!: (e: Error) => void;
+    h.email.send.mockImplementationOnce(() => new Promise<boolean>((_, reject) => { rejectLate = reject; }));
+
+    const pending = h.service.reissue(CO, 'wb-1');
+    await jest.advanceTimersByTimeAsync(REISSUE_EMAIL_DEADLINE_MS);
+    expect(await pending).toEqual({ url: LINK, sent: false, reason: 'send-failed' });
+
+    // The provider fails late. The reissue has already answered, so this must not escape.
+    rejectLate(new Error('provider gave up'));
+    await Promise.resolve();
+    await Promise.resolve();
   });
 });

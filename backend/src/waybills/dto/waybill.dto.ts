@@ -194,9 +194,10 @@ export class RecordDeliveryDto {
 
   /**
    * When the proof was captured on the device (ISO 8601). An offline capture is
-   * queued and sent later, so this is the proof's time, not the upload's. A proof
-   * captured before the live trip began belongs to an earlier attempt, and the
-   * service refuses it. Required for drivers.
+   * queued and sent later, so this is the proof's time, not the upload's. The service
+   * checks only that it is a real time and not in the future. It does not decide
+   * custody: a proof is attributed by shipmentId matching the live trip, so a
+   * device clock that runs slow does not block a valid proof. Required for drivers.
    */
   @IsOptional()
   @IsString()

@@ -81,6 +81,10 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
   const [context, setContext] = useState<ReturnContext | null>(null);
   const [loading, setLoading] = useState(true);
   const [invalidLink, setInvalidLink] = useState(false);
+  // A failed load that is not a 404 (network, 429, 5xx) is not evidence the link is bad. It gets a
+  // retry, not the "not valid" message, which would send the customer to ask for a new link.
+  const [loadError, setLoadError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   const [reason, setReason] = useState("");
   const [description, setDescription] = useState("");
@@ -107,8 +111,11 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
         }
         setContext(payload);
       })
-      .catch(() => {
-        if (!cancelled) setInvalidLink(true);
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const status = (err as { status?: number } | null)?.status;
+        if (status === 404) setInvalidLink(true);
+        else setLoadError(true);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -116,7 +123,7 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
     return () => {
       cancelled = true;
     };
-  }, [returnToken]);
+  }, [returnToken, attempt]);
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -176,7 +183,27 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
   );
 
   // A missing token is an invalid link, decided during render rather than in the effect.
-  const invalid = !returnToken || invalidLink || (!loading && !context);
+  const invalid = !returnToken || invalidLink || (!loading && !context && !loadError);
+
+  if (loadError && !context) {
+    return shell(
+      <div role="alert" className="rounded-3xl border border-amber-400/30 bg-amber-500/10 p-6">
+        <div className="mb-2 font-black">We could not load your return just now</div>
+        <p className="mb-4 text-sm text-white/70">Your link has not expired. Please try again.</p>
+        <button
+          type="button"
+          onClick={() => {
+            setLoadError(false);
+            setLoading(true);
+            setAttempt((n) => n + 1);
+          }}
+          className="rounded-xl border border-white/20 bg-white/10 px-4 py-2 text-sm font-bold text-white hover:bg-white/15"
+        >
+          Try again
+        </button>
+      </div>,
+    );
+  }
 
   if (loading && !invalid) {
     return shell(
@@ -195,6 +222,17 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
         <p className="text-sm text-white/70">
           It may have expired or been copied incorrectly. Ask the company that sent your parcel for a new link.
         </p>
+      </div>,
+    );
+  }
+
+  // The server answers a parcel that is not delivered yet with a refusal, not a parcel: no company,
+  // no item. It is shown on its own, before anything reads those fields.
+  if (context.error) {
+    return shell(
+      <div role="alert" className="rounded-3xl border border-amber-400/30 bg-amber-500/10 p-6">
+        <div className="mb-2 font-black">Returns are not available for this parcel</div>
+        <p className="text-sm text-white/70">{context.message || "A return cannot be started for this parcel yet."}</p>
       </div>,
     );
   }
@@ -229,18 +267,6 @@ function ReturnRequestView({ returnToken }: { returnToken?: string }) {
       ) : null}
     </div>
   );
-
-  if (context.error) {
-    return shell(
-      <>
-        {header}
-        {orderCard}
-        <div role="status" className="rounded-3xl border border-amber-400/30 bg-amber-500/10 p-6 text-sm">
-          {context.message || "Returns are not available for this parcel yet."}
-        </div>
-      </>,
-    );
-  }
 
   if (result) {
     return shell(

@@ -16,5 +16,6 @@ export class DriverGpsPingDto {
   @IsOptional() @IsNumber() @Min(0) @Max(200) speed?: number;
   /** Horizontal accuracy radius in metres, from the phone. */
   @IsOptional() @IsNumber() @Min(0) @Max(100_000) accuracy?: number;
-  @IsOptional() @IsISO8601() recordedAt?: string;
+  /** Strict: the validator's default accepts 2026-02-30 and reads it as 2 March. */
+  @IsOptional() @IsISO8601({ strict: true }) recordedAt?: string;
 }

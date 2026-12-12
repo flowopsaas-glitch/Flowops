@@ -64,13 +64,33 @@ describe("ReturnRequestPage", () => {
   });
 
   it("shows the server's reason when the parcel is not delivered yet", async () => {
+    // The real refusal has no company and no item. Spreading deliveredContext hid a crash on this path.
     api.get.mockResolvedValueOnce({
-      data: { ...deliveredContext, error: true, message: "Returns can only be initiated for delivered orders." },
+      data: {
+        error: true,
+        message: "Returns can only be initiated for delivered orders.",
+        status: "IN_TRANSIT",
+        trackingNumber: "FO-98765",
+      },
     });
     renderPage();
 
     expect(await screen.findByText("Returns can only be initiated for delivered orders.")).toBeInTheDocument();
     expect(screen.queryByRole("form", { name: "Return request" })).toBeNull();
+  });
+
+  it("offers a retry, not the invalid-link message, when the load fails for a reason other than a 404", async () => {
+    api.get.mockRejectedValueOnce(new ApiError("Too many requests", 429));
+    renderPage();
+
+    expect(await screen.findByText(/We could not load your return just now/)).toBeInTheDocument();
+    expect(screen.queryByText(/This return link is not valid/)).toBeNull();
+
+    api.get.mockResolvedValueOnce({ data: deliveredContext });
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(await screen.findByRole("form", { name: "Return request" })).toBeInTheDocument();
+    expect(api.get).toHaveBeenCalledTimes(2);
   });
 
   it("shows the existing return's status instead of a second form", async () => {
